@@ -1,0 +1,482 @@
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -72,6 +72,17 @@
+ #define VP_FPCB_STRIDE    1280
+ #define VERTEX_STRIDE       36  /* bytes per host vertex: pos3 + col4 + uv2 */
+ 
++/* RSX fragment programs address up to 16 texture units: the decompiler always
++ * declares Texture2D rsx_tex[16] : register(t0) and SamplerState
++ * rsx_samp[16] : register(s0). The VP root signature, per-draw SRV descriptor
++ * windows, draw-record texture state and bind_texture capture must all cover
++ * the same 16 units. With only 4 units (t0-t3/s0-s3) a program that samples
++ * unit 4 (LBP's loading-screen sunburst FP does) makes
++ * CreateGraphicsPipelineState fail: E_INVALIDARG (0x80070057) on the Windows
++ * D3D12 runtime, E_FAIL (0x80004005) under vkd3d-proton ("Could not find
++ * descriptor binding ... registers [4:4]"). */
++#define VP_MAX_TEX_UNITS 16
++
+ typedef struct {
+     u32 vb_byte_offset; /* offset into vb_mapped where this draw's verts live */
+     u32 vertex_count;
+@@ -91,8 +102,8 @@
+     u32 cmask;          /* D3D write mask from SET_COLOR_MASK at draw time
+                          * (wave's sim passes write single lanes of the height
+                          * maps; ignoring the mask stomped persistent state) */
+-    /* Per-unit textures (t0-t3): decompiled FPs sample up to 4 units
+-     * (demosaic's interpolation passes read 3). Captured at draw time. */
++    /* Per-unit textures (t0-t15): decompiled FPs can sample any of the 16 RSX
++     * fragment texture units. Captured at draw time. */
+     struct {
+         u32 off;        /* resolved vm offset (guest upload source), 0 = none */
+         u32 raw;        /* raw RSX offset (offscreen-RT matching) */
+@@ -109,8 +120,8 @@
+                          * one as 2D is what makes an environment-mapped chrome
+                          * surface come out with black patches and banding. */
+         int set;
+-    } tex[4];
+-    int tex_rt[4];      /* pre-pass: OffRT index sampled by unit, -1 = none */
++    } tex[VP_MAX_TEX_UNITS];
++    int tex_rt[VP_MAX_TEX_UNITS]; /* pre-pass: OffRT index sampled by unit, -1 = none */
+     int tex_slot;       /* legacy single-slot path (atlas); -1 = none */
+     int vs_idx;         /* VPVSEntry slot for this draw's vertex program (-1 = primary) */
+     int blend;          /* guest blend enable at draw time */
+@@ -153,11 +164,12 @@
+ } OffRT;
+ #define MAX_OFF_RTS  16  /* demosaic double-buffers its 6-surface pass chain */
+ #define RT_SRV_BASE  5   /* SRV heap slots 5..20 hold offscreen-RT SRVs */
+-/* Per-draw SRV windows: each VP draw gets 4 consecutive descriptors (t0-t3)
+- * so multi-unit fragment programs see all their textures (demosaic's
+- * interpolation passes sample 3 units). */
+-#define DRAW_SRV_BASE 32
+-#define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * 4)
++/* Per-draw SRV windows: each VP draw gets VP_MAX_TEX_UNITS consecutive
++ * descriptors (t0-t15). The base sits above the per-frame VP texture slots
++ * (1..VP_TEX_SLOTS) and the offscreen-RT SRVs so the per-draw windows never
++ * overwrite a cached texture's own SRV view mid-frame. */
++#define DRAW_SRV_BASE (1 + VP_TEX_SLOTS + 1)
++#define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * VP_MAX_TEX_UNITS)
+ 
+ /* Per-frame VP texture slot: a guest texture uploaded for this frame's VP
+  * draws (re-uploaded every frame -- gcm/cube's plasma animates in guest
+@@ -324,9 +336,9 @@
+     VPFPEntry             vp_fp[VP_FP_CACHE];   /* guest-FP PSO cache            */
+     int                   vp_fp_n;
+     u32                   srv_inc;              /* CBV_SRV_UAV descriptor size   */
+-    /* VP path: latest texture bound per unit (t0-t3). */
++    /* VP path: latest texture bound per unit (t0-t15). */
+     struct { u32 off, raw, w, h, fmt, ctrl1, filter, address, control0, mips;
+-             int cube; int set; } cur_texs[4];
++             int cube; int set; } cur_texs[VP_MAX_TEX_UNITS];
+ 
+     /* Render-to-texture: offscreen RT pool + their RTV heap. */
+     OffRT                 off_rt[MAX_OFF_RTS];
+@@ -409,6 +421,129 @@
+     }
+     return 0;
+ }
++
++/* PS3RECOMP_D3D12_DEBUG=1 (D3D12_DBG=1 is kept as an alias): enable the D3D12
++ * debug layer (requires the Windows optional feature "Graphics Tools"; a
++ * no-op / unavailable warning when absent, e.g. under Wine) and on a
++ * pipeline-creation failure write the offending shader and dump the debug
++ * layer's ID3D12InfoQueue messages naming the rejected field. Read once. */
++static int s_d3d12_debug_layer_active = 0;
++static int d3d12_debug_on(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        const char* e = getenv("PS3RECOMP_D3D12_DEBUG");
++        if (!e) e = getenv("D3D12_DBG");
++        v = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return v;
++}
++/* Detailed PSO-failure diagnostics (HLSL dump + ID3D12InfoQueue drain) when
++ * the debug knob is set or the debug layer is actually active (debug builds). */
++static int d3d12_pso_diag_on(void)
++{
++    return d3d12_debug_on() || s_d3d12_debug_layer_active;
++}
++
++static const char* d3d12_hresult_name(HRESULT hr)
++{
++    switch ((u32)hr) {
++    case 0x80070057u: return "E_INVALIDARG";
++    case 0x80004005u: return "E_FAIL";
++    case 0x8007000Eu: return "E_OUTOFMEMORY";
++    case 0x80004001u: return "E_NOTIMPL";
++    case 0x80004002u: return "E_NOINTERFACE";
++    case 0x80070005u: return "E_ACCESSDENIED";
++    case 0x887A0001u: return "DXGI_ERROR_INVALID_CALL";
++    case 0x887A0002u: return "DXGI_ERROR_NOT_FOUND";
++    case 0x887A0004u: return "DXGI_ERROR_UNSUPPORTED";
++    case 0x887A0005u: return "DXGI_ERROR_DEVICE_REMOVED";
++    case 0x887A0006u: return "DXGI_ERROR_DEVICE_HUNG";
++    case 0x887A0007u: return "DXGI_ERROR_DEVICE_RESET";
++    case 0x887A0020u: return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
++    case 0x887A002Du: return "D3D12_ERROR_ADAPTER_NOT_FOUND";
++    case 0x887A002Eu: return "D3D12_ERROR_DRIVER_VERSION_MISMATCH";
++    default: return NULL;
++    }
++}
++
++/* Decode an HRESULT for a failure line: symbolic name plus FormatMessage's
++ * system text when the OS has one. The exact rejected PSO field comes from
++ * the debug-layer message queue (d3d12_dump_infoqueue). */
++static void d3d12_format_hresult(HRESULT hr, char* out, size_t out_size)
++{
++    const char* name = d3d12_hresult_name(hr);
++    char msg[256];
++    msg[0] = '\0';
++    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
++                             NULL, (DWORD)hr, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
++                             msg, (DWORD)sizeof msg, NULL);
++    if (n) {
++        while (n && (msg[n - 1] == '\r' || msg[n - 1] == '\n' || msg[n - 1] == ' '))
++            msg[--n] = '\0';
++    }
++    if (name && n)
++        snprintf(out, out_size, "0x%08lX %s: %s", hr, name, msg);
++    else if (name)
++        snprintf(out, out_size, "0x%08lX %s", hr, name);
++    else if (n)
++        snprintf(out, out_size, "0x%08lX: %s", hr, msg);
++    else
++        snprintf(out, out_size, "0x%08lX", hr);
++}
++
++/* Drain the D3D12 debug layer's message queue (no-op unless the debug layer
++ * is active). Each message is printed with its severity and ID; the queue is
++ * cleared so the next failure reports only its own messages. */
++static void d3d12_dump_infoqueue(const char* tag)
++{
++    if (!s_d3d.device) return;
++    ID3D12InfoQueue* iq = NULL;
++    if (SUCCEEDED(s_d3d.device->lpVtbl->QueryInterface(
++            s_d3d.device, &IID_ID3D12InfoQueue, (void**)&iq)) && iq) {
++        static int printed = 0;
++        UINT64 n = iq->lpVtbl->GetNumStoredMessages(iq);
++        for (UINT64 mi = 0; mi < n && printed < 128; mi++) {
++            SIZE_T len = 0;
++            iq->lpVtbl->GetMessage(iq, mi, NULL, &len);
++            D3D12_MESSAGE* m = (D3D12_MESSAGE*)malloc(len);
++            if (m && SUCCEEDED(iq->lpVtbl->GetMessage(iq, mi, m, &len))) {
++                fprintf(stderr, "[D3D12-IQ%s][sev=%d id=%d] %s\n",
++                        tag ? tag : "", (int)m->Severity, (int)m->ID, m->pDescription);
++                printed++;
++            }
++            free(m);
++        }
++        if (n) iq->lpVtbl->ClearStoredMessages(iq);
++        iq->lpVtbl->Release(iq);
++        fflush(stderr);
++    }
++}
++
++/* Highest `rsx_tex[N]` / `rsx_samp[N]` unit index a decompiled FP references
++ * (-1 = none), for PSO-failure diagnostics. Skips the `rsx_tex[16] :
++ * register(t0)` / `rsx_samp[16] : register(s0)` declarations: only usages
++ * (followed by `.` / `,` / `)`) count. */
++static int d3d12_hlsl_max_unit(const char* hlsl, const char* key)
++{
++    int maxu = -1;
++    size_t kl = strlen(key);
++    const char* p = hlsl;
++    while ((p = strstr(p, key)) != NULL) {
++        p += kl;
++        if (*p == '[') {
++            char* end = NULL;
++            long u = strtol(p + 1, &end, 10);
++            if (end && end != p + 1 && *end == ']') {
++                const char* q = end + 1;
++                while (*q == ' ' || *q == '\t') q++;
++                if (*q != ':' && u >= 0 && u < 1000 && (int)u > maxu)
++                    maxu = (int)u;
++            }
++        }
++    }
++    return maxu;
++}
+ static u32 s_dbg_last_draws = 0;
+ static u64 s_req_verts = 0, s_req_draws = 0, s_drop_draws = 0;
+ /* Raw bind offset of the duck's texture, identified by CONTENT (duck.tga is
+@@ -620,11 +755,12 @@
+     HRESULT hr;
+ 
+     /* Enable debug layer in debug builds */
+-    /* Debug layer: on in debug builds, or in any build when D3D12_DBG is set
+-     * (so a Release run can capture exact PSO/validation errors). */
++    /* Debug layer: on in debug builds, or in any build when
++     * PS3RECOMP_D3D12_DEBUG=1 (alias D3D12_DBG=1) is set, so a Release run can
++     * capture the exact PSO/validation error from ID3D12InfoQueue. */
+     if (
+ #ifdef NDEBUG
+-        getenv("D3D12_DBG")
++        d3d12_debug_on()
+ #else
+         1
+ #endif
+@@ -634,10 +770,11 @@
+         if (SUCCEEDED(hr) && debug_controller) {
+             debug_controller->lpVtbl->EnableDebugLayer(debug_controller);
+             debug_controller->lpVtbl->Release(debug_controller);
++            s_d3d12_debug_layer_active = 1;
+             printf("[D3D12] Debug layer enabled\n");
+         } else {
+             printf("[D3D12] Debug layer requested but unavailable (0x%08lX) -- "
+-                   "install 'Graphics Tools' optional feature\n", hr);
++                   "install the Windows 'Graphics Tools' optional feature\n", hr);
+         }
+     }
+ 
+@@ -1189,12 +1326,14 @@
+      * game uploads its VP microcode (render_frame).
+      * ---------------------------------------------------------------*/
+     {
+-        /* 4-descriptor SRV table (t0-t3) so decompiled fragment programs can
+-         * sample up to 4 texture units; the hardcoded atlas/colour PSs use only
+-         * t0 and are unaffected. Matching 4 static samplers s0-s3. */
++        /* VP_MAX_TEX_UNITS-descriptor SRV table (t0-t15) so decompiled fragment
++         * programs can sample any RSX fragment texture unit; the hardcoded
++         * atlas/colour PSs use only t0 and are unaffected. Matching
++         * VP_MAX_TEX_UNITS static samplers s0-s15. A PS referencing tN/sN
++         * outside the root signature's declared range fails PSO creation. */
+         D3D12_DESCRIPTOR_RANGE srv_range = {0};
+         srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+-        srv_range.NumDescriptors = 4;
++        srv_range.NumDescriptors = VP_MAX_TEX_UNITS;
+         srv_range.BaseShaderRegister = 0;
+         srv_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+ 
+@@ -1210,8 +1349,8 @@
+         rp[2].Descriptor.ShaderRegister = 1;
+         rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+ 
+-        D3D12_STATIC_SAMPLER_DESC samp[4] = {0};
+-        for (int _s = 0; _s < 4; _s++) {
++        D3D12_STATIC_SAMPLER_DESC samp[VP_MAX_TEX_UNITS] = {0};
++        for (int _s = 0; _s < VP_MAX_TEX_UNITS; _s++) {
+             samp[_s].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+             samp[_s].AddressU = samp[_s].AddressV = samp[_s].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+             samp[_s].ShaderRegister = (UINT)_s;
+@@ -1225,7 +1364,7 @@
+ 
+         D3D12_ROOT_SIGNATURE_DESC rd = {0};
+         rd.NumParameters = 3; rd.pParameters = rp;
+-        rd.NumStaticSamplers = 4; rd.pStaticSamplers = samp;
++        rd.NumStaticSamplers = VP_MAX_TEX_UNITS; rd.pStaticSamplers = samp;
+         rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+ 
+         ID3DBlob* sig = NULL; ID3DBlob* err = NULL;
+@@ -1588,7 +1727,7 @@
+                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
+                         r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend, r->blend_key,
+                         r->tex[0].raw, r->tex[1].raw, r->tex[2].raw, r->tex[3].raw);
+-                for (int u = 0; u < 4; u++)
++                for (int u = 0; u < VP_MAX_TEX_UNITS; u++)
+                     if (r->tex[u].set)
+                         fprintf(mf, "      t%d off=0x%08X fmt=0x%02X (%s%s) %ux%u remap=0x%04X\n", u,
+                                 r->tex[u].off, r->tex[u].fmt,
+@@ -1768,8 +1907,12 @@
+                 s_d3d.device, &pd, &IID_ID3D12PipelineState,
+                 (void**)&s_d3d.pipeline_state_vp_color);
+             if (SUCCEEDED(hr2)) printf("[VP] colour pipeline ready\n");
+-            else if (!d3d12_fail_logged(3, 0, (u32)hr2))
+-                printf("[VP] colour PSO FAIL (0x%08lX)\n", hr2);
++            else if (!d3d12_fail_logged(3, 0, (u32)hr2)) {
++                char herr[384];
++                d3d12_format_hresult(hr2, herr, sizeof herr);
++                printf("[VP] colour PSO FAIL (%s)\n", herr);
++                if (d3d12_pso_diag_on()) d3d12_dump_infoqueue("");
++            }
+             pcb->lpVtbl->Release(pcb);
+         }
+         if (ec) ec->lpVtbl->Release(ec);
+@@ -1783,24 +1926,13 @@
+     s_d3d.vp_compiled_bytes = st->vp_ucode_bytes;
+     if (SUCCEEDED(hr)) { s_d3d.vp_ready = 1; printf("[VP] pipeline ready (%d instrs)\n", ni); }
+     else {
++        char herr[384];
++        d3d12_format_hresult(hr, herr, sizeof herr);
+         if (!d3d12_fail_logged(4, vhash, (u32)hr))
+-            printf("[VP] PSO creation FAIL (0x%08lX)\n", hr);
++            printf("[VP] PSO creation FAIL (vp hash=0x%08X, %s)\n", vhash, herr);
+         /* Drain the debug layer's message queue to get the EXACT validation
+          * reason (E_INVALIDARG is otherwise opaque). One-shot. */
+-        ID3D12InfoQueue* iq = NULL;
+-        if (SUCCEEDED(s_d3d.device->lpVtbl->QueryInterface(
+-                s_d3d.device, &IID_ID3D12InfoQueue, (void**)&iq)) && iq) {
+-            UINT64 n = iq->lpVtbl->GetNumStoredMessages(iq);
+-            for (UINT64 mi = 0; mi < n; mi++) {
+-                SIZE_T len = 0;
+-                iq->lpVtbl->GetMessage(iq, mi, NULL, &len);
+-                D3D12_MESSAGE* m = (D3D12_MESSAGE*)malloc(len);
+-                if (m && SUCCEEDED(iq->lpVtbl->GetMessage(iq, mi, m, &len)))
+-                    printf("[VP][DBG] %s\n", m->pDescription);
+-                free(m);
+-            }
+-            iq->lpVtbl->Release(iq);
+-        }
++        if (d3d12_pso_diag_on()) d3d12_dump_infoqueue("");
+     }
+ }
+ 
+@@ -2052,7 +2184,8 @@
+     if (en < 0) { const char* e = getenv("RSX_CUBE_TEX"); en = e ? atoi(e) : 1; }
+     if (!en) return 0;
+     u32 m = 0;
+-    for (int u = 0; u < 4; u++) if (dr->tex[u].set && dr->tex[u].cube) m |= 1u << u;
++    for (int u = 0; u < VP_MAX_TEX_UNITS; u++)
++        if (dr->tex[u].set && dr->tex[u].cube) m |= 1u << u;
+     return m;
+ }
+ 
+@@ -2267,7 +2400,7 @@
+      * and no texel-scale, and the emitted coordinate always ends in the fixed
+      * tail ".xy * rsx_texscale[N].xy", so both edits are exact replacements. */
+     if (cube_mask) {
+-        for (int _u = 0; _u < 4; _u++) {
++        for (int _u = 0; _u < VP_MAX_TEX_UNITS; _u++) {
+             if (!(cube_mask & (1u << _u))) continue;
+             char f1[64], r1[64], f2[64], r2[64];
+             snprintf(f1, sizeof f1, "Texture2D    rsx_tex%d", _u);
+@@ -2453,8 +2586,46 @@
+         s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+     pb->lpVtbl->Release(pb);
+     if (FAILED(hr)) {
+-        if (!d3d12_fail_logged(8, fp_addr, (u32)hr))
+-            printf("[FP] PSO FAIL (fp=0x%08X, 0x%08lX)\n", fp_addr, hr);
++        char herr[384];
++        d3d12_format_hresult(hr, herr, sizeof herr);
++        if (!d3d12_fail_logged(8, fp_addr, (u32)hr)) {
++            const int max_t = d3d12_hlsl_max_unit(hlsl, "rsx_tex");
++            const int max_s = d3d12_hlsl_max_unit(hlsl, "rsx_samp");
++            printf("[FP] PSO FAIL (fp=0x%08X, %s)\n", fp_addr, herr);
++            printf("[FP] PSO desc: fp=0x%08X vs=%d vs_hash=0x%08X nrt=%d rtfmt=%u "
++                   "dsv=D24S8 blend=0x%X cmask=0x%X cull=0x%X cube_mask=0x%X "
++                   "ps_tex=t0..t%d ps_samp=s0..s%d rootsig=t0-t%d/s0-s%d\n",
++                   fp_addr, vs_idx, vs_hash, nrt, (unsigned)rtfmt, blend, cmask, cull,
++                   cube_mask, max_t, max_s, VP_MAX_TEX_UNITS - 1, VP_MAX_TEX_UNITS - 1);
++            if ((u32)hr == 0x80070057u || (u32)hr == 0x80004005u) {
++                if (max_t >= VP_MAX_TEX_UNITS || max_s >= VP_MAX_TEX_UNITS)
++                    printf("[FP] PSO FAIL cause: PS references texture unit %d/sampler %d "
++                           "outside the root signature (declared t0-t%d/s0-s%d)\n",
++                           max_t, max_s, VP_MAX_TEX_UNITS - 1, VP_MAX_TEX_UNITS - 1);
++                else
++                    printf("[FP] PSO FAIL cause: invalid PSO description "
++                           "(root signature vs shader registers, VS-out/PS-in signature or "
++                           "input layout, RTV/DSV format, sample count, blend state). "
++                           "Re-run with PS3RECOMP_D3D12_DEBUG=1 (and the Windows 'Graphics "
++                           "Tools' optional feature) for the debug-layer message naming the field.\n");
++            }
++            if (d3d12_pso_diag_on() && hlsl[0]) {
++                static int _fdumped = 0;
++                if (_fdumped < 8) {
++                    char fname[96];
++                    snprintf(fname, sizeof fname, "fp_pso_fail_%08X.hlsl", fp_addr);
++                    FILE* f = fopen(fname, "w");
++                    if (f) {
++                        fprintf(f, "/* fp=0x%08X vs_idx=%d vs_hash=0x%08X hr=%s */\n%s",
++                                fp_addr, vs_idx, vs_hash, herr, hlsl);
++                        fclose(f);
++                        fprintf(stderr, "[FP] wrote %s\n", fname);
++                    }
++                    _fdumped++;
++                }
++                d3d12_dump_infoqueue("");
++            }
++        }
+         return NULL;
+     }
+     { static int _ok=0; if (_ok++<32) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
+@@ -4197,7 +4368,7 @@
+         { static int ed = -1;
+           if (ed < 0) { const char* e = getenv("EMPTYTEX"); ed = e ? atoi(e) : 0; }
+           extern uint8_t* vm_base;
+-          if (ed && vm_base) for (int _u = 0; _u < 4; _u++) {
++          if (ed && vm_base) for (int _u = 0; _u < VP_MAX_TEX_UNITS; _u++) {
+               if (!dr->tex[_u].set || !dr->tex[_u].off) continue;
+               u32 nz = 0, sz = dr->tex[_u].w * dr->tex[_u].h * 4u;
+               for (u32 i2 = 0; i2 < sz && i2 < 0x20000u; i2 += 997)
+@@ -4240,7 +4411,7 @@
+           } }
+         { static int sd = -1;
+           if (sd < 0) { const char* e = getenv("SCREENTEX"); sd = e ? atoi(e) : 0; }
+-          if (sd) for (int _u = 0; _u < 4; _u++)
++          if (sd) for (int _u = 0; _u < VP_MAX_TEX_UNITS; _u++)
+               if (dr->tex[_u].set && dr->tex[_u].w == s_d3d.width &&
+                   dr->tex[_u].h == s_d3d.height) {
+                   static u32 seen[16]; static int ns = 0; int known = 0;
+@@ -4252,12 +4423,12 @@
+                               dr->tex[_u].fmt, dr->fp_addr, dr->vertex_count,
+                               dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, 10); }
+               } }
+-        /* Fill this draw's t0-t3 SRV window (DRAW_SRV_BASE + d*4): each unit
++        /* Fill this draw's t0-t15 SRV window (DRAW_SRV_BASE + d*16): each unit
+          * resolves to an offscreen RT (sampled directly), an uploaded guest
+          * texture, or a null SRV. */
+         double _sv0 = perf_on() ? perf_now() : 0.0;
+-        for (int _u = 0; _u < 4; _u++) {
+-            u32 wslot = DRAW_SRV_BASE + _d * 4 + (u32)_u;
++        for (int _u = 0; _u < VP_MAX_TEX_UNITS; _u++) {
++            u32 wslot = DRAW_SRV_BASE + _d * VP_MAX_TEX_UNITS + (u32)_u;
+             dr->tex_rt[_u] = -1;
+             /* Display-sized sampler source -> the rendered frame. */
+             if (dr->tex[_u].set && s_screen_copy &&
+@@ -4725,17 +4896,17 @@
+                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
+                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &dsc);
+                 }
+-                /* Per-draw textures: bind this draw's t0-t3 SRV window.
++                /* Per-draw textures: bind this draw's t0-t15 SRV window.
+                  * Any sampled offscreen RT transitions to PSR first (never
+                  * one of the currently-bound colour targets). */
+-                for (int _u = 0; _u < 4; _u++) {
++                for (int _u = 0; _u < VP_MAX_TEX_UNITS; _u++) {
+                     int rt = dr->tex_rt[_u];
+                     if (rt >= 0 && rt != cur_rt &&
+                         rt != cur_m[0] && rt != cur_m[1] && rt != cur_m[2])
+                         off_rt_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                 }
+                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
+-                gh.ptr += (u64)(DRAW_SRV_BASE + d * 4) * s_d3d.srv_inc;
++                gh.ptr += (u64)(DRAW_SRV_BASE + d * VP_MAX_TEX_UNITS) * s_d3d.srv_inc;
+                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+                 /* Per-draw constants: this draw's vp_cb + FP texscale slots. */
+                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
+@@ -6201,7 +6372,7 @@
+                     dr->alpha_ctl = ((s_d3d.current_rsx_state->alpha_test_enable ? 1u : 0u) << 16)
+                                   | ((s_d3d.current_rsx_state->alpha_func & 0xFFu) << 8)
+                                   | (s_d3d.current_rsx_state->alpha_ref & 0xFFu);
+-                for (int _u = 0; _u < 4; _u++) {
++                for (int _u = 0; _u < VP_MAX_TEX_UNITS; _u++) {
+                     dr->tex[_u].off = s_d3d.cur_texs[_u].off;
+                     dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
+                     dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
+@@ -6326,7 +6497,7 @@
+                 dr->alpha_ctl = ((s_d3d.current_rsx_state->alpha_test_enable ? 1u : 0u) << 16)
+                               | ((s_d3d.current_rsx_state->alpha_func & 0xFFu) << 8)
+                               | (s_d3d.current_rsx_state->alpha_ref & 0xFFu);
+-            for (int _u = 0; _u < 4; _u++) {
++            for (int _u = 0; _u < VP_MAX_TEX_UNITS; _u++) {
+                 dr->tex[_u].off = s_d3d.cur_texs[_u].off;
+                 dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
+                 dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
+@@ -6472,7 +6643,7 @@
+             dr->alpha_ctl = ((s_d3d.current_rsx_state->alpha_test_enable ? 1u : 0u) << 16)
+                           | ((s_d3d.current_rsx_state->alpha_func & 0xFFu) << 8)
+                           | (s_d3d.current_rsx_state->alpha_ref & 0xFFu);
+-        for (int _u = 0; _u < 4; _u++) {
++        for (int _u = 0; _u < VP_MAX_TEX_UNITS; _u++) {
+             dr->tex[_u].off = s_d3d.cur_texs[_u].off;
+             dr->tex[_u].raw = s_d3d.cur_texs[_u].raw;
+             dr->tex[_u].w   = s_d3d.cur_texs[_u].w;
+@@ -6580,7 +6751,7 @@
+     /* VP path: record the latest bound texture (any supported format) so draws
+      * can carry it per-draw. Location bits (format[1:0]): 1 = LOCAL, 2 = MAIN. */
+     extern u32 cellGcmResolveLocated(int local, u32 offset);
+-    if (unit < 4 &&
++    if (unit < VP_MAX_TEX_UNITS &&
+         (base_fmt == 0x81 /* B8 */ || base_fmt == 0x85 /* A8R8G8B8 */ ||
+          base_fmt == 0x8B /* G8B8: LBP's font atlas */ ||
+          (base_fmt >= 0x86 && base_fmt <= 0x88) /* DXT1/23/45 */ ||
