@@ -13,7 +13,7 @@ IMAGES := tools ghidra win-builder win-builder-vk win-builder-mingw linux-vk win
 # docker/compose.yml and docker/scripts/build-images.sh.
 WIN_BUILDER_BUILD_ARGS ?= --build-arg ACCEPT_MSVC_LICENSE=yes --build-arg TOOLCHAIN=xwin
 
-.PHONY: help images lift win-build dist-win dist-win-vulkan linux-vk-test wine-smoke \
+.PHONY: help images lift win-build dist-win dist-win-vulkan dist-win-d3d12 linux-vk-test wine-smoke \
         rpcs3-firmware rpcs3-run static-audit clean \
         $(addprefix image-,$(IMAGES)) $(addprefix shell-,$(IMAGES))
 
@@ -42,11 +42,14 @@ win-build:
 dist-win:
 	@bash docker/scripts/dist-win.sh
 
-# Vulkan-only Windows package (dist/win-vulkan) built with lbp1:win-builder-vk;
-# `make dist-win` stays the D3D12 default (dist/win, also copied to
-# dist/win-d3d12).
-dist-win-vulkan:
-	@LBP_RSX_BACKEND=vulkan bash docker/scripts/dist-win.sh
+# The project builds Vulkan only: `make dist-win` -> ./dist/win (Vulkan, built in
+# lbp1:win-builder-vk; run `make image-win-builder-vk` first). `dist-win-vulkan`
+# is an alias. The legacy D3D12 package is opt-in: `make dist-win-d3d12`
+# -> ./dist/win-d3d12 (unmaintained; see docker/patches/parked/).
+dist-win-vulkan: dist-win
+
+dist-win-d3d12:
+	@LBP_RSX_BACKEND=d3d12 bash docker/scripts/dist-win.sh
 
 linux-vk-test:
 	@bash docker/scripts/linux-vk-test.sh

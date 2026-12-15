@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Host wrapper: cross-build the drop-in Windows package into ./dist/win/
-# (D3D12 default), ./dist/win-d3d12/ (same build) or ./dist/win-vulkan/
-# (LBP_RSX_BACKEND=vulkan, built in lbp1:win-builder-vk). Reproduces the lift
+# Host wrapper: cross-build the drop-in Windows package into ./dist/win/.
+# The project builds VULKAN ONLY (default, lbp1:win-builder-vk); the legacy
+# D3D12 package is opt-in (LBP_RSX_BACKEND=d3d12 -> ./dist/win-d3d12/). Reproduces the lift
 # (if missing or its marker is stale), Windows build and package inside the
 # selected win-builder image using the lbp snapshot of ps3recomp archived from
 # $LBP_PS3RECOMP_REF (default origin/lbp); submodules are never modified.
@@ -9,20 +9,17 @@ set -euo pipefail
 # shellcheck source=docker/scripts/_common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 
-RSX_BACKEND=${LBP_RSX_BACKEND:-d3d12}
-if [ -z "${LBP_RSX_BACKEND:-}" ] && [ "${LBP_VULKAN:-0}" = "1" ]; then
-  RSX_BACKEND=vulkan
-fi
+RSX_BACKEND=${LBP_RSX_BACKEND:-vulkan}
 case "$RSX_BACKEND" in
-  d3d12)
+  d3d12)   # legacy/parked: opt-in only (LBP_RSX_BACKEND=d3d12)
     WIN_SERVICE=win-builder
+    OUT_PKG_NAME=dist-win-d3d12
+    DIST_SUBDIR=win-d3d12
+    ;;
+  vulkan)  # the default and only supported package: ./dist/win
+    WIN_SERVICE=win-builder-vk
     OUT_PKG_NAME=dist-win
     DIST_SUBDIR=win
-    ;;
-  vulkan)
-    WIN_SERVICE=win-builder-vk
-    OUT_PKG_NAME=dist-win-vulkan
-    DIST_SUBDIR=win-vulkan
     ;;
   *)
     echo "ERROR: LBP_RSX_BACKEND must be d3d12 or vulkan (got '$RSX_BACKEND')" >&2
@@ -74,18 +71,8 @@ if [ ! -f "$OUT_PKG/LittleBigRecomp.exe" ]; then
   echo "ERROR: container did not produce ${OUT_PKG#$ROOT_DIR/}/LittleBigRecomp.exe" >&2
   exit 1
 fi
-if [ "$RSX_BACKEND" = "vulkan" ]; then
-  safe_rm_rf_under "$ROOT_DIR/dist" "$ROOT_DIR/dist/$DIST_SUBDIR"
-  mkdir -p "$ROOT_DIR/dist"
-  cp -a "$OUT_PKG" "$ROOT_DIR/dist/$DIST_SUBDIR"
-  echo "==> Windows Vulkan package ready in $ROOT_DIR/dist/$DIST_SUBDIR"
-  ls -l "$ROOT_DIR/dist/$DIST_SUBDIR"
-else
-  safe_rm_rf_under "$ROOT_DIR/dist" "$ROOT_DIR/dist/$DIST_SUBDIR"
-  safe_rm_rf_under "$ROOT_DIR/dist" "$ROOT_DIR/dist/win-d3d12"
-  mkdir -p "$ROOT_DIR/dist"
-  cp -a "$OUT_PKG" "$ROOT_DIR/dist/$DIST_SUBDIR"
-  cp -a "$OUT_PKG" "$ROOT_DIR/dist/win-d3d12"
-  echo "==> Windows D3D12 package ready in $ROOT_DIR/dist/$DIST_SUBDIR (also dist/win-d3d12)"
-  ls -l "$ROOT_DIR/dist/$DIST_SUBDIR"
-fi
+safe_rm_rf_under "$ROOT_DIR/dist" "$ROOT_DIR/dist/$DIST_SUBDIR"
+mkdir -p "$ROOT_DIR/dist"
+cp -a "$OUT_PKG" "$ROOT_DIR/dist/$DIST_SUBDIR"
+echo "==> Windows $RSX_BACKEND package ready in $ROOT_DIR/dist/$DIST_SUBDIR"
+ls -l "$ROOT_DIR/dist/$DIST_SUBDIR"

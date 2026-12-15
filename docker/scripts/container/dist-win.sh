@@ -33,7 +33,7 @@
 #                      and patch-set hash; otherwise re-lift
 #   LBP_FORCE_LIFT=1   ignore any existing lifted tree and lift again
 #   BUILD_JOBS         parallel compile jobs (default 8; fits the 8-core/16 GB service)
-#   LBP_RSX_BACKEND    d3d12 (default) or vulkan: which single RSX backend the
+#   LBP_RSX_BACKEND    vulkan (default; the project builds Vulkan only) or d3d12 (legacy): which single RSX backend the
 #                      exe is compiled with. d3d12 keeps the existing patch list
 #                      and build untouched; vulkan applies the vkwin patches and
 #                      configures -DPS3RECOMP_RSX_BACKEND=vulkan
@@ -46,10 +46,7 @@ DISC=${PS3_DISC:-/disc}
 PS3RECOMP_SRC=${PS3RECOMP_SRC:-$WORK/ps3recomp}
 PS3RECOMP_REF=${LBP_PS3RECOMP_REF:-origin/lbp}
 STAGE=${LBP_DIST_STAGE:-$OUT_ROOT/dist-win-work}
-RSX_BACKEND=${LBP_RSX_BACKEND:-d3d12}
-if [ -z "${LBP_RSX_BACKEND:-}" ] && [ "${LBP_VULKAN:-0}" = "1" ]; then
-  RSX_BACKEND=vulkan
-fi
+RSX_BACKEND=${LBP_RSX_BACKEND:-vulkan}
 case "$RSX_BACKEND" in
   d3d12|vulkan) ;;
   *) echo "ERROR: LBP_RSX_BACKEND must be d3d12 or vulkan (got '$RSX_BACKEND')" >&2; exit 1 ;;

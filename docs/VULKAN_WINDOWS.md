@@ -1,5 +1,17 @@
 # Vulkan RSX backend on Windows (LBP1 / ps3recomp lbp snapshot)
 
+> **DECISION (2026-12-15, project owner): the project builds Vulkan only.**
+> `make dist-win` now builds the Vulkan package into `./dist/win/` (image
+> `lbp1:win-builder-vk`, run `make image-win-builder-vk` first; the default of
+> `LBP_RSX_BACKEND` is `vulkan`). The legacy D3D12 package is opt-in
+> (`make dist-win-d3d12` -> `./dist/win-d3d12/`) and unmaintained; its known
+> unfixed bug (texture unit 4 not supported by the root signature, causing the
+> white loading-screen square) has a parked, unreviewed patch in
+> `docker/patches/parked/` and analysis in `PSO_FAIL_ANALYSIS.md`. Everything
+> below that calls D3D12 "the default" is historical and superseded by this
+> block. The Vulkan backend itself is still unvalidated on real Windows GPUs
+> (RTX 4070 SUPER): Wine/lavapipe is the only evidence so far.
+
 Status: **M1–M4 complete** (M3 was revised to a compile-time backend design;
 the earlier run-time selector / fallback design is superseded and removed).
 
