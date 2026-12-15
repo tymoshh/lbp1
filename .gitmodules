@@ -7,3 +7,7 @@
 [submodule "ps3recomp"]
 	path = ps3recomp
 	url = https://github.com/benjidotsh/ps3recomp
+[submodule "rpcs3"]
+	path = rpcs3
+	url = https://github.com/RPCS3/rpcs3
+	shallow = true
