@@ -1,0 +1,565 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 84b6bed..075f96a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -44,14 +44,15 @@ file(GLOB_RECURSE HLE_SOURCES
+ # Exclude test harnesses (e.g. libs/video/tests/*): they define their own main().
+ list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
+ 
+-# The Vulkan RSX backend is opt-in while it grows (stage V0: clear + present).
+-# It loads libvulkan at run time, so building needs only the Vulkan headers --
+-# no target-architecture libvulkan, which keeps cross-compiling simple.
+-option(PS3RECOMP_RSX_VULKAN "Build the Vulkan RSX backend (Linux)" OFF)
++# The Vulkan RSX backend is opt-in while it grows (Linux/Windows; macOS is
++# still blocked). It loads the Vulkan loader at run time, so building needs
++# only the Vulkan headers -- no target-architecture libvulkan, which keeps
++# cross-compiling simple.
++option(PS3RECOMP_RSX_VULKAN "Build the Vulkan RSX backend (Linux/Windows)" OFF)
+ list(FILTER HLE_SOURCES EXCLUDE REGEX "rsx_vulkan_backend\\.c$")
+ if(PS3RECOMP_RSX_VULKAN)
+-    if(WIN32 OR APPLE)
+-        message(FATAL_ERROR "PS3RECOMP_RSX_VULKAN is Linux-only for now")
++    if(APPLE)
++        message(FATAL_ERROR "PS3RECOMP_RSX_VULKAN is not supported on macOS")
+     endif()
+     find_path(PS3RECOMP_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
+     if(NOT PS3RECOMP_VULKAN_INCLUDE_DIR)
+@@ -181,6 +182,11 @@ if(PS3RECOMP_RSX_VULKAN)
+     # PUBLIC: ps3recomp_host selects its backend on this definition.
+     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_RSX_VULKAN)
+     target_link_libraries(ps3recomp_runtime PUBLIC ${CMAKE_DL_LIBS})
++    if(WIN32)
++        # The native Win32 window path (CreateWindowExW, ...). The Vulkan
++        # loader itself is loaded at run time with LoadLibraryA.
++        target_link_libraries(ps3recomp_runtime PUBLIC user32)
++    endif()
+     message(STATUS "  Vulkan:       RSX backend enabled (rsx_vulkan_backend.c, headers in ${PS3RECOMP_VULKAN_INCLUDE_DIR})")
+ endif()
+ 
+@@ -221,9 +227,13 @@ endif()
+ #           the standalone binary as an imported target and fails to load
+ #           without it)
+ set(PS3RECOMP_MSL_TRANSLATION OFF)
+-if(UNIX)
++# glslang supplies the HLSL front end for both the Metal translator (MSL) and
++# the Vulkan backend's guest programs (SPIR-V), so discover it on Windows too
++# when the Vulkan backend is enabled.
++if(UNIX OR PS3RECOMP_RSX_VULKAN)
+     find_package(glslang CONFIG QUIET)
+-
++endif()
++if(UNIX)
+     # spirv-cross's C API. Debian ships it as a shared library and Homebrew as
+     # a static one, under different pkg-config names -- and pkg-config itself
+     # is not a given on a Mac, so fall back to a plain header + library search.
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 8fac7ed..cf8d150 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2,7 +2,8 @@
+  * ps3recomp - Vulkan RSX Backend. See rsx_vulkan_backend.h.
+  *
+  * The file, in order:
+- *   loader and device      libvulkan by dlopen, Vulkan 1.0 entry points only;
++ *   loader and device      libvulkan by dlopen (LoadLibraryA("vulkan-1.dll")
++ *                          on Windows), Vulkan 1.0 entry points only;
+  *                          device choice, BC textures when the device has them
+  *   memory, images, submit helpers
+  *   vtable fallback path   the null backend's fixed-function contract:
+@@ -13,7 +14,8 @@
+  *                          rsx_texture_decode(); depth test, no blend/stencil
+  *   vtable guest programs  the same path running the decompilers' HLSL, with
+  *                          whole mip chains and per-unit samplers
+- *   optional window        SDL2 + swapchain; a present blits the frame into it
++ *   optional window        Win32 (Windows) or SDL2 (POSIX) + swapchain; a
++ *                          present blits the frame into it
+  *   draw engine backend    rsx_draw_backend: targets, clears, present and
+  *                          readback (E1), pipelines and draws (E2), textures,
+  *                          surface views and samplers (E3), depth snapshots
+@@ -38,10 +40,29 @@
+  * with spaces.
+  */
+ 
+-#ifndef _WIN32
+-
+ #define VK_NO_PROTOTYPES
+-#include <vulkan/vulkan.h>
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  ifndef NOMINMAX
++#    define NOMINMAX
++#  endif
++#  ifndef VK_USE_PLATFORM_WIN32_KHR
++#    define VK_USE_PLATFORM_WIN32_KHR 1
++#  endif
++#  include <windows.h>
++#  include <vulkan/vulkan.h>
++#  include <vulkan/vulkan_win32.h>
++#  define VK_LOADER_NAME "vulkan-1.dll"
++#else
++#  include <vulkan/vulkan.h>
++/* SDL2 is already required off Windows (cellPad, cellAudio); here it only
++ * opens the optional window. Same include style as those two. */
++#  include <SDL2/SDL.h>
++#  include <SDL2/SDL_vulkan.h>
++#  include <dlfcn.h>
++#endif
+ 
+ #include "rsx_vulkan_backend.h"
+ #include "rsx_vertex_fetch.h"
+@@ -53,17 +74,14 @@
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+ #include "vulkan/rsx_vk_fallback_frag.spv.h"
+ 
+-/* SDL2 is already required off Windows (cellPad, cellAudio); here it only
+- * opens the optional window. Same include style as those two. */
+-#include <SDL2/SDL.h>
+-#include <SDL2/SDL_vulkan.h>
+-
+-#include <dlfcn.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef _WIN32
++#  include <wchar.h>
++#endif
+ 
+ /* ---------------------------------------------------------------------------
+  * Run-time loaded entry points (Vulkan 1.0 core only)
+@@ -103,7 +121,13 @@
+     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage)
+ /* Window-system entry points, loaded only when a window was requested, so a
+  * headless run never depends on a driver that can present. */
++#ifdef _WIN32
++#  define VK_WSI_PLATFORM_FNS(X) X(vkCreateWin32SurfaceKHR)
++#else
++#  define VK_WSI_PLATFORM_FNS(X)
++#endif
+ #define VK_WSI_INSTANCE_FNS(X) \
++    VK_WSI_PLATFORM_FNS(X) \
+     X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) \
+     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR)
+ #define VK_WSI_DEVICE_FNS(X) \
+@@ -197,7 +221,15 @@ typedef struct vk_state {
+     int              depth_bounds_ok; /* depthBounds enabled                */
+     u32              max_dim;         /* maxImageDimension2D of the device  */
+     int              windowed;
++#ifdef _WIN32
++    HWND             hwnd;
++    int              window_closed;
++    wchar_t          win_title[128];  /* base caption, UTF-16 */
++    u64              fps_t0;
++    u32              fps_frames;
++#else
+     SDL_Window*      window;
++#endif
+     const char*      inst_exts[16];
+     u32              inst_ext_count;
+     VkSurfaceKHR     surface;
+@@ -213,6 +245,7 @@ typedef struct vk_state {
+     u32              clear_argb;
+     u32              last_center;
+     u32              presented;
++    u32              frame_draws, last_draws;   /* draws since/at last present */
+     const char*      dump_path;
+     u32              dump_every;       /* write every nth presented frame */
+ } vk_state;
+@@ -231,6 +264,19 @@ static vk_state s_vk;
+  * -------------------------------------------------------------------------*/
+ static int vk_load_library(void)
+ {
++#ifdef _WIN32
++    /* Load the Vulkan loader at run time, as on POSIX: no import library, and
++     * a machine without a Vulkan driver fails init() cleanly. */
++    s_vk.lib = (void*)LoadLibraryA(VK_LOADER_NAME);
++    if (!s_vk.lib) {
++        DWORD err = GetLastError();
++        VK_LOG("no Vulkan loader found (LoadLibrary %s: error %lu)\n",
++               VK_LOADER_NAME, (unsigned long)err);
++        return -1;
++    }
++    pvkGetInstanceProcAddr =
++        (PFN_vkGetInstanceProcAddr)GetProcAddress((HMODULE)s_vk.lib, "vkGetInstanceProcAddr");
++#else
+     static const char* names[] = { "libvulkan.so.1", "libvulkan.so" };
+     for (size_t i = 0; i < sizeof names / sizeof names[0] && !s_vk.lib; i++)
+         s_vk.lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+@@ -240,7 +286,8 @@ static int vk_load_library(void)
+     }
+     pvkGetInstanceProcAddr =
+         (PFN_vkGetInstanceProcAddr)dlsym(s_vk.lib, "vkGetInstanceProcAddr");
+-    if (!pvkGetInstanceProcAddr) { VK_LOG("libvulkan has no vkGetInstanceProcAddr\n"); return -1; }
++#endif
++    if (!pvkGetInstanceProcAddr) { VK_LOG("Vulkan loader has no vkGetInstanceProcAddr\n"); return -1; }
+ #define LOAD_G(name) \
+     if (!(p##name = (PFN_##name)pvkGetInstanceProcAddr(VK_NULL_HANDLE, #name))) \
+         { VK_LOG("missing global function " #name "\n"); return -1; }
+@@ -1497,6 +1544,7 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
+     pvkCmdEndRenderPass(s_vk.cmd);
+     if (vk_submit_and_wait()) return 0;
+     s_g.draws++;
++    s_vk.frame_draws++;
+     return 1;
+ }
+ 
+@@ -1543,7 +1591,7 @@ static void vk_draw(u32 prim, u32 first, u32 count)
+     pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_vk.vertices.buf, &off);
+     pvkCmdDraw(s_vk.cmd, (u32)s_vk.cpu_count, 1, 0, 0);
+     pvkCmdEndRenderPass(s_vk.cmd);
+-    vk_submit_and_wait();
++    if (!vk_submit_and_wait()) s_vk.frame_draws++;
+ }
+ 
+ static void vk_cb_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+@@ -1606,6 +1654,53 @@ static int vk_env_on(const char* name)
+     return v && v[0] && v[0] != '0';
+ }
+ 
++static int vk_window_requested(void)
++{
++#ifdef _WIN32
++    /* A Windows game expects a window the way the D3D12 backend's always is;
++     * PS3RECOMP_VK_WINDOW=0 (or =anything starting with 0) keeps it headless. */
++    const char* v = getenv("PS3RECOMP_VK_WINDOW");
++    if (!v || !v[0]) return 1;
++    return v[0] != '0';
++#else
++    return vk_env_on("PS3RECOMP_VK_WINDOW");
++#endif
++}
++
++#ifdef _WIN32
++static LRESULT CALLBACK vk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
++{
++    switch (msg) {
++    case WM_CLOSE:
++        s_vk.window_closed = 1;
++        DestroyWindow(hwnd);
++        return 0;
++    case WM_DESTROY:
++        s_vk.window_closed = 1;
++        if (s_vk.hwnd == hwnd) s_vk.hwnd = NULL;
++        PostQuitMessage(0);
++        return 0;
++    case WM_KEYDOWN:
++        if (wp == VK_ESCAPE) { s_vk.window_closed = 1; DestroyWindow(hwnd); }
++        return 0;
++    case WM_SIZE:
++        /* The swapchain is recreated lazily on VK_ERROR_OUT_OF_DATE_KHR. */
++        return 0;
++    }
++    return DefWindowProcW(hwnd, msg, wp, lp);
++}
++
++/* The game title is UTF-8 (PARAM.SFO); Win32 windows are UTF-16. */
++static void vk_utf8_to_wide(const char* s, wchar_t* out, int cap)
++{
++    if (!cap) return;
++    out[0] = 0;
++    if (!s) return;
++    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, out, cap) > 0) return;
++    MultiByteToWideChar(CP_ACP, 0, s, -1, out, cap);
++}
++#endif
++
+ static void vk_window_drop(const char* why)
+ {
+     if (why) VK_LOG("window disabled, continuing headless: %s\n", why);
+@@ -1622,11 +1717,20 @@ static void vk_window_drop(const char* why)
+     }
+     if (s_vk.surface && s_vk.instance && pvkDestroySurfaceKHR)
+         pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);
++#ifdef _WIN32
++    if (s_vk.hwnd) {
++        s_vk.window_closed = 1;
++        DestroyWindow(s_vk.hwnd);
++        s_vk.hwnd = NULL;
++    }
++    UnregisterClassW(L"ps3recomp_vulkan", GetModuleHandleW(NULL));
++#else
+     if (s_vk.window) {
+         SDL_DestroyWindow(s_vk.window);
+         SDL_QuitSubSystem(SDL_INIT_VIDEO);
+     }
+     s_vk.window = NULL;
++#endif
+     s_vk.surface = VK_NULL_HANDLE;
+     s_vk.swapchain = VK_NULL_HANDLE;
+     s_vk.sem_acquire = VK_NULL_HANDLE;
+@@ -1636,7 +1740,71 @@ static void vk_window_drop(const char* why)
+ 
+ static void vk_window_open(const char* title)
+ {
+-    if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
++    if (!vk_window_requested()) return;
++#ifdef _WIN32
++    {
++        HINSTANCE inst = GetModuleHandleW(NULL);
++        WNDCLASSEXW wc;
++        memset(&wc, 0, sizeof wc);
++        wc.cbSize = sizeof wc;
++        wc.style = CS_HREDRAW | CS_VREDRAW;
++        wc.lpfnWndProc = vk_wndproc;
++        wc.hInstance = inst;
++        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
++        wc.lpszClassName = L"ps3recomp_vulkan";
++        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
++            VK_LOG("window disabled, continuing headless: RegisterClassExW failed (error %lu)\n",
++                   (unsigned long)GetLastError());
++            return;
++        }
++
++        wchar_t wtitle[128];
++        vk_utf8_to_wide(title && title[0] ? title : "ps3recomp (Vulkan)", wtitle, 128);
++        lstrcpynW(s_vk.win_title, wtitle, 128);
++
++        const int fs = vk_env_on("PS3RECOMP_VK_FULLSCREEN");
++        DWORD style = fs ? (WS_POPUP | WS_VISIBLE) : (WS_OVERLAPPEDWINDOW | WS_VISIBLE);
++        int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
++        int w = (int)s_vk.width, h = (int)s_vk.height;
++        if (fs) {
++            POINT pt;
++            pt.x = 0; pt.y = 0;
++            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
++            MONITORINFO mi;
++            memset(&mi, 0, sizeof mi);
++            mi.cbSize = sizeof mi;
++            if (GetMonitorInfoW(mon, &mi)) {
++                x = mi.rcMonitor.left; y = mi.rcMonitor.top;
++                w = mi.rcMonitor.right - mi.rcMonitor.left;
++                h = mi.rcMonitor.bottom - mi.rcMonitor.top;
++            }
++        } else {
++            RECT wr = { 0, 0, (LONG)s_vk.width, (LONG)s_vk.height };
++            AdjustWindowRect(&wr, style, FALSE);
++            w = wr.right - wr.left; h = wr.bottom - wr.top;
++        }
++        /* Keep the display awake, as the D3D12 backend does. */
++        SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
++        s_vk.hwnd = CreateWindowExW(0, L"ps3recomp_vulkan", s_vk.win_title, style,
++                                    x, y, w, h, NULL, NULL, inst, NULL);
++        s_vk.windowed = 1;          /* so vk_window_drop also tears the window down */
++        if (!s_vk.hwnd) {
++            char why[256];
++            snprintf(why, sizeof why, "CreateWindowExW failed (error %lu)",
++                     (unsigned long)GetLastError());
++            vk_window_drop(why);
++            return;
++        }
++        s_vk.inst_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
++        s_vk.inst_exts[1] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
++        s_vk.inst_ext_count = 2;
++        const char* hold = getenv("PS3RECOMP_VK_HOLD");
++        s_vk.hold_seconds = hold ? atof(hold) : 0.0;
++        VK_LOG("window: Win32 HWND %p, %u surface extension(s)\n",
++               (void*)s_vk.hwnd, 2u);
++        return;
++    }
++#else
+     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+         VK_LOG("window disabled, continuing headless: SDL video init failed: %s\n", SDL_GetError());
+         return;
+@@ -1666,6 +1834,7 @@ static void vk_window_open(const char* title)
+     s_vk.hold_seconds = hold ? atof(hold) : 0.0;
+     VK_LOG("window: SDL video driver '%s', %u surface extension(s)\n",
+            SDL_GetCurrentVideoDriver(), n);
++#endif
+ }
+ 
+ static int vk_create_swapchain(void)
+@@ -1705,7 +1874,15 @@ static int vk_create_swapchain(void)
+     VkExtent2D ext = caps.currentExtent;
+     if (ext.width == 0xFFFFFFFFu) {
+         int w = 0, hh = 0;
++#ifdef _WIN32
++        RECT rc;
++        if (s_vk.hwnd && GetClientRect(s_vk.hwnd, &rc)) {
++            w = rc.right - rc.left;
++            hh = rc.bottom - rc.top;
++        }
++#else
+         SDL_Vulkan_GetDrawableSize(s_vk.window, &w, &hh);
++#endif
+         ext.width = (u32)w; ext.height = (u32)hh;
+         if (ext.width  < caps.minImageExtent.width)  ext.width  = caps.minImageExtent.width;
+         if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
+@@ -1834,6 +2011,25 @@ static void vk_present_window(void)
+     r = pvkQueuePresentKHR(s_vk.queue, &pi);
+     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
+     else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
++#ifdef _WIN32
++    /* Titlebar stats once a second, like the D3D12 backend's. */
++    if (s_vk.hwnd && r == VK_SUCCESS) {
++        const u64 now = GetTickCount64();
++        if (!s_vk.fps_t0) s_vk.fps_t0 = now;
++        s_vk.fps_frames++;
++        if (now - s_vk.fps_t0 >= 1000) {
++            wchar_t tb[256];
++            const double fps = (double)s_vk.fps_frames * 1000.0 /
++                               (double)(now - s_vk.fps_t0);
++            swprintf(tb, sizeof tb / sizeof tb[0],
++                     L"%ls | FPS: %.2f | draws: %u | %ux%u",
++                     s_vk.win_title, fps, s_vk.last_draws, s_vk.width, s_vk.height);
++            SetWindowTextW(s_vk.hwnd, tb);
++            s_vk.fps_frames = 0;
++            s_vk.fps_t0 = now;
++        }
++    }
++#endif
+ }
+ 
+ static void vk_dump_ppm(const unsigned char* rgba)
+@@ -1874,6 +2070,8 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+     size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
+     s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
+     s_vk.presented++;
++    s_vk.last_draws = s_vk.frame_draws;
++    s_vk.frame_draws = 0;
+     s_g.last_draws = s_g.draws;
+     s_g.draws = 0;
+     if (s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
+@@ -3177,7 +3375,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
+     pvkCmdEndRenderPass(s_vk.cmd);
+-    vk_submit_and_wait();
++    if (!vk_submit_and_wait()) s_vk.frame_draws++;
+ }
+ 
+ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -3263,6 +3461,23 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+     if (ir != VK_SUCCESS) { VK_LOG("vkCreateInstance failed (VkResult %d)\n", (int)ir); return -1; }
+     if (vk_load_instance_functions()) return -1;
+     if (s_vk.windowed) {
++#ifdef _WIN32
++        if (vk_load_wsi_instance_functions()) {
++            vk_window_drop("the driver has no surface functions");
++        } else if (!pvkCreateWin32SurfaceKHR) {
++            vk_window_drop("the driver has no vkCreateWin32SurfaceKHR");
++        } else {
++            VkWin32SurfaceCreateInfoKHR sci;
++            memset(&sci, 0, sizeof sci);
++            sci.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
++            sci.hinstance = GetModuleHandleW(NULL);
++            sci.hwnd = s_vk.hwnd;
++            if (pvkCreateWin32SurfaceKHR(s_vk.instance, &sci, NULL, &s_vk.surface) != VK_SUCCESS) {
++                VK_LOG("vkCreateWin32SurfaceKHR failed\n");
++                vk_window_drop("could not create a Win32 Vulkan surface");
++            }
++        }
++#else
+         if (vk_load_wsi_instance_functions()) {
+             vk_window_drop("the driver has no surface functions");
+         } else if (!SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface)) {
+@@ -3270,6 +3485,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+             snprintf(why, sizeof why, "SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
+             vk_window_drop(why);
+         }
++#endif
+     }
+     if (vk_pick_device()) {
+         if (!s_vk.windowed) return -1;
+@@ -3394,13 +3610,21 @@ void rsx_vulkan_backend_shutdown(void)
+     if (s_vk.windowed && s_vk.swapchain && s_vk.presented && s_vk.hold_seconds > 0.0) {
+         VK_LOG("holding the last frame on screen for %.1f s "
+                "(Esc or closing the window ends it early)\n", s_vk.hold_seconds);
++#ifdef _WIN32
++        const u64 end = GetTickCount64() + (u64)(s_vk.hold_seconds * 1000.0);
++        while (s_vk.windowed && GetTickCount64() < end) {
++            if (rsx_vulkan_backend_pump_messages() != 0) break;
++            vk_present_window();         /* FIFO: paced by the display */
++        }
++#else
+         const Uint32 end = SDL_GetTicks() + (Uint32)(s_vk.hold_seconds * 1000.0);
+         while (s_vk.windowed && !SDL_TICKS_PASSED(SDL_GetTicks(), end)) {
+             if (rsx_vulkan_backend_pump_messages() != 0) break;
+             vk_present_window();         /* FIFO: paced by the display */
+         }
++#endif
+     }
+-    if (s_vk.windowed || s_vk.window) vk_window_drop(NULL);
++    if (s_vk.windowed) vk_window_drop(NULL);
+     if (s_vk.device) {
+         if (pvkDeviceWaitIdle) pvkDeviceWaitIdle(s_vk.device);
+         vk_guest_shutdown();
+@@ -3427,7 +3651,11 @@ void rsx_vulkan_backend_shutdown(void)
+         pvkDestroyDevice(s_vk.device, NULL);
+     }
+     if (s_vk.instance && pvkDestroyInstance) pvkDestroyInstance(s_vk.instance, NULL);
++#ifdef _WIN32
++    if (s_vk.lib) FreeLibrary((HMODULE)s_vk.lib);
++#else
+     if (s_vk.lib) dlclose(s_vk.lib);
++#endif
+     free(s_vk.cpu_verts);
+     memset(&s_vk, 0, sizeof s_vk);
+ }
+@@ -3435,6 +3663,15 @@ void rsx_vulkan_backend_shutdown(void)
+ int rsx_vulkan_backend_pump_messages(void)
+ {
+     if (!s_vk.windowed) return 0;
++#ifdef _WIN32
++    MSG msg;
++    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
++        if (msg.message == WM_QUIT) return -1;
++        TranslateMessage(&msg);
++        DispatchMessageW(&msg);
++    }
++    return s_vk.window_closed ? -1 : 0;
++#else
+     int quit = 0;
+     SDL_Event e;
+     while (SDL_PollEvent(&e)) {
+@@ -3442,6 +3679,7 @@ int rsx_vulkan_backend_pump_messages(void)
+         else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) quit = 1;
+     }
+     return quit ? -1 : 0;
++#endif
+ }
+ 
+ void rsx_vulkan_backend_present(void)
+@@ -3467,5 +3705,3 @@ int rsx_vulkan_backend_depth_bounds(void)
+ {
+     return s_vk.eng_active && s_vk.depth_bounds_ok;
+ }
+-
+-#endif /* !_WIN32 */
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+index 6f9408c..61fcb2f 100644
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -21,7 +21,8 @@
+  * Rendering is offscreen; a present reads the frame back (the host's pixel
+  * checks), optionally dumps it, and optionally shows it in a window.
+  *
+- * Vulkan is loaded at run time (dlopen of libvulkan.so.1), not linked, so:
++ * Vulkan is loaded at run time (dlopen of libvulkan.so.1 on POSIX,
++ * LoadLibraryA("vulkan-1.dll") on Windows), not linked, so:
+  *   - building needs only the Vulkan headers, not a target-arch libvulkan
+  *     (which is what makes cross-compiling for aarch64 straightforward);
+  *   - a machine with no Vulkan loader fails init() cleanly instead of failing
+@@ -29,13 +30,18 @@
+  * Only Vulkan 1.0 core entry points are used, so it runs on 1.2-level drivers
+  * such as NVIDIA's L4T driver for Tegra X1.
+  *
++ * The window is native Win32 (VK_KHR_win32_surface) on Windows, where it is
++ * on by default unless PS3RECOMP_VK_WINDOW=0; off Windows it is SDL2's and
++ * opt-in with PS3RECOMP_VK_WINDOW=1.
++ *
+  * Environment:
+  *   PS3RECOMP_VK_DEVICE=<n>   pick physical device n (vkEnumeratePhysicalDevices
+  *                             order) instead of the first non-CPU device.
+  *   PS3RECOMP_VK_DUMP=<path>  write every presented frame to <path> as a
+  *                             binary PPM (overwritten each present).
+- *   PS3RECOMP_VK_WINDOW=1     also show each presented frame in an SDL2
+- *                             window. Rendering and readback are unchanged, so
++ *   PS3RECOMP_VK_WINDOW=1     also show each presented frame in a window
++ *                             (Windows: default on, =0 keeps it headless).
++ *                             Rendering and readback are unchanged, so
+  *                             every test gives the same result with or without
+  *                             it; if the window cannot be opened the run
+  *                             continues headless and says why.
