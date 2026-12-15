@@ -1,0 +1,554 @@
+diff --git a/libs/input/cellKb.c b/libs/input/cellKb.c
+index 6b4cdbc..b8db0c1 100644
+--- a/libs/input/cellKb.c
++++ b/libs/input/cellKb.c
+@@ -155,19 +155,27 @@ s32 cellKbEnd(void)
+ 
+ /* Guest CellKbData layout (big-endian): +0x00 led u32, +0x04 mkey u32,
+  * +0x08 len s32, +0x0C keycode[62] u16. */
+-s32 cellKbGetData(u32 port_no, CellKbData* data)
++s32 cellKbRead(u32 port_no, CellKbData* data)
+ {
+-    unsigned long long ea = (unsigned int)(uintptr_t)data;
+-
+     if (!s_kb_initialized)
+         return CELL_KB_ERROR_UNINITIALIZED;
+ 
+-    if (port_no >= s_kb_max_connect || !data)
++    if (port_no >= CELL_KB_MAX_KEYBOARDS || !data)
+         return CELL_KB_ERROR_INVALID_PARAMETER;
+ 
++    unsigned long long ea = (unsigned int)(uintptr_t)data;
+     KbPortState* kb = &s_kb_ports[port_no];
+ 
+-    if (!kb->connected) {
++    /* Disconnected / above-max_connect port.  INTENTIONAL DIVERGENCE from
++     * RPCS3: RPCS3 returns NO_DEVICE without touching the out-struct.  We
++     * first zero led/mkey/len so a title that ignores the error code (LBP's
++     * keyboard poll func_001D20D8 reads CellKbData.len unconditionally when
++     * the call returns CELL_OK; if a future path ever treats NO_DEVICE as
++     * success, a stale stack len would trap it in a huge loop) still sees
++     * len=0.  For LBP port 0 is connected and takes the success path below
++     * (CELL_OK, len=0), which is the observable behaviour the game actually
++     * exercises. */
++    if (port_no >= s_kb_max_connect || !kb->connected) {
+         vm_write32(ea + 0x00, 0);
+         vm_write32(ea + 0x04, 0);
+         vm_write32(ea + 0x08, 0);
+@@ -206,6 +214,40 @@ s32 cellKbGetData(u32 port_no, CellKbData* data)
+     return CELL_OK;
+ }
+ 
++/* Compatibility alias: older runtime code/docs referred to the read call as
++ * cellKbGetData; PS3's sys_io exports it as cellKbRead (0xFF0A21B7). */
++s32 cellKbGetData(u32 port_no, CellKbData* data)
++{
++    return cellKbRead(port_no, data);
++}
++
++/* cellKbGetConfiguration(port_no, CellKbConfig*) -- game setup reads this
++ * after SetCodeType/SetReadMode and stores config.arrange per port. */
++s32 cellKbGetConfiguration(u32 port_no, CellKbConfig* config)
++{
++    /* Order matches PS3/RPCS3: uninit -> port range -> connected check
++     * (NO_DEVICE, no out-param writes) -> null check -> write config. */
++    if (!s_kb_initialized)
++        return CELL_KB_ERROR_UNINITIALIZED;
++
++    if (port_no >= CELL_KB_MAX_KEYBOARDS)
++        return CELL_KB_ERROR_INVALID_PARAMETER;
++
++    KbPortState* kb = &s_kb_ports[port_no];
++    if (!kb->connected)
++        return CELL_KB_ERROR_NO_DEVICE;
++
++    if (!config)
++        return CELL_KB_ERROR_INVALID_PARAMETER;
++
++    unsigned long long ea = (unsigned int)(uintptr_t)config;
++    vm_write32(ea + 0x00, CELL_KB_MAPPING_101);
++    vm_write32(ea + 0x04, kb->rmode);
++    vm_write32(ea + 0x08, kb->codetype);
++
++    return CELL_OK;
++}
++
+ /* Guest CellKbInfo layout (big-endian): +0x00 max_connect u32, +0x04
+  * now_connect u32, +0x08 info u32, +0x0C status[] u8 PER KEYBOARD (bytes,
+  * not u32s -- SDK/RPCS3 layout). */
+diff --git a/libs/input/cellKb.h b/libs/input/cellKb.h
+index 49e1390..3752ec0 100644
+--- a/libs/input/cellKb.h
++++ b/libs/input/cellKb.h
+@@ -18,16 +18,26 @@ extern "C" {
+  * Error codes
+  * -----------------------------------------------------------------------*/
+ 
+-#define CELL_KB_ERROR_FATAL                 (CELL_ERROR_BASE_KB | 0x01)
+-#define CELL_KB_ERROR_INVALID_PARAMETER     (CELL_ERROR_BASE_KB | 0x02)
+-#define CELL_KB_ERROR_ALREADY_INITIALIZED   (CELL_ERROR_BASE_KB | 0x03)
+-#define CELL_KB_ERROR_UNINITIALIZED         (CELL_ERROR_BASE_KB | 0x04)
+-#define CELL_KB_ERROR_NO_DEVICE             (CELL_ERROR_BASE_KB | 0x05)
++/* Real PS3 cellKb error codes (NOT CELL_ERROR_BASE_KB = 0x80121200, which is
++ * a different base; these match SDK / RPCS3 cellKb.h). */
++#define CELL_KB_ERROR_FATAL                      0x80121001
++#define CELL_KB_ERROR_INVALID_PARAMETER          0x80121002
++#define CELL_KB_ERROR_ALREADY_INITIALIZED        0x80121003
++#define CELL_KB_ERROR_UNINITIALIZED              0x80121004
++#define CELL_KB_ERROR_RESOURCE_ALLOCATION_FAILED 0x80121005
++#define CELL_KB_ERROR_READ_FAILED                0x80121006
++#define CELL_KB_ERROR_NO_DEVICE                  0x80121007
++#define CELL_KB_ERROR_SYS_SETTING_FAILED         0x80121008
+ 
+ /* ---------------------------------------------------------------------------
+  * Constants
+  * -----------------------------------------------------------------------*/
+ 
++/* Keyboard arrangements (also used by cellKey2char) */
++#define CELL_KB_MAPPING_101   0
++#define CELL_KB_MAPPING_106   1
++#define CELL_KB_MAPPING_106_KANA 2
++
+ #define CELL_KB_MAX_KEYBOARDS       2
+ #define CELL_KB_MAX_KEYCODES        62
+ 
+@@ -125,7 +135,8 @@ extern "C" {
+  * Structures
+  * -----------------------------------------------------------------------*/
+ 
+-/* Keyboard data returned by cellKbGetData */
++/* Keyboard data returned by cellKbRead (guest layout is big-endian; HLE
++ * writes it through vm_write*, never by dereferencing this host struct). */
+ typedef struct CellKbData {
+     u32 led;                            /* LED state flags */
+     u32 mkey;                           /* Modifier key flags */
+@@ -141,16 +152,27 @@ typedef struct CellKbInfo {
+     u32 status[CELL_KB_MAX_KEYBOARDS];  /* Per-keyboard status */
+ } CellKbInfo;
+ 
++/* Per-port keyboard configuration (cellKbGetConfiguration). */
++typedef struct CellKbConfig {
++    u32 arrange;                        /* CELL_KB_MAPPING_* */
++    u32 read_mode;                      /* CELL_KB_RMODE_* */
++    u32 code_type;                      /* CELL_KB_CODETYPE_* */
++} CellKbConfig;
++
+ /* ---------------------------------------------------------------------------
+  * Functions
+  * -----------------------------------------------------------------------*/
+ 
+ s32 cellKbInit(u32 max_connect);
+ s32 cellKbEnd(void);
++/* Real PS3 sys_io API name is cellKbRead (NID 0xFF0A21B7). cellKbGetData is
++ * kept as a compatibility alias for older callers/tests. */
++s32 cellKbRead(u32 port_no, CellKbData* data);
+ s32 cellKbGetData(u32 port_no, CellKbData* data);
+ s32 cellKbGetInfo(CellKbInfo* info);
+ s32 cellKbSetReadMode(u32 port_no, u32 rmode);
+ s32 cellKbSetCodeType(u32 port_no, u32 codetype);
++s32 cellKbGetConfiguration(u32 port_no, CellKbConfig* config);
+ s32 cellKbClearBuf(u32 port_no);
+ 
+ /* Internal: feed a key event from the host input system */
+diff --git a/libs/misc/cellKey2char.c b/libs/misc/cellKey2char.c
+index ebfdc0f..018b877 100644
+--- a/libs/misc/cellKey2char.c
++++ b/libs/misc/cellKey2char.c
+@@ -1,19 +1,35 @@
+ /*
+  * ps3recomp - cellKey2char HLE implementation
+  *
+- * Maps HID keyboard scancodes to ASCII/Unicode characters.
+- * Implements US-101 layout; other layouts return the same mapping
+- * (sufficient for most recompiled games).
++ * Keyboard HID scancode -> Unicode character conversion (PS3 SDK ABI).
++ * The handle is an opaque 128-byte guest structure addressed by EA; guest
++ * pointers are 32-bit EAs, so every access goes through vm_read/vm_write
++ * (never by dereferencing the pointer argument as host memory).
++ *
++ * Implements US-101 layout; other arrangements map like US-101 for now.
++ *
++ * Accepted divergences from RPCS3's cellKey2char TODO implementation:
++ *  - cellKey2CharGetChar with keycode == 0 returns CELL_OK and sets
++ *    processed=1, charCode*=0, charNum=0 (RPCS3 returns
++ *    CELL_K2C_ERROR_INVALID_PARAMETER and writes nothing).  This lets a
++ *    title distinguish "key consumed, produced no character" from "key not
++ *    processed" without a parameter error.
++ *  - cellKey2CharOpen tracks open handles in a host-side table keyed by the
++ *    handle EA, writes the SDK initialised marker at handle+8, and returns
++ *    CELL_K2C_ERROR_ALREADY_INITIALIZED when the same handle is reopened;
++ *    it does not reject based on pre-existing guest bytes at handle+8
++ *    (RPCS3 checks handle->data[8] != 0).  Close clears the marker.
++ *  - cellKey2CharSetMode rejects negative modes as well as modes > 2
++ *    (RPCS3 only checks mode > CELL_KEY2CHAR_MODE_NATIVE2).
+  */
+ 
+ #include "cellKey2char.h"
++#include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+-#include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
++#include "../../runtime/ppu/ppu_memory.h"   /* vm_read / vm_write: guest EA <-> host */
+ 
+-/* ---------------------------------------------------------------------------
+- * HID usage codes (subset used for key-to-char mapping)
+- * -----------------------------------------------------------------------*/
++/* HID usage codes (USB HID usage page 0x07) */
+ #define HID_KEY_A          0x04
+ #define HID_KEY_Z          0x1D
+ #define HID_KEY_1          0x1E
+@@ -35,172 +51,157 @@
+ #define HID_KEY_PERIOD     0x37
+ #define HID_KEY_SLASH      0x38
+ 
+-/* Modifier key bits */
+-#define MKEY_L_CTRL        0x01
++#define MKEY_CTRL          0x01
+ #define MKEY_L_SHIFT       0x02
+-#define MKEY_R_CTRL        0x10
+ #define MKEY_R_SHIFT       0x20
+ #define MKEY_SHIFT         (MKEY_L_SHIFT | MKEY_R_SHIFT)
+-
+-/* LED bits */
+ #define LED_CAPS_LOCK      0x02
+ 
+-/* ---------------------------------------------------------------------------
+- * Internal state
+- * -----------------------------------------------------------------------*/
+-#define MAX_K2C_HANDLES 4
++#define MAX_K2C_HANDLES 8
++#define K2C_HANDLE_STRIDE 128      /* SCE_KEY2CHAR_HANDLE_SIZE */
++#define K2C_CHAR_BUF_OFF  16       /* scratch UTF-16 buffer inside handle */
+ 
+ typedef struct {
+     int  in_use;
+-    u32  arrangement;
+-    s32  mode; /* 0 = normal, 1 = dead-key compose */
++    u32  handle_ea;
++    s32  arrangement;
++    s32  mode;
+ } K2CContext;
+ 
+ static K2CContext s_contexts[MAX_K2C_HANDLES];
+ 
+-/* US-101 layout tables */
+-static const char s_unshifted_symbols[] = {
+-    /* 0x2D - 0x38: - = [ ] \ # ; ' ` , . / */
+-    '-', '=', '[', ']', '\\', '#', ';', '\'', '`', ',', '.', '/'
+-};
+-
+-static const char s_shifted_symbols[] = {
+-    '_', '+', '{', '}', '|', '~', ':', '"', '~', '<', '>', '?'
+-};
+-
+-static const char s_shifted_numbers[] = {
+-    '!', '@', '#', '$', '%', '^', '&', '*', '(', ')'
+-};
+-
+-/* ---------------------------------------------------------------------------
+- * API implementations
+- * -----------------------------------------------------------------------*/
++static K2CContext* k2c_find(u32 handle_ea)
++{
++    for (int i = 0; i < MAX_K2C_HANDLES; i++)
++        if (s_contexts[i].in_use && s_contexts[i].handle_ea == handle_ea)
++            return &s_contexts[i];
++    return NULL;
++}
+ 
+-s32 cellKey2CharOpen(u32 arrangement, CellKey2CharHandle* handle)
++/* HID usage + modifiers -> one UTF-16 code unit (0 = no character). */
++static u16 k2c_map_key(u16 raw, u32 mkey, u32 led)
+ {
+-    printf("[cellKey2char] Open(arrangement=%u)\n", arrangement);
++    int shift = (mkey & MKEY_SHIFT) != 0;
++    int caps  = (led & LED_CAPS_LOCK) != 0;
+ 
+-    if (!handle)
+-        return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
++    if (raw >= HID_KEY_A && raw <= HID_KEY_Z) {
++        char c = (char)('a' + (raw - HID_KEY_A));
++        if (shift ^ caps) c = (char)(c - 32);
++        return (u16)(unsigned char)c;
++    }
++    if (raw >= HID_KEY_1 && raw <= HID_KEY_0) {
++        static const char unshifted[] = "1234567890";
++        static const char shifted[]   = "!@#$%^&*()";
++        int idx = raw - HID_KEY_1;
++        return (u16)(unsigned char)(shift ? shifted[idx] : unshifted[idx]);
++    }
++    switch (raw) {
++    case HID_KEY_ENTER:     return '\n';
++    case HID_KEY_TAB:       return '\t';
++    case HID_KEY_SPACE:     return ' ';
++    case HID_KEY_BACKSPACE: return 0x08;
++    case HID_KEY_ESCAPE:    return 0x1B;
++    default: break;
++    }
++    if (raw >= HID_KEY_MINUS && raw <= HID_KEY_SLASH) {
++        static const char unshifted[] = "-=[]\\#;'`,./";
++        static const char shifted[]   = "_+{}|~:\"~<>?";
++        int idx = raw - HID_KEY_MINUS;
++        if (idx < (int)sizeof(unshifted) - 1)
++            return (u16)(unsigned char)(shift ? shifted[idx] : unshifted[idx]);
++    }
++    return 0;
++}
+ 
++s32 cellKey2CharOpen(CellKey2CharHandle* handle)
++{
++    u32 ea = (u32)(uintptr_t)handle;
++    if (!ea) return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
++    if (k2c_find(ea)) return (s32)CELL_K2C_ERROR_ALREADY_INITIALIZED;
+     for (int i = 0; i < MAX_K2C_HANDLES; i++) {
+         if (!s_contexts[i].in_use) {
+             s_contexts[i].in_use = 1;
+-            s_contexts[i].arrangement = arrangement;
++            s_contexts[i].handle_ea = ea;
++            s_contexts[i].arrangement = CELL_KB_MAPPING_101;
+             s_contexts[i].mode = 0;
+-            vm_write32((u32)(uintptr_t)handle, (u32)i);
++            vm_write8(ea + 8, 1);   /* SDK initialised marker */
+             return CELL_OK;
+         }
+     }
+-
+     return (s32)CELL_K2C_ERROR_FATAL;
+ }
+ 
+-s32 cellKey2CharClose(CellKey2CharHandle handle)
++s32 cellKey2CharClose(CellKey2CharHandle* handle)
+ {
+-    printf("[cellKey2char] Close(handle=%u)\n", handle);
+-
+-    if (handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+-        return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
+-
+-    s_contexts[handle].in_use = 0;
++    u32 ea = (u32)(uintptr_t)handle;
++    if (!ea) return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
++    K2CContext* c = k2c_find(ea);
++    if (!c) return (s32)CELL_K2C_ERROR_UNINITIALIZED;
++    c->in_use = 0;
++    vm_write8(ea + 8, 0);
+     return CELL_OK;
+ }
+ 
+-s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
+-                               u32 mkey, u32 led, u16 rawcode,
+-                               u16* charCode, u32* charNum)
++s32 cellKey2CharGetChar(CellKey2CharHandle* handle,
++                        CellKey2CharKeyData* kdata,
++                        u16** charCode,
++                        u32* charNum,
++                        u8* processed)
+ {
+-    if (handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+-        return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
+-
+-    if (!charCode || !charNum)
+-        return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
+-
+-    int shift = (mkey & MKEY_SHIFT) != 0;
+-    int caps  = (led & LED_CAPS_LOCK) != 0;
+-
+-    vm_write32((u32)(uintptr_t)charNum, (u32)0);
+-
+-    /* Letters A-Z (HID 0x04 - 0x1D) */
+-    if (rawcode >= HID_KEY_A && rawcode <= HID_KEY_Z) {
+-        char base = 'a' + (char)(rawcode - HID_KEY_A);
+-        if (shift ^ caps) /* XOR: shift or caps but not both */
+-            base = (char)(base - 32); /* to uppercase */
+-        charCode[0] = (u16)base;
+-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
++    u32 h_ea  = (u32)(uintptr_t)handle;
++    u32 kd_ea = (u32)(uintptr_t)kdata;
++    u32 cc_ea = (u32)(uintptr_t)charCode;
++    u32 cn_ea = (u32)(uintptr_t)charNum;
++    u32 pr_ea = (u32)(uintptr_t)processed;
++
++    if (!h_ea) return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
++    K2CContext* c = k2c_find(h_ea);
++    if (!c) return (s32)CELL_K2C_ERROR_UNINITIALIZED;
++    if (!kd_ea || !cc_ea) return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
++
++    /* Deterministic outputs even when the key produces no character. */
++    vm_write32(cc_ea, 0);
++    if (cn_ea) vm_write32(cn_ea, 0);
++    if (pr_ea) vm_write8(pr_ea, 0);
++
++    u32 led     = vm_read32(kd_ea + 0);
++    u32 mkey    = vm_read32(kd_ea + 4);
++    u32 keycode = vm_read16(kd_ea + 8);
++    if (!keycode) {
++        if (pr_ea) vm_write8(pr_ea, 1);
+         return CELL_OK;
+     }
+ 
+-    /* Numbers 1-9, 0 (HID 0x1E - 0x27) */
+-    if (rawcode >= HID_KEY_1 && rawcode <= HID_KEY_0) {
+-        int idx = rawcode - HID_KEY_1;
+-        if (shift) {
+-            charCode[0] = (u16)s_shifted_numbers[idx];
+-        } else {
+-            charCode[0] = (idx < 9) ? (u16)('1' + idx) : (u16)'0';
+-        }
+-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
+-        return CELL_OK;
++    u16 ch = k2c_map_key((u16)keycode, mkey, led);
++    if (ch) {
++        u32 buf_ea = h_ea + K2C_CHAR_BUF_OFF;
++        vm_write16(buf_ea + 0, ch);
++        vm_write16(buf_ea + 2, 0);       /* NUL-terminated UTF-16 */
++        vm_write32(cc_ea, buf_ea);
++        if (cn_ea) vm_write32(cn_ea, 1);
+     }
+-
+-    /* Special keys */
+-    switch (rawcode) {
+-    case HID_KEY_ENTER:
+-        charCode[0] = '\n';
+-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
+-        return CELL_OK;
+-    case HID_KEY_TAB:
+-        charCode[0] = '\t';
+-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
+-        return CELL_OK;
+-    case HID_KEY_SPACE:
+-        charCode[0] = ' ';
+-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
+-        return CELL_OK;
+-    case HID_KEY_BACKSPACE:
+-        charCode[0] = 0x08;
+-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
+-        return CELL_OK;
+-    case HID_KEY_ESCAPE:
+-        charCode[0] = 0x1B;
+-        vm_write32((u32)(uintptr_t)charNum, (u32)1);
+-        return CELL_OK;
+-    }
+-
+-    /* Symbol keys (0x2D - 0x38) */
+-    if (rawcode >= HID_KEY_MINUS && rawcode <= HID_KEY_SLASH) {
+-        int idx = rawcode - HID_KEY_MINUS;
+-        if (idx < (int)sizeof(s_unshifted_symbols)) {
+-            charCode[0] = shift ? (u16)s_shifted_symbols[idx]
+-                                : (u16)s_unshifted_symbols[idx];
+-            vm_write32((u32)(uintptr_t)charNum, (u32)1);
+-            return CELL_OK;
+-        }
+-    }
+-
+-    /* Unknown key - no character output */
+-    vm_write32((u32)(uintptr_t)charNum, (u32)0);
++    if (pr_ea) vm_write8(pr_ea, 1);
+     return CELL_OK;
+ }
+ 
+-s32 cellKey2CharSetMode(CellKey2CharHandle handle, s32 mode)
++s32 cellKey2CharSetMode(CellKey2CharHandle* handle, s32 mode)
+ {
+-    if (handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+-        return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
+-
+-    s_contexts[handle].mode = mode;
++    u32 ea = (u32)(uintptr_t)handle;
++    if (!ea) return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
++    K2CContext* c = k2c_find(ea);
++    if (!c) return (s32)CELL_K2C_ERROR_UNINITIALIZED;
++    if (mode < 0 || mode > 2) return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
++    c->mode = mode;
+     return CELL_OK;
+ }
+ 
+-s32 cellKey2CharGetMode(CellKey2CharHandle handle, s32* mode)
++s32 cellKey2CharSetArrangement(CellKey2CharHandle* handle, s32 arrange)
+ {
+-    if (handle >= MAX_K2C_HANDLES || !s_contexts[handle].in_use)
+-        return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
+-
+-    if (!mode)
+-        return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
+-
+-    vm_write32((u32)(uintptr_t)mode, (u32)s_contexts[handle].mode);
++    u32 ea = (u32)(uintptr_t)handle;
++    if (!ea) return (s32)CELL_K2C_ERROR_INVALID_HANDLE;
++    K2CContext* c = k2c_find(ea);
++    if (!c) return (s32)CELL_K2C_ERROR_UNINITIALIZED;
++    if (arrange < 0 || arrange > 23) return (s32)CELL_K2C_ERROR_INVALID_PARAMETER;
++    c->arrangement = arrange;
+     return CELL_OK;
+ }
+diff --git a/libs/misc/cellKey2char.h b/libs/misc/cellKey2char.h
+index 0a69a95..48d5ff3 100644
+--- a/libs/misc/cellKey2char.h
++++ b/libs/misc/cellKey2char.h
+@@ -18,11 +18,12 @@ extern "C" {
+ /* ---------------------------------------------------------------------------
+  * Error codes
+  * -----------------------------------------------------------------------*/
+-#define CELL_K2C_ERROR_FATAL               0x80121601
+-#define CELL_K2C_ERROR_INVALID_HANDLE      0x80121602
+-#define CELL_K2C_ERROR_INVALID_PARAMETER   0x80121603
+-#define CELL_K2C_ERROR_ALREADY_INITIALIZED 0x80121604
+-#define CELL_K2C_ERROR_UNINITIALIZED       0x80121605
++#define CELL_K2C_ERROR_FATAL               0x80121301
++#define CELL_K2C_ERROR_INVALID_HANDLE      0x80121302
++#define CELL_K2C_ERROR_INVALID_PARAMETER   0x80121303
++#define CELL_K2C_ERROR_ALREADY_INITIALIZED 0x80121304
++#define CELL_K2C_ERROR_UNINITIALIZED       0x80121305
++#define CELL_K2C_ERROR_OTHER               0x80121306
+ 
+ /* ---------------------------------------------------------------------------
+  * Keyboard arrangements
+@@ -53,28 +54,33 @@ extern "C" {
+ #define CELL_KB_MAPPING_TURKISH_TURKEY     23
+ 
+ /* ---------------------------------------------------------------------------
+- * Types
++ * Types (PS3 SDK ABI; handle is an opaque 128-byte guest structure passed by
++ * EA, KeyData is 12 bytes big-endian in guest memory)
+  * -----------------------------------------------------------------------*/
+-typedef u32 CellKey2CharHandle;
++#define SCE_KEY2CHAR_HANDLE_SIZE 128
++
++typedef struct CellKey2CharHandle {
++    u8 data[SCE_KEY2CHAR_HANDLE_SIZE];
++} CellKey2CharHandle;
++
++typedef struct CellKey2CharKeyData {
++    u32 led;        /* LED state (big-endian in guest memory) */
++    u32 mkey;       /* modifier keys (big-endian) */
++    u16 keycode;    /* raw HID usage code (big-endian) */
++} CellKey2CharKeyData;
+ 
+ /* ---------------------------------------------------------------------------
+  * Functions
+  * -----------------------------------------------------------------------*/
+-
+-s32 cellKey2CharOpen(u32 arrangement, CellKey2CharHandle* handle);
+-s32 cellKey2CharClose(CellKey2CharHandle handle);
+-
+-/* Convert a keyboard scancode to Unicode character(s) */
+-s32 cellKey2CharKeyCodeToChar(CellKey2CharHandle handle,
+-                               u32 mkey,        /* modifier keys */
+-                               u32 led,         /* LED state */
+-                               u16 rawcode,     /* HID usage code */
+-                               u16* charCode,   /* output char */
+-                               u32* charNum);   /* number of output chars */
+-
+-/* Set/get dead key composition mode */
+-s32 cellKey2CharSetMode(CellKey2CharHandle handle, s32 mode);
+-s32 cellKey2CharGetMode(CellKey2CharHandle handle, s32* mode);
++s32 cellKey2CharOpen(CellKey2CharHandle* handle);
++s32 cellKey2CharClose(CellKey2CharHandle* handle);
++s32 cellKey2CharGetChar(CellKey2CharHandle* handle,
++                        CellKey2CharKeyData* kdata,
++                        u16** charCode,   /* guest out: pointer to UTF-16 chars */
++                        u32* charNum,     /* guest out: number of chars */
++                        u8* processed);   /* guest out: key was processed */
++s32 cellKey2CharSetMode(CellKey2CharHandle* handle, s32 mode);
++s32 cellKey2CharSetArrangement(CellKey2CharHandle* handle, s32 arrange);
+ 
+ #ifdef __cplusplus
+ }

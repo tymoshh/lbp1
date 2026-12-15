@@ -1,0 +1,746 @@
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 1baea72..311be73 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -846,15 +846,18 @@ extern "C" void ppu_resv_register(ppu_context* c)
+  * while calling out every pass. Reading a pinned lr as "no calls since
+  * entry" narrowed a search to the wrong loop once already. lr names the
+  * last DIRECT call site and nothing more. */
+-extern "C" void ppu_report_guest_lrs(void)
++extern "C" const char* ppu_thread_name_by_guest_tid(uint32_t tid);
++extern "C" void ppu_report_guest_lrs_tag(const char* tag)
+ {
+     long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    const char* tg = (tag && *tag) ? tag : "WATCHDOG";
+     for (long i = 0; i < n; i++) {
+         ppu_context* c = g_resv_ctxs[i];
+         if (!c) continue;
+-        fprintf(stderr, "[WATCHDOG]   guest-tid %-3u lr=0x%08X  r3=0x%08X sp=0x%08X\n",
+-                (unsigned)c->thread_id, (uint32_t)c->lr,
+-                (uint32_t)c->gpr[3], (uint32_t)c->gpr[1]);
++        const char* gn = ppu_thread_name_by_guest_tid((uint32_t)c->thread_id);
++        fprintf(stderr, "[%s]   guest-tid %-3u lr=0x%08X  r3=0x%08X sp=0x%08X  name=\"%s\"\n",
++                tg, (unsigned)c->thread_id, (uint32_t)c->lr,
++                (uint32_t)c->gpr[3], (uint32_t)c->gpr[1], gn ? gn : "?");
+         /* With BCTRL_RING armed, follow it with that thread's recent INDIRECT
+          * targets. lr cannot see those (bctrl does not write it), so for a
+          * thread looping on a vtable call the ring is the only record of where
+@@ -865,6 +868,10 @@ extern "C" void ppu_report_guest_lrs(void)
+     }
+     fflush(stderr);
+ }
++extern "C" void ppu_report_guest_lrs(void)
++{
++    ppu_report_guest_lrs_tag("WATCHDOG");
++}
+ 
+ /* Break every reservation on ea's word (real-PPC granule semantics on a store).
+  * Best-effort/unlocked: the break is a single word write; a concurrent stwcx
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 79c8fe2..a80a0ae 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -169,73 +169,382 @@ extern "C" char* (__cdecl* __imp_getenv)(const char*) = cached_getenv;
+ /* Last-chance crash reporter: vm_base accesses are bounds-guarded, so a real
+  * access violation means a HOST pointer deref (e.g. a bad function pointer or a
+  * runtime-struct walk). Print the faulting address and the RIP as a module
+- * offset (RVA) so it can be symbolized with llvm-symbolizer against the PDB. */
++ * offset (RVA) so it can be symbolized with llvm-symbolizer against the PDB.
++ *
++ * Enhanced for shipping diagnostics: reports the crashing host thread and its
++ * guest tid/name, the containing module+offset, the lifted guest function when
++ * the RIP is in lifted code, the last HLE breadcrumb (same as PS3_DEBUG 'hle'),
++ * the active guest registers, a host backtrace, and writes a minidump through
++ * dbghelp!MiniDumpWriteDump (loaded dynamically so the exe gains no import)
++ * to crash\crash-<pid>-<tick>.dmp. PS3RECOMP_MINIDUMP=0 disables the dump;
++ * PS3RECOMP_MINIDUMP=<dir> redirects it; a path ending in .dmp is used as the
++ * exact file. Output goes through WriteFile on stderr so a corrupt CRT/heap or
++ * a held stdio lock cannot suppress the diagnosis, and stdout/stderr are
++ * explicitly flushed before termination. */
+ extern "C" uint32_t    g_last_hle_nid;    /* ppu_hle.cpp breadcrumb */
+ extern "C" const char* g_last_hle_name;
++extern "C" const char* g_hle_inflight[];  /* ppu_hle.cpp; 64 entries */
++extern "C" const char* ppu_thread_name_by_guest_tid(uint32_t tid);
++extern "C" const char* ppu_thread_name_by_host_tid(unsigned long host_tid, uint32_t* guest_tid_out);
+ 
+ extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+-static LONG WINAPI ydkj_crash_filter(EXCEPTION_POINTERS* ep)
++
++#ifdef _WIN32
++/* dbghelp is loaded on demand: no dbghelp.lib link and no dbghelp.dll import. */
++typedef BOOL (WINAPI *ps3_minidumpwrite_fn)(HANDLE, DWORD, HANDLE, int,
++                                             const void*, const void*, const void*);
++typedef struct ps3_md_exception_info {
++    DWORD ThreadId;
++    EXCEPTION_POINTERS* ExceptionPointers;
++    BOOL ClientPointers;
++} ps3_md_exception_info;
++
++static void ps3_crash_write(const char* s)
+ {
+-    EXCEPTION_RECORD* er = ep->ExceptionRecord;
+-    fprintf(stderr, "\n[CRASH] code=0x%08lX rip=%p\n",
+-            (unsigned long)er->ExceptionCode, er->ExceptionAddress);
+-    fprintf(stderr, "[CRASH] last HLE NID 0x%08X (%s)\n",
+-            g_last_hle_nid, g_last_hle_name ? g_last_hle_name : "");
+-    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+-        fprintf(stderr, "[CRASH] %s fault address 0x%llX\n",
+-                er->ExceptionInformation[0] ? "write" : "read",
+-                (unsigned long long)er->ExceptionInformation[1]);
+-    if (g_active_ctx) fprintf(stderr, "[CRASH] guest ctr=0x%08X lr=0x%08X r3=0x%08X\n",
+-          (uint32_t)g_active_ctx->ctr, (uint32_t)g_active_ctx->lr, (uint32_t)g_active_ctx->gpr[3]);
+-    HMODULE mod = NULL;
+-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+-                       (LPCSTR)er->ExceptionAddress, &mod);
+-    fprintf(stderr, "[CRASH] module=%p rva=0x%llX  (llvm-symbolizer --obj=ydkj_boot.exe 0x%llX)\n",
+-            (void*)mod, (unsigned long long)((char*)er->ExceptionAddress - (char*)mod),
+-            (unsigned long long)((char*)er->ExceptionAddress - (char*)mod));
+-    /* Host call stack (RVAs) so the lifted caller can be symbolized. */
+-    void* frames[24];
+-    USHORT n = RtlCaptureStackBackTrace(0, 24, frames, NULL);
+-    for (USHORT i = 0; i < n; i++) {
++    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
++    if (h && h != INVALID_HANDLE_VALUE) {
++        DWORD n = (DWORD)strlen(s), wr = 0;
++        WriteFile(h, s, n, &wr, NULL);
++    }
++}
++
++static void ps3_crash_printf(const char* fmt, ...)
++{
++    char buf[1024];
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(buf, sizeof buf, fmt, ap);
++    va_end(ap);
++    if (n > 0) ps3_crash_write(buf);
++}
++
++static void ps3_exe_dir(char* out, size_t n)
++{
++    char exe[MAX_PATH] = "";
++    if (!GetModuleFileNameA(NULL, exe, (DWORD)sizeof exe)) { snprintf(out, n, "."); return; }
++    char* slash = strrchr(exe, '\\');
++    if (!slash) slash = strrchr(exe, '/');
++    if (slash) *slash = 0;
++    if (!exe[0]) strcpy(exe, ".");
++    snprintf(out, n, "%s", exe);
++}
++
++static int ps3_path_is_abs(const char* p)
++{
++    return p[0] == '\\' || p[0] == '/' || (p[0] && p[1] == ':');
++}
++
++static void ps3_mkdirs(const char* dir)
++{
++    char tmp[1024];
++    size_t n = strlen(dir);
++    if (n == 0 || n >= sizeof tmp) return;
++    memcpy(tmp, dir, n + 1);
++    for (char* p = tmp; *p; p++) {
++        if (*p == '\\' || *p == '/') {
++            char save = *p;
++            *p = 0;
++            /* skip drive roots ("Z:") and empty components */
++            if (tmp[0] && !(strlen(tmp) == 2 && tmp[1] == ':') &&
++                !(strlen(tmp) == 1 && (tmp[0] == '\\' || tmp[0] == '/')))
++                CreateDirectoryA(tmp, NULL);
++            *p = save;
++        }
++    }
++    CreateDirectoryA(tmp, NULL);
++}
++
++static void ps3_crash_write_minidump(EXCEPTION_POINTERS* ep, const char* reason,
++                                     DWORD crash_tid)
++{
++    static volatile LONG s_md_done = 0;
++    if (InterlockedCompareExchange(&s_md_done, 1, 0) != 0) return;
++
++    char exe_dir[MAX_PATH];
++    ps3_exe_dir(exe_dir, sizeof exe_dir);
++    char path[MAX_PATH * 2] = "";
++    char dir[MAX_PATH * 2] = "";
++    const char* env = getenv("PS3RECOMP_MINIDUMP");
++    int enabled = 1;
++    if (env && env[0] &&
++        (!_stricmp(env, "0") || !_stricmp(env, "off") ||
++         !_stricmp(env, "false") || !_stricmp(env, "no")))
++        enabled = 0;
++
++    if (!enabled) {
++        ps3_crash_printf("[CRASH] minidump: disabled (PS3RECOMP_MINIDUMP=%s)\n", env);
++        return;
++    }
++    const int env_is_bool = env && env[0] &&
++        (!_stricmp(env, "1") || !_stricmp(env, "on") ||
++         !_stricmp(env, "yes") || !_stricmp(env, "true"));
++    const char* envpath = (env && env[0] && !env_is_bool) ? env : NULL;
++    size_t elen = envpath ? strlen(envpath) : 0;
++    if (envpath && elen > 4 && !_stricmp(envpath + elen - 4, ".dmp")) {
++        if (ps3_path_is_abs(envpath) || strchr(envpath, '\\') || strchr(envpath, '/'))
++            snprintf(path, sizeof path, "%s", envpath);
++        else
++            snprintf(path, sizeof path, "%s\\%s", exe_dir, envpath);
++        /* parent directory */
++        snprintf(dir, sizeof dir, "%s", path);
++        char* slash = strrchr(dir, '\\');
++        if (slash) *slash = 0; else dir[0] = 0;
++        if (dir[0]) ps3_mkdirs(dir);
++    } else {
++        if (envpath) {
++            if (ps3_path_is_abs(envpath)) snprintf(dir, sizeof dir, "%s", envpath);
++            else snprintf(dir, sizeof dir, "%s\\%s", exe_dir, envpath);
++        } else {
++            snprintf(dir, sizeof dir, "%s\\crash", exe_dir);
++        }
++        ps3_mkdirs(dir);
++        snprintf(path, sizeof path, "%s\\crash-%lu-%llu.dmp", dir,
++                 (unsigned long)GetCurrentProcessId(),
++                 (unsigned long long)GetTickCount64());
++    }
++
++    HANDLE hf = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
++                            FILE_ATTRIBUTE_NORMAL, NULL);
++    if (hf == INVALID_HANDLE_VALUE) {
++        ps3_crash_printf("[CRASH] minidump: create failed for %s (err=%lu)\n",
++                         path, (unsigned long)GetLastError());
++        return;
++    }
++    HMODULE dbg = LoadLibraryA("dbghelp.dll");
++    ps3_minidumpwrite_fn mdw = dbg
++        ? (ps3_minidumpwrite_fn)(void*)GetProcAddress(dbg, "MiniDumpWriteDump")
++        : NULL;
++    ps3_md_exception_info mei;
++    mei.ThreadId = crash_tid;
++    mei.ExceptionPointers = ep;
++    mei.ClientPointers = FALSE;
++    BOOL ok = FALSE;
++    DWORD err = 0;
++    if (!mdw) {
++        err = GetLastError();
++        ps3_crash_printf("[CRASH] minidump: dbghelp.dll/MiniDumpWriteDump unavailable (err=%lu)\n",
++                         (unsigned long)err);
++    } else {
++        ok = mdw(GetCurrentProcess(), GetCurrentProcessId(), hf,
++                 0 /* MiniDumpNormal */, ep ? &mei : NULL, NULL, NULL);
++        if (!ok) err = GetLastError();
++    }
++    LONGLONG bytes = 0;
++    if (ok) {
++        LARGE_INTEGER sz;
++        if (GetFileSizeEx(hf, &sz)) bytes = (LONGLONG)sz.QuadPart;
++    }
++    CloseHandle(hf);
++    if (ok)
++        ps3_crash_printf("[CRASH] minidump: %s (%lld bytes)\n", path, (long long)bytes);
++    else
++        ps3_crash_printf("[CRASH] minidump: write failed for %s (err=%lu)\n",
++                         path, (unsigned long)err);
++    (void)reason;
++}
++
++/* Map a host address inside the lifted module to its guest function. */
++static int ps3_resolve_guest_func(uintptr_t host, uint32_t* guest_out, uint64_t* off_out)
++{
++    if (guest_out) *guest_out = 0;
++    if (off_out) *off_out = 0;
++    if (function_table_count == 0) return 0;
++    uintptr_t best = 0, best_n = 0, maxh = 0;
++    uint32_t bestg = 0;
++    for (uint64_t k = 0; k < function_table_count; k++) {
++        uintptr_t h = (uintptr_t)function_table[k].func;
++        if (h > maxh) maxh = h;
++        if (h <= host && h > best) { best = h; bestg = function_table[k].addr; }
++        if (h > best && (best_n == 0 || h < best_n)) best_n = h;
++    }
++    if (!bestg) return 0;
++    /* Unknown extent for the highest lifted function; refuse to guess there. */
++    if (best == maxh || host - best > 0x4000u) return 0;
++    if (guest_out) *guest_out = bestg;
++    if (off_out) *off_out = (uint64_t)(host - best);
++    return 1;
++}
++
++static void ps3_module_basename(HMODULE mod, char* out, size_t n)
++{
++    char path[MAX_PATH] = "?";
++    if (mod) GetModuleFileNameA(mod, path, sizeof path);
++    const char* b = strrchr(path, '\\');
++    if (!b) b = strrchr(path, '/');
++    snprintf(out, n, "%s", b ? b + 1 : path);
++}
++
++static void ps3_crash_report(EXCEPTION_POINTERS* ep, const char* reason,
++                             unsigned long code, uintptr_t fault_rip)
++{
++    static volatile LONG s_in_report = 0;
++    if (InterlockedExchange(&s_in_report, 1) != 0) return;
++
++    EXCEPTION_RECORD* er = ep ? ep->ExceptionRecord : NULL;
++    if (er) {
++        code = (unsigned long)er->ExceptionCode;
++        fault_rip = (uintptr_t)er->ExceptionAddress;
++    }
++
++    DWORD host_tid = GetCurrentThreadId();
++    uint32_t guest_tid = 0;
++    const char* guest_name = NULL;
++    if (g_active_ctx && g_active_ctx->thread_id > 0 && g_active_ctx->thread_id <= 0xFFFFFFFFull) {
++        guest_tid = (uint32_t)g_active_ctx->thread_id;
++        guest_name = ppu_thread_name_by_guest_tid(guest_tid);
++    }
++    if (!guest_name) {
++        uint32_t gt = 0;
++        const char* n = ppu_thread_name_by_host_tid((unsigned long)host_tid, &gt);
++        if (n) { guest_name = n; if (!guest_tid) guest_tid = gt; }
++    }
++
++    ps3_crash_printf("\n[CRASH] reason=%s code=0x%08lX host_tid=%lu guest_tid=%u guest_name=\"%s\"\n",
++                     reason ? reason : "?",
++                     code, (unsigned long)host_tid, guest_tid,
++                     guest_name ? guest_name : "?");
++
++    if (er) {
++        HMODULE mod = NULL;
++        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                           (LPCSTR)fault_rip, &mod);
++        char modname[MAX_PATH];
++        ps3_module_basename(mod, modname, sizeof modname);
++        unsigned long long rva = mod ? (unsigned long long)(fault_rip - (uintptr_t)mod) : 0;
++        ps3_crash_printf("[CRASH] rip=%p module=%s+0x%llX rva=0x%llX\n",
++                         (void*)fault_rip, modname, rva, rva);
++        HMODULE self = GetModuleHandleA(NULL);
++        uint32_t gfn = 0; uint64_t goff = 0;
++        if (mod == self && ps3_resolve_guest_func(fault_rip, &gfn, &goff))
++            ps3_crash_printf("[CRASH] faulting guest function func_%08X+0x%llX\n",
++                             gfn, (unsigned long long)goff);
++        else
++            ps3_crash_printf("[CRASH] faulting guest function: none (host/runtime code)\n");
++        if ((er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
++             er->ExceptionCode == 0xC0000006u /* IN_PAGE_ERROR */) &&
++            er->NumberParameters >= 2) {
++            ULONG_PTR p0 = er->ExceptionInformation[0];
++            const char* op = p0 == 0 ? "read" : p0 == 1 ? "write" : p0 == 8 ? "execute" : "other";
++            ps3_crash_printf("[CRASH] %s fault address 0x%llX\n",
++                             op, (unsigned long long)er->ExceptionInformation[1]);
++        }
++        if (er->NumberParameters >= 2 && er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
++            ps3_crash_printf("[CRASH] exception info[0]=0x%llX info[1]=0x%llX\n",
++                             (unsigned long long)er->ExceptionInformation[0],
++                             (unsigned long long)er->ExceptionInformation[1]);
++    } else {
++        ps3_crash_printf("[CRASH] rip=<none> (abort/termination path)\n");
++    }
++
++    ps3_crash_printf("[CRASH] last HLE call = 0x%08X (%s)\n",
++                     g_last_hle_nid, g_last_hle_name ? g_last_hle_name : "");
++    if (guest_tid && guest_tid < 64u && g_hle_inflight[guest_tid])
++        ps3_crash_printf("[CRASH] guest-tid %u in HLE %s\n", guest_tid, g_hle_inflight[guest_tid]);
++    if (g_active_ctx) {
++        ps3_crash_printf("[CRASH] guest ctx: tid=%u cia=0x%08X ctr=0x%08X lr=0x%08X "
++                         "r1=0x%08X r3=0x%08X r4=0x%08X\n",
++                         (unsigned)g_active_ctx->thread_id,
++                         (uint32_t)g_active_ctx->cia, (uint32_t)g_active_ctx->ctr,
++                         (uint32_t)g_active_ctx->lr, (uint32_t)g_active_ctx->gpr[1],
++                         (uint32_t)g_active_ctx->gpr[3], (uint32_t)g_active_ctx->gpr[4]);
++    } else {
++        ps3_crash_printf("[CRASH] guest ctx: none (host thread)\n");
++    }
++
++    /* Host backtrace with module+offset and guest function resolution. */
++    void* frames[32];
++    USHORT nf = RtlCaptureStackBackTrace(0, 32, frames, NULL);
++    HMODULE self = GetModuleHandleA(NULL);
++    ps3_crash_printf("[CRASH] host backtrace (%u frames):\n", (unsigned)nf);
++    for (USHORT i = 0; i < nf; i++) {
++        uintptr_t a = (uintptr_t)frames[i];
+         HMODULE m = NULL;
+         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frames[i], &m);
+-        if (m == mod)
+-            fprintf(stderr, "[CRASH]   #%-2u rva=0x%llX\n", i,
+-                    (unsigned long long)((char*)frames[i] - (char*)m));
++                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                           (LPCSTR)a, &m);
++        char mn[MAX_PATH];
++        ps3_module_basename(m, mn, sizeof mn);
++        unsigned long long rva = m ? (unsigned long long)(a - (uintptr_t)m) : 0;
++        uint32_t gfn = 0; uint64_t goff = 0;
++        if (m == self && ps3_resolve_guest_func(a, &gfn, &goff))
++            ps3_crash_printf("[CRASH]   #%-2u %s+0x%llX rva=0x%llX  func_%08X+0x%llX\n",
++                             i, mn, rva, rva, gfn, (unsigned long long)goff);
++        else
++            ps3_crash_printf("[CRASH]   #%-2u %s+0x%llX rva=0x%llX\n", i, mn, rva, rva);
+     }
++
++    ps3_crash_write_minidump(ep, reason, host_tid);
++    ps3_crash_printf("[CRASH] flushing stdout/stderr before termination\n");
++    fflush(stdout);
+     fflush(stderr);
++    _flushall();
++    FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE));
++    FlushFileBuffers(GetStdHandle(STD_ERROR_HANDLE));
++}
++
++static LONG WINAPI ydkj_crash_filter(EXCEPTION_POINTERS* ep)
++{
++    unsigned long code = ep && ep->ExceptionRecord ? (unsigned long)ep->ExceptionRecord->ExceptionCode : 0;
++    uintptr_t rip = ep && ep->ExceptionRecord ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
++    ps3_crash_report(ep, "unhandled-exception", code, rip);
+     return EXCEPTION_EXECUTE_HANDLER;
+ }
++
++/* Last VEH: catches fatal exceptions before the OS terminates the process.
++ * It must NOT intercept exceptions that are part of normal control flow or
++ * that earlier handlers (guest VM commit/guard) own: only known-fatal codes
++ * are reported here and then pass down the chain (the UEF returns
++ * EXECUTE_HANDLER and the process still terminates). */
++static LONG CALLBACK ps3_crash_veh(EXCEPTION_POINTERS* ep)
++{
++    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
++    DWORD code = ep->ExceptionRecord->ExceptionCode;
++    int fatal = 0;
++    switch (code) {
++        case EXCEPTION_ACCESS_VIOLATION:      /* 0xC0000005 */
++        case 0xC0000006u:                     /* EXCEPTION_IN_PAGE_ERROR */
++        case EXCEPTION_ILLEGAL_INSTRUCTION:   /* 0xC000001D */
++        case EXCEPTION_INT_DIVIDE_BY_ZERO:    /* 0xC0000094 */
++        case EXCEPTION_INT_OVERFLOW:          /* 0xC0000095 */
++        case EXCEPTION_PRIV_INSTRUCTION:      /* 0xC0000096 */
++        case EXCEPTION_STACK_OVERFLOW:        /* 0xC00000FD */
++        case 0xC0000409u:                     /* STATUS_STACK_BUFFER_OVERRUN */
++        case 0xC0000374u:                     /* STATUS_HEAP_CORRUPTION */
++        case 0xC0000420u:                     /* STATUS_ASSERTION_FAILURE */
++        case EXCEPTION_INVALID_HANDLE:        /* 0xC0000008 */
++            fatal = 1; break;
++        default: break;
++    }
++    if (!fatal) return EXCEPTION_CONTINUE_SEARCH;
++    ps3_crash_report(ep, "fatal-exception", (unsigned long)code,
++                     (uintptr_t)ep->ExceptionRecord->ExceptionAddress);
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++
++static LONG CALLBACK ps3_stack_overflow_veh(EXCEPTION_POINTERS* ep)
++{
++    if (ep && ep->ExceptionRecord &&
++        ep->ExceptionRecord->ExceptionCode == 0xC00000FDu /* STACK_OVERFLOW */) {
++        ps3_crash_report(ep, "stack-overflow", 0xC00000FDu,
++                         (uintptr_t)ep->ExceptionRecord->ExceptionAddress);
++        ExitProcess(7);
++    }
++    return EXCEPTION_CONTINUE_SEARCH;
++}
+ #endif
+ 
+ #ifdef _WIN32
+ /* abort()/exit(3) reporter: the recompiled CRT (or a failed invariant) can call
+- * abort() — Windows turns that into exit code 3 with no message. Capture a host
+- * backtrace (RVAs) + the last HLE NID so the aborting caller can be symbolized. */
++ * abort() — Windows turns that into exit code 3 with no message. Route it
++ * through the same [CRASH] report + minidump path. */
+ static void ydkj_abort_handler(int)
+ {
+-    fprintf(stderr, "\n[ABORT] SIGABRT raised; last HLE NID 0x%08X (%s)\n",
+-            g_last_hle_nid, g_last_hle_name ? g_last_hle_name : "");
+-    void* frames[32];
+-    USHORT n = RtlCaptureStackBackTrace(0, 32, frames, NULL);
+-    HMODULE self = NULL;
+-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+-                       (LPCSTR)&ydkj_abort_handler, &self);
+-    for (USHORT i = 0; i < n; i++) {
+-        HMODULE m = NULL;
+-        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+-                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frames[i], &m);
+-        if (m == self)
+-            fprintf(stderr, "[ABORT]   #%-2u rva=0x%llX\n", i,
+-                    (unsigned long long)((char*)frames[i] - (char*)m));
+-    }
+-    fflush(stderr);
++    ps3_crash_report(NULL, "abort", 3, 0);
+     _exit(3);
+ }
+ #endif
++#endif /* outer _WIN32 (windows.h + crash diagnostics) */
+ 
+ /* Derive the VFS root (the dir containing PS3_GAME) from the EBOOT path
+  * <root>/PS3_GAME/USRDIR/EBOOT.elf  -> <root>. $PS3_VFS_ROOT overrides. */
+@@ -367,8 +676,12 @@ static const uint8_t* rsx_live_guest_ptr(void* user, uint32_t location,
+ }
+ 
+ /* Present / pump through whichever backend is live. */
++/* Every present attempted (guest frame or pre-first-flip fill), so the hang
++ * watchdog sees whether anything is reaching the display at all. */
++static volatile LONG g_any_present = 0;
+ static void rsx_present_frame(void)
+ {
++    InterlockedIncrement(&g_any_present);
+     /* Present the buffer the guest actually flipped to, not buffer 0.
+      *
+      * rsx_live_draw_present() looks up the surface registered for the display
+@@ -571,6 +884,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+                     if (fc) present_guest_frame(); else rsx_present_frame();
+                     last_flip = fc;
+                 } else if (fc == 0) {
++                    InterlockedIncrement(&g_any_present);
+                     rsx_backend_present();
+                 }
+             }
+@@ -609,12 +923,14 @@ static __declspec(thread) char*  s_dbg_cap = NULL;
+ static __declspec(thread) size_t s_dbg_capn = 0;
+ 
+ extern "C" const char* g_hle_inflight[];   /* ppu_hle.cpp; 64 entries */
+-extern "C" void ppu_report_guest_lrs(void); /* ppu_loader.cpp */
++extern "C" void ppu_report_guest_lrs_tag(const char* tag); /* ppu_loader.cpp */
+ 
+-static void dump_threads(const char* label, HMODULE self)
++/* tag is the line prefix ("WATCHDOG" for the boot samples/console, "HANG" for
++ * the RSX-progress watchdog) so a hang is visually distinct from a crash. */
++static void dump_threads(const char* tag, const char* label, HMODULE self)
+ {
+-    dbg_printf( "[WATCHDOG] %s; last HLE call = 0x%08X (%s)\n",
+-            label, g_last_hle_nid, g_last_hle_name ? g_last_hle_name : "");
++    dbg_printf( "[%s] %s; last HLE call = 0x%08X (%s)\n",
++            tag, label, g_last_hle_nid, g_last_hle_name ? g_last_hle_name : "");
+ 
+     /* Which HLE each guest thread is INSIDE right now.
+      *
+@@ -629,12 +945,12 @@ static void dump_threads(const char* label, HMODULE self)
+       for (unsigned t = 0; t < 64u; t++) {
+           const char* n = g_hle_inflight[t];
+           if (!n) continue;
+-          if (!any) { dbg_printf("[WATCHDOG] guest threads inside an HLE:\n"); any = 1; }
+-          dbg_printf("[WATCHDOG]   guest-tid %-3u in %s\n", t, n);
++          if (!any) { dbg_printf("[%s] guest threads inside an HLE:\n", tag); any = 1; }
++          dbg_printf("[%s]   guest-tid %-3u in %s\n", tag, t, n);
+       }
+-      if (!any) dbg_printf("[WATCHDOG] no guest thread is inside an HLE\n"); }
+-    dbg_printf("[WATCHDOG] guest threads, by guest lr:\n");
+-    ppu_report_guest_lrs();
++      if (!any) dbg_printf("[%s] no guest thread is inside an HLE\n", tag); }
++    dbg_printf("[%s] guest threads, by guest lr:\n", tag);
++    ppu_report_guest_lrs_tag(tag);
+     DWORD me = GetCurrentThreadId(), pid = GetCurrentProcessId();
+     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+     THREADENTRY32 te; te.dwSize = sizeof te;
+@@ -653,15 +969,15 @@ static void dump_threads(const char* label, HMODULE self)
+                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                    (LPCSTR)ctx.Rip, &m);
+                 if (m == self) {
+-                    dbg_printf( "[WATCHDOG]   tid %5lu BOOT rip rva=0x%llX\n",
+-                            (unsigned long)te.th32ThreadID,
++                    dbg_printf( "[%s]   tid %5lu BOOT rip rva=0x%llX\n",
++                            tag, (unsigned long)te.th32ThreadID,
+                             (unsigned long long)((char*)ctx.Rip - (char*)self));
+                 } else {
+                     char path[MAX_PATH] = "?";
+                     if (m) GetModuleFileNameA(m, path, sizeof path);
+                     const char* base = strrchr(path, '\\');
+-                    dbg_printf( "[WATCHDOG]   tid %5lu in %s\n",
+-                            (unsigned long)te.th32ThreadID, base ? base + 1 : path);
++                    dbg_printf( "[%s]   tid %5lu in %s\n",
++                            tag, (unsigned long)te.th32ThreadID, base ? base + 1 : path);
+                 }
+                 /* Scan the suspended thread's stack for boot-module return
+                  * addresses to reconstruct the lifted call chain — done for ALL
+@@ -721,9 +1037,9 @@ static void dump_threads(const char* label, HMODULE self)
+                             if (bestHost == maxHost ||
+                                 (uintptr_t)v - bestHost > 0x4000u) bestGuest = 0;
+                             dbg_printf( bestGuest
+-                                    ? "[WATCHDOG]       tid %5lu ret rva=0x%llX  func_%08X+0x%llX\n"
+-                                    : "[WATCHDOG]       tid %5lu ret rva=0x%llX\n",
+-                                    (unsigned long)te.th32ThreadID,
++                                    ? "[%s]       tid %5lu ret rva=0x%llX  func_%08X+0x%llX\n"
++                                    : "[%s]       tid %5lu ret rva=0x%llX\n",
++                                    tag, (unsigned long)te.th32ThreadID,
+                                     (unsigned long long)(v - (uint64_t)self),
+                                     bestGuest, (unsigned long long)((uintptr_t)v - bestHost));
+                             found++;
+@@ -941,7 +1257,7 @@ static DWORD WINAPI debug_console(LPVOID param)
+             dbg_printf("  poke32 <hex> <v> write a guest u32%c", 10);
+             dbg_printf("  knobs [prefix]   diagnostics this run was started with%c", 10);
+         } else if (!strcmp(verb, "threads")) {
+-            dump_threads("console", self);
++            dump_threads("WATCHDOG", "console", self);
+         } else if (!strcmp(verb, "find32") && sscanf(cmd, "%*s %x", &a) == 1) {
+             /* find32 <hex>: every aligned big-endian u32 equal to <hex> in committed
+              * guest memory below 0xC0000000 (first 4096 hits). */
+@@ -1030,9 +1346,60 @@ static DWORD WINAPI hang_watchdog(LPVOID)
+       if (e && sscanf(e, "%d,%d", &a, &b) == 2 && a > 0 && b > a) { t1 = a; t2 = b; } }
+     char lbl[64];
+     Sleep((DWORD)t1 * 1000);
+-    snprintf(lbl, sizeof lbl, "%ds sample", t1); dump_threads(lbl, self);
++    snprintf(lbl, sizeof lbl, "%ds sample", t1); dump_threads("WATCHDOG", lbl, self);
+     Sleep((DWORD)(t2 - t1) * 1000);
+-    snprintf(lbl, sizeof lbl, "%ds sample", t2); dump_threads(lbl, self);
++    snprintf(lbl, sizeof lbl, "%ds sample", t2); dump_threads("WATCHDOG", lbl, self);
++    return 0;
++}
++
++/* RSX-progress hang watchdog: a title that stops flipping/presenting has hung
++ * (as opposed to crashed). If neither the guest flip count nor the present
++ * count advances for PS3RECOMP_HANG_SECS (default 60; 0 disables), print the
++ * per-thread guest stacks once so a hang is distinguishable from a crash and
++ * from a still-animating loading screen. Re-arms if activity resumes and stops
++ * again. */
++static DWORD WINAPI hang_progress_watchdog(LPVOID)
++{
++    int secs = 60;
++    { const char* e = getenv("PS3RECOMP_HANG_SECS");
++      if (e && *e) { int v = atoi(e); if (v <= 0) return 0; secs = v; } }
++    HMODULE self = NULL;
++    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                       (LPCSTR)&hang_progress_watchdog, &self);
++    ULONGLONG started = GetTickCount64();
++    ULONGLONG last_activity = started;
++    unsigned last_flips = cellGcm_flip_request_count();
++    LONG last_presents = g_any_present;
++    int dumped = 0;
++    for (;;) {
++        Sleep(500);
++        unsigned flips = cellGcm_flip_request_count();
++        LONG presents = g_any_present;
++        ULONGLONG now = GetTickCount64();
++        if (flips != last_flips || presents != last_presents) {
++            last_flips = flips; last_presents = presents;
++            last_activity = now;
++            dumped = 0;
++            continue;
++        }
++        if (dumped) continue;
++        if (now - last_activity < (ULONGLONG)secs * 1000ull) continue;
++        dumped = 1;
++        char hdr[256];
++        int n = snprintf(hdr, sizeof hdr,
++                "\n[HANG] no RSX flip/present activity for %d s (uptime %llu s, "
++                "flips=%u presents=%ld last HLE=0x%08X %s) -- dumping guest threads once\n",
++                secs, (unsigned long long)((now - started) / 1000ull), flips, (long)presents,
++                g_last_hle_nid, g_last_hle_name ? g_last_hle_name : "");
++        if (n > 0) { fprintf(stderr, "%s", hdr); fflush(stderr); }
++        char lbl[128];
++        snprintf(lbl, sizeof lbl,
++                 "no RSX flip/present for %d s (flips=%u presents=%ld)",
++                 secs, flips, (long)presents);
++        dump_threads("HANG", lbl, self);
++        fflush(stderr);
++    }
+     return 0;
+ }
+ #endif
+@@ -1149,17 +1516,11 @@ int main(int argc, char** argv)
+                            * inflates every sub-15ms wait (the game's event polls,
+                            * usleeps) and throttled the whole title. */
+     SetUnhandledExceptionFilter(ydkj_crash_filter);
+-    AddVectoredExceptionHandler(0 /*last*/, [](EXCEPTION_POINTERS* ep)->LONG{
+-        if (ep->ExceptionRecord->ExceptionCode == 0xC00000FDu /*STACK_OVERFLOW*/) {
+-            fprintf(stderr,"\n[STACKOVERFLOW] infinite recursion detected; backtrace (RVAs):\n");
+-            HMODULE mod=GetModuleHandleA(0); void* fr[62]; USHORT n=RtlCaptureStackBackTrace(0,62,fr,0);
+-            for(USHORT i=0;i<n;i++) fprintf(stderr," %llX",(unsigned long long)((char*)fr[i]-(char*)mod));
+-            fprintf(stderr,"\n"); fflush(stderr); ExitProcess(7);
+-        }
+-        return EXCEPTION_CONTINUE_SEARCH; });
++    AddVectoredExceptionHandler(0 /*last*/, ps3_stack_overflow_veh);
+     { ULONG g=256*1024; SetThreadStackGuarantee(&g); }  /* reserve stack so the SO handler can run */
+     signal(SIGABRT, ydkj_abort_handler);
+     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: don't lose prints on kill */
++    setvbuf(stderr, NULL, _IONBF, 0);
+ #endif
+ 
+     /* Flat VM: one host buffer, guest addr -> vm_base + addr. This maps the
+@@ -1175,6 +1536,7 @@ int main(int argc, char** argv)
+     /* Reserve the full 4 GB guest space; pages commit on first touch via the VEH. */
+     AddVectoredExceptionHandler(1, guard_report_veh);  /* diagnose 0x80000001 silent deaths */
+     AddVectoredExceptionHandler(1, vm_commit_veh);
++    AddVectoredExceptionHandler(0, ps3_crash_veh);     /* last: fatal exceptions after VM handlers */
+     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
+     ppu_vm_size = 0;   /* full 32-bit space backed -> OOB guard unnecessary */
+ #else
+@@ -1263,6 +1625,7 @@ int main(int argc, char** argv)
+         CreateThread(NULL, 0, guest_prof_thread, NULL, 0, NULL);
+ #ifdef _WIN32
+     CreateThread(NULL, 0, hang_watchdog, NULL, 0, NULL);
++    CreateThread(NULL, 0, hang_progress_watchdog, NULL, 0, NULL);
+     /* PS3_DEBUG=<file>: ask a running title what it is doing. */
+     { static char dbgpath[PS3_HOST_PATH_MAX];
+       const char* dp = getenv("PS3_DEBUG");
+@@ -1279,6 +1642,15 @@ int main(int argc, char** argv)
+     ps3_ms("boot:entry");
+ #ifdef _WIN32
+     { extern void ps3_sampler_start(void); ps3_sampler_start(); } /* PS3_SAMPLE=<ms> */
++    /* PS3RECOMP_CRASH_TEST=1: self-test hook for the crash diagnostics (never
++     * set in normal runs). Fires an access violation after boot settles. */
++    if (getenv("PS3RECOMP_CRASH_TEST")) {
++        CreateThread(NULL, 0, [](LPVOID)->DWORD {
++            Sleep(2000);
++            volatile int* p = (volatile int*)(uintptr_t)0x1234;
++            return (DWORD)*p;
++        }, NULL, 0, NULL);
++    }
+ #endif
+     /* PS3_MAIN_STACK_LV2=1: give the main thread its stack where lv2 does, in
+      * the 0xD0000000 stack region (the first allocation there, which is also
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+index e49e266..0e18629 100644
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -224,6 +224,35 @@ void ydkj_release_pending_threads(void) {}
+  * for main before any sys_ppu_thread_create so every thread has a unique
+  * nonzero id and the special cases die.
+  * -----------------------------------------------------------------------*/
++/* ---------------------------------------------------------------------------
++ * Diagnostics-only thread identity lookups (lock-free on purpose: called from
++ * the crash reporter and the hang watchdog, where the table lock may be held
++ * by the thread that died).
++ * -----------------------------------------------------------------------*/
++const char* ppu_thread_name_by_guest_tid(uint32_t tid)
++{
++    if (tid < 1 || tid > PPU_THREAD_MAX) return NULL;
++    ppu_thread_info* t = &g_ppu_threads[tid - 1];
++    if (t->state == PPU_THREAD_STATE_FREE) return NULL;
++    return t->name[0] ? t->name : "?";
++}
++
++#ifdef _WIN32
++const char* ppu_thread_name_by_host_tid(unsigned long host_tid, uint32_t* guest_tid_out)
++{
++    if (!host_tid) return NULL;
++    for (int i = 0; i < PPU_THREAD_MAX; i++) {
++        ppu_thread_info* t = &g_ppu_threads[i];
++        if (t->state == PPU_THREAD_STATE_FREE) continue;
++        if (!t->host_tid) continue;
++        if ((unsigned long)t->host_tid != host_tid) continue;
++        if (guest_tid_out) *guest_tid_out = (uint32_t)(i + 1);
++        return t->name[0] ? t->name : "?";
++    }
++    return NULL;
++}
++#endif
++
+ uint64_t ppu_thread_register_main(void)
+ {
+     table_lock();
+diff --git a/runtime/syscalls/sys_ppu_thread.h b/runtime/syscalls/sys_ppu_thread.h
+index a297bf5..5864ba7 100644
+--- a/runtime/syscalls/sys_ppu_thread.h
++++ b/runtime/syscalls/sys_ppu_thread.h
+@@ -74,6 +74,14 @@ typedef struct ppu_thread_info {
+ /* Global thread table */
+ extern ppu_thread_info g_ppu_threads[PPU_THREAD_MAX];
+ 
++/* Thread identity helpers for diagnostics (crash reporter / hang watchdog).
++ * They read the thread table without taking table_lock: a crash or a stuck
++ * title may hold it, and a best-effort name is worth more than a lockup. */
++const char* ppu_thread_name_by_guest_tid(uint32_t tid);
++#ifdef _WIN32
++const char* ppu_thread_name_by_host_tid(unsigned long host_tid, uint32_t* guest_tid_out);
++#endif
++
+ /* Stack allocator (shared) */
+ extern vm_stack_alloc g_vm_stack_alloc;
+ 
