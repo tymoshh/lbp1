@@ -58,3 +58,6 @@ compile_commands.json
 
 # Build output containing lifted game code: never commit
 dist/
+
+# User run logs/screenshots (contain local paths): never commit
+logs/

@@ -1,0 +1,499 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d88e319..572d020 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -408,6 +408,21 @@ if(PS3RECOMP_BUILD_TESTS)
+     # cellVdec through its guest API: the callback-only decoder always, and
+     # real H.264 / MPEG-2 decode when FFmpeg is on (libs/codec/tests).
+     add_subdirectory(libs/codec/tests)
++    # Windows Vulkan backend smoke: drives the same cellGcm -> RSX -> backend
++    # bridge as runtime/host/host_posix.c --draw with no POSIX/SDL deps, and
++    # exercises the shared run-time backend selector (PS3RECOMP_RSX_BACKEND).
++    if(WIN32 AND PS3RECOMP_RSX_VULKAN)
++        add_executable(vk_win_smoke
++            runtime/host/vk_win_smoke.c
++            runtime/host/host_stubs.c
++        )
++        target_include_directories(vk_win_smoke PRIVATE
++            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++            "${CMAKE_CURRENT_SOURCE_DIR}/include"
++        )
++        target_link_libraries(vk_win_smoke PRIVATE ps3recomp_runtime)
++        set_target_properties(vk_win_smoke PROPERTIES LINKER_LANGUAGE CXX)
++    endif()
+     # cellGcm's FIFO walker without a backend: where GET_REPORT writes for
+     # each report DMA context. Links the runtime like the POSIX host below.
+     if(UNIX)
+diff --git a/libs/video/rsx_backend_select.c b/libs/video/rsx_backend_select.c
+new file mode 100644
+index 0000000..3643041
+--- /dev/null
++++ b/libs/video/rsx_backend_select.c
+@@ -0,0 +1,111 @@
++/*
++ * ps3recomp - run-time RSX backend selection. See rsx_backend_select.h.
++ */
++#include "rsx_backend_select.h"
++#include "rsx_d3d12_backend.h"
++#ifdef PS3RECOMP_RSX_VULKAN
++#  include "rsx_vulkan_backend.h"
++#endif
++
++#include <stdio.h>
++#include <stdlib.h>
++
++#if defined(_WIN32)
++
++enum { RSX_SEL_NONE = 0, RSX_SEL_D3D12, RSX_SEL_VULKAN };
++static int s_rsx_sel = RSX_SEL_NONE;
++
++static int rsx_sel_ieq(const char* a, const char* b)
++{
++    if (!a || !b) return 0;
++    while (*a && *b) {
++        unsigned char ca = (unsigned char)*a++, cb = (unsigned char)*b++;
++        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
++        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
++        if (ca != cb) return 0;
++    }
++    return *a == 0 && *b == 0;
++}
++
++int rsx_backend_select_init(u32 width, u32 height, const char* title)
++{
++    const char* env = getenv("PS3RECOMP_RSX_BACKEND");
++    int want_vulkan = 0;
++    if (env && env[0]) {
++        if (rsx_sel_ieq(env, "vulkan") || rsx_sel_ieq(env, "vk"))
++            want_vulkan = 1;
++        else if (!rsx_sel_ieq(env, "d3d12"))
++            fprintf(stderr, "[rsx] unknown PS3RECOMP_RSX_BACKEND='%s'; "
++                            "valid values are vulkan and d3d12 (using d3d12)\n", env);
++    }
++
++#ifdef PS3RECOMP_RSX_VULKAN
++    if (want_vulkan) {
++        fprintf(stderr, "[rsx] selecting Vulkan backend (PS3RECOMP_RSX_BACKEND=%s)\n", env);
++        if (rsx_vulkan_backend_init(width, height, title) == 0) {
++            s_rsx_sel = RSX_SEL_VULKAN;
++            return 0;
++        }
++        /* rsx_vulkan_backend_init has already logged the specific reason. */
++        fprintf(stderr, "[rsx] Vulkan backend init failed; falling back to D3D12\n");
++    }
++#else
++    if (want_vulkan)
++        fprintf(stderr, "[rsx] PS3RECOMP_RSX_BACKEND=vulkan ignored: this build "
++                        "has no Vulkan backend; using D3D12\n");
++#endif
++
++    if (rsx_d3d12_backend_init(width, height, title) == 0) {
++        s_rsx_sel = RSX_SEL_D3D12;
++        return 0;
++    }
++    s_rsx_sel = RSX_SEL_NONE;
++    return -1;
++}
++
++void rsx_backend_select_present(void)
++{
++#ifdef PS3RECOMP_RSX_VULKAN
++    if (s_rsx_sel == RSX_SEL_VULKAN) { rsx_vulkan_backend_present(); return; }
++#endif
++    if (s_rsx_sel == RSX_SEL_D3D12) rsx_d3d12_backend_present();
++}
++
++int rsx_backend_select_pump_messages(void)
++{
++#ifdef PS3RECOMP_RSX_VULKAN
++    if (s_rsx_sel == RSX_SEL_VULKAN) return rsx_vulkan_backend_pump_messages();
++#endif
++    if (s_rsx_sel == RSX_SEL_D3D12) return rsx_d3d12_backend_pump_messages();
++    return 0;
++}
++
++void rsx_backend_select_shutdown(void)
++{
++#ifdef PS3RECOMP_RSX_VULKAN
++    if (s_rsx_sel == RSX_SEL_VULKAN) {
++        rsx_vulkan_backend_shutdown();
++        s_rsx_sel = RSX_SEL_NONE;
++        return;
++    }
++#endif
++    if (s_rsx_sel == RSX_SEL_D3D12) {
++        rsx_d3d12_backend_shutdown();
++        s_rsx_sel = RSX_SEL_NONE;
++    }
++}
++
++int rsx_backend_select_is_vulkan(void) { return s_rsx_sel == RSX_SEL_VULKAN; }
++
++#else /* !_WIN32 */
++
++/* The Windows host owns backend selection; other hosts choose their own
++ * compile-time backend (Metal on Apple, Vulkan/null in host_posix.c). */
++int  rsx_backend_select_init(u32 width, u32 height, const char* title)
++{ (void)width; (void)height; (void)title; return -1; }
++void rsx_backend_select_present(void) {}
++int  rsx_backend_select_pump_messages(void) { return 0; }
++void rsx_backend_select_shutdown(void) {}
++int  rsx_backend_select_is_vulkan(void) { return 0; }
++
++#endif
+diff --git a/libs/video/rsx_backend_select.h b/libs/video/rsx_backend_select.h
+new file mode 100644
+index 0000000..9033806
+--- /dev/null
++++ b/libs/video/rsx_backend_select.h
+@@ -0,0 +1,46 @@
++/*
++ * ps3recomp - run-time RSX backend selection (Windows: D3D12 or Vulkan)
++ *
++ * On Windows both renderers are compiled into the runtime when
++ * PS3RECOMP_RSX_VULKAN=ON, and the backend is selected at run time from
++ * PS3RECOMP_RSX_BACKEND:
++ *
++ *   PS3RECOMP_RSX_BACKEND=d3d12    Direct3D 12 (the default; reference path)
++ *   PS3RECOMP_RSX_BACKEND=vulkan   Vulkan; if the loader, device or window
++ *                                  fails to come up, logs why once and falls
++ *                                  back to D3D12 (the boot continues rather
++ *                                  than dying with no renderer)
++ *
++ * An unknown value logs a warning and falls back to d3d12. Without the
++ * Vulkan backend compiled in, "vulkan" is ignored with a message.
++ *
++ * The functions forward present/pump/shutdown to whichever backend is active,
++ * so a host (runtime/ppu/tests/boot_main.cpp, vk_win_smoke) never has to know
++ * which one won. Off Windows they are inert stubs.
++ */
++
++#ifndef PS3RECOMP_RSX_BACKEND_SELECT_H
++#define PS3RECOMP_RSX_BACKEND_SELECT_H
++
++#include "ps3emu/ps3types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Choose and initialise the backend. Returns 0 on success, -1 if the chosen
++ * backend (or, for vulkan, D3D12 after the fallback) could not be created. */
++int  rsx_backend_select_init(u32 width, u32 height, const char* title);
++
++/* Forward to the selected backend (no-op when none is active). */
++void rsx_backend_select_present(void);
++int  rsx_backend_select_pump_messages(void);
++void rsx_backend_select_shutdown(void);
++
++/* 1 when Vulkan is the active backend, 0 for D3D12 / none. */
++int  rsx_backend_select_is_vulkan(void);
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* PS3RECOMP_RSX_BACKEND_SELECT_H */
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 7cd3a69..3d0d2fd 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -1953,13 +1953,31 @@ static int vk_create_swapchain(void)
+ static void vk_swapchain_lost(void)
+ {
+     pvkDeviceWaitIdle(s_vk.device);
+-    if (vk_create_swapchain()) vk_window_drop("the swapchain could not be recreated");
++    if (vk_create_swapchain()) {
++#ifdef _WIN32
++        /* A minimized window has no drawable area (and no swapchain); keep
++         * the window/surface and retry on a later present once restored,
++         * instead of dropping to headless for the rest of the run. */
++        VK_LOG("window swapchain unavailable (minimized?); will retry on a later present\n");
++#else
++        vk_window_drop("the swapchain could not be recreated");
++#endif
++    }
+ }
+ 
+ /* Blit the offscreen target into the next swapchain image and present it. */
+ static void vk_present_window(void)
+ {
+-    if (!s_vk.windowed || !s_vk.swapchain) return;
++    if (!s_vk.windowed) return;
++    if (!s_vk.swapchain) {
++#ifdef _WIN32
++        RECT rc;
++        if (!s_vk.hwnd || !GetClientRect(s_vk.hwnd, &rc) ||
++            rc.right <= rc.left || rc.bottom <= rc.top)
++            return;                 /* still minimized: wait for restore */
++#endif
++        if (vk_create_swapchain()) return;
++    }
+ 
+     u32 idx = 0;
+     VkResult r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, UINT64_MAX,
+diff --git a/runtime/host/vk_win_smoke.c b/runtime/host/vk_win_smoke.c
+new file mode 100644
+index 0000000..0e29282
+--- /dev/null
++++ b/runtime/host/vk_win_smoke.c
+@@ -0,0 +1,226 @@
++/*
++ * ps3recomp - minimal Windows Vulkan backend smoke executable
++ *
++ * Drives the cellGcm -> RSX -> backend bridge exactly like
++ * runtime/host/host_posix.c --draw does (setup context, upload a guest
++ * triangle in the IO window, emit a big-endian NV4097 clear + draw command
++ * stream, process the FIFO, tick vblank/flip, present and read the centre
++ * pixel back), with no POSIX/SDL dependencies. It goes through the shared
++ * run-time backend selector (PS3RECOMP_RSX_BACKEND), so it exercises the
++ * same code path the Windows LBP exe's boot_main uses.
++ *
++ * Usage:
++ *   vk_win_smoke.exe [--frames=N] [--clear] [--expect=vulkan|d3d12|fallback]
++ *
++ *   --frames=N       presents N frames (default 2)
++ *   --clear          only clear to CLEAR_ARGB (no triangle draw)
++ *   --expect=...     require Vulkan (default), require D3D12, or require that
++ *                    Vulkan failed and D3D12 was selected as the fallback
++ *
++ * Environment:
++ *   PS3RECOMP_RSX_BACKEND=d3d12|vulkan   backend selection (default d3d12,
++ *                                        so pass =vulkan for the pixel test)
++ *   PS3RECOMP_VK_DUMP / PS3RECOMP_VK_DUMP_EVERY / PS3RECOMP_VK_WINDOW=0 ...
++ *                                        handled by the Vulkan backend
++ *
++ * Exit status: 0 when the expected backend came up and (for Vulkan) the clear
++ * colour and centre pixel match; non-zero otherwise.
++ */
++#include "cellGcmSys.h"
++#include "../memory/vm.h"           /* VM_HLE_INJECT_BASE */
++#include "rsx_commands.h"
++#include "rsx_backend_select.h"
++#include "rsx_vulkan_backend.h"
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* The runtime expects the host to provide these (host_stubs.c provides the
++ * rest). CellGcm offsets/EA resolve through vm_base. */
++uint8_t* vm_base = NULL;
++extern uint32_t ppu_vm_size;
++
++/* The runtime library references these; a lifted title provides them
++ * (empty table: this harness runs no lifted functions). */
++struct vk_smoke_func_entry { uint64_t addr; void* func; const char* name; };
++const struct vk_smoke_func_entry function_table[1] = { { 0, NULL, NULL } };
++const uint64_t function_table_count = 0;
++
++extern void cellGcm_rsx_process_fifo(void);
++extern int  cellGcm_take_flip_pending_synced(void);
++
++#define VM_SIZE     (VM_HLE_INJECT_BASE + 0x10000u)
++#define IO_ADDR     0x00100000u
++#define IO_SIZE     0x00200000u
++#define CMD_SIZE    0x00010000u
++#define CTRL_ADDR   (VM_HLE_INJECT_BASE + 0x2000u)
++#define HEAP_BASE   0x00400000u
++#define VTX_OFFSET  0x00010000u
++
++#define CLEAR_ARGB  0xFF101830u
++#define TRI_ARGB    0xFFFF0000u
++/* Vertex-array format: type 2 = float32, size, stride. */
++#define VFMT(size, stride) (2u | ((uint32_t)(size) << 4) | ((uint32_t)(stride) << 8))
++/* Bit 31: the data is in main memory (the IO window), not RSX local. */
++#define VTX_MAIN(off) (0x80000000u | (uint32_t)(off))
++
++static uint32_t g_heap = HEAP_BASE;
++static uint32_t g_fifo_len = 0;
++
++static uint32_t host_alloc(uint32_t size, uint32_t align)
++{
++    if (align == 0) align = 4;
++    g_heap = (g_heap + align - 1u) & ~(align - 1u);
++    uint32_t r = g_heap;
++    g_heap += size;
++    return r;
++}
++
++/* All guest writes are big-endian. */
++static void guest_w32(uint32_t addr, uint32_t v)
++{
++    uint8_t* p = vm_base + addr;
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
++    p[2] = (uint8_t)(v >>  8); p[3] = (uint8_t)v;
++}
++
++static void host_w32(uint32_t addr, uint32_t v) { guest_w32(addr, v); }
++
++static void guest_f32(uint32_t addr, float f)
++{
++    uint32_t w;
++    memcpy(&w, &f, 4);
++    guest_w32(addr, w);
++}
++
++static void emit(uint32_t method, uint32_t data)
++{
++    guest_w32(IO_ADDR + g_fifo_len, (1u << 18) | (((method >> 2) & 0x7FFu) << 2));
++    g_fifo_len += 4;
++    guest_w32(IO_ADDR + g_fifo_len, data);
++    g_fifo_len += 4;
++}
++
++/* The same full-viewport vertex-coloured triangle as host_posix --draw:
++ * float4 position at +0 and float4 colour at +16, stride 32, red. */
++static void upload_triangle(void)
++{
++    static const float v[3][8] = {
++        { -1.0f, -1.0f, 0.0f, 1.0f,   1.0f, 0.0f, 0.0f, 1.0f },
++        {  3.0f, -1.0f, 0.0f, 1.0f,   1.0f, 0.0f, 0.0f, 1.0f },
++        { -1.0f,  3.0f, 0.0f, 1.0f,   1.0f, 0.0f, 0.0f, 1.0f },
++    };
++    for (int i = 0; i < 3; i++)
++        for (int k = 0; k < 8; k++)
++            guest_f32(IO_ADDR + VTX_OFFSET + (uint32_t)(i * 32 + k * 4), v[i][k]);
++}
++
++static void submit_frame(int with_draw)
++{
++    emit(NV4097_SET_COLOR_CLEAR_VALUE, CLEAR_ARGB);
++    emit(NV4097_CLEAR_SURFACE, 0xF0u);
++    if (with_draw) {
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 0 * 4, VTX_MAIN(VTX_OFFSET +  0));
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 0 * 4, VFMT(4, 32));
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 3 * 4, VTX_MAIN(VTX_OFFSET + 16));
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 3 * 4, VFMT(4, 32));
++        emit(NV4097_SET_BEGIN_END, 5u);                       /* TRIANGLES */
++        emit(NV4097_DRAW_ARRAYS, 0u | ((3u - 1u) << 24));     /* first 0, count 3 */
++        emit(NV4097_SET_BEGIN_END, 0u);
++    }
++    guest_w32(CTRL_ADDR + 0, g_fifo_len);   /* put */
++    cellGcm_rsx_process_fifo();
++}
++
++int main(int argc, char** argv)
++{
++    int frames = 2, draw = 1;
++    const char* expect = "vulkan";
++    for (int i = 1; i < argc; i++) {
++        if (strncmp(argv[i], "--frames=", 9) == 0) frames = atoi(argv[i] + 9);
++        else if (strcmp(argv[i], "--clear") == 0) draw = 0;
++        else if (strncmp(argv[i], "--expect=", 9) == 0) expect = argv[i] + 9;
++    }
++    const int expect_fallback = strcmp(expect, "fallback") == 0;
++    const int expect_d3d12 = strcmp(expect, "d3d12") == 0;
++
++    vm_base = (uint8_t*)calloc(1, VM_SIZE);
++    if (!vm_base) { fprintf(stderr, "[vk-smoke] guest VM alloc failed\n"); return 1; }
++    ppu_vm_size = VM_SIZE;
++
++    const char* sel_env = getenv("PS3RECOMP_RSX_BACKEND");
++    printf("[vk-smoke] PS3RECOMP_RSX_BACKEND=%s\n", sel_env ? sel_env : "(unset)");
++    if (rsx_backend_select_init(1280, 720, "ps3recomp vk_win_smoke") != 0) {
++        fprintf(stderr, "[vk-smoke] backend init failed\n");
++        free(vm_base);
++        return 1;
++    }
++    const int is_vk = rsx_backend_select_is_vulkan();
++    printf("[vk-smoke] selected backend: %s\n", is_vk ? "vulkan" : "d3d12");
++
++    if (expect_fallback || expect_d3d12) {
++        int ok;
++        if (expect_fallback) {
++            ok = !is_vk;
++            printf("[vk-smoke] fallback check: %s\n",
++                   ok ? "OK (Vulkan failed, D3D12 selected)" : "FAILED (Vulkan still active)");
++        } else {
++            ok = !is_vk;
++            printf("[vk-smoke] d3d12 selection check: %s\n",
++                   ok ? "OK" : "FAILED (Vulkan selected)");
++        }
++        rsx_backend_select_shutdown();
++        free(vm_base);
++        return ok ? 0 : 3;
++    }
++    if (!is_vk) {
++        fprintf(stderr, "[vk-smoke] Vulkan was not selected; "
++                        "set PS3RECOMP_RSX_BACKEND=vulkan\n");
++        rsx_backend_select_shutdown();
++        free(vm_base);
++        return 4;
++    }
++
++    /* Bring up the GCM context exactly as a guest's cellGcmInit would. */
++    uint32_t ctx_out = host_alloc(4, 4);
++    uint32_t cdata = cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR,
++                                         host_alloc, host_w32);
++    printf("[vk-smoke] gcm context data @ 0x%08X\n", cdata);
++    cellGcmSetDisplayBuffer(0, 0, 1280 * 4, 1280, 720);
++    guest_w32(CTRL_ADDR + 4, 0);            /* get */
++
++    if (draw) upload_triangle();
++    submit_frame(draw);
++    uint32_t got = rsx_vulkan_backend_debug_color();
++    printf("[vk-smoke] clear colour through the FIFO: 0x%08X (expected 0x%08X) %s\n",
++           got, CLEAR_ARGB, got == CLEAR_ARGB ? "OK" : "MISMATCH");
++
++    cellGcmSetFlipCommand(0);
++    int presented = 0;
++    for (int i = 0; frames == 0 || i < frames; i++) {
++        if (rsx_vulkan_backend_pump_messages() < 0) {
++            printf("[vk-smoke] window closed\n");
++            break;
++        }
++        if (i > 0) submit_frame(draw);
++        cellGcmTickVBlank();
++        cellGcmTickFlip();
++        if (cellGcm_take_flip_pending_synced()) presented++;
++        rsx_vulkan_backend_present();
++    }
++    printf("[vk-smoke] presented %d frame(s)\n", presented);
++
++    uint32_t back = rsx_vulkan_backend_readback_center();
++    uint32_t want = draw ? TRI_ARGB : CLEAR_ARGB;
++    int pixel_ok = (back & 0x00FFFFFFu) == (want & 0x00FFFFFFu);
++    printf("[vk-smoke] presented pixel: 0x%08X (expected 0x%08X) %s\n",
++           back, want, pixel_ok ? "OK" : "MISMATCH");
++
++    int ok = got == CLEAR_ARGB && presented > 0 && pixel_ok;
++    printf("[vk-smoke] %s\n", ok ? "PASS" : "FAIL");
++    rsx_backend_select_shutdown();
++    free(vm_base);
++    return ok ? 0 : 2;
++}
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index f742bfe..c75bcb5 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -281,17 +281,19 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
+                                  uint64_t a5, uint64_t a6, uint64_t a7)
+ { ppu_guest_call(opd, a0, a1, a2, a3, a4, a5, a6, a7); }
+ 
+-/* RSX present backend. D3D12 on Windows, Metal on Apple, and the null
+- * backend's headless software path anywhere else -- the same selection
+- * runtime/host/host_posix.c makes, so the ticker below is backend-agnostic
+- * and a POSIX host gets a frame clock instead of no clock at all. */
++/* RSX present backend. Windows picks D3D12 or Vulkan at run time from
++ * PS3RECOMP_RSX_BACKEND (libs/video/rsx_backend_select.c, with D3D12 fallback
++ * when Vulkan init fails); Metal on Apple; the null backend's headless
++ * software path anywhere else -- the same selection runtime/host/host_posix.c
++ * makes, so the ticker below is backend-agnostic and a POSIX host gets a
++ * frame clock instead of no clock at all. */
+ #if defined(_WIN32)
+-extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
+-extern "C" void rsx_d3d12_backend_present(void);
+-extern "C" int  rsx_d3d12_backend_pump_messages(void);
+-#  define rsx_backend_init    rsx_d3d12_backend_init
+-#  define rsx_backend_present rsx_d3d12_backend_present
+-#  define rsx_backend_pump    rsx_d3d12_backend_pump_messages
++extern "C" int  rsx_backend_select_init(uint32_t w, uint32_t h, const char* title);
++extern "C" void rsx_backend_select_present(void);
++extern "C" int  rsx_backend_select_pump_messages(void);
++#  define rsx_backend_init    rsx_backend_select_init
++#  define rsx_backend_present rsx_backend_select_present
++#  define rsx_backend_pump    rsx_backend_select_pump_messages
+ #elif defined(__APPLE__)
+ extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
+ extern "C" void rsx_metal_backend_present(void);

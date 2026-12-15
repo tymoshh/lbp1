@@ -1,6 +1,6 @@
 # Vulkan RSX backend on Windows (LBP1 / ps3recomp lbp snapshot)
 
-Status: **M1 complete; M2 complete; M3–M4 pending** (milestones are
+Status: **M1 complete; M2 complete; M3 complete; M4 pending** (milestones are
 reviewed/committed by the orchestrator between steps).
 
 This document is the deliverable describing the Windows port of ps3recomp's
@@ -12,9 +12,10 @@ evidence, known limitations, and the path to the later deko3d/Switch backend.
 
 | File | Purpose | Status |
 |---|---|---|
-| `ps3recomp-lbp-vkwin.patch` | Incremental patch on top of `origin/lbp` + `docker/patches/ps3recomp-lbp-win.patch` | M1 + M2 review follow-ups |
+| `ps3recomp-lbp-vkwin.patch` | Incremental patch on top of `origin/lbp` + `docker/patches/ps3recomp-lbp-win.patch` | M1 + M2 review follow-ups (unchanged) |
+| `ps3recomp-lbp-vkwin-m3.patch` | Incremental patch after `ps3recomp-lbp-vkwin.patch`: backend selection, `vk_win_smoke`, minimize retry | M3 written |
 | `win-builder-glslang.patch` | Patch against `docker/win-builder/` for the glslang-with-SPIRV-Tools image variant | M2 written |
-| `littlebigrecomp-vkwin.patch` | If needed, build-glue changes for the LBP exe | pending (M3/M4) |
+| `littlebigrecomp-vkwin.patch` | If needed, build-glue changes for the LBP exe | pending (M4; not needed so far) |
 | `dist-win-vulkan.patch` | `LBP_VULKAN=1` support in `docker/scripts/container/dist-win.sh` + `Makefile` | pending (M4) |
 | launcher patch | commented backend env lines in `docker/dist-win/LittleBigRecomp.bat` (CRLF) | pending (M4) |
 | `docs/VULKAN_WINDOWS.md` | this document | updated each milestone |
@@ -57,7 +58,7 @@ submodule checkout is never edited.
   - **Known limitation (minimize)**: minimizing the Win32 window makes the
     swapchain recreation fail (`window has no drawable area`), which logs and
     drops the run to headless permanently. Retrying the swapchain on a later
-    present is an M3 candidate.
+    present was deferred to M3 (implemented there, see below).
   - Titlebar stats: `FPS`/`draws`/resolution updated once a second via
     `SetWindowTextW`, like the D3D12 backend (`GetTickCount64` timing).
   - `PS3RECOMP_VK_FULLSCREEN=1` uses a borderless top-level window on the
@@ -183,12 +184,76 @@ place (both xwin and mingw stages):
 - Minimize→headless fallback kept and documented above as a known limitation
   (retry-on-next-present is an M3 candidate).
 
-## M3–M4 (pending)
+## M3 — run-time backend selection, fallback and `vk_win_smoke` (done)
 
-- **M3**: `PS3RECOMP_RSX_BACKEND=vulkan|d3d12` runtime selection + automatic
-  fallback to D3D12 on Vulkan init failure, both backends in one exe, minimal
-  `vk_win_smoke.exe` run under `lbp1:wine-runner` (Wine + lavapipe) with a
-  correct frame dump.
+Changes in `ps3recomp-lbp-vkwin-m3.patch` (incremental after
+`ps3recomp-lbp-vkwin.patch`):
+
+- **`libs/video/rsx_backend_select.[ch]`** (new): shared Windows backend
+  selector used by both `runtime/ppu/tests/boot_main.cpp` (the LBP exe) and
+  `vk_win_smoke`:
+  - `PS3RECOMP_RSX_BACKEND=d3d12` (default, and used when unset) → D3D12.
+  - `PS3RECOMP_RSX_BACKEND=vulkan` (also accepts `vk`) → Vulkan. If
+    `rsx_vulkan_backend_init` fails (missing `vulkan-1.dll`, no usable device,
+    window/surface/instance failure), logs
+    `[rsx] Vulkan backend init failed; falling back to D3D12` once and
+    initialises D3D12 instead; the Vulkan backend's own log lines name the
+    specific cause.
+  - Unknown values log a warning and use D3D12. If the build has no Vulkan
+    backend compiled in, `vulkan` is ignored with a message.
+  - `rsx_backend_select_present/pump_messages/shutdown` forwards to the active
+    backend; `rsx_backend_select_is_vulkan()` reports which won. Off Windows
+    the file compiles to inert stubs (no behaviour change for POSIX hosts).
+- **`runtime/ppu/tests/boot_main.cpp`**: Windows RSX init now calls
+  `rsx_backend_select_init/present/pump_messages` instead of hard-wiring
+  `rsx_d3d12_backend_*`. With `PS3RECOMP_RSX_VULKAN=ON` both renderers are
+  compiled into the same executable.
+- **`libs/video/rsx_vulkan_backend.c`**: minimize-retry. A lost swapchain on
+  Windows is no longer a permanent jump to headless: the window and surface
+  survive, `vk_swapchain_lost` logs once that it will retry, and
+  `vk_present_window` recreates the swapchain when `GetClientRect` reports a
+  non-empty client area again (still minimized presents are skipped quietly).
+- **`runtime/host/vk_win_smoke.c`** (new) + CMake target `vk_win_smoke`
+  (built when `PS3RECOMP_BUILD_TESTS=ON`, `WIN32` and
+  `PS3RECOMP_RSX_VULKAN=ON`): minimal Windows test exe with no POSIX/SDL
+  dependencies that drives the same `cellGcm` → RSX → backend path as
+  `ps3recomp_host --draw`: `cellGcmSetupContext`, `cellGcmSetDisplayBuffer`, a
+  big-endian NV4097 command stream (clear `0xFF101830` + full-viewport red
+  triangle), `cellGcm_rsx_process_fifo`, `cellGcmSetFlipCommand`,
+  `cellGcmTickVBlank`/`TickFlip`, `cellGcm_take_flip_pending_synced`, present,
+  and centre-pixel readback. Options: `--frames=N`, `--clear`,
+  `--expect=vulkan|d3d12|fallback`.
+
+### M3 verification
+
+Built in `lbp1:win-builder-vk` with
+`-DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/win64-clangcl.cmake
+-DPS3RECOMP_RSX_VULKAN=ON -DPS3RECOMP_BUILD_TESTS=ON`, target `vk_win_smoke`
+(clang-cl, lld-link; 7,669,760-byte PE). `boot_main.cpp` also compiles cleanly
+with clang-cl `/DPS3RECOMP_RSX_VULKAN` against a generated `ppu_recomp.h`.
+
+Under `lbp1:wine-runner` (Wine 11 + lavapipe, fresh container per run):
+
+| Case | Env / args | Result |
+|---|---|---|
+| Vulkan windowed + frame dump | `PS3RECOMP_RSX_BACKEND=vulkan PS3RECOMP_VK_DUMP=frame.ppm PS3RECOMP_VK_DUMP_EVERY=1`, `--frames=2` | **PASS**, exit 0: `window: Win32 HWND ... 2 surface extension(s)`, device `llvmpipe`, `window swapchain 1280x698, 4 images, format 44`, `clear colour ... 0xFF101830 OK`, `presented 1 frame(s)`, `presented pixel: 0xFFFF0000 (expected 0xFFFF0000) OK`, `[vk-smoke] PASS` |
+| Frame dump contents | `frame.ppm` (1280x720 P6) | centre `(640,360)` = `(255,0,0)`, all 921,600 pixels `#FF0000` (triangle covers the viewport; converted to `frame.png`; dump code path + pixel readback agree) |
+| Vulkan headless | `PS3RECOMP_VK_WINDOW=0`, `--frames=2`, dump `headless.ppm` | **PASS**, exit 0, centre `(255,0,0)` |
+| Vulkan forced-device failure → D3D12 fallback | `PS3RECOMP_RSX_BACKEND=vulkan PS3RECOMP_VK_DEVICE=999 --expect=fallback` | **PASS**, exit 0: logs `PS3RECOMP_VK_DEVICE=999 is not a usable device`, `[rsx] Vulkan backend init failed; falling back to D3D12`, `[D3D12] Backend ready: 1280x720`, `fallback check: OK (Vulkan failed, D3D12 selected)` |
+| Missing ICD failure path | `VK_ICD_FILENAMES=/nonexistent/icd.json VK_DRIVER_FILES=/nonexistent/icd.json`, `--expect=fallback` | Vulkan fails (`vkCreateInstance failed (VkResult -9)`), logs fallback; D3D12 then also fails (`CreateDXGIFactory1 failed`) because vkd3d-proton needs the same Vulkan ICD under Wine — fallback path fires, no renderer available in that configuration |
+| Default selection (unset) | `--expect=d3d12` | **PASS**, exit 0, `selected backend: d3d12` |
+| Unknown value | `PS3RECOMP_RSX_BACKEND=bogus --expect=d3d12` | **PASS**, exit 0, warning + D3D12 selected |
+
+Not exercised under Wine: actual window minimize/restore (retry code is
+present and reviewed; requires window-manager interaction), and real Windows
+GPU drivers (user's RTX 4070 SUPER remains the authority).
+
+Linux regression: `lbp1:linux-vk` smoke on the patched snapshot — **SMOKE OK**,
+ctest **8/8**, `test_shader_msl`, all headless Vulkan modes and the SDL2/Xvfb
+window test pass (`rsx_backend_select.c` compiles to stubs off Windows).
+
+## M4 (pending)
+
 - **M4**: real LBP exe cross-built with both backends, best-effort Wine/lavapipe
   run with `PS3RECOMP_RSX_BACKEND=vulkan PS3RECOMP_VK_GUEST_PROGRAMS=1`, frame
   dumps converted to PNG and compared to the D3D12 screenshot, launcher env
