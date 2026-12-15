@@ -22,8 +22,12 @@
 #   LBP_CODE_END       override computed .text end
 #   LBP_CHUNKS         ppu_lifter --chunks (default 48)
 #   LBP_PM_WWS_VA / LBP_PM_WWS_LEN / LBP_PM_WWS_LS
-#                      WWS policy blob address in EBOOT (default BCES00141)
-#   LBP_VOICE_JOBS     VA:length pairs for raw SPURS jobs (default 0x91D380:175744)
+#                      WWS policy blob address in EBOOT (default BCES00141;
+#                      auto-detected via tools/lbp_recover_spu_blobs.py when any
+#                      of the four SPU blob vars is unset)
+#   LBP_VOICE_JOBS     VA:length pairs for raw SPURS jobs (default 0x91D380:175744;
+#                      auto-detected via tools/lbp_recover_spu_blobs.py when any
+#                      of the four SPU blob vars is unset)
 #   LBP_DIST_REUSE=1   reuse /out/dist-win-work/lifted ONLY if its lift-info
 #                      marker matches the current EBOOT sha256, ps3recomp commit
 #                      and patch-set hash; otherwise re-lift
@@ -97,6 +101,60 @@ BUILD="$STAGE/build-win"
 EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" | sha256sum | awk '{print $1}')
 PS3_REV=$(git -C "$PS3RECOMP_SRC" rev-parse "$PS3RECOMP_REF") || die "cannot resolve $PS3RECOMP_REF in $PS3RECOMP_SRC"
+
+
+# The WWS policy module (pm_wws) and the raw voice SPURS job ("JOBCRT Ver13")
+# are raw blobs in the EBOOT, not SPU ELFs, and their guest EAs move between
+# disc revisions (BCES00141: 0x8C1D00 / 0x91D380; BCES00611: 0x842F80 /
+# 0x7B8180).  If the caller did not supply all four SPU-blob variables,
+# auto-detect them from this EBOOT with tools/lbp_recover_spu_blobs.py.
+# Caller-set values are preserved; tool failures or unexpected output are
+# fatal; a missing tool is fatal for BCES00611 because its built-in defaults
+# point into BSS there.
+if [ -z "${LBP_PM_WWS_VA:-}" ] || [ -z "${LBP_PM_WWS_LEN:-}" ] || \
+   [ -z "${LBP_PM_WWS_LS:-}" ] || [ -z "${LBP_VOICE_JOBS:-}" ]; then
+  RECOVER_TOOL="$WORK/tools/lbp_recover_spu_blobs.py"
+  PYTHON_BIN="${PYTHON:-python3}"
+  if [ ! -f "$RECOVER_TOOL" ]; then
+    if [ -f "$DISC/PS3_GAME/PARAM.SFO" ] && grep -aq 'BCES00611' "$DISC/PS3_GAME/PARAM.SFO"; then
+      die "missing $RECOVER_TOOL: cannot auto-detect the BCES00611 raw SPU blobs; the script defaults (pm 0x8C1D00, voice 0x91D380) are BSS on this disc. Place tools/lbp_recover_spu_blobs.py at repo-root tools/ or pass LBP_PM_WWS_* / LBP_VOICE_JOBS explicitly."
+    fi
+    printf 'WARNING: missing %s; falling back to the built-in BCES00141 blob addresses — those are WRONG (BSS) for BCES00611 and other layouts. Pass LBP_PM_WWS_* / LBP_VOICE_JOBS explicitly.\n' "$RECOVER_TOOL" >&2
+  else
+    if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+      die "auto-detection tool $RECOVER_TOOL needs $PYTHON_BIN, which was not found; pass LBP_PM_WWS_* / LBP_VOICE_JOBS explicitly."
+    fi
+    if ! RECOVER_ENV=$("$PYTHON_BIN" "$RECOVER_TOOL" --eboot "$EBOOT" --emit-relift-env); then
+      die "SPU blob auto-detection failed ($RECOVER_TOOL --eboot $EBOOT); pass LBP_PM_WWS_* / LBP_VOICE_JOBS explicitly."
+    fi
+    [ -n "$RECOVER_ENV" ] || die "SPU blob auto-detection returned empty output; pass LBP_PM_WWS_* / LBP_VOICE_JOBS explicitly."
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      case "$line" in
+        LBP_PM_WWS_VA=0x[0-9A-Fa-f]*) ;;
+        LBP_PM_WWS_LEN=[0-9]*) ;;
+        LBP_PM_WWS_LS=0x[0-9A-Fa-f]*) ;;
+        LBP_VOICE_JOBS=0x[0-9A-Fa-f]*:[0-9]*) ;;
+        *) die "SPU blob auto-detection returned unexpected output: $line" ;;
+      esac
+    done <<< "$RECOVER_ENV"
+    for _key in LBP_PM_WWS_VA LBP_PM_WWS_LEN LBP_PM_WWS_LS LBP_VOICE_JOBS; do
+      _count=$(printf '%s\n' "$RECOVER_ENV" | grep -c "^${_key}=" || true)
+      [ "$_count" -eq 1 ] || die "SPU blob auto-detection returned $_count '${_key}=' line(s), expected 1"
+    done
+    _old_pm_wws_va="${LBP_PM_WWS_VA:-}"
+    _old_pm_wws_len="${LBP_PM_WWS_LEN:-}"
+    _old_pm_wws_ls="${LBP_PM_WWS_LS:-}"
+    _old_voice_jobs="${LBP_VOICE_JOBS:-}"
+    eval "$RECOVER_ENV"
+    if [ -n "$_old_pm_wws_va" ]; then LBP_PM_WWS_VA="$_old_pm_wws_va"; fi
+    if [ -n "$_old_pm_wws_len" ]; then LBP_PM_WWS_LEN="$_old_pm_wws_len"; fi
+    if [ -n "$_old_pm_wws_ls" ]; then LBP_PM_WWS_LS="$_old_pm_wws_ls"; fi
+    if [ -n "$_old_voice_jobs" ]; then LBP_VOICE_JOBS="$_old_voice_jobs"; fi
+    export LBP_PM_WWS_VA LBP_PM_WWS_LEN LBP_PM_WWS_LS LBP_VOICE_JOBS
+    log "Auto-detected raw SPU blobs: pm=$LBP_PM_WWS_VA len=$LBP_PM_WWS_LEN ls=$LBP_PM_WWS_LS voice=$LBP_VOICE_JOBS"
+  fi
+fi
 
 mkdir -p "$STAGE"
 apply_patch() {
