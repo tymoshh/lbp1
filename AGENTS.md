@@ -1,13 +1,16 @@
 # AGENTS.md
 
-Static recompilation of LittleBigPlanet 1 (PS3, BCES00141, disc v02.00) onto the ps3recomp runtime: Windows x86-64 now, homebrew Nintendo Switch later.
+Static recompilation of LittleBigPlanet 1 onto the ps3recomp runtime: Windows x86-64 now, homebrew Nintendo Switch later.
+
+## Disc revision
+
+The user's disc is BCES00611, APP_VER 01.25, VERSION 01.01, PS3_SYSTEM_VER 03.1500 (verified from PARAM.SFO), NOT BCES00141 v02.00 which LittleBigRecomp targets; consequences: CODE_END derived from the ELF (401 import stubs, `.lib.stub` ends 0x745E34 vs 0x83F824), data.sdat 0x20 layout, WWS policy module and voice job found at VA 0x842F80 (11520 B) and 0x7B8180 (190752 B) via `tools/lbp_recover_spu_blobs.py` (high confidence, unproven; see `docs/SPU_BLOB_RECOVERY_BCES00611.md`), 46 WWS job modules. See `docs/LIFT_REPORT_BCES00611.md`.
 
 ## 1. Goal and phases
 
-- **Phase A (now):** LBP1 running natively on Windows x86-64 via ps3recomp. Windows is the only OS where ps3recomp claims to run a recompiled game in this tree (D3D12 backend, XInput/WASAPI or SDL2). (verified)
+- **Phase A (now):** LBP1 running natively on Windows x86-64 via ps3recomp. Vulkan ONLY is the build backend (decision 2026-12-15, project owner); legacy D3D12 is opt-in (`make dist-win-d3d12`) and unmaintained; its unfixed texture-unit-4 bug has a parked unreviewed patch in `docker/patches/parked/` and analysis in `docs/PSO_FAIL_ANALYSIS.md`. Compile-time backend choice: `PS3RECOMP_RSX_BACKEND=d3d12|vulkan` (no run-time selector, no fallback; one backend per exe). See `docs/VULKAN_WINDOWS.md`.
 - **Phase B (later, do not work on it now, never block it):** homebrew Nintendo Switch (aarch64, devkitA64/libnx, deko3d). See section 9 for rules that apply today.
-- The developer host is Linux. **Decided:** Windows builds are cross-compiled from the Linux host inside Docker (section 4.1), no native Windows machine; toolchain = xwin + clang-cl (`lbp1:win-builder`). Wine/Proton is for smoke tests only; real Windows remains the validation authority. (decided)
-- **Graphics decision:** Vulkan is the preferred primary Windows backend as the easier stepping stone to deko3d. Verified nuance: Vulkan is NOT available on Horizon homebrew; deko3d needs its own backend. The benefit is the shared SPIR-V/HLSL->SPIR-V->(spirv-cross GLSL)->uam shader path, the explicit-API model, and that Vulkan is testable in Docker on lavapipe while D3D12 is not. The ps3recomp Vulkan backend is currently Linux-only (`ps3recomp/CMakeLists.txt` FATAL_ERROR on WIN32/APPLE; `ps3recomp/libs/video/rsx_vulkan_backend.c` wrapped in `#ifndef _WIN32`). Porting it to Windows = replace dlopen with `LoadLibrary("vulkan-1.dll")`, Win32/SDL2 surface, Windows glslang. D3D12 stays as the reference backend and as a second renderer to diff against Vulkan output. Windows-Vulkan port is TODO (prototype pending). (verified)
+- The developer host is Linux. Windows builds are cross-compiled from the Linux host inside Docker (section 4.1), no native Windows machine; toolchain = xwin + clang-cl (`lbp1:win-builder-vk`). Wine/Proton is for smoke tests only; real Windows remains the validation authority.
 
 ## 2. Hard rules
 
@@ -15,9 +18,11 @@ Static recompilation of LittleBigPlanet 1 (PS3, BCES00141, disc v02.00) onto the
 - **Never copy RPCS3 (GPL-2.0) code into this tree.** RPCS3 is a behavioural reference/oracle only; see `ps3recomp/runtime/spu/tests/rpcs3_oracle/README.md` and the `rpcs3/` submodule (section 3).
 - **Never hand-edit lifted code.** If generated code is wrong, fix the lifter/runtime and re-lift; see `ps3recomp/docs/GAME_PORTING_GUIDE.md` ("Don't fight the lifter").
 - **Do not change lifted-code compile flags:** `-fno-strict-aliasing -fwrapv -ffp-contract=off` (see `LittleBigRecomp/CMakeLists.txt`). No fast-math, no FMA contraction, ever (numeric determinism vs PS3).
-- **Submodule discipline:** changes to `ps3recomp/` must be commits on the correct branch of the fork, with the superproject pointer bumped deliberately. Never leave submodules detached with uncommitted edits.
-- **Licence consent record (verified):** The project owner has explicitly accepted the Microsoft CRT/SDK licence terms for the xwin toolchain and authorised passing `ACCEPT_MSVC_LICENSE=yes` in builds (consent given in conversation on 2026-12-15).
+- **Submodule discipline:** never edit the submodules (`ps3recomp/`, `LittleBigRecomp/`, `rpcs3/`, `deko3d/`) in place and never leave them detached with edits. All changes to ps3recomp/LittleBigRecomp are patch files in `docker/patches/` applied to a snapshot by the pipeline; the superproject pins stay as they are.
 - **Agent workflow (NSDev agents):** NSBuild plans/merges, NSSub implements in `.tmp/nssub-<slug>-<n>/` forks, NSReview gates. Never write directly into the real tree from a sub-task.
+- **Commit conventions:** agents commit after each reviewed major change as `claude <noreply@anthropic.com>` with trailer `Co-authored-by: tymoshh <tymoshh@github>`; stage explicit paths only (never `git add -A`); never commit game data, logs, dist/ or lifted trees.
+- **Licence consent record (verified):** The project owner has explicitly accepted the Microsoft CRT/SDK licence terms for the xwin toolchain and authorised passing `ACCEPT_MSVC_LICENSE=yes` in builds (consent given in conversation on 2026-12-15).
+- **Agent model routing:** NSSub = lmstudio/qwen3.5-9b (self-hosted) for simple well-scoped low-risk tasks; NSSub+ = claude-agent/haiku for complex/high-risk (shared runtime, Vulkan submit path); NSReview gates merges of shared-runtime/Vulkan patches (reviewer model is currently being chosen by the project owner: until told otherwise, unreviewed shared-runtime patches stay unmerged); never merge unreviewed patches except trivial doc/script fixes verified mechanically.
 
 ## 3. Repo map (verified state)
 
@@ -26,10 +31,14 @@ Static recompilation of LittleBigPlanet 1 (PS3, BCES00141, disc v02.00) onto the
 | `lbp1.iso` | 7.7 GB disc image | Untracked, user-supplied, never commit |
 | `lbp1disc/` | Extracted disc: `lbp1disc/PS3_GAME/USRDIR/EBOOT.BIN` (encrypted), `lbp1disc/PS3_GAME/USRDIR/EBOOT.elf` (decrypted), `lbp1disc/PS3_GAME/USRDIR/data.farc`, `lbp1disc/PS3_GAME/USRDIR/data.sdat`, FMOD audio (`*.fsb`), videos (`*.bik` Bink), fonts | Untracked, user-supplied, never commit |
 | `ps3recomp/` | Submodule, `github.com/benjidotsh/ps3recomp` (fork of `sp00nznet/ps3recomp`). Superproject pins `master` @ `39a36296511c445707adabcd312f0b740cfbd694` (verified) | LittleBigRecomp declares branch `lbp`; branches diverged: `git -C ps3recomp rev-list --left-right --count master...origin/lbp` = `2 7` (origin/lbp has 7 commits not in master; master has 2 not in origin/lbp), merge-base needed (verified). `git -C ps3recomp diff --stat master...origin/lbp` = 17 files, +509/-193; two-dot `master origin/lbp` = 18 files (verified). Spot-check of differing files (not exhaustive): `sysNet` loopback sockets, `cellSaveData`, `cellSpurs`, `rsx_draw_engine`, `spu_channels`/DMA, `ppu_fs`, `boot_main`, `sys_fs`, etc. Mismatch must be resolved before building (section 4) |
-| `LittleBigRecomp/` | Submodule (`github.com/benjidotsh/LittleBigRecomp`, pinned `10a129c06108304b5c74efbb5a21e6b323597698`). Port glue: `LittleBigRecomp/CMakeLists.txt`, `LittleBigRecomp/run.sh`, `LittleBigRecomp/src/port/` (`LittleBigRecomp/src/port/fn_probe.cpp`, `LittleBigRecomp/src/port/fn_trace.c`), `LittleBigRecomp/tools/` (`LittleBigRecomp/tools/relift.sh`, `LittleBigRecomp/tools/relift_spu.sh`, `LittleBigRecomp/tools/autorun.sh`, `LittleBigRecomp/tools/extract_iso.py`, `LittleBigRecomp/tools/ps3iso.py`, `LittleBigRecomp/tools/ppcdis.py`, `LittleBigRecomp/tools/fnstrings.py`, `LittleBigRecomp/tools/memrd.py`, `LittleBigRecomp/tools/rd.py`, `LittleBigRecomp/tools/peek.sh`, `LittleBigRecomp/tools/ppm2png.py`, `LittleBigRecomp/tools/strip.py`, `LittleBigRecomp/tools/add_fn_trace.py`) | Currently macOS arm64 + Metal. Nested `LittleBigRecomp/ps3recomp/` is an EMPTY directory (nested submodule not initialised): do not use it; use top-level `ps3recomp/` or point CMake's `PS3RECOMP_DIR` to it |
+| `LittleBigRecomp/` | Submodule (`github.com/benjidotsh/LittleBigRecomp`, pinned `10a129c06108304b5c74efbb5a21e6b323597698`). Port glue: `LittleBigRecomp/CMakeLists.txt`, `LittleBigRecomp/run.sh`, `LittleBigRecomp/src/port/` (`LittleBigRecomp/src/port/fn_probe.cpp`, `LittleBigRecomp/src/port/fn_trace.c`), `LittleBigRecomp/tools/` (`LittleBigRecomp/tools/relift.sh`, `LittleBigRecomp/tools/relift_spu.sh`, `LittleBigRecomp/tools/autorun.sh`, `LittleBigRecomp/tools/extract_iso.py`, `LittleBigRecomp/tools/ps3iso.py`, `LittleBigRecomp/tools/ppcdis.py`, `LittleBigRecomp/tools/fnstrings.py`, `LittleBigRecomp/tools/memrd.py`, `LittleBigRecomp/tools/rd.py`, `LittleBigRecomp/tools/peek.sh`, `LittleBigRecomp/tools/ppm2png.py`, `LittleBigRecomp/tools/strip.py`, `LittleBigRecomp/tools/add_fn_trace.py`) | REFERENCE ONLY (project owner decision): our build glue lives in `docker/` + `docker/patches/` + `tools/`; the pipeline still copies LittleBigRecomp sources and patches them (transitional). Nested `LittleBigRecomp/ps3recomp/` is an EMPTY directory (nested submodule not initialised): do not use it; use top-level `ps3recomp/` or point CMake's `PS3RECOMP_DIR` to it |
 | `deko3d/` | Submodule `devkitPro/deko3d`, pinned `373bfd43d8b2d805fa2eb7d406dbb823032df958`; `git -C deko3d describe --tags --long` = `v0.5.0-8-g373bfd4` (Switch GPU API) | Phase B only, unused now |
 | `rpcs3/` | Submodule `https://github.com/RPCS3/rpcs3`, shallow, non-recursive, pinned `33afa21ffc9df88724b54fe610661dff569353ef`; licence GPL-2.0 | REFERENCE/ORACLE ONLY: never copy code into this tree. `ps3recomp/runtime/spu/tests/build_diff_test.sh` / `ps3recomp/runtime/spu/tests/rpcs3_oracle/` look for it at `<ps3recomp>/../rpcs3` = `rpcs3/` (default `RPCS3_SRC`) |
-| `docker/` | Docker images for tools/build/run (section 4.1) | Being created; verify in `docker/README.md` (to be created) |
+| `docker/patches/` | Patch series applied to the `origin/lbp` snapshot of ps3recomp; no submodule edits | Transitional build glue, patches applied in order per `docker/scripts/container/dist-win.sh` |
+| `docs/` | Project documentation (see section 5) | Git-ignored outputs: `dist/`, `logs/` |
+| `tools/lbp_recover_spu_blobs.py` | SPU blob recovery for BCES00611 disc variant | High confidence, unproven; see `docs/SPU_BLOB_RECOVERY_BCES00611.md` |
+| `dist/` | Git-ignored Windows build output | Contains Vulkan/D3D12 binaries, launcher, packages (no game data except EBOOT.elf sha256) |
+| `logs/` | Git-ignored user logs | Debug traces, error logs from builds/runs |
 
 LittleBigRecomp status per its `LittleBigRecomp/README.md`: boots on Apple silicon through first-boot save creation, logos, Bink intro (decoded by recompiled SPU code), loads first level "Introduction", live and answers pad at ~30 fps. Known limits: occasional bright wedge frame; depth/stencil clears ignore scissor; FMOD runtime-relocated DSP plugins run through the SPU interpreter.
 
@@ -44,20 +53,21 @@ LittleBigRecomp status per its `LittleBigRecomp/README.md`: boots on Apple silic
 - [ ] `LittleBigRecomp/tools/relift.sh` hard-codes `CODE_END=0x83F824` and `--chunks 48` for this exact binary.
 - [ ] Env the port needs: `PS3_VFS_ROOT` (`hdd/` with a `PS3_GAME` symlink to `lbp1disc/PS3_GAME`; on Windows symlinks need privileges, use a junction/copy or configure cellFs VFS root, see `ps3recomp/docs/CELLFS_VFS_ROOT.md`), `SPU_INTERP_UNLIFTED=1`, `PS3_NET_SOCKETS=1` (LBP runs single-player as a loopback network session), `PS3_DEV_FLASH`.
 
-## 4.1 Docker environment (being created; verify in docker/README.md)
+## 4.1 Docker environment (all images BUILT and smoke-tested except `lbp1:switch-dev` phase B stub)
 
-The Docker environment is being created. Images and intended purposes (verify in `docker/README.md`, to be created):
+The Docker environment is fully created. Images and intended purposes:
 
 | Image | Purpose |
 |---|---|
 | `lbp1:tools` | python, lifter/audits, clang-tidy, powerpc64 binutils, qemu-ppc64, cppcheck |
 | `lbp1:ghidra` | Headless Ghidra analysis |
-| `lbp1:win-builder` | DEFAULT Windows toolchain: xwin + clang-cl + lld-link; Windows SDK/CRT fetched by xwin |
+| `lbp1:win-builder-vk` (default builder now) | xwin + clang-cl + lld-link; glslang with SPIRV-Tools for Vulkan backend; use `make image-win-builder-vk` |
+| `lbp1:win-builder` | Legacy D3D12 builder (xwin + clang-cl, glslang without SPIRV-Tools); used only by `make dist-win-d3d12` |
 | `lbp1:win-builder-mingw` | Fallback: llvm-mingw |
 | `lbp1:linux-vk` | Native Linux + Vulkan on Mesa lavapipe, headless (no GPU on this host) |
 | `lbp1:wine-runner` | Wine + DXVK + vkd3d-proton smoke tests only; never the validation authority |
-| `lbp1:rpcs3` | Headless RPCS3 PS3 oracle; firmware from the user's own disc `lbp1disc/PS3_UPDATE/PS3UPDAT.PUP` (verified present) |
-| `lbp1:switch-dev` | Phase B stub |
+| `lbp1:rpcs3` | Headless RPCS3 PS3 oracle; RPCS3 0.0.44-20769, firmware 3.15 from disc's `PS3UPDAT.PUP`, GDB stub port 2345 NOT published by default, LOG_LEVEL=notice default |
+| `lbp1:switch-dev` | Phase B stub (not built) |
 
 Rules:
 
@@ -66,8 +76,25 @@ Rules:
 - Mounts: `/work`, `/disc:ro`, `/iso:ro`, `/out`.
 - Shared ccache volume `lbp1-ccache`; shared RPCS3 config volume `lbp1-rpcs3-config`.
 - Non-root dev user with host UID.
-- Entry points via root `Makefile` (to be created) / `docker/compose.yml` (to be created); docs in `docker/README.md` (to be created).
+- Entry points via root `Makefile` / `docker/compose.yml`; docs in `docker/README.md`.
 - Microsoft CRT/SDK licence consent is recorded in section 2; xwin builds are authorised to pass `ACCEPT_MSVC_LICENSE=yes`.
+
+Build commands:
+- Vulkan Windows dist: `make dist-win` (Vulkan, -> ./dist/win)
+- D3D12 dist (opt-in): `make dist-win-d3d12`
+- Static audit: `make static-audit`
+- Lift: `make lift`
+
+## Windows build pipeline
+
+How `make dist-win` works:
+1. Lift in `lbp1:tools` (host independent).
+2. Build in `lbp1:win-builder-vk` (xwin + clang-cl, /O2, static CRT).
+3. Patches (git-archive snapshot of `origin/lbp`, never the submodule): ps3recomp `win`, `gfxfix`, `paths`, then (Vulkan only) `vkwin`, `vkwin-m3`, then `crashdiag`, `inputfix`, `spufix`, `logfix`, `vkstats`; LittleBigRecomp copy: `littlebigrecomp-win`, `littlebigrecomp-win-paths`, (Vulkan only) `littlebigrecomp-win-vkcond`. All in `docker/patches/` (names `ps3recomp-lbp-<name>.patch`); the exact order is the `apply_patch` list in `docker/scripts/container/dist-win.sh`. The lift marker hashes the base list; Vulkan-only patches go into `VK_PATCH_HASH`.
+4. Lift marker/reuse via `LBP_DIST_REUSE=1` (reuses previous lift output if present).
+5. Launcher `docker/dist-win/LittleBigRecomp.bat`: LBP_LOG=0 default (stdout->NUL, stderr->logs\errors-*.log); LBP_LOG=1 full tee.
+6. Env knobs: `PS3RECOMP_LOG`, `PS3RECOMP_VK_STATS`.
+7. Packages contain no game data except the EBOOT.elf sha256.
 
 ## 5. README / docs index (read before touching the area)
 
@@ -121,7 +148,7 @@ Rules:
 | 0 | Toolchain + clean build of ps3recomp runtime for Windows inside Docker (`lbp1:win-builder`: xwin + clang-cl, Ninja, Python 3.10+, SDL2 optional; `lbp1:linux-vk` for headless Vulkan checks) | Runtime lib + unit tests green |
 | 1 | Lift on any host (lifting is host-independent Python; Linux is fine). Keep lifted output byte-identical across hosts (hash it) | One lift, hashes match across hosts |
 | 2 | Headless first: null RSX backend + null audio | Reaches the same milestone stream as the reference (see 7.2) up to first RSX flip |
-| 3 | Live graphics via Vulkan on Windows (port pending, TODO) with D3D12 as reference/second renderer, then input (XInput/SDL2), audio (WASAPI/SDL2) | Frame on screen, pad and audio respond |
+| 3 | Live graphics via Vulkan on Windows (port pending, TODO) (D3D12 legacy, unmaintained), then input (XInput/SDL2), audio (WASAPI/SDL2) | Frame on screen, pad and audio respond |
 | 4 | Boot milestones in order: logos -> Bink intro (SPU-decoded) -> first-boot save -> main menu/Pod -> Introduction level -> pause menu -> level exit/save | Each milestone reached in sequence |
 | 5 | Performance + frame pacing, then quality/regression gate | Stable 30 fps target, regression gate green |
 
@@ -205,7 +232,7 @@ Always classify a bug into one of: **LIFTER, SPU, HLE-semantics, HOST-OS, GRAPHI
 - **Virtual memory:** guest has a 4 GB-reserve 32-bit address space with big-endian memory (`vm_base + addr`); `VirtualAlloc` reserve/commit semantics, overcommit and ASLR differ from `mmap`; large reserve may fail in Wine.
 - **Filesystem:** Windows is case-insensitive, `\` separators, cannot delete/rename open files, `MAX_PATH`, antivirus latency on huge asset trees, no symlinks without privilege. PS3 paths are case-sensitive - log case mismatches rather than silently succeeding (could mask bugs Switch/Linux will hit).
 - **Sockets:** `WSAStartup`, `WSAPoll` quirks, non-blocking connect semantics, `WSAE*` mapping (BSD+10000).
-- **Graphics:** RSX->D3D12 translation (NV40 vertex/fragment programs -> HLSL), PS3 texture swizzle/tiling, depth24 format, sRGB, MSAA (sample-resolution), render-to-texture/MRT, scissor on clears (LBP known issue). Vulkan on Windows is the preferred primary backend (TODO, section 1); D3D12 stays the reference and second renderer. D3D12 backend is older than the shared draw engine used by Metal/Vulkan - check `ps3recomp/docs/BUILDING.md` (sections on guest programs and the draw engine, `RSX_LIVE_DRAW`) and `ps3recomp/libs/video/rsx_draw_engine.h`, `ps3recomp/libs/video/rsx_draw_engine.c`, `ps3recomp/libs/video/rsx_live_draw.c` for which engine path is live; `ps3recomp/docs/RSX_GRAPHICS.md` is stale on that point. Keep new fixes in the SHARED engine, not backend-specific code, wherever possible.
+- **Graphics:** RSX->HLSL->SPIR-V translation for Vulkan (NV40 vertex/fragment programs; the legacy D3D12 path also uses the HLSL), PS3 texture swizzle/tiling, depth24 format, sRGB, MSAA (sample-resolution), render-to-texture/MRT, scissor on clears (LBP known issue). Vulkan on Windows is the preferred primary backend (TODO, section 1); D3D12 stays the reference and second renderer. D3D12 backend is older than the shared draw engine used by Metal/Vulkan - check `ps3recomp/docs/BUILDING.md` (sections on guest programs and the draw engine, `RSX_LIVE_DRAW`) and `ps3recomp/libs/video/rsx_draw_engine.h`, `ps3recomp/libs/video/rsx_draw_engine.c`, `ps3recomp/libs/video/rsx_live_draw.c` for which engine path is live; `ps3recomp/docs/RSX_GRAPHICS.md` is stale on that point. Keep new fixes in the SHARED engine, not backend-specific code, wherever possible.
 - **Audio:** PS3 48 kHz f32 -> WASAPI shared mode resampling/latency; FMOD mixing via SPU.
 - **Video:** Bink (`.bik`) is decoded by recompiled SPU code, not host codecs - do not "fix" it by substituting a host decoder unless behind a flag.
 
@@ -268,18 +295,21 @@ Must-have for static stages S1-S5: Python, clang/LLVM, Ghidra, powerpc64 objdump
 
 Suggested install order: Python venv -> clang/LLVM + CMake/Ninja -> cross objdump + Ghidra -> local RPCS3 + `dev_flash` -> xwin SDK/CRT -> streams 1-10 optional tools. Section 4.1 Docker images bundle these tools where available. Keep all tool paths and licenses (RPCS3 GPL, Ghidra Apache-2.0) out of the repo; reference environment variables instead.
 
+## Known status
+
+The Vulkan package boots through the loading screen and runs the Introduction level on the user's RTX 4070 SUPER but lighting was dark and performance ~2 fps before the in-progress fixes; investigations (see docs): `docs/LOADING_STALL_ANALYSIS.md` (keyboard-poll stall fixed), `docs/RPCS3_LOADING_SCREEN_REFERENCE.md`, `docs/SPU_PERF_FIXES.md`, `docs/LOGGING.md`, `docs/VK_STATS.md`; in-flight, not yet merged: WPOS lighting fix, GPU depth/colour snapshots, shader cache/AOT pack.
+
 ## 12. Open decisions for the user (checklist)
 
 Already decided (recorded, do not reopen):
 
-- [x] Windows build route: cross-compiled from the Linux host inside Docker (no native Windows machine); toolchain xwin + clang-cl (`lbp1:win-builder`; fallback `lbp1:win-builder-mingw`). Wine/Proton smoke tests only. (decided)
-- [x] Graphics for Windows: Vulkan preferred primary backend as stepping stone to deko3d (Vulkan is NOT on Horizon homebrew; deko3d needs its own backend; benefit = shared SPIR-V shader path + explicit API + lavapipe testability); D3D12 stays reference and second renderer; Windows-Vulkan port TODO (prototype pending). (decided)
+- [x] Vulkan-only build backend; legacy D3D12 is opt-in (`make dist-win-d3d12`) and unmaintained. (decided)
+- [x] LittleBigRecomp reference-only; our build glue lives in `docker/` + `docker/patches/` + `tools/`; the pipeline still copies LittleBigRecomp sources and patches them (transitional). (decided)
+- [x] Patch-series approach (no forks); patches applied to `origin/lbp` snapshot. (decided)
 - [x] Microsoft CRT/SDK licence consent: accepted by project owner; `ACCEPT_MSVC_LICENSE=yes` authorised (2026-12-15). (verified)
 
 Still open:
 
-- [ ] Is a Mac available for the second-host oracle? Largely replaced by `lbp1:linux-vk` as second host (being created); confirm whether a Mac is still needed.
-- [ ] Is RPCS3 (+ `dev_flash` firmware) installed for PS3-truth comparisons? (`rpcs3/` submodule is present; firmware from own disc `lbp1disc/PS3_UPDATE/PS3UPDAT.PUP`.)
-- [ ] Which `ps3recomp` branch/fork is authoritative (`benjidotsh` `lbp` vs `sp00nznet` master; `lbp` and `master` are diverged, merge-base needed) and what is the upstreaming policy?
-- [ ] Add top-level `.gitignore` now (game data rules) - recommended.
-- [ ] Which of the section 11 tools / section 4.1 Docker images are already installed or built?
+- [ ] Whether to fork ps3recomp/LittleBigRecomp later.
+- [ ] Real-GPU validation of the Vulkan backend on RTX 4070 SUPER.
+- [ ] Mac second-host oracle largely replaced by `lbp1:linux-vk` and `lbp1:rpcs3`.
