@@ -48,11 +48,16 @@ safe_rm_rf_under() {
   rm -rf -- "$rt"
 }
 
-OUT_PKG="${LBP_DIST_PKG:-$ROOT_DIR/out/$OUT_PKG_NAME}"
+# LBP_DIST_PKG is a CONTAINER path (must be under /out, the bind mount of ./out).
+CONT_PKG="${LBP_DIST_PKG:-/out/$OUT_PKG_NAME}"
+case "$CONT_PKG" in
+  /out/?*) OUT_PKG="$ROOT_DIR/out/${CONT_PKG#/out/}" ;;
+  *) echo "ERROR: LBP_DIST_PKG must be a container path under /out (got '$CONT_PKG')" >&2; exit 1 ;;
+esac
 
 run_args=(run --rm -T --pull never)
 run_args+=(-e "LBP_RSX_BACKEND=$RSX_BACKEND")
-run_args+=(-e "LBP_DIST_PKG=$OUT_PKG")
+run_args+=(-e "LBP_DIST_PKG=$CONT_PKG")
 for var in \
     LBP_PS3RECOMP_REF LBP_DIST_REUSE LBP_FORCE_LIFT BUILD_JOBS \
     LBP_CODE_END LBP_CHUNKS LBP_PM_WWS_VA LBP_PM_WWS_LEN LBP_PM_WWS_LS \
