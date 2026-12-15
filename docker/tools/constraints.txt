@@ -1,0 +1,7 @@
+# Exact transitive/leaf pins for the Python 3.12 venv in lbp1:tools.
+# Used as pip -c constraints alongside requirements.txt + tools-requirements.txt.
+# (tomli is skipped by its environment marker: tomllib is built into Python 3.12.)
+pycryptodome==4.8.0
+construct==2.10.70
+tabulate==0.10.0
+tqdm==4.70.1
