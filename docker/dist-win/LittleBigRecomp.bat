@@ -1,0 +1,178 @@
+@echo off
+rem LittleBigRecomp (LittleBigPlanet 1 static recompilation) - Windows launcher
+rem Drop this folder into the game root that contains PS3_GAME\, PS3_UPDATE\
+rem and PS3_DISC.SFB. See README-WIN.txt for requirements and diagnostics.
+setlocal EnableExtensions DisableDelayedExpansion
+
+set "ROOT=%~dp0"
+cd /d "%ROOT%"
+title LittleBigRecomp (LittleBigPlanet 1)
+
+rem --- 1. Check the game files are where we expect them ----------------------
+if not exist "PS3_GAME\USRDIR\EBOOT.elf" goto :no_eboot
+if not exist "PS3_GAME\PARAM.SFO" goto :no_disc
+if not exist "LittleBigRecomp.exe" goto :no_exe
+if not exist "EBOOT.elf.sha256" goto :no_sha
+
+rem --- 2. Verify the decrypted EBOOT.elf matches the lift -------------------
+set "EXPECTED="
+for /f "tokens=1" %%H in (EBOOT.elf.sha256) do set "EXPECTED=%%H"
+set "ACTUAL="
+for /f "delims=" %%H in ('certutil -hashfile "PS3_GAME\USRDIR\EBOOT.elf" SHA256 2^>nul ^| findstr /r /c:"^[0-9a-fA-F][0-9a-fA-F]*$"') do if not defined ACTUAL set "ACTUAL=%%H"
+if not defined ACTUAL goto :hash_unknown
+if /i not "%ACTUAL%"=="%EXPECTED%" goto :hash_mismatch
+echo [ok] EBOOT.elf SHA-256 matches EBOOT.elf.sha256.
+echo [info] Build target: LittleBigPlanet (PS3) TITLE_ID BCES00611, APP_VER 01.25, VERSION 01.01.
+findstr /m /i /c:"BCES00611" "PS3_GAME\PARAM.SFO" >nul 2>&1
+if errorlevel 1 echo [warn] PS3_GAME\PARAM.SFO does not mention BCES00611 - check your disc revision.
+
+rem --- 3. Guest writes land in hdd\ next to the exe --------------------------
+rem PS3_VFS_ROOT = this folder's hdd subdir. The disc tree is exposed through
+rem a directory junction hdd\PS3_GAME -> ..\PS3_GAME (no admin rights needed)
+rem so the extracted disc stays as-is and saves/caches go under hdd\.
+set "PS3_VFS_ROOT=%ROOT%hdd"
+if exist "hdd" goto :hdd_present
+mkdir "hdd"
+if errorlevel 1 goto :junction_failed
+goto :hdd_ready
+:hdd_present
+if not exist "hdd\." goto :junction_failed
+:hdd_ready
+if exist "hdd\PS3_GAME\." goto :have_junction
+pushd "hdd"
+if errorlevel 1 goto :junction_failed
+mklink /J "PS3_GAME" "..\PS3_GAME" >nul 2>&1
+set "JUNC_RC=%ERRORLEVEL%"
+popd
+if not "%JUNC_RC%"=="0" goto :junction_failed
+:have_junction
+if not exist "hdd\PS3_GAME\USRDIR\EBOOT.elf" goto :junction_failed
+
+rem --- 4. Optional PS3 firmware (dev_flash) ---------------------------------
+rem The runtime maps guest /dev_flash/* to PS3_DEV_FLASH. LittleBigPlanet's
+rem EBOOT does not appear to read /dev_flash during boot, so boot should work
+rem without it, but set it if present: local dev_flash\ first, then RPCS3's.
+if defined PS3_DEV_FLASH goto :devflash_done
+if exist "%ROOT%dev_flash\." goto :devflash_local
+if exist "%APPDATA%\rpcs3\dev_flash\." goto :devflash_rpcs3
+echo [warn] dev_flash not found - continuing without it.
+echo        If you want one: in RPCS3 use File ^> Install Firmware with the
+echo        PS3_UPDATE\PS3UPDAT.PUP from this disc, then either copy the
+echo        resulting dev_flash folder next to this .bat or leave it at
+echo        %%APPDATA%%\rpcs3\dev_flash. LBP should still boot without it.
+goto :devflash_done
+:devflash_local
+set "PS3_DEV_FLASH=%ROOT%dev_flash"
+goto :devflash_done
+:devflash_rpcs3
+set "PS3_DEV_FLASH=%APPDATA%\rpcs3\dev_flash"
+:devflash_done
+
+rem --- 5. Runtime environment ------------------------------------------------
+rem FMOD relocates its codec/DSP plugins into local store at run time; those
+rem addresses have no static lift, so they run through the SPU interpreter.
+if not defined SPU_INTERP_UNLIFTED set "SPU_INTERP_UNLIFTED=1"
+rem LBP runs single-player as a local network session over loopback sockets.
+if not defined PS3_NET_SOCKETS set "PS3_NET_SOCKETS=1"
+
+rem --- 6. Optional diagnostics (remove "rem " to enable) --------------------
+rem set "FN_TRACE_EXIT=1"
+rem set "FN_TRACE_AT=30"
+rem set "FN_PROBE=0x00000000"
+rem set "FN_DUMP_AT=0x00000000"
+rem set "AUDIO_WAV=logs\audio.wav"
+rem set "AUDIO_UNDERRUN=1"
+rem set "PAD_FILE=pad.txt"
+rem set "RSX_TEX_LOG=1"
+rem set "RSX_TEX_DUMP=1"
+rem set "RSX_ZSAMPLE_LOG=1"
+rem set "PS3_FSLOG=1"
+rem set "SPURS_KTRACE=1"
+rem set "PS3_DEBUG=logs\debug.cmd"
+
+rem --- 7. Run, logging stdout+stderr to logs\run-YYYYMMDD-HHMMSS.log ---------
+if exist "logs" goto :logs_present
+mkdir "logs"
+if errorlevel 1 goto :logs_failed
+goto :logs_ready
+:logs_present
+if not exist "logs\." goto :logs_failed
+:logs_ready
+set "STAMP="
+for /f "delims=" %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"' 2^>nul) do set "STAMP=%%T"
+if not defined STAMP set "STAMP=%DATE:~-4%%DATE:~4,2%%DATE:~7,2%-%TIME:~0,2%%TIME:~3,2%%TIME:~6,2%"
+set "STAMP=%STAMP: =-%"
+set "STAMP=%STAMP:/=-%"
+set "STAMP=%STAMP:.=-%"
+set "STAMP=%STAMP::=-%"
+set "STAMP=%STAMP:\=-%"
+if "%STAMP%"=="" set "STAMP=unknown"
+set "LOG=logs\run-%STAMP%.log"
+set "LBP_LAUNCH_ROOT=%ROOT%"
+set "LBP_LAUNCH_LOG=%LOG%"
+
+echo [run] VFS root: %PS3_VFS_ROOT%
+if defined PS3_DEV_FLASH echo [run] dev_flash: %PS3_DEV_FLASH%
+echo [run] Log file: %ROOT%%LOG%
+echo [run] Starting LittleBigRecomp... (in-level pause menu is START on the pad)
+echo.
+
+where powershell >nul 2>&1
+if errorlevel 1 goto :run_direct
+
+rem PowerShell branch tees to console and writes an ASCII log. Paths are passed
+rem via the environment (never interpolated into PS string literals), so folder
+rem names with apostrophes or spaces are safe. 2>&1 merges stderr as text.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& { & ($env:LBP_LAUNCH_ROOT + 'LittleBigRecomp.exe') ($env:LBP_LAUNCH_ROOT + 'PS3_GAME\USRDIR\EBOOT.elf') 2>&1 | ForEach-Object { Write-Host $_; $_ } | Out-File -FilePath ($env:LBP_LAUNCH_ROOT + $env:LBP_LAUNCH_LOG) -Encoding ascii; exit $LASTEXITCODE }"
+set "RC=%ERRORLEVEL%"
+goto :after_run
+
+:run_direct
+"%ROOT%LittleBigRecomp.exe" "%ROOT%PS3_GAME\USRDIR\EBOOT.elf" > "%ROOT%%LOG%" 2>&1
+set "RC=%ERRORLEVEL%"
+
+:after_run
+echo.
+echo [done] LittleBigRecomp exited with code %RC%.
+echo [done] Log saved to: %ROOT%%LOG%
+echo [done] If it crashed, please send that log file plus your GPU name from dxdiag.
+pause
+exit /b %RC%
+
+:no_eboot
+echo [error] PS3_GAME\USRDIR\EBOOT.elf not found in this folder.
+echo         Put LittleBigRecomp.bat/exe in the extracted disc root (the folder
+echo         that contains PS3_GAME\, PS3_UPDATE\ and PS3_DISC.SFB).
+goto :fail
+:no_disc
+echo [error] PS3_GAME\PARAM.SFO not found - this does not look like the game root.
+goto :fail
+:no_exe
+echo [error] LittleBigRecomp.exe not found next to this .bat.
+goto :fail
+:no_sha
+echo [error] EBOOT.elf.sha256 not found next to this .bat.
+goto :fail
+:hash_unknown
+echo [error] Could not compute the SHA-256 of PS3_GAME\USRDIR\EBOOT.elf.
+echo         certutil failed or produced no hash; refusing to launch.
+goto :fail
+:hash_mismatch
+echo [error] PS3_GAME\USRDIR\EBOOT.elf does not match this build!
+echo         expected: %EXPECTED%
+echo         actual:   %ACTUAL%
+echo         The lifted code only matches the exact decrypted EBOOT.elf this
+echo         build was lifted from. Replace the file with the matching dump.
+goto :fail
+:logs_failed
+echo [error] Could not create/use the "logs" directory (logs exists as a file or is not writable).
+goto :fail
+:junction_failed
+echo [error] Could not create/use the directory junction hdd\PS3_GAME -> ..\PS3_GAME.
+echo         Make sure this folder is on an NTFS drive and that hdd\PS3_GAME is
+echo         not an ordinary file or an unrelated directory.
+goto :fail
+:fail
+echo.
+pause
+exit /b 1

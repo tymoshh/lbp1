@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# Runs INSIDE lbp1:win-builder (xwin + clang-cl + Ninja; mounts /work, /disc:ro,
+# /out, ccache at /ccache).
+#
+# Reproducible Windows distribution build:
+#   1. Stage a work tree under /out/dist-win-work:
+#        ps3recomp/  <- `git archive $LBP_PS3RECOMP_REF` (default origin/lbp) of
+#                       /work/ps3recomp -- read-only git command, never touches
+#                       the submodule checkout or its branches.
+#        LittleBigRecomp/ <- copy of /work/LittleBigRecomp (no .git, no nested
+#                       ps3recomp/, no generated trees).
+#      Both trees get the portability patches from /work/docker/patches/.
+#   2. Lift if missing (or always with LBP_FORCE_LIFT=1): PPU+SPU lift using
+#      the staged ps3recomp snapshot (same revision as the runtime that links
+#      against it), EBOOT from /disc.
+#   3. Cross-compile LittleBigRecomp.exe (Release, Ninja, static CRT /MT).
+#   4. Package /out/dist-win with ONLY the exe, required DLLs, launcher,
+#      README-WIN.txt and EBOOT.elf.sha256 (never game files).
+#
+# Environment overrides:
+#   LBP_PS3RECOMP_REF  ps3recomp ref to archive (default: origin/lbp)
+#   LBP_CODE_END       override computed .text end
+#   LBP_CHUNKS         ppu_lifter --chunks (default 48)
+#   LBP_PM_WWS_VA / LBP_PM_WWS_LEN / LBP_PM_WWS_LS
+#                      WWS policy blob address in EBOOT (default BCES00141)
+#   LBP_VOICE_JOBS     VA:length pairs for raw SPURS jobs (default 0x91D380:175744)
+#   LBP_DIST_REUSE=1   reuse /out/dist-win-work/lifted ONLY if its lift-info
+#                      marker matches the current EBOOT sha256, ps3recomp commit
+#                      and patch-set hash; otherwise re-lift
+#   LBP_FORCE_LIFT=1   ignore any existing lifted tree and lift again
+#   BUILD_JOBS         parallel compile jobs (default 8; fits the 8-core/16 GB service)
+set -euo pipefail
+
+WORK=${LBP_WORK:-/work}
+OUT_ROOT=${LBP_OUT:-/out}
+DISC=${PS3_DISC:-/disc}
+PS3RECOMP_SRC=${PS3RECOMP_SRC:-$WORK/ps3recomp}
+PS3RECOMP_REF=${LBP_PS3RECOMP_REF:-origin/lbp}
+STAGE=${LBP_DIST_STAGE:-$OUT_ROOT/dist-win-work}
+PKG=${LBP_DIST_PKG:-$OUT_ROOT/dist-win}
+PATCHES=${LBP_PATCHES:-$WORK/docker/patches}
+DIST_SRC=${LBP_DIST_SRC:-$WORK/docker/dist-win}
+EBOOT="$DISC/PS3_GAME/USRDIR/EBOOT.elf"
+JOBS=${BUILD_JOBS:-8}
+TOOLCHAIN=${LBP_WIN_TOOLCHAIN:-/opt/toolchains/win64-clangcl.cmake}
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Safe destructive cleanup: only paths strictly inside an allowed root (the /out
+# tree), never empty, '/', '.'/'..', or a root itself.
+safe_rm_rf_under() {
+  local base="$1" target="$2" rb rt
+  [ -n "$base" ] || die "refusing rm -rf: empty allowed root"
+  [ -n "$target" ] || die "refusing rm -rf: empty path"
+  rb=$(readlink -m -- "$base")
+  rt=$(readlink -m -- "$target")
+  case "$rb" in ""|"/"|"."|"..") die "refusing rm -rf: unsafe allowed root '$base'";; esac
+  case "$rt" in ""|"/"|"."|"..") die "refusing rm -rf: unsafe path '$target'";; esac
+  [ "$rt" != "$rb" ] || die "refusing rm -rf '$rt': equals allowed root '$rb'"
+  case "$rt" in
+    "$rb"/*) ;;
+    *) die "refusing rm -rf '$rt': not under allowed root '$rb'";;
+  esac
+  rm -rf -- "$rt"
+}
+
+OUT_ROOT=$(readlink -m -- "$OUT_ROOT")
+case "$OUT_ROOT" in ""|"/"|"."|"..") die "refusing unsafe LBP_OUT '$OUT_ROOT'";; esac
+mkdir -p "$OUT_ROOT"
+STAGE=$(readlink -m -- "$STAGE")
+case "$STAGE" in
+  "$OUT_ROOT"/*) ;;
+  *) die "LBP_DIST_STAGE '$STAGE' must be under LBP_OUT '$OUT_ROOT'";;
+esac
+PKG=$(readlink -m -- "$PKG")
+case "$PKG" in
+  "$OUT_ROOT"/*) ;;
+  *) die "LBP_DIST_PKG '$PKG' must be under LBP_OUT '$OUT_ROOT'";;
+esac
+LBC="$STAGE/LittleBigRecomp"
+PS3="$STAGE/ps3recomp"
+LIFT_OUT="$STAGE/lifted"
+LIFT_STAGE="$STAGE/lift-stage"
+LIFT_MARKER="$LIFT_OUT/lift-info.txt"
+BUILD="$STAGE/build-win"
+
+[ -f "$WORK/LittleBigRecomp/tools/relift.sh" ] || die "LittleBigRecomp source not found at $WORK/LittleBigRecomp"
+[ -d "$PS3RECOMP_SRC" ] || die "ps3recomp checkout not found at $PS3RECOMP_SRC (needed for git archive $PS3RECOMP_REF)"
+[ -f "$EBOOT" ] || die "decrypted EBOOT not found at $EBOOT (mount lbp1disc at /disc:ro)"
+[ -f "$DISC/PS3_GAME/USRDIR/data.sdat" ] || echo "WARNING: $DISC/PS3_GAME/USRDIR/data.sdat missing; WWS job modules cannot be lifted" >&2
+[ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
+[ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
+[ -f "$DIST_SRC/LittleBigRecomp.bat" ] || die "missing $DIST_SRC/LittleBigRecomp.bat"
+[ -f "$DIST_SRC/README-WIN.txt" ] || die "missing $DIST_SRC/README-WIN.txt"
+
+EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
+PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" | sha256sum | awk '{print $1}')
+PS3_REV=$(git -C "$PS3RECOMP_SRC" rev-parse "$PS3RECOMP_REF") || die "cannot resolve $PS3RECOMP_REF in $PS3RECOMP_SRC"
+
+mkdir -p "$STAGE"
+apply_patch() {
+  local dir="$1" patch="$2"
+  ( cd "$dir" && git apply --whitespace=nowarn -p1 "$patch" ) || die "failed to apply $patch in $dir"
+}
+
+log "Staging ps3recomp from $PS3_REV ($PS3RECOMP_REF)"
+safe_rm_rf_under "$OUT_ROOT" "$PS3"
+safe_rm_rf_under "$OUT_ROOT" "$LBC"
+mkdir -p "$PS3" "$LBC"
+git -C "$PS3RECOMP_SRC" archive "$PS3RECOMP_REF" | tar -x -C "$PS3"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-win.patch"
+
+log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
+tar -C "$WORK/LittleBigRecomp" \
+    --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \
+    --exclude=./src/recomp --exclude=./src/gen --exclude=./src/spu_gen \
+    --exclude='./build*' -cf - . | tar -C "$LBC" -xf -
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win.patch"
+
+# ---- lift (unless a complete, matching lifted tree is already reusable) ------
+need_lift=1
+if [ "${LBP_DIST_REUSE:-0}" = "1" ] && [ "${LBP_FORCE_LIFT:-0}" != "1" ] && \
+   [ -s "$LIFT_OUT/recomp/ppu_recomp_table.cpp" ] && \
+   [ -s "$LIFT_OUT/gen/ppu_hle_nids.cpp" ] && \
+   [ -s "$LIFT_OUT/spu_gen/spu_workloads.c" ] && \
+   [ -s "$LIFT_MARKER" ] && \
+   grep -qxF "eboot_sha256=$EBOOT_SHA" "$LIFT_MARKER" && \
+   grep -qxF "ps3recomp_commit=$PS3_REV" "$LIFT_MARKER" && \
+   grep -qxF "patch_set_sha256=$PATCH_HASH" "$LIFT_MARKER" && \
+   grep -qxF "code_end=${LBP_CODE_END:-auto}" "$LIFT_MARKER" && \
+   grep -qxF "chunks=${LBP_CHUNKS:-48}" "$LIFT_MARKER" && \
+   grep -qxF "pm_wws_va=${LBP_PM_WWS_VA:-default}" "$LIFT_MARKER" && \
+   grep -qxF "pm_wws_len=${LBP_PM_WWS_LEN:-default}" "$LIFT_MARKER" && \
+   grep -qxF "pm_wws_ls=${LBP_PM_WWS_LS:-default}" "$LIFT_MARKER" && \
+   grep -qxF "voice_jobs=${LBP_VOICE_JOBS:-default}" "$LIFT_MARKER"; then
+  need_lift=0
+  log "Reusing lifted tree $LIFT_OUT (marker matches EBOOT/ps3recomp/patches)"
+elif [ "${LBP_DIST_REUSE:-0}" = "1" ] && [ "${LBP_FORCE_LIFT:-0}" != "1" ]; then
+  log "Existing lifted tree missing or lift-info marker does not match current EBOOT/ps3recomp/patches; re-lifting"
+fi
+
+if [ "$need_lift" = "1" ]; then
+  log "Lifting (PPU + SPU) against the staged ps3recomp snapshot"
+  safe_rm_rf_under "$OUT_ROOT" "$LIFT_STAGE"
+  safe_rm_rf_under "$OUT_ROOT" "$LIFT_OUT"
+  mkdir -p "$LIFT_STAGE/game" "$LIFT_STAGE/src" "$LIFT_OUT"
+  ln -s "$PS3" "$LIFT_STAGE/ps3recomp"
+  ln -s "$LBC/tools" "$LIFT_STAGE/tools"
+  ln -s "$DISC" "$LIFT_STAGE/disc"
+  ln -s "$EBOOT" "$LIFT_STAGE/game/EBOOT.elf"
+  set +e
+  (
+    cd "$LIFT_STAGE"
+    PYTHON="${PYTHON:-python3}" sh tools/relift.sh
+  ) 2>&1 | tee "$STAGE/lift.log"
+  lift_rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$lift_rc" -ne 0 ]; then
+    tail -30 "$STAGE/lift.log" >&2 || true
+    die "relift.sh failed (exit $lift_rc); see $STAGE/lift.log and $LIFT_STAGE"
+  fi
+  for f in src/recomp/ppu_recomp_table.cpp src/gen/ppu_hle_nids.cpp src/spu_gen/spu_workloads.c; do
+    [ -s "$LIFT_STAGE/$f" ] || die "lift did not produce $f (see $STAGE/lift.log; stage kept at $LIFT_STAGE)"
+  done
+  grep -E "relift_spu: WARNING|WARNING:" "$STAGE/lift.log" | sed 's/^/LIFT WARNING: /' >&2 || true
+  mv "$LIFT_STAGE/src/recomp" "$LIFT_OUT/recomp"
+  mv "$LIFT_STAGE/src/gen" "$LIFT_OUT/gen"
+  mv "$LIFT_STAGE/src/spu_gen" "$LIFT_OUT/spu_gen"
+  if [ -d "$LIFT_STAGE/analysis" ]; then mv "$LIFT_STAGE/analysis" "$LIFT_OUT/analysis"; fi
+  {
+    echo "eboot_sha256=$EBOOT_SHA"
+    echo "ps3recomp_ref=$PS3RECOMP_REF"
+    echo "ps3recomp_commit=$PS3_REV"
+    echo "patch_set_sha256=$PATCH_HASH"
+    echo "code_end=${LBP_CODE_END:-auto}"
+    echo "chunks=${LBP_CHUNKS:-48}"
+    echo "pm_wws_va=${LBP_PM_WWS_VA:-default}"
+    echo "pm_wws_len=${LBP_PM_WWS_LEN:-default}"
+    echo "pm_wws_ls=${LBP_PM_WWS_LS:-default}"
+    echo "voice_jobs=${LBP_VOICE_JOBS:-default}"
+    echo "lifted=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$LIFT_MARKER"
+  safe_rm_rf_under "$OUT_ROOT" "$LIFT_STAGE"
+fi
+safe_rm_rf_under "$OUT_ROOT" "$LBC/src/recomp"
+safe_rm_rf_under "$OUT_ROOT" "$LBC/src/gen"
+safe_rm_rf_under "$OUT_ROOT" "$LBC/src/spu_gen"
+mkdir -p "$LBC/src"
+cp -a "$LIFT_OUT/recomp" "$LBC/src/recomp"
+cp -a "$LIFT_OUT/gen" "$LBC/src/gen"
+cp -a "$LIFT_OUT/spu_gen" "$LBC/src/spu_gen"
+
+# ---- configure + build -------------------------------------------------------
+log "Configuring LittleBigRecomp (clang-cl, Ninja, Release, static CRT)"
+cmake -S "$LBC" -B "$BUILD" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DPS3RECOMP_DIR="$PS3" \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+log "Building LittleBigRecomp.exe (-j $JOBS; this takes a while: 48 lifted chunks)"
+cmake --build "$BUILD" --target LittleBigRecomp --parallel "$JOBS"
+EXE="$BUILD/LittleBigRecomp.exe"
+[ -s "$EXE" ] || die "build finished without $EXE"
+
+# ---- package -----------------------------------------------------------------
+log "Packaging $PKG"
+safe_rm_rf_under "$OUT_ROOT" "$PKG"
+mkdir -p "$PKG"
+cp "$EXE" "$PKG/LittleBigRecomp.exe"
+cp "$DIST_SRC/LittleBigRecomp.bat" "$PKG/LittleBigRecomp.bat"
+cp "$DIST_SRC/README-WIN.txt" "$PKG/README-WIN.txt"
+printf '%s  EBOOT.elf\n' "$EBOOT_SHA" > "$PKG/EBOOT.elf.sha256"
+
+# Package non-system DLLs data-driven from the PE import table. The xwin build
+# uses XInput/WASAPI/D3D12 and static CRT, so normally there are none; SDL2.dll
+# is copied only if the exe actually imports it (and the file exists).
+OBJDUMP=""
+for c in llvm-objdump /usr/lib/llvm-20/bin/llvm-objdump; do
+  if command -v "$c" >/dev/null 2>&1; then OBJDUMP="$c"; break; fi
+  if [ -x "$c" ]; then OBJDUMP="$c"; break; fi
+done
+[ -n "$OBJDUMP" ] || die "llvm-objdump not found; cannot verify exe DLL imports"
+IMPORTS=$("$OBJDUMP" -p "$PKG/LittleBigRecomp.exe" | sed -n 's/.*DLL Name: //p' | sort -u)
+[ -n "$IMPORTS" ] || die "could not read imported DLLs from $PKG/LittleBigRecomp.exe"
+log "Imported DLLs: $(echo "$IMPORTS" | tr '\n' ' ')"
+if echo "$IMPORTS" | grep -Eiq '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt)'; then
+  die "exe imports the dynamic MSVC/UCRT runtime; static CRT (/MT) did not take effect"
+fi
+while IFS= read -r dll; do
+  [ -n "$dll" ] || continue
+  lower=$(printf '%s' "$dll" | tr '[:upper:]' '[:lower:]')
+  case "$lower" in
+    d3d12.dll|dxgi.dll|d3dcompiler_47.dll|gdi32.dll|user32.dll|kernel32.dll|\
+    winmm.dll|ws2_32.dll|xinput1_4.dll|xinput9_1_0.dll|bcrypt.dll|ole32.dll|\
+    advapi32.dll|shell32.dll|oleaut32.dll|uuid.dll|comdlg32.dll|winspool.drv)
+      ;;
+    sdl2.dll)
+      SDL2_DLL=/opt/winsdk/SDL2/lib/x64/SDL2.dll
+      [ -f "$SDL2_DLL" ] || die "exe imports SDL2.dll but $SDL2_DLL is missing"
+      cp "$SDL2_DLL" "$PKG/SDL2.dll"
+      log "Copied SDL2.dll (imported by exe)"
+      ;;
+    *)
+      die "exe imports unexpected DLL '$dll' that is not a Windows system DLL and has no packaging rule"
+      ;;
+  esac
+done <<< "$IMPORTS"
+
+EXE_SHA=$(sha256sum "$PKG/LittleBigRecomp.exe" | awk '{print $1}')
+{
+  echo "ps3recomp_ref=$PS3RECOMP_REF"
+  echo "ps3recomp_commit=$PS3_REV"
+  echo "eboot_sha256=$EBOOT_SHA"
+  echo "patch_set_sha256=$PATCH_HASH"
+  echo "exe_sha256=$EXE_SHA"
+  echo "exe_bytes=$(stat -c%s "$PKG/LittleBigRecomp.exe")"
+  echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} | tee "$STAGE/build-info.txt"
+
+log "Package contents ($PKG):"
+ls -l "$PKG"
+log "dist-win complete."

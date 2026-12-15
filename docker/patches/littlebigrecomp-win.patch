@@ -1,0 +1,324 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -14,7 +14,16 @@
+ set(CMAKE_C_STANDARD 17)
+ set(CMAKE_CXX_STANDARD 20)
+ 
+-set(PS3RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ps3recomp")
++# Windows distribution: link the MSVC CRT statically (/MT) so the exe needs no
++# VC++ redistributable on the user's machine.
++option(LBP_STATIC_CRT "Link the MSVC CRT statically on Windows" ON)
++if(WIN32 AND LBP_STATIC_CRT)
++    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
++endif()
++
++# Overridable so a staged tree can point at the ps3recomp checkout without
++# populating ps3recomp/ (an uninitialised nested submodule).
++set(PS3RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ps3recomp" CACHE PATH "ps3recomp runtime source tree")
+ add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk" EXCLUDE_FROM_ALL)
+ 
+ file(GLOB RECOMP_SOURCES "src/recomp/*.cpp")
+@@ -22,7 +31,7 @@
+ file(GLOB_RECURSE SPU_SOURCES "src/spu_gen/*.c")
+ if(SPU_SOURCES)
+     # musttail indirect-branch fast path; must be built here, by clang.
+-    list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/ps3recomp/runtime/spu/spu_dispatch_mt.c")
++    list(APPEND SPU_SOURCES "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c")
+ endif()
+ file(GLOB PORT_SOURCES   "src/port/*.cpp" "src/port/*.c")
+ if(NOT RECOMP_SOURCES)
+@@ -52,11 +61,24 @@
+     "${PS3RECOMP_DIR}/libs/video"
+ )
+ target_link_libraries(LittleBigRecomp PRIVATE ps3recomp_runtime)
++if(WIN32)
++    # D3D12 backend + Win32 timers. lld-link honours the #pragma comment(lib)
++    # directives too, but list them explicitly so the link deps are visible.
++    target_link_libraries(LittleBigRecomp PRIVATE d3d12 dxgi d3dcompiler winmm user32 gdi32)
++    target_compile_definitions(LittleBigRecomp PRIVATE _CRT_SECURE_NO_WARNINGS)
++endif()
+ set_target_properties(LittleBigRecomp PROPERTIES LINKER_LANGUAGE CXX)
+ 
+ # Lifted code type-puns guest memory, relies on wrapping signed arithmetic and
+-# must not grow FMAs the PPU did not have.
+-target_compile_options(LittleBigRecomp PRIVATE -fno-strict-aliasing -fwrapv -ffp-contract=off)
++# must not grow FMAs the PPU did not have. clang-cl has the MSVC frontend and
++# silently ignores the bare -ffp-contract=off spelling, so route it through
++# /clang: there; -fno-strict-aliasing and -fwrapv are accepted directly.
++if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++    set(LBP_FP_CONTRACT_FLAG "/clang:-ffp-contract=off")
++else()
++    set(LBP_FP_CONTRACT_FLAG "-ffp-contract=off")
++endif()
++target_compile_options(LittleBigRecomp PRIVATE -fno-strict-aliasing -fwrapv ${LBP_FP_CONTRACT_FLAG})
+ set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+ if(SPU_SOURCES)
+     set_source_files_properties(${SPU_SOURCES} PROPERTIES
+--- a/src/port/fn_trace.c
++++ b/src/port/fn_trace.c
+@@ -42,6 +42,30 @@
+ 
+ /* FN_TRACE_AT=<sec>: after that many seconds, write every thread's last 64K
+  * function entries to fntrace_<tid>.txt (and a 48-entry tail to stderr). */
++#ifdef _WIN32
++#include <windows.h>
++static DWORD WINAPI fn_trace_timer(LPVOID arg)
++{
++    Sleep(1000u * (DWORD)(uintptr_t)arg);
++    for (unsigned t = 1; t < 64; t++) {
++        if (!g_fn_trace_pos[t] && !g_fn_trace[t][65535]) continue;
++        fn_trace_dump(t, 48);
++        fn_trace_dump(t, 65536);
++    }
++    return 0;
++}
++__attribute__((constructor)) static void fn_trace_timer_init(void)
++{
++    const char* e = getenv("FN_TRACE_AT");
++    if (!e) return;
++    char* end = NULL;
++    long sec = strtol(e, &end, 10);
++    if (end == e || *end != '\0' || sec < 0) return;
++    if (sec > 24 * 60 * 60) sec = 24 * 60 * 60;   /* clamp: avoid a bogus overflow */
++    HANDLE th = CreateThread(NULL, 0, fn_trace_timer, (LPVOID)(uintptr_t)sec, 0, NULL);
++    if (th) CloseHandle(th);
++}
++#else
+ #include <pthread.h>
+ #include <unistd.h>
+ static void* fn_trace_timer(void* arg)
+@@ -61,3 +85,4 @@
+     pthread_t th;
+     pthread_create(&th, 0, fn_trace_timer, (void*)(uintptr_t)atoi(e));
+ }
++#endif
+--- a/tools/relift.sh
++++ b/tools/relift.sh
+@@ -5,10 +5,7 @@
+ set -e
+ PY="${PYTHON:-python3}"
+ T=ps3recomp/tools
+-
+-# .text ends where the .lib.stub import trampolines end (0x83D1C4 + 307*0x20);
+-# everything above in the R-X segment is .rodata.
+-CODE_END=0x83F824
++CHUNKS="${LBP_CHUNKS:-48}"
+ 
+ mkdir -p analysis
+ "$PY" "$T/ppu_loader.py" game/EBOOT.elf -o analysis/
+@@ -16,11 +13,37 @@
+ "$PY" "$T/find_functions.py" game/EBOOT.elf \
+     --seed-json analysis/EBOOT.functions.json --output analysis/functions.json
+ 
++# .text ends where the .lib.stub import trampolines end; everything above in
++# the R-X segment is .rodata. Derive it from this binary's import stubs rather
++# than hard-coding a revision-specific address: the address moves with the
++# disc revision and the stub count changes (BCES00141 v02.00: 307 stubs from
++# 0x83D1C4 -> 0x83F824; BCES00611 v01.25: 401 stubs from 0x742C14 ->
++# 0x745E34). Set LBP_CODE_END to override.
++CODE_END="${LBP_CODE_END:-}"
++if [ -z "$CODE_END" ]; then
++  CODE_END=$("$PY" - <<'PYEOF'
++import json, sys
++imp = json.load(open("analysis/imports.json"))
++stubs = [int(x["stub"], 16) for x in imp if isinstance(x, dict) and "stub" in x]
++if not stubs:
++    sys.exit("relift.sh: no .lib.stub trampolines found in analysis/imports.json")
++# 0x20 bytes per import trampoline; the end of the last stub is the end of .text.
++print("0x%08X" % (max(stubs) + 0x20))
++PYEOF
++  )
++fi
++if [ -z "$CODE_END" ]; then
++  echo "relift.sh: failed to derive CODE_END from analysis/imports.json" >&2
++  exit 1
++fi
++NSTUBS=$("$PY" -c 'import json; print(len(json.load(open("analysis/imports.json"))))')
++echo "relift: $NSTUBS import stubs -> CODE_END=$CODE_END, chunks=$CHUNKS"
++
+ rm -rf src/recomp src/gen && mkdir -p src/recomp src/gen
+ "$PY" "$T/ppu_lifter.py" game/EBOOT.elf \
+     --functions analysis/functions.json \
+     --hle-stubs analysis/imports.json \
+-    --code-end "$CODE_END" --chunks 48 \
++    --code-end "$CODE_END" --chunks "$CHUNKS" \
+     -o src/recomp
+ "$PY" "$T/gen_hle_nids.py" --all --out src/gen/ppu_hle_nids.cpp
+ "$PY" tools/add_fn_trace.py src/recomp
+--- a/tools/relift_spu.sh
++++ b/tools/relift_spu.sh
+@@ -2,10 +2,25 @@
+ # Lift every SPU program LittleBigPlanet runs into src/spu_gen (git-ignored):
+ #  - the SPU ELFs embedded in the EBOOT (FMOD, Bink, voice DSPs),
+ #  - the WWS job-manager SPURS policy module (a raw blob in the EBOOT),
+-#  - the WWS job modules shipped compressed inside data.sdat.
++#  - the WWS job modules shipped compressed inside data.sdat,
++#  - raw SPURS job binaries embedded in the EBOOT.
++#
++# The raw-blob addresses are revision-specific. They default to the BCES00141
++# v02.00 values this port was written for and can be overridden for another
++# disc revision with LBP_PM_WWS_VA / LBP_PM_WWS_LEN / LBP_PM_WWS_LS and
++# LBP_VOICE_JOBS (VA:length pairs). A blob whose address is not in a file-backed
++# PT_LOAD range of the EBOOT is skipped with a warning instead of aborting the
++# whole lift; unlifted SPU code only runs through the SPU interpreter
++# (SPU_INTERP_UNLIFTED=1).
+ set -e
+ PY="${PYTHON:-python3}"
+ T=ps3recomp/tools
++PM_WWS_VA="${LBP_PM_WWS_VA:-0x8C1D00}"
++PM_WWS_LEN="${LBP_PM_WWS_LEN:-11520}"
++PM_WWS_LS="${LBP_PM_WWS_LS:-0xA00}"
++VOICE_JOBS="${LBP_VOICE_JOBS:-0x91D380:175744}"
++SKIPPED=""
++
+ mkdir -p analysis src/spu_gen
+ rm -rf src/spu_gen/*
+ 
+@@ -16,48 +31,68 @@
+     --out src/spu_gen/spu_workloads.c \
+     --register-fn lbp_spu_register_all --constructor --title lbp --return-entries
+ 
+-# ---- WWS policy module: 11520 raw bytes at 0x8C1D00, resident at LS 0xA00 ----
+-"$PY" -I - <<'PYEOF'
+-import struct
++# ---- WWS policy module: raw SPU blob resident at LS 0xA00 -------------------
++rm -f analysis/pm_wws.bin
++PM_RC=0
++"$PY" -I - "$PM_WWS_VA" "$PM_WWS_LEN" <<'PYEOF' || PM_RC=$?
++import struct, sys
++va_addr, length = int(sys.argv[1], 16), int(sys.argv[2])
+ d = open("game/EBOOT.elf", "rb").read()
+ ph = struct.unpack_from(">Q", d, 0x20)[0]
++found = False
+ for i in range(struct.unpack_from(">H", d, 0x38)[0]):
+     t, f, off, va, pa, fs, ms, al = struct.unpack_from(">IIQQQQQQ", d, ph + i * 56)
+-    if t == 1 and va <= 0x8C1D00 < va + fs:
+-        open("analysis/pm_wws.bin", "wb").write(d[off + 0x8C1D00 - va:][:11520])
++    if t == 1 and va <= va_addr and va_addr + length <= va + fs:
++        open("analysis/pm_wws.bin", "wb").write(d[off + va_addr - va:][:length])
++        found = True
++        break
++if not found:
++    sys.stderr.write("relift_spu: WARNING: policy module VA 0x%X (%d bytes) is not in any file-backed PT_LOAD range of this EBOOT\n" % (va_addr, length))
++    sys.exit(3)
+ PYEOF
+-"$PY" "$T/find_spu_functions.py" analysis/pm_wws.bin --raw --base 0xA00 --out analysis/pm_wws_funcs.json
+-mkdir -p src/spu_gen/pm_wws
+-"$PY" "$T/spu_lifter.py" analysis/pm_wws.bin --base 0xA00 \
+-    --functions analysis/pm_wws_funcs.json --symbol-prefix pm_wws_ -o src/spu_gen/pm_wws
+-FP=$("$PY" -I -c "
++if [ "$PM_RC" -eq 0 ]; then
++    "$PY" "$T/find_spu_functions.py" analysis/pm_wws.bin --raw --base "$PM_WWS_LS" --out analysis/pm_wws_funcs.json
++    mkdir -p src/spu_gen/pm_wws
++    "$PY" "$T/spu_lifter.py" analysis/pm_wws.bin --base "$PM_WWS_LS" \
++        --functions analysis/pm_wws_funcs.json --symbol-prefix pm_wws_ -o src/spu_gen/pm_wws
++    FP=$("$PY" -I -c "
+ h=1469598103934665603
+ for x in open('analysis/pm_wws.bin','rb').read(): h=((h^x)*1099511628211)&0xFFFFFFFFFFFFFFFF
+ print('0x%016X' % h)")
+-cat > src/spu_gen/pm_register.c <<CEOF
++    ENTRY_HEX=$(printf '%08X' "$((PM_WWS_LS))")
++    cat > src/spu_gen/pm_register.c <<CEOF
+ /* GENERATED by tools/relift_spu.sh: the lifted WWS job-manager policy module. */
+ #include "spu_workload.h"
+ extern void spu_begin_image(int image_id);
+-extern void pm_wws_spu_func_00000A00(spu_context*);
++extern void pm_wws_spu_func_${ENTRY_HEX}(spu_context*);
+ extern void pm_wws_spu_recomp_register(void);
+ __attribute__((constructor)) static void lbp_pm_register(void)
+ {
+     spu_begin_image(100);
+     pm_wws_spu_recomp_register();
+-    spu_workload_register_img(${FP}ULL, pm_wws_spu_func_00000A00, 100, "pm_wws");
++    spu_workload_register_img(${FP}ULL, pm_wws_spu_func_${ENTRY_HEX}, 100, "pm_wws");
+     spu_begin_image(0);
+ }
+ CEOF
++else
++    if [ "$PM_RC" -ne 3 ]; then exit "$PM_RC"; fi
++    SKIPPED="${SKIPPED}pm_wws; "
++fi
+ 
+ # ---- WWS job modules from data.sdat ------------------------------------------
+ rm -rf analysis/jobmods && mkdir -p analysis/jobmods
+ "$PY" "$T/extract_jobmods.py" --usrdir disc/PS3_GAME/USRDIR --out analysis/jobmods
+-"$PY" "$T/lift_jobmods.py" --jobmods analysis/jobmods --out src/spu_gen/jobmods \
+-    --register src/spu_gen/jobmods_register.c
++NJOBMODS=$(ls analysis/jobmods/jobmod_*.bin 2>/dev/null | wc -l)
++if [ "$NJOBMODS" -gt 0 ]; then
++    "$PY" "$T/lift_jobmods.py" --jobmods analysis/jobmods --out src/spu_gen/jobmods \
++        --register src/spu_gen/jobmods_register.c
++else
++    echo "relift_spu: WARNING: no WWS job modules extracted from data.sdat; skipping jobmods lift" >&2
++    SKIPPED="${SKIPPED}jobmods; "
++fi
+ 
+ # ---- Raw SPURS job binaries embedded in the EBOOT (not ELFs, so the image
+ # scanner misses them). Loaded at LS 0 and entered there. --------------------
+-#   0x91D380, 175744 bytes: the voice-chat codec job (cellSpursJobMain2).
+ OUT=src/spu_gen/spu_jobs.c
+ {
+   echo "/* GENERATED by tools/relift_spu.sh: raw SPURS job binaries from the EBOOT. */"
+@@ -65,18 +100,31 @@
+   echo "extern void spu_begin_image(int image_id);"
+ } > "$OUT.tmp"
+ REG=""; IMG=300
+-for J in 0x91D380:175744; do
++for J in $VOICE_JOBS; do
+     VA=${J%%:*}; LEN=${J##*:}; NAME=job_${VA#0x}
+-    "$PY" -I - "$VA" "$LEN" "analysis/$NAME.bin" <<'PYEOF'
++    rm -f "analysis/$NAME.bin"
++    JOB_RC=0
++    "$PY" -I - "$VA" "$LEN" "analysis/$NAME.bin" <<'PYEOF' || JOB_RC=$?
+ import struct, sys
+ va, n, out = int(sys.argv[1], 16), int(sys.argv[2]), sys.argv[3]
+ d = open("game/EBOOT.elf", "rb").read()
+ ph = struct.unpack_from(">Q", d, 0x20)[0]
++found = False
+ for i in range(struct.unpack_from(">H", d, 0x38)[0]):
+     t, f, off, v, pa, fs, ms, al = struct.unpack_from(">IIQQQQQQ", d, ph + i * 56)
+-    if t == 1 and v <= va < v + fs:
++    if t == 1 and v <= va and va + n <= v + fs:
+         open(out, "wb").write(d[off + va - v:][:n])
++        found = True
++        break
++if not found:
++    sys.stderr.write("relift_spu: WARNING: raw job VA 0x%X (%d bytes) is not in any file-backed PT_LOAD range of this EBOOT\n" % (va, n))
++    sys.exit(3)
+ PYEOF
++    if [ "$JOB_RC" -ne 0 ]; then
++        if [ "$JOB_RC" -ne 3 ]; then exit "$JOB_RC"; fi
++        SKIPPED="${SKIPPED}${NAME}; "
++        continue
++    fi
+     FP=$("$PY" -I -c "
+ h=1469598103934665603
+ for x in open('analysis/$NAME.bin','rb').read(): h=((h^x)*1099511628211)&0xFFFFFFFFFFFFFFFF
+@@ -91,11 +139,20 @@
+ "
+     IMG=$((IMG + 1))
+ done
+-{
+-  echo "__attribute__((constructor)) static void lbp_spu_jobs_register(void)"
+-  echo "{"
+-  printf "%s" "$REG"
+-  echo "    spu_begin_image(0);"
+-  echo "}"
+-} >> "$OUT.tmp"
++if [ -n "$REG" ]; then
++    {
++      echo "__attribute__((constructor)) static void lbp_spu_jobs_register(void)"
++      echo "{"
++      printf "%s" "$REG"
++      echo "    spu_begin_image(0);"
++      echo "}"
++    } >> "$OUT.tmp"
++else
++    echo "/* no raw SPURS job binaries extracted for this EBOOT; see LBP_VOICE_JOBS */" >> "$OUT.tmp"
++fi
+ mv "$OUT.tmp" "$OUT"
++
++if [ -n "$SKIPPED" ]; then
++    echo "relift_spu: WARNING: skipped unlifted SPU binary/binaries: $SKIPPED" >&2
++    echo "relift_spu: WARNING: those programs will only run via the SPU interpreter (SPU_INTERP_UNLIFTED=1) or may be missing." >&2
++fi

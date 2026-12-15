@@ -1,0 +1,138 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -311,6 +311,14 @@
+ # Compiler flags
+ # ---------------------------------------------------------------------------
+ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
++    # clang-cl reports the Clang compiler id but uses the MSVC command-line
++    # frontend, which silently ignores the bare GNU -ffp-contract=off. Pass it
++    # through /clang: on that frontend so the no-FMA guarantee is real there.
++    if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++        set(PS3RECOMP_FP_CONTRACT_FLAG "/clang:-ffp-contract=off")
++    else()
++        set(PS3RECOMP_FP_CONTRACT_FLAG "-ffp-contract=off")
++    endif()
+     target_compile_options(ps3recomp_runtime PRIVATE
+         -Wall -Wextra -Wno-unused-parameter
+         -fno-strict-aliasing
+@@ -319,7 +327,7 @@
+         # result came from separate multiplies and adds; arm64 has FMA in
+         # the base ISA and Clang fuses by default there. A PPC fmadd is
+         # spelt as one where the lifter means one.
+-        -ffp-contract=off
++        ${PS3RECOMP_FP_CONTRACT_FLAG}
+         # Explicit, because the per-config defaults cannot be trusted: this
+         # tree's caches carry CMAKE_C_FLAGS_RELEASE="" and CMAKE_CXX_FLAGS_RELEASE="",
+         # and clang-cl with no /O flag compiles at /Od -- a "Release" runtime
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -51,6 +51,21 @@
+ #ifdef _WIN32
+ #  define FS_SEEK64(f, o, w) _fseeki64((f), (int64_t)(o), (w))
+ #  define FS_TELL64(f)       ((int64_t)_ftelli64(f))
++#  define FS_FILENO(f)       _fileno(f)
++/* UCRT has no POSIX ftruncate()/truncate(); _chsize_s() is the 64-bit
++ * equivalent and returns 0 on success like the POSIX calls. */
++static int fs_ftruncate_fd(int fd, uint64_t size)
++{
++    return _chsize_s(fd, (long long)size) == 0 ? 0 : -1;
++}
++static int fs_truncate_path(const char* path, uint64_t size)
++{
++    int fd = _open(path, _O_RDWR | _O_BINARY);
++    if (fd < 0) return -1;
++    int r = _chsize_s(fd, (long long)size) == 0 ? 0 : -1;
++    _close(fd);
++    return r;
++}
+ typedef struct _stat64 fs_stat64_t;
+ /* _stat64 rejects a trailing slash (MinGW's stat wrapper stripped it). */
+ static int FS_STAT64(const char* p, fs_stat64_t* s)
+@@ -64,6 +79,15 @@
+ #else
+ #  define FS_SEEK64(f, o, w) fseeko((f), (off_t)(o), (w))
+ #  define FS_TELL64(f)       ((int64_t)ftello(f))
++#  define FS_FILENO(f)       fileno(f)
++static int fs_ftruncate_fd(int fd, uint64_t size)
++{
++    return ftruncate(fd, (off_t)size);
++}
++static int fs_truncate_path(const char* path, uint64_t size)
++{
++    return truncate(path, (off_t)size);
++}
+ #  define FS_STAT64(p, s)    stat((p), (s))
+ typedef struct stat fs_stat64_t;
+ #endif
+@@ -789,7 +813,7 @@
+     uint64_t size = ctx->gpr[4];
+     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
+     fflush(g_files[fd]);
+-    ctx->gpr[3] = ftruncate(fileno(g_files[fd]), (off_t)size) == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_EIO;
++    ctx->gpr[3] = fs_ftruncate_fd(FS_FILENO(g_files[fd]), size) == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_EIO;
+ }
+ static void cellFsRename(ppu_context* ctx)
+ {
+@@ -812,7 +836,7 @@
+     char gpath[1024], hpath[1100];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     host_path(hpath, sizeof hpath, gpath);
+-    ctx->gpr[3] = truncate(hpath, (off_t)ctx->gpr[4]) == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_ENOENT;
++    ctx->gpr[3] = fs_truncate_path(hpath, ctx->gpr[4]) == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_ENOENT;
+ }
+ 
+ /* Free space for (path, u32* block_size, u64* free_block_count). Unregistered,
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -31,6 +31,12 @@
+ #endif
+ #include <windows.h>
+ 
++/* initguid.h must come BEFORE the D3D/DXGI headers: it defines INITGUID so
++ * their DEFINE_GUID declarations become definitions in this TU. Included
++ * after them (as it was) it has no effect, and lld-link reports
++ * "undefined symbol: IID_IDXGIFactory6" for the DXGI 1.6 interface. */
++#include <initguid.h>
++
+ /* D3D12 headers */
+ #include <d3d12.h>
+ #include <d3d12sdklayers.h>   /* ID3D12Debug / ID3D12InfoQueue */
+@@ -38,9 +44,6 @@
+ #include <dxgi1_6.h>
+ #include <d3dcompiler.h>
+ 
+-/* We need these GUIDs — define them here to avoid uuid.lib dependency */
+-#include <initguid.h>
+-
+ /* Link libraries */
+ #pragma comment(lib, "d3d12.lib")
+ #pragma comment(lib, "dxgi.lib")
+--- a/tools/extract_jobmods.py
++++ b/tools/extract_jobmods.py
+@@ -36,15 +36,24 @@
+         return None
+     if block_size == 0 or file_size == 0 or file_size > len(d):
+         return None
+-    if (flags & 0x01) or (flags & 0x20):  # compressed / 0x20-metadata variants unused by LBP
++    if flags & 0x01:            # compressed; unsupported (matches runtime sdata_decrypt.h)
+         return None
++    # EDAT_FLAG_0x20 changes only the block layout: a 0x20-byte metadata
++    # record precedes every block instead of one 0x10-byte table up front.
++    # LBP's data.sdat (BCES00611 at least) is flags=0x0100003C, i.e. SDATA
++    # with 0x20 set, and rejecting it here extracted zero job modules. The
++    # crypto is identical (mirrors runtime/ppu/sdata_decrypt.h).
++    meta_0x20 = (flags & 0x20) != 0
+     enc_key = (flags & 0x08) != 0
+     crypt_key = bytes(dh ^ sk for dh, sk in zip(dev_hash, SDAT_KEY))
+     total_blocks = (file_size + block_size - 1) // block_size
+     out = bytearray()
+     ecb = AES.new(crypt_key, AES.MODE_ECB)
+     for bn in range(total_blocks):
+-        off = 0x100 + total_blocks * 0x10 + bn * block_size
++        if meta_0x20:
++            off = 0x100 + bn * (0x20 + block_size) + 0x20
++        else:
++            off = 0x100 + total_blocks * 0x10 + bn * block_size
+         length = block_size
+         if bn == total_blocks - 1 and (file_size % block_size):
+             length = file_size % block_size

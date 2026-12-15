@@ -13,7 +13,7 @@ IMAGES := tools ghidra win-builder win-builder-mingw linux-vk wine-runner rpcs3 
 # docker/compose.yml and docker/scripts/build-images.sh.
 WIN_BUILDER_BUILD_ARGS ?= --build-arg ACCEPT_MSVC_LICENSE=yes --build-arg TOOLCHAIN=xwin
 
-.PHONY: help images lift win-build linux-vk-test wine-smoke \
+.PHONY: help images lift win-build dist-win linux-vk-test wine-smoke \
         rpcs3-firmware rpcs3-run static-audit clean \
         $(addprefix image-,$(IMAGES)) $(addprefix shell-,$(IMAGES))
 
@@ -38,6 +38,9 @@ lift:
 
 win-build:
 	@bash docker/scripts/win-build.sh
+
+dist-win:
+	@bash docker/scripts/dist-win.sh
 
 linux-vk-test:
 	@bash docker/scripts/linux-vk-test.sh
