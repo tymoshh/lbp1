@@ -86,9 +86,18 @@ rem set "PAD_FILE=pad.txt"
 rem set "RSX_TEX_LOG=1"
 rem set "RSX_TEX_DUMP=1"
 rem set "RSX_ZSAMPLE_LOG=1"
+rem set "PS3RECOMP_D3D12_FRAME_DUMP=%ROOT%dumps"
+rem set "PS3RECOMP_D3D12_FRAME_DUMP_EVERY=30"
 rem set "PS3_FSLOG=1"
 rem set "SPURS_KTRACE=1"
 rem set "PS3_DEBUG=logs\debug.cmd"
+
+rem --- 6b. Frame-dump folder: created only when the dump knob is set ---
+if not defined PS3RECOMP_D3D12_FRAME_DUMP goto :dumps_ready
+if exist "%PS3RECOMP_D3D12_FRAME_DUMP%." goto :dumps_ready
+mkdir "%PS3RECOMP_D3D12_FRAME_DUMP%"
+if errorlevel 1 echo [warn] Could not create frame dump directory "%PS3RECOMP_D3D12_FRAME_DUMP%".
+:dumps_ready
 
 rem --- 7. Run, logging stdout+stderr to logs\run-YYYYMMDD-HHMMSS.log ---------
 if exist "logs" goto :logs_present
