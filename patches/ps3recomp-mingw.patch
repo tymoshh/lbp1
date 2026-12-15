@@ -1,0 +1,31 @@
+--- a/runtime/platform/msvc_compat.h
++++ b/runtime/platform/msvc_compat.h
+@@ -10,8 +10,10 @@
+  * be the real port; supplying the names lets the file compile first, so the
+  * port can be about behaviour instead of spelling.
+  *
+- * On MSVC this header is a passthrough. It is independent of win32_compat.h
+- * (either can be included alone), and the two do not overlap.
++ * On MSVC and MinGW this header is a passthrough: both toolchains provide the
++ * Windows CRT names and intrinsics natively, and the shims below are for POSIX
++ * hosts. It is independent of win32_compat.h (either can be included alone),
++ * and the two do not overlap.
+  *
+  * Widths follow the MSVC declarations, not the LP64 `long`: the bit-scan
+  * masks and indices are 32-bit, as they are in <intrin.h>, so a DWORD lands
+@@ -20,7 +22,7 @@
+ #ifndef PS3RECOMP_MSVC_COMPAT_H
+ #define PS3RECOMP_MSVC_COMPAT_H
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(__MINGW32__)
+ #  include <intrin.h>
+ #  include <stdlib.h>
+ #  include <string.h>
+@@ -218,5 +220,5 @@
+ } /* extern "C" */
+ #endif
+ 
+-#endif /* !_MSC_VER */
++#endif /* !_MSC_VER && !__MINGW32__ */
+ #endif /* PS3RECOMP_MSVC_COMPAT_H */
