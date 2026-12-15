@@ -1,0 +1,26 @@
+# lbp1:rpcs3 VFS mapping (RPCS3 vfs.yml, loaded from ~/.config/rpcs3/vfs.yml).
+#
+# Keys are the guest-visible mount prefixes; values are host paths with
+# $(EmulatorDir) expands to fs::get_config_dir() = $XDG_CONFIG_HOME/rpcs3/.
+# In the compose service XDG_CONFIG_HOME=/config, so this is /config/rpcs3/.
+# This mirrors RPCS3's built-in defaults; it is seeded into the persistent
+# config volume if absent so that dev_flash lives at a known place:
+#   /config/rpcs3/dev_flash  (and /dev_flash/ inside RPCS3).
+#
+# The disc is NOT mapped here: booting /disc/PS3_GAME/USRDIR/EBOOT.BIN makes
+# RPCS3 find PS3_DISC.SFB and bind-mount /disc as /dev_bdvd automatically.
+$(EmulatorDir): ""
+/dev_hdd0/: $(EmulatorDir)dev_hdd0/
+/dev_hdd1/: $(EmulatorDir)dev_hdd1/
+/dev_flash/: $(EmulatorDir)dev_flash/
+/dev_flash2/: $(EmulatorDir)dev_flash2/
+/dev_flash3/: $(EmulatorDir)dev_flash3/
+/dev_bdvd/: $(EmulatorDir)dev_bdvd/
+/games/: $(EmulatorDir)games/
+/app_home/: ""
+/dev_usb***/:
+  /dev_usb000:
+    Path: $(EmulatorDir)dev_usb000/
+    Serial: ""
+    VID: ""
+    PID: ""

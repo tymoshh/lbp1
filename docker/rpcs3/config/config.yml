@@ -1,0 +1,140 @@
+# lbp1:rpcs3 oracle configuration template (RPCS3 0.0.44-20769, YAML).
+#
+# This file is intentionally a *partial* config: RPCS3's cfg::decode() keeps
+# the built-in default for every key that is absent, so only the oracle-
+# relevant overrides are listed here.  Pass it with `--config <path>` to
+# RPCS3 (run-lbp.sh does that); it does NOT modify the persistent config.yml
+# in the lbp1-rpcs3-config volume.  Keys without a comment are explicit
+# restatements of the default for reproducibility.
+#
+# Use with:
+#   rpcs3 --headless --config config.yml /disc/PS3_GAME/USRDIR/EBOOT.BIN
+#     -> QCoreApplication, Null renderer forced by RPCS3 (no screenshots/RRC).
+#   rpcs3 --no-gui --config config.yml /disc/PS3_GAME/USRDIR/EBOOT.BIN
+#     -> Vulkan renderer (Mesa lavapipe on a GPU-less host) under Xvfb; the
+#        game window accepts F12 (screenshot), Alt+C (RSX .rrc capture),
+#        Ctrl+P (pause/resume) and Ctrl+Shift+Q (stop) shortcut hotkeys.
+# NOTE: in --no-gui mode always use Renderer Vulkan.  Renderer Null in
+# --no-gui hits an RPCS3 progress-dialog bug (see README.md) and hangs after
+# the SPU cache is built; --headless is the supported Null mode.
+
+Core:
+  # Defaults kept for speed/accuracy: PPU/SPU Recompiler (LLVM), SPU Cache on,
+  # SPU Verification on, Accurate SPU Reservations on.
+  # For a slower "SPU interpreter" oracle run, override:
+  #   SPU Decoder: Interpreter (static)
+  PPU Decoder: Recompiler (LLVM)
+  SPU Decoder: Recompiler (LLVM)
+
+Video:
+  # --headless overrides this to Null in fixup_settings(); --no-gui uses it.
+  Renderer: Vulkan
+  # 720p output (default, explicit so the oracle resolution is pinned).
+  Resolution: 1280x720
+  # Default: 16:9 (explicit).
+  Aspect ratio: 16:9
+  # Frame limit Auto is the default; VSync off so lavapipe is not throttled
+  # by a synthetic display sync.
+  Frame limit: Auto
+  VSync Mode: Disabled
+  # (Non-default) Default is "Async Recompiler with Shader Interpreter".
+  # At startup that mode preloads every shader-interpreter pipeline variant in
+  # VKGSRender::on_init() on the RSX thread, which under CPU lavapipe takes
+  # minutes and blocks PPU start.  Async Recompiler skips that preload and
+  # compiles shaders on demand in the RSX.W worker pool.
+  Shader Mode: Async Recompiler (multi-threaded)
+  # (Non-default) Default 0 = auto (12 workers on this host).  Cap at 4 so
+  # the PPU/SPU emulation threads and lavapipe keep CPU time.
+  Shader Compiler Threads: 4
+  # Omit the Vulkan/Adapter key: auto-selects the first enumerated adapter
+  # (llvmpipe/lavapipe on a GPU-less host).  If you need to pin it, add:
+  #   Vulkan:
+  #     Adapter: "llvmpipe (LLVM ...)"
+
+Audio:
+  # Default.  With config/asound.conf (ALSA null default PCM) Cubeb opens a
+  # stream without any host sound device and continuously pulls cellAudio,
+  # which also makes "Dump to file" produce samples.
+  Renderer: Cubeb
+  # Dump the cellAudio mix to a 32-bit float WAV in $XDG_CACHE_HOME/rpcs3/
+  # (/config/rpcs3/ under compose; audio_<TITLEID>_<timestamp>.wav);
+  # run-lbp.sh copies new dumps to /out/audio/.
+  # NOTE: Renderer: Null does NOT produce audio samples (its backend never
+  # calls the ring-buffer write callback), so keep Cubeb for audio capture.
+  Dump to file: true
+  # Default is Qt (QMediaPlayer); Null avoids Qt multimedia music playback
+  # headlessly.
+  Music Handler: "Null"
+  # (default) cellAudio is the PS3 audio provider; alternate is rsxaudio.
+  Audio Provider: CellAudio
+  # (default) stereo output format.
+  Audio Format: Stereo
+
+Input/Output:
+  # Default Keyboard is already Null; Mouse defaults to Basic.  Dedicated
+  # mouse/OS-keyboard HLE handlers are not needed for the oracle; pad input
+  # uses RPCS3's separate keyboard pad handler (see README "Input").
+  Keyboard: "Null"
+  Mouse: "Null"
+  Camera: "Null"
+
+System:
+  # English US / SCEA (defaults; explicit for reproducible boot menus).
+  Language: English (US)
+  License Area: SCEA
+  # Leave Console PSID/System Name random by default; pin here for identical
+  # save/PARAM identity across runs if needed.
+
+Net:
+  # No network: RPCS3's network stack reports "disconnected" and does not
+  # try to reach PSN.  (LBP still opens loopback sockets internally, which
+  # RPCS3 serves locally.)
+  Internet enabled: Disconnected
+  PSN status: Disconnected
+  UPNP Enabled: false
+
+Miscellaneous:
+  # (Default) start the booted EBOOT immediately.
+  Automatically start games after boot: true
+  # (Non-default) exit RPCS3 when the emulated process finishes, so a clean
+  # game exit or the Ctrl+Shift+Q stop shortcut terminates the container.
+  Exit RPCS3 when process finishes: true
+  # Game window is fullscreen in --no-gui mode (matches the 1280x720 Xvfb
+  # screen); harmless in --headless.
+  Start games in fullscreen mode: true
+  # (Same as default value, but explicit) GDB/RSP debug server endpoint.
+  # Default is 127.0.0.1:2345; 0.0.0.0:2345 is needed so the port is reachable
+  # from outside the container when explicitly published.  Empty string
+  # disables it; a non-ipv4 string is treated as a UNIX socket path.
+  # Verified: the server starts and speaks RSP in both --headless and
+  # --no-gui modes (see README).
+  # WARNING: unauthenticated (no authentication/encryption); publish only to
+  # loopback on a trusted host: -p 127.0.0.1:2345:2345 (never expose publicly).
+  GDB Server: 0.0.0.0:2345
+  # (Non-default) disable all on-screen overlays so screenshots are pure game
+  # frames and no overlay input state affects the game.
+  Show capture hints: false
+  Show PPU compilation hint: false
+  Show shader compilation hint: false
+  Show trophy popups: false
+  Show RPCN popups: false
+  Show autosave/autoload hint: false
+  Show pressure intensity toggle hint: false
+  Show analog limiter toggle hint: false
+  Show mouse and keyboard toggle hint: false
+  Show fatal error hints: false
+  # (default) keep emulation running while the home menu is open.
+  Pause Emulation During Home Menu: false
+  # Never silence logs: this oracle exists to capture them.
+  Silence All Logs: false
+
+# (Non-default) Enable every log channel at Trace level.  RPCS3 treats keys
+# containing regex metacharacters as regexes (see util/logs.cpp set_level),
+# so ".*" matches every channel (HLE calls, syscalls, unimplemented TODOs,
+# RSX, PPU/SPU, GDB, ...).  Default level is Notice.  Be aware this is very
+# verbose: a few minutes of emulation can write hundreds of MB to RPCS3.log.
+# NOTE: run-lbp.sh defaults to LOG_LEVEL=notice and strips this Log block from
+# the effective config it passes; set LOG_LEVEL=trace to keep it.  Invoking
+# rpcs3 directly with this template uses Trace as written.
+Log:
+  ".*": Trace
