@@ -52,7 +52,11 @@ PS3_UPDATE\ and PS3_DISC.SFB:
       home\00000001\savedata\  <- game saves land here
       game\<TITLEID>\          <- game install/cache data lands here
     logs\
-      run-YYYYMMDD-HHMMSS.log  <- created on each run
+      errors-<HHMMSScc>-<random>.log <- LBP_LOG=0 (default): stderr only;
+                                    deleted if empty, so no file is kept on a
+                                    clean run
+      run-YYYYMMDD-HHMMSS.log  <- LBP_LOG=1 only: full stdout+stderr log
+                                 (fallback: run-<HHMMSScc>-<random>.log)
     dev_flash\                 <- OPTIONAL, see below
 
 KEEP THE GAME FOLDER PATH SHORT (IMPORTANT ON WINDOWS)
@@ -69,8 +73,10 @@ The game's own hdd\game\<TITLEID>\... and hdd\home\00000001\savedata\...
 paths add roughly 80 characters below the game root, so a deeply nested game
 folder can still hit the 260-character limit and fail to load or save even
 with the manifest. C:\LBP1 avoids all of this.
-The log prints "[cellGame] WARNING: content root is N characters; Windows
-paths over 260 need LongPathsEnabled=1 ..." when the host path gets close.
+With LBP_LOG=1 the log prints "[cellGame] WARNING: content root is N
+characters; Windows paths over 260 need LongPathsEnabled=1 ..." when the host
+path gets close (that message is written to stdout, so it is not kept in the
+default quiet mode).
 
 If the game shows that your profile is corrupt after an earlier failed run,
 quit the game and delete hdd\home\00000001\savedata\ while it is closed,
@@ -90,9 +96,41 @@ FIRST RUN
 3. The launcher creates hdd\ and the junction hdd\PS3_GAME -> ..\PS3_GAME (no
    administrator rights required), then starts:
        LittleBigRecomp.exe PS3_GAME\USRDIR\EBOOT.elf
-   stdout+stderr are written to logs\run-YYYYMMDD-HHMMSS.log (and echoed to the
-   console window). The window stays open with "pause" when the game exits.
+   By default logging is OFF (LBP_LOG=0): stdout is discarded and stderr
+   (crash/hang/fatal diagnostics) is written to
+   logs\errors-<HHMMSScc>-<random>.log; that file is deleted again when empty.
+   The window closes on a clean exit and pauses on a non-zero exit code. See
+   "LOGS AND LBP_LOG" below.
 4. In a level, START on the pad opens the in-level pause menu.
+
+LOGS AND LBP_LOG
+----------------
+The launcher has a single switch near the top of LittleBigRecomp.bat:
+
+    set "LBP_LOG=0"
+
+Only the exact value 1 enables full logging; any other value (including an
+empty or unset LBP_LOG) uses the quiet path.
+
+  0 (default, quiet): LittleBigRecomp.exe runs directly with stdout sent to
+    NUL and stderr redirected to logs\errors-<HHMMSScc>-<random>.log (local
+    time HHMMSScc plus %RANDOM%; if that name already exists a new %RANDOM%
+    is drawn). The crash and hang diagnostics ([CRASH], [HANG], fatal startup
+    errors) are written to stderr, so they are captured even in quiet mode.
+    If the game exits cleanly and nothing was written to stderr, the empty
+    errors log is deleted, so logs\ stays empty on a normal run. The console
+    window pauses only when the exit code is non-zero.
+  1 (full logging): stdout and stderr are echoed to the console and saved
+    together in logs\run-YYYYMMDD-HHMMSS.log (PowerShell tee, with a direct
+    redirect fallback; if PowerShell is unavailable the fallback name is
+    logs\run-<HHMMSScc>-<random>.log). The window always pauses with "pause".
+    Full logging slows the game noticeably (every line is written and
+    echoed); use it only when you need a complete log for a bug report.
+
+Edit the single set "LBP_LOG=0" line to set "LBP_LOG=1" to enable full
+logging, then run LittleBigRecomp.bat again. Crash minidumps, when written,
+go to crash\crash-<pid>-<tick>.dmp next to the exe (PS3RECOMP_MINIDUMP=0
+disables them; PS3RECOMP_MINIDUMP=<dir> redirects them).
 
 ENVIRONMENT THE LAUNCHER SETS (and how guest paths map)
 -------------------------------------------------------
@@ -132,12 +170,19 @@ Never redistribute dev_flash; it is Sony firmware, not part of this package.
 IF IT CRASHES / WHAT TO SEND BACK
 ---------------------------------
 Please send:
-  * logs\run-YYYYMMDD-HHMMSS.log from this folder (the complete file).
+  * The log file from this folder: logs\errors-<HHMMSScc>-<random>.log in the
+    default quiet mode (stderr only), or logs\run-YYYYMMDD-HHMMSS.log (or its
+    run-<HHMMSScc>-<random>.log fallback) if you ran with LBP_LOG=1 (complete
+    stdout+stderr). If logs\ is empty, rerun with LBP_LOG=1 and reproduce the
+    problem.
   * Your GPU name and driver version from dxdiag (Win+R -> dxdiag -> Display).
   * Windows version, and whether a window/logo/level appeared before the crash.
   * Any message shown in the console window.
-The runtime prints a [CRASH] block with RIP/RVA and last HLE NID; the log file
-captures it.
+The runtime prints a [CRASH] block with RIP/RVA, last HLE NID and a host
+backtrace to stderr (and [HANG] when no frame is presented for 60 s), so quiet
+mode captures those in logs\errors-*.log. A crash minidump, if created, is in
+crash\ next to the exe. Note that some non-fatal diagnostic messages are
+printed to stdout only and therefore appear only with LBP_LOG=1.
 
 KNOWN LIMITS (from the macOS port, may differ on Windows/D3D12)
 ---------------------------------------------------------------
@@ -162,7 +207,8 @@ KNOWN LIMITS (from the macOS port, may differ on Windows/D3D12)
 
 OPTIONAL DIAGNOSTIC KNOBS
 -------------------------
-Uncomment lines in LittleBigRecomp.bat (or set them before running):
+Uncomment lines in LittleBigRecomp.bat (or set them before running); full
+diagnostic output needs LBP_LOG=1:
   FN_TRACE_EXIT=1            dump each thread's function trace at exit
   FN_TRACE_AT=<sec>          dump traces after N seconds
   FN_PROBE=<hexaddr,...>     log entry/return of guest functions

@@ -4,6 +4,18 @@ rem Drop this folder into the game root that contains PS3_GAME\, PS3_UPDATE\
 rem and PS3_DISC.SFB. See README-WIN.txt for requirements and diagnostics.
 setlocal EnableExtensions DisableDelayedExpansion
 
+rem --- 0. Logging switch (edit the LBP_LOG line below) ---------------------
+rem LBP_LOG=0 (default): quiet. The game's stdout is discarded to NUL;
+rem   stderr (crash/hang/fatal diagnostics) is saved to
+rem   logs\errors-HHMMSScc-random.log and deleted again if it is empty.
+rem LBP_LOG=1: full logging. stdout and stderr are echoed to this console and
+rem   saved together in logs\run-*.log. This slows the game, so use it only
+rem   when reporting a problem.
+rem Only the exact value 1 enables full logging; any other value, including
+rem empty or unset, takes the quiet path.
+rem Change this single line to switch logging on or off:
+set "LBP_LOG=0"
+
 set "ROOT=%~dp0"
 cd /d "%ROOT%"
 title LittleBigRecomp (LittleBigPlanet 1)
@@ -107,9 +119,71 @@ goto :logs_ready
 :logs_present
 if not exist "logs\." goto :logs_failed
 :logs_ready
+
+rem Only LBP_LOG=1 is full logging; any other value (including empty/unset)
+rem falls through to the quiet path below.
+if "%LBP_LOG%"=="1" goto :run_logged
+
+rem --- 7a. Quiet run (LBP_LOG=0, default) ----------------------------------
+rem Plain direct invocation: no PowerShell, so it adds no startup overhead.
+rem stdout goes to NUL; stderr (crash/hang/fatal diagnostics) goes to
+rem logs\errors-HHMMSScc-random.log, which is deleted again if it is empty.
+rem Stamp is locale-independent: HHMMSScc from %TIME% plus %RANDOM% (no %DATE%).
+set "TS=%TIME: =0%"
+set "TS=%TS::=%"
+set "TS=%TS:.=%"
+set "TS=%TS:,=%"
+set "STAMP=%TS%-%RANDOM%"
+if "%TS%"=="" set "STAMP=unknown-%RANDOM%"
+set "ERRLOG=%ROOT%logs\errors-%STAMP%.log"
+:quiet_stamp_retry
+if not exist "%ERRLOG%" goto :quiet_stamp_ready
+set "STAMP=%TS%-%RANDOM%"
+if "%TS%"=="" set "STAMP=unknown-%RANDOM%"
+set "ERRLOG=%ROOT%logs\errors-%STAMP%.log"
+goto :quiet_stamp_retry
+:quiet_stamp_ready
+
+echo [info] Logging is OFF (LBP_LOG=0). Edit LBP_LOG=0 to LBP_LOG=1 near the top of this .bat for full logging.
+echo [run] VFS root: %PS3_VFS_ROOT%
+if defined PS3_DEV_FLASH echo [run] dev_flash: %PS3_DEV_FLASH%
+echo [run] Starting LittleBigRecomp... (in-level pause menu is START on the pad)
+echo.
+
+"%ROOT%LittleBigRecomp.exe" "%ROOT%PS3_GAME\USRDIR\EBOOT.elf" > NUL 2> "%ERRLOG%"
+set "RC=%ERRORLEVEL%"
+if exist "%ERRLOG%" for %%F in ("%ERRLOG%") do if "%%~zF"=="0" del "%ERRLOG%" >nul 2>&1
+
+echo.
+echo [done] LittleBigRecomp exited with code %RC%.
+if exist "%ERRLOG%" echo [done] Error log saved to: logs\errors-%STAMP%.log
+if not exist "%ERRLOG%" echo [done] No stderr diagnostics were saved.
+if "%RC%"=="0" goto :quiet_exit
+if exist "%ERRLOG%" echo [done] If it crashed, please send that log file plus your GPU name from dxdiag.
+if not exist "%ERRLOG%" echo [done] If it crashed, rerun with LBP_LOG=1 for the full log.
+pause
+exit /b %RC%
+
+:quiet_exit
+rem Clean exit in quiet mode: close without pausing.
+exit /b 0
+
+:run_logged
+rem --- 7b. Full logging (LBP_LOG=1): console echo + logs\run-*.log ---------
 set "STAMP="
 for /f "delims=" %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"' 2^>nul) do set "STAMP=%%T"
-if not defined STAMP set "STAMP=%DATE:~-4%%DATE:~4,2%%DATE:~7,2%-%TIME:~0,2%%TIME:~3,2%%TIME:~6,2%"
+if not defined STAMP goto :run_stamp_fallback
+goto :run_stamp_ready
+:run_stamp_fallback
+set "TS=%TIME: =0%"
+set "TS=%TS::=%"
+set "TS=%TS:.=%"
+set "TS=%TS:,=%"
+:run_stamp_fallback_retry
+set "STAMP=%TS%-%RANDOM%"
+if "%TS%"=="" set "STAMP=unknown-%RANDOM%"
+if exist "%ROOT%logs\run-%STAMP%.log" goto :run_stamp_fallback_retry
+:run_stamp_ready
 set "STAMP=%STAMP: =-%"
 set "STAMP=%STAMP:/=-%"
 set "STAMP=%STAMP:.=-%"
