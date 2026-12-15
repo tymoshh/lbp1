@@ -33,6 +33,11 @@
 #                      and patch-set hash; otherwise re-lift
 #   LBP_FORCE_LIFT=1   ignore any existing lifted tree and lift again
 #   BUILD_JOBS         parallel compile jobs (default 8; fits the 8-core/16 GB service)
+#   LBP_RSX_BACKEND    d3d12 (default) or vulkan: which single RSX backend the
+#                      exe is compiled with. d3d12 keeps the existing patch list
+#                      and build untouched; vulkan applies the vkwin patches and
+#                      configures -DPS3RECOMP_RSX_BACKEND=vulkan
+#   LBP_VULKAN=1       shorthand for LBP_RSX_BACKEND=vulkan when the latter is unset
 set -euo pipefail
 
 WORK=${LBP_WORK:-/work}
@@ -41,7 +46,20 @@ DISC=${PS3_DISC:-/disc}
 PS3RECOMP_SRC=${PS3RECOMP_SRC:-$WORK/ps3recomp}
 PS3RECOMP_REF=${LBP_PS3RECOMP_REF:-origin/lbp}
 STAGE=${LBP_DIST_STAGE:-$OUT_ROOT/dist-win-work}
-PKG=${LBP_DIST_PKG:-$OUT_ROOT/dist-win}
+RSX_BACKEND=${LBP_RSX_BACKEND:-d3d12}
+if [ -z "${LBP_RSX_BACKEND:-}" ] && [ "${LBP_VULKAN:-0}" = "1" ]; then
+  RSX_BACKEND=vulkan
+fi
+case "$RSX_BACKEND" in
+  d3d12|vulkan) ;;
+  *) echo "ERROR: LBP_RSX_BACKEND must be d3d12 or vulkan (got '$RSX_BACKEND')" >&2; exit 1 ;;
+esac
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  PKG_DEFAULT="$OUT_ROOT/dist-win-vulkan"
+else
+  PKG_DEFAULT="$OUT_ROOT/dist-win"
+fi
+PKG=${LBP_DIST_PKG:-$PKG_DEFAULT}
 PATCHES=${LBP_PATCHES:-$WORK/docker/patches}
 DIST_SRC=${LBP_DIST_SRC:-$WORK/docker/dist-win}
 EBOOT="$DISC/PS3_GAME/USRDIR/EBOOT.elf"
@@ -95,11 +113,26 @@ BUILD="$STAGE/build-win"
 [ -f "$DISC/PS3_GAME/USRDIR/data.sdat" ] || echo "WARNING: $DISC/PS3_GAME/USRDIR/data.sdat missing; WWS job modules cannot be lifted" >&2
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  [ -f "$PATCHES/ps3recomp-lbp-vkwin.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin.patch (required for LBP_RSX_BACKEND=vulkan)"
+  [ -f "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin-m3.patch (required for LBP_RSX_BACKEND=vulkan)"
+  [ -f "$PATCHES/littlebigrecomp-win-vkcond.patch" ] || die "missing $PATCHES/littlebigrecomp-win-vkcond.patch (required for LBP_RSX_BACKEND=vulkan)"
+fi
 [ -f "$DIST_SRC/LittleBigRecomp.bat" ] || die "missing $DIST_SRC/LittleBigRecomp.bat"
 [ -f "$DIST_SRC/README-WIN.txt" ] || die "missing $DIST_SRC/README-WIN.txt"
 
 EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
+# Lift cache key: the base patch list, identical for both RSX backends, so
+# `make dist-win` marker semantics are unchanged and a Vulkan build reuses the
+# same lifted tree as D3D12. The RSX-backend-only patches (vkwin, vkwin-m3,
+# littlebigrecomp-win-vkcond) do not touch the lifter or lifted-output tooling;
+# they are recorded in VK_PATCH_HASH / build-info.txt instead.
 PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" | sha256sum | awk '{print $1}')
+else
+  VK_PATCH_HASH=none
+fi
 PS3_REV=$(git -C "$PS3RECOMP_SRC" rev-parse "$PS3RECOMP_REF") || die "cannot resolve $PS3RECOMP_REF in $PS3RECOMP_SRC"
 
 
@@ -170,6 +203,10 @@ git -C "$PS3RECOMP_SRC" archive "$PS3RECOMP_REF" | tar -x -C "$PS3"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-win.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-gfxfix.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-paths.patch"
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vkwin.patch"
+  apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch"
+fi
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
@@ -178,6 +215,9 @@ tar -C "$WORK/LittleBigRecomp" \
     --exclude='./build*' -cf - . | tar -C "$LBC" -xf -
 apply_patch "$LBC" "$PATCHES/littlebigrecomp-win.patch"
 apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-paths.patch"
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-vkcond.patch"
+fi
 
 # ---- lift (unless a complete, matching lifted tree is already reusable) ------
 need_lift=1
@@ -253,14 +293,25 @@ cp -a "$LIFT_OUT/gen" "$LBC/src/gen"
 cp -a "$LIFT_OUT/spu_gen" "$LBC/src/spu_gen"
 
 # ---- configure + build -------------------------------------------------------
-log "Configuring LittleBigRecomp (clang-cl, Ninja, Release, static CRT)"
+log "Configuring LittleBigRecomp (clang-cl, Ninja, Release, static CRT; RSX backend=$RSX_BACKEND)"
+RSX_CMAKE_ARGS=()
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  RSX_CMAKE_ARGS+=(-DPS3RECOMP_RSX_BACKEND=vulkan)
+fi
 cmake -S "$LBC" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
     -DCMAKE_BUILD_TYPE=Release \
     -DPS3RECOMP_DIR="$PS3" \
     -DCMAKE_C_COMPILER_LAUNCHER=ccache \
     -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    ${RSX_CMAKE_ARGS[@]+"${RSX_CMAKE_ARGS[@]}"} 2>&1 | tee "$STAGE/configure.log"
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  grep -q "Vulkan:.*RSX backend enabled" "$STAGE/configure.log" \
+    || die "CMake did not enable the Vulkan RSX backend (see $STAGE/configure.log)"
+  grep -q "Vulkan:.*guest programs available" "$STAGE/configure.log" \
+    || die "Vulkan build has no glslang guest programs; use lbp1:win-builder-vk built with win-builder-glslang.patch"
+fi
 
 log "Building LittleBigRecomp.exe (-j $JOBS; this takes a while: 48 lifted chunks)"
 cmake --build "$BUILD" --target LittleBigRecomp --parallel "$JOBS"
@@ -273,6 +324,65 @@ safe_rm_rf_under "$OUT_ROOT" "$PKG"
 mkdir -p "$PKG"
 cp "$EXE" "$PKG/LittleBigRecomp.exe"
 cp "$DIST_SRC/LittleBigRecomp.bat" "$PKG/LittleBigRecomp.bat"
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  # The launcher is common to both packages; the Vulkan package additionally
+  # gets the guest-program default (needed by the Vulkan draw engine), a
+  # Vulkan block numbered 6c, and the D3D12-only frame-dump knob lines/stanza
+  # neutralised (they are dead in a Vulkan-only exe). CRLF line endings and
+  # the apostrophe-safe PowerShell lines are preserved byte-for-byte.
+  python3 - "$PKG/LittleBigRecomp.bat" <<'PYEOF'
+import sys
+p = sys.argv[1]
+d = open(p, "rb").read()
+ps_prefix = b"powershell -NoProfile -ExecutionPolicy Bypass -Command"
+ps_before = [l for l in d.split(b"\r\n") if l.startswith(ps_prefix)]
+assert len(ps_before) == 1, "expected exactly one apostrophe-safe PowerShell run line"
+
+# Neutralise the D3D12-only frame-dump knob lines and section 6b stanza.
+inert = b"rem [vulkan-package: D3D12-only, inert] "
+repls = [
+    (b'rem set "PS3RECOMP_D3D12_FRAME_DUMP=%ROOT%dumps"\r\n',
+     inert + b'set "PS3RECOMP_D3D12_FRAME_DUMP=%ROOT%dumps"\r\n'),
+    (b'rem set "PS3RECOMP_D3D12_FRAME_DUMP_EVERY=30"\r\n',
+     inert + b'set "PS3RECOMP_D3D12_FRAME_DUMP_EVERY=30"\r\n'),
+    (b'rem --- 6b. Frame-dump folder: created only when the dump knob is set ---\r\n',
+     inert + b'--- 6b. Frame-dump folder (D3D12-only; dead in this Vulkan exe) ---\r\n'),
+    (b'if not defined PS3RECOMP_D3D12_FRAME_DUMP goto :dumps_ready\r\n',
+     inert + b'if not defined PS3RECOMP_D3D12_FRAME_DUMP goto :dumps_ready\r\n'),
+    (b'if exist "%PS3RECOMP_D3D12_FRAME_DUMP%." goto :dumps_ready\r\n',
+     inert + b'if exist "%PS3RECOMP_D3D12_FRAME_DUMP%." goto :dumps_ready\r\n'),
+    (b'mkdir "%PS3RECOMP_D3D12_FRAME_DUMP%"\r\n',
+     inert + b'mkdir "%PS3RECOMP_D3D12_FRAME_DUMP%"\r\n'),
+    (b'if errorlevel 1 echo [warn] Could not create frame dump directory "%PS3RECOMP_D3D12_FRAME_DUMP%".\r\n',
+     inert + b'if errorlevel 1 echo [warn] Could not create frame dump directory "%PS3RECOMP_D3D12_FRAME_DUMP%".\r\n'),
+    (b'\r\n:dumps_ready\r\n',
+     b'\r\n' + inert + b':dumps_ready\r\n'),
+]
+for old, new in repls:
+    assert d.count(old) == 1, "launcher anchor missing/ambiguous: %r" % old
+    d = d.replace(old, new, 1)
+
+anchor = b"rem --- 7. Run, logging stdout+stderr"
+block = (
+    b"rem --- 6c. Vulkan RSX backend ------------------------------------------\r\n"
+    b"rem This exe contains only the Vulkan backend. Guest shader programs\r\n"
+    b"rem (HLSL -> SPIR-V through glslang) are enabled by this Vulkan package's\r\n"
+    b"rem launcher; the knobs below are optional diagnostics (uncomment to use).\r\n"
+    b"if not defined PS3RECOMP_VK_GUEST_PROGRAMS set \"PS3RECOMP_VK_GUEST_PROGRAMS=1\"\r\n"
+    b"rem set PS3RECOMP_VK_WINDOW=0\r\n"
+    b"rem set PS3RECOMP_VK_DEVICE=0\r\n"
+    b"rem set PS3RECOMP_VK_DUMP=logs\\frame.ppm\r\n"
+    b"rem set PS3RECOMP_VK_DUMP_EVERY=30\r\n"
+    b"\r\n"
+)
+assert d.count(anchor) == 1, "launcher anchor missing/ambiguous: %r" % anchor
+d = d.replace(anchor, block + anchor, 1)
+ps_after = [l for l in d.split(b"\r\n") if l.startswith(ps_prefix)]
+assert ps_after == ps_before, "PowerShell launch line changed"
+assert b"\r\n" in d and b"\n" not in d.replace(b"\r\n", b""), "CRLF not preserved"
+open(p, "wb").write(d)
+PYEOF
+fi
 cp "$DIST_SRC/README-WIN.txt" "$PKG/README-WIN.txt"
 printf '%s  EBOOT.elf\n' "$EBOOT_SHA" > "$PKG/EBOOT.elf.sha256"
 
@@ -305,6 +415,9 @@ while IFS= read -r dll; do
       cp "$SDL2_DLL" "$PKG/SDL2.dll"
       log "Copied SDL2.dll (imported by exe)"
       ;;
+    vulkan-1.dll)
+      die "exe statically imports vulkan-1.dll; the Vulkan loader must be loaded at run time (check for a stray link)"
+      ;;
     *)
       die "exe imports unexpected DLL '$dll' that is not a Windows system DLL and has no packaging rule"
       ;;
@@ -316,7 +429,9 @@ EXE_SHA=$(sha256sum "$PKG/LittleBigRecomp.exe" | awk '{print $1}')
   echo "ps3recomp_ref=$PS3RECOMP_REF"
   echo "ps3recomp_commit=$PS3_REV"
   echo "eboot_sha256=$EBOOT_SHA"
+  echo "rsx_backend=$RSX_BACKEND"
   echo "patch_set_sha256=$PATCH_HASH"
+  echo "vk_patch_sha256=$VK_PATCH_HASH"
   echo "exe_sha256=$EXE_SHA"
   echo "exe_bytes=$(stat -c%s "$PKG/LittleBigRecomp.exe")"
   echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"

@@ -91,6 +91,35 @@ services:
       - ../out:/out
       - lbp1-ccache:/ccache
 
+  # Vulkan RSX backend build variant (Vulkan-only LittleBigRecomp.exe):
+  # same xwin + clang-cl toolchain context as win-builder, but expects glslang
+  # built WITH SPIRV-Tools (apply docker/patches/win-builder-glslang.patch to
+  # docker/win-builder first; D3D12 builds are unaffected by it).
+  win-builder-vk:
+    <<: *image-defaults
+    image: lbp1:win-builder-vk
+    profiles: ["windows"]
+    build:
+      context: ./win-builder
+      args:
+        TOOLCHAIN: xwin
+        # user accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md)
+        ACCEPT_MSVC_LICENSE: "yes"
+    cpus: ${WIN_BUILDER_VK_CPUS:-8}
+    mem_limit: ${WIN_BUILDER_VK_MEM:-16g}
+    environment:
+      HOME: /tmp
+      PYTHONUNBUFFERED: "1"
+      CCACHE_DIR: /ccache
+      PS3_DISC: /disc
+      PS3RECOMP_DIR: /work/ps3recomp
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+      - lbp1-ccache:/ccache
+
   # llvm-mingw fallback toolchain; same context, different tag/build arg.
   win-builder-mingw:
     <<: *image-defaults

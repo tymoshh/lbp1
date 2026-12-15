@@ -13,13 +13,13 @@ export UID
 export GID="$(id -g)"
 
 known_services() {
-  printf '%s\n' tools ghidra win-builder win-builder-mingw linux-vk wine-runner rpcs3 switch-dev
+  printf '%s\n' tools ghidra win-builder win-builder-vk win-builder-mingw linux-vk wine-runner rpcs3 switch-dev
 }
 
 service_profile() {
   case "${1:-}" in
     tools|ghidra)              echo static ;;
-    win-builder|wine-runner)   echo windows ;;
+    win-builder|win-builder-vk|wine-runner) echo windows ;;
     win-builder-mingw)         echo windows-fallback ;;
     linux-vk)                  echo linux ;;
     rpcs3)                     echo oracle ;;

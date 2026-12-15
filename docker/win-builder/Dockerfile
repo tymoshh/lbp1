@@ -27,7 +27,8 @@
 # Cross-built Windows dependencies in the sysroot /opt/winsdk:
 #   - SDL2 (x86_64-w64-mingw32 dev package for mingw; VC x64 dev package for xwin)
 #   - Vulkan-Headers (headers only; the loader is loaded at run time)
-#   - glslang (static, HLSL front end on, ENABLE_OPT=OFF; CMake config installed)
+#   - glslang (static, HLSL front end on, ENABLE_OPT=ON with SPIRV-Tools at
+#     the commits in glslang's known_good.json; CMake config installed)
 #
 # Toolchain files installed in /opt/toolchains; LBP_WIN_TOOLCHAIN points at the
 # active one. ccache uses /ccache (mount the shared volume lbp1-ccache there).
@@ -46,6 +47,13 @@ ARG VULKAN_HEADERS_VERSION=vulkan-sdk-1.4.363.0
 ARG VULKAN_HEADERS_SHA256=4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e
 ARG GLSLANG_VERSION=16.7.0
 ARG GLSLANG_SHA256=68b6beb0d4575fdac61b0530a46a427993543124f751fd08954048b4bf6ec04e
+# SPIRV-Tools + SPIRV-Headers at the commits glslang 16.7.0's known_good.json
+# names: glslang must be built WITH SPIRV-Tools (ENABLE_OPT=ON) or the HLSL
+# path silently skips legalization and emits different/invalid SPIR-V.
+ARG SPIRV_TOOLS_COMMIT=bae21b0eccf2959ae63addd37723403a30eb1070
+ARG SPIRV_TOOLS_SHA256=a8dc95612d2d8f75b3b5a71030043f3bfb72e5038c446d6ca49a997b50482521
+ARG SPIRV_HEADERS_COMMIT=fb1379425b16e58dcbdda7be0f8604a7f5cdce78
+ARG SPIRV_HEADERS_SHA256=392a1bdee677e72186fa1bebca50231bc66a3c266ea3288a8aec5f2ff61e0074
 ARG XWIN_VERSION=0.10.0
 ARG XWIN_SHA256=d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88
 ARG XWIN_SDK_VERSION=10.0.26100
@@ -136,6 +144,10 @@ ARG VULKAN_HEADERS_VERSION
 ARG VULKAN_HEADERS_SHA256
 ARG GLSLANG_VERSION
 ARG GLSLANG_SHA256
+ARG SPIRV_TOOLS_COMMIT
+ARG SPIRV_TOOLS_SHA256
+ARG SPIRV_HEADERS_COMMIT
+ARG SPIRV_HEADERS_SHA256
 
 ENV PATH=/opt/llvm-mingw/bin:${PATH} \
     LBP_WIN_TOOLCHAIN=/opt/toolchains/win64-mingw.cmake
@@ -178,28 +190,41 @@ RUN set -eux; \
     cmake --install /tmp/vk-build; \
     rm -rf /tmp/vk-src /tmp/vk-build /tmp/vulkan-headers.tar.gz
 
-# glslang cross-built for Windows x64 (static, HLSL front end enabled).
+# glslang cross-built for Windows x64 (static, HLSL front end enabled, built
+# WITH SPIRV-Tools so the HLSL legalization passes are linked).
 RUN set -eux; \
     curl -fsSL -o /tmp/glslang.tar.gz \
         "https://github.com/KhronosGroup/glslang/archive/refs/tags/${GLSLANG_VERSION}.tar.gz"; \
     echo "${GLSLANG_SHA256}  /tmp/glslang.tar.gz" | sha256sum -c -; \
-    mkdir -p /tmp/glslang-src /tmp/glslang-build; \
+    curl -fsSL -o /tmp/spirv-tools.tar.gz \
+        "https://github.com/KhronosGroup/SPIRV-Tools/archive/${SPIRV_TOOLS_COMMIT}.tar.gz"; \
+    echo "${SPIRV_TOOLS_SHA256}  /tmp/spirv-tools.tar.gz" | sha256sum -c -; \
+    curl -fsSL -o /tmp/spirv-headers.tar.gz \
+        "https://github.com/KhronosGroup/SPIRV-Headers/archive/${SPIRV_HEADERS_COMMIT}.tar.gz"; \
+    echo "${SPIRV_HEADERS_SHA256}  /tmp/spirv-headers.tar.gz" | sha256sum -c -; \
+    mkdir -p /tmp/glslang-src /tmp/glslang-build \
+        /tmp/glslang-src/External/spirv-tools/external/spirv-headers; \
     tar -xzf /tmp/glslang.tar.gz -C /tmp/glslang-src --strip-components=1; \
+    tar -xzf /tmp/spirv-tools.tar.gz -C /tmp/glslang-src/External/spirv-tools --strip-components=1; \
+    tar -xzf /tmp/spirv-headers.tar.gz -C /tmp/glslang-src/External/spirv-tools/external/spirv-headers --strip-components=1; \
     cmake -S /tmp/glslang-src -B /tmp/glslang-build -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/win64-mingw.cmake \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/opt/winsdk \
         -DBUILD_SHARED_LIBS=OFF \
-        -DBUILD_EXTERNAL=OFF \
-        -DENABLE_OPT=OFF \
+        -DBUILD_EXTERNAL=ON \
+        -DENABLE_OPT=ON \
         -DENABLE_HLSL=ON \
         -DENABLE_GLSLANG_BINARIES=OFF \
         -DENABLE_PCH=OFF \
         -DGLSLANG_TESTS=OFF \
-        -DGLSLANG_ENABLE_INSTALL=ON; \
+        -DGLSLANG_ENABLE_INSTALL=ON \
+        -DSPIRV_SKIP_TESTS=ON \
+        -DSPIRV_SKIP_EXECUTABLES=ON; \
     cmake --build /tmp/glslang-build --parallel "$(nproc)"; \
     cmake --install /tmp/glslang-build; \
-    rm -rf /tmp/glslang-src /tmp/glslang-build /tmp/glslang.tar.gz
+    rm -rf /tmp/glslang-src /tmp/glslang-build /tmp/glslang.tar.gz \
+        /tmp/spirv-tools.tar.gz /tmp/spirv-headers.tar.gz
 
 RUN set -eux; \
     printf '%s\n' \
@@ -208,7 +233,9 @@ RUN set -eux; \
         "cmake_toolchain=/opt/toolchains/win64-mingw.cmake" \
         "SDL2=${SDL2_VERSION} (SDL2-devel-${SDL2_VERSION}-mingw.tar.gz)" \
         "Vulkan-Headers=${VULKAN_HEADERS_VERSION}" \
-        "glslang=${GLSLANG_VERSION} (static, ENABLE_HLSL=ON, ENABLE_OPT=OFF)" \
+        "SPIRV-Tools=${SPIRV_TOOLS_COMMIT}" \
+        "SPIRV-Headers=${SPIRV_HEADERS_COMMIT}" \
+        "glslang=${GLSLANG_VERSION} (static, ENABLE_HLSL=ON, ENABLE_OPT=ON with SPIRV-Tools)" \
         > /opt/toolchains/VERSION.txt; \
     cat /opt/toolchains/VERSION.txt
 
@@ -318,30 +345,50 @@ RUN set -eux; \
 
 ARG GLSLANG_VERSION
 ARG GLSLANG_SHA256
+ARG SPIRV_TOOLS_COMMIT
+ARG SPIRV_TOOLS_SHA256
+ARG SPIRV_HEADERS_COMMIT
+ARG SPIRV_HEADERS_SHA256
 
 # glslang cross-built for Windows x64 against the xwin MSVC CRT/SDK (static,
-# HLSL front end enabled). Same CRT flavour (/MD) as CMake's MSVC default.
+# HLSL front end enabled, built WITH SPIRV-Tools so the HLSL legalization
+# passes are linked). Built with the static CRT (/MT) because the Windows
+# LittleBigRecomp exe links statically (/MT) and lld-link rejects mixing
+# RuntimeLibrary MT and MD in one link.
 RUN set -eux; \
     curl -fsSL -o /tmp/glslang.tar.gz \
         "https://github.com/KhronosGroup/glslang/archive/refs/tags/${GLSLANG_VERSION}.tar.gz"; \
     echo "${GLSLANG_SHA256}  /tmp/glslang.tar.gz" | sha256sum -c -; \
-    mkdir -p /tmp/glslang-src /tmp/glslang-build; \
+    curl -fsSL -o /tmp/spirv-tools.tar.gz \
+        "https://github.com/KhronosGroup/SPIRV-Tools/archive/${SPIRV_TOOLS_COMMIT}.tar.gz"; \
+    echo "${SPIRV_TOOLS_SHA256}  /tmp/spirv-tools.tar.gz" | sha256sum -c -; \
+    curl -fsSL -o /tmp/spirv-headers.tar.gz \
+        "https://github.com/KhronosGroup/SPIRV-Headers/archive/${SPIRV_HEADERS_COMMIT}.tar.gz"; \
+    echo "${SPIRV_HEADERS_SHA256}  /tmp/spirv-headers.tar.gz" | sha256sum -c -; \
+    mkdir -p /tmp/glslang-src /tmp/glslang-build \
+        /tmp/glslang-src/External/spirv-tools/external/spirv-headers; \
     tar -xzf /tmp/glslang.tar.gz -C /tmp/glslang-src --strip-components=1; \
+    tar -xzf /tmp/spirv-tools.tar.gz -C /tmp/glslang-src/External/spirv-tools --strip-components=1; \
+    tar -xzf /tmp/spirv-headers.tar.gz -C /tmp/glslang-src/External/spirv-tools/external/spirv-headers --strip-components=1; \
     cmake -S /tmp/glslang-src -B /tmp/glslang-build -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE=/opt/toolchains/win64-clangcl.cmake \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/opt/winsdk \
+        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
         -DBUILD_SHARED_LIBS=OFF \
-        -DBUILD_EXTERNAL=OFF \
-        -DENABLE_OPT=OFF \
+        -DBUILD_EXTERNAL=ON \
+        -DENABLE_OPT=ON \
         -DENABLE_HLSL=ON \
         -DENABLE_GLSLANG_BINARIES=OFF \
         -DENABLE_PCH=OFF \
         -DGLSLANG_TESTS=OFF \
-        -DGLSLANG_ENABLE_INSTALL=ON; \
+        -DGLSLANG_ENABLE_INSTALL=ON \
+        -DSPIRV_SKIP_TESTS=ON \
+        -DSPIRV_SKIP_EXECUTABLES=ON; \
     cmake --build /tmp/glslang-build --parallel "$(nproc)"; \
     cmake --install /tmp/glslang-build; \
-    rm -rf /tmp/glslang-src /tmp/glslang-build /tmp/glslang.tar.gz
+    rm -rf /tmp/glslang-src /tmp/glslang-build /tmp/glslang.tar.gz \
+        /tmp/spirv-tools.tar.gz /tmp/spirv-headers.tar.gz
 
 RUN set -eux; \
     printf '%s\n' \
@@ -352,7 +399,9 @@ RUN set -eux; \
         "cmake_toolchain=/opt/toolchains/win64-clangcl.cmake" \
         "SDL2=${SDL2_VERSION} (SDL2-devel-${SDL2_VERSION}-VC.zip)" \
         "Vulkan-Headers=${VULKAN_HEADERS_VERSION}" \
-        "glslang=${GLSLANG_VERSION} (static, ENABLE_HLSL=ON, ENABLE_OPT=OFF)" \
+        "SPIRV-Tools=${SPIRV_TOOLS_COMMIT}" \
+        "SPIRV-Headers=${SPIRV_HEADERS_COMMIT}" \
+        "glslang=${GLSLANG_VERSION} (static, ENABLE_HLSL=ON, ENABLE_OPT=ON with SPIRV-Tools)" \
         > /opt/toolchains/VERSION.txt; \
     cat /opt/toolchains/VERSION.txt
 

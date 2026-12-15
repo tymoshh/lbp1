@@ -1,0 +1,22 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3a0e696..a0cf985 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -64,7 +64,16 @@ target_link_libraries(LittleBigRecomp PRIVATE ps3recomp_runtime)
+ if(WIN32)
+     # D3D12 backend + Win32 timers. lld-link honours the #pragma comment(lib)
+     # directives too, but list them explicitly so the link deps are visible.
+-    target_link_libraries(LittleBigRecomp PRIVATE d3d12 dxgi d3dcompiler winmm user32 gdi32)
++    # The D3D12 renderer libraries are only linked when the D3D12 backend is
++    # compiled in (PS3RECOMP_RSX_BACKEND from the ps3recomp subdirectory,
++    # default d3d12 on Windows); a Vulkan-only exe must not import
++    # d3d12.dll/dxgi.dll, and the Vulkan loader is loaded at run time. Win32
++    # timers/window libs are shared by both backends.
++    string(TOLOWER "${PS3RECOMP_RSX_BACKEND}" LBP_RSX_BACKEND_LC)
++    if(NOT LBP_RSX_BACKEND_LC STREQUAL "vulkan")
++        target_link_libraries(LittleBigRecomp PRIVATE d3d12 dxgi d3dcompiler)
++    endif()
++    target_link_libraries(LittleBigRecomp PRIVATE winmm user32 gdi32)
+     target_compile_definitions(LittleBigRecomp PRIVATE _CRT_SECURE_NO_WARNINGS)
+     # Long-path + UTF-8 ACP application manifest. longPathAware lifts the
+     # Win32 260-char limit when the machine also has LongPathsEnabled=1;

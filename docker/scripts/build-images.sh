@@ -28,13 +28,17 @@ build_one() {
   fi
 
   local args=("$@")
-  if [ "$service" = "win-builder" ] && [ ${#args[@]} -eq 0 ]; then
+  if { [ "$service" = "win-builder" ] || [ "$service" = "win-builder-vk" ]; } && [ ${#args[@]} -eq 0 ]; then
     # user accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md)
     # Kept in sync with docker/compose.yml (win-builder build.args).
     args=(--build-arg ACCEPT_MSVC_LICENSE=yes --build-arg TOOLCHAIN=xwin)
   fi
 
-  echo "==> Building lbp1:$service (profile: $profile, context: docker/$([ "$service" = win-builder-mingw ] && echo win-builder || echo "$service"))"
+  local ctx="$service"
+  case "$service" in
+    win-builder|win-builder-vk|win-builder-mingw) ctx=win-builder ;;
+  esac
+  echo "==> Building lbp1:$service (profile: $profile, context: docker/$ctx)"
   if [ ${#args[@]} -gt 0 ]; then
     compose_p "$profile" build "${args[@]}" "$service"
   else
@@ -52,7 +56,7 @@ shift
 
 if [ "$name" = "all" ]; then
   # All Phase A images; switch-dev (profile phaseB) is deliberately excluded.
-  for svc in tools ghidra win-builder win-builder-mingw linux-vk wine-runner rpcs3; do
+  for svc in tools ghidra win-builder win-builder-vk win-builder-mingw linux-vk wine-runner rpcs3; do
     build_one "$svc"
   done
 else

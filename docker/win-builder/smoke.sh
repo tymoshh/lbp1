@@ -27,6 +27,10 @@ PROBE_DIR=${PROBE_DIR:-/tmp/win-builder-smoke-probe}
 
 echo "== versions =="
 cat /opt/toolchains/VERSION.txt
+grep -q "ENABLE_OPT=ON with SPIRV-Tools" /opt/toolchains/VERSION.txt || {
+    echo "error: glslang in this image was built without SPIRV-Tools (ENABLE_OPT=OFF)" >&2
+    exit 1
+}
 echo "LBP_WIN_TOOLCHAIN=${LBP_WIN_TOOLCHAIN:?LBP_WIN_TOOLCHAIN is not set}"
 cmake --version | head -1
 ninja --version
@@ -67,11 +71,22 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# glslang/SPIRV-Tools in this image are static-CRT (/MT) so they link into
+# the static-CRT LittleBigRecomp exe; build the probe the same way.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+
 # The mingw SDL2 config otherwise forces -mwindows, which expects WinMain
 # instead of the probe's plain main().
 set(SDL2_NO_MWINDOWS ON)
 find_package(SDL2 CONFIG REQUIRED)
 find_package(glslang CONFIG REQUIRED)
+# glslang 16.7.0 with ENABLE_OPT=ON installs a config that requires
+# SPIRV-Tools-opt; require it explicitly so the probe proves legalization is
+# linked, not merely that the HLSL front end compiles.
+find_package(SPIRV-Tools-opt CONFIG REQUIRED)
+if(NOT TARGET SPIRV-Tools-opt)
+    message(FATAL_ERROR "SPIRV-Tools-opt target missing; glslang was built without SPIRV-Tools legalization")
+endif()
 
 add_executable(win_builder_probe main.cpp)
 target_include_directories(win_builder_probe PRIVATE /opt/winsdk/include)
@@ -79,6 +94,7 @@ target_link_libraries(win_builder_probe PRIVATE
     SDL2::SDL2
     glslang::glslang
     glslang::SPIRV
+    SPIRV-Tools-opt
     d3d12
     dxgi
     d3dcompiler
@@ -106,7 +122,58 @@ cat > "$PROBE_DIR/src/main.cpp" <<'CPP'
 #define SDL_MAIN_HANDLED 1
 #include <SDL.h>
 #include <glslang/Public/ShaderLang.h>
+#include <glslang/Public/ResourceLimits.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
+#include <spirv-tools/libspirv.hpp>
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+static bool compile_hlsl(EShLanguage lang, const char* src, std::vector<unsigned int>& spirv)
+{
+    const EShMessages msgs =
+        (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl);
+    glslang::TShader shader(lang);
+    const char* strings[1] = { src };
+    shader.setStrings(strings, 1);
+    shader.setEnvInput(glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
+    shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
+    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+    shader.setEntryPoint("main");
+    shader.setAutoMapBindings(true);
+    shader.setAutoMapLocations(true);
+    shader.setShiftBinding(glslang::EResTexture, 8);
+    shader.setShiftBinding(glslang::EResSampler, 8);
+    if (!shader.parse(GetDefaultResources(), 100, false, msgs)) {
+        std::fprintf(stderr, "HLSL parse failed: %s\n", shader.getInfoLog());
+        return false;
+    }
+    glslang::TProgram program;
+    program.addShader(&shader);
+    if (!program.link(msgs)) {
+        std::fprintf(stderr, "HLSL link failed: %s\n", program.getInfoLog());
+        return false;
+    }
+    if (!program.mapIO()) {
+        std::fprintf(stderr, "HLSL mapIO failed: %s\n", program.getInfoLog());
+        return false;
+    }
+    spv::SpvBuildLogger logger;
+    glslang::SpvOptions opts;
+    opts.disableOptimizer = false;   /* run the HLSL legalization passes */
+    opts.validate = true;            /* SPIRV-Tools validator inside glslang */
+    glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &logger, &opts);
+    if (spirv.empty()) {
+        std::fprintf(stderr, "GlslangToSpv produced no SPIR-V: %s\n",
+                     logger.getAllMessages().c_str());
+        return false;
+    }
+    if (!logger.getAllMessages().empty())
+        std::fprintf(stderr, "glslang/SPIRV-Tools messages: %s\n",
+                     logger.getAllMessages().c_str());
+    return true;
+}
 
 int main()
 {
@@ -126,11 +193,44 @@ int main()
     SDL_version v{};
     SDL_GetVersion(&v);
 
-    /* glslang C++ library + SPIRV backend link. */
+    /* glslang + SPIRV-Tools: compile HLSL to legalized SPIR-V exactly as
+     * libs/video/rsx_shader_spirv.cpp drives it, then validate the output
+     * with the SPIRV-Tools API directly. */
     if (!glslang::InitializeProcess())
         return 1;
-    glslang::TShader shader(EShLangVertex);
-    (void)shader;
+
+    const char* vs_src =
+        "struct VSIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };\n"
+        "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+        "VSOut main(VSIn i) { VSOut o; o.pos = i.pos; o.uv = i.uv; return o; }\n";
+    const char* fs_src =
+        "Texture2D tex0 : register(t0);\n"
+        "SamplerState samp0 : register(s0);\n"
+        "struct FSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+        "float4 main(FSIn i) : SV_Target { return tex0.Sample(samp0, i.uv); }\n";
+
+    std::vector<unsigned int> vs, fs;
+    if (!compile_hlsl(EShLangVertex, vs_src, vs)) return 2;
+    if (!compile_hlsl(EShLangFragment, fs_src, fs)) return 3;
+
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_0);
+    if (!tools.IsValid()) return 4;
+    std::string errs;
+    tools.SetMessageConsumer([&errs](spv_message_level_t, const char*,
+                                     const spv_position_t&, const char* m) {
+        errs += m;
+    });
+    if (!tools.Validate(vs)) {
+        std::fprintf(stderr, "SPIRV-Tools rejected vertex SPIR-V: %s\n", errs.c_str());
+        return 5;
+    }
+    if (!tools.Validate(fs)) {
+        std::fprintf(stderr, "SPIRV-Tools rejected fragment SPIR-V: %s\n", errs.c_str());
+        return 6;
+    }
+    std::printf("HLSL -> SPIR-V OK: vertex %zu words, fragment %zu words; "
+                "SPIRV-Tools validation OK\n", vs.size(), fs.size());
+
     glslang::FinalizeProcess();
     return 0;
 }
