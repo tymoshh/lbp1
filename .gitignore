@@ -55,3 +55,6 @@ __pycache__/
 Thumbs.db
 Desktop.ini
 compile_commands.json
+
+# Build output containing lifted game code: never commit
+dist/
