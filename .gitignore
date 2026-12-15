@@ -1,0 +1,57 @@
+# ---------------------------------------------------------------------------
+# Superproject ignores for LittleBigPlanet 1 static recompilation (LBP1)
+# Never commit game data, keys, lifted output, runtime dumps, or build trees.
+# Does NOT ignore submodules (LittleBigRecomp/, ps3recomp/, rpcs3/, deko3d/)
+# or docker/ and its scripts.
+# ---------------------------------------------------------------------------
+
+# Game images and extracted disc trees
+lbp1.iso
+*.iso
+*.PUP
+*.pup
+EBOOT.elf
+EBOOT.BIN
+lbp1disc/
+game/
+disc/
+hdd/
+vfs/
+dev_flash/
+run/
+spu_miss/
+
+# Analysis / lifted output (generated; local only)
+analysis/
+**/src/recomp/
+**/src/gen/
+**/src/spu_gen/
+
+# Build / output directories
+out/
+build*/
+.tmp/
+.ccache/
+__pycache__/
+*.pyc
+
+# Runtime captures and diagnostic dumps
+*.rrc
+*.rrc.gz
+*.wav
+*.ppm
+*.dmp
+
+# Logs
+*.log
+
+# Editor / OS junk
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+compile_commands.json

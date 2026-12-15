@@ -1,0 +1,214 @@
+# Orchestration for the lbp1 Docker images.
+#
+# Run through the root Makefile (`make help`) or the scripts in docker/scripts/
+# so UID/GID, `out/` creation and image-existence checks are handled for you.
+#
+# Conventions:
+#   * image: lbp1:<service>
+#   * build context = docker/<name> ONLY (no repo-root context)
+#   * bind mounts: repo -> /work, disc -> /disc (ro), iso -> /iso/lbp1.iso (ro),
+#     out/ -> /out
+#   * named volumes: lbp1-ccache (/ccache), lbp1-rpcs3-config (/config,
+#     holds RPCS3 config + dev_flash + dev_hdd0)
+#   * runs as the invoking host UID/GID, working_dir /work, never privileged.
+#   * profiles let `docker compose --profile windows build` build only what you
+#     ask for (static, windows, windows-fallback, linux, oracle, phaseB).
+
+name: lbp1
+
+x-image-defaults: &image-defaults
+  user: "${UID:-1000}:${GID:-1000}"
+  working_dir: /work
+  # Host is RHEL-like with SELinux Enforcing, but Docker's daemon on this host
+  # runs containers as spc_t and bind mounts work without relabelling. On a
+  # SELinux-confined daemon, `label=disable` avoids relabelling the repo,
+  # lbp1disc/ and the 7.7 GB lbp1.iso. See docker/README.md (SELinux).
+  security_opt:
+    - label=disable
+  init: true
+
+services:
+  tools:
+    <<: *image-defaults
+    image: lbp1:tools
+    profiles: ["static"]
+    build:
+      context: ./tools
+    cpus: ${TOOLS_CPUS:-4}
+    mem_limit: ${TOOLS_MEM:-8g}
+    environment:
+      HOME: /tmp
+      PYTHONUNBUFFERED: "1"
+      CCACHE_DIR: /ccache
+      PS3_DISC: /disc
+      PS3_ISO: /iso/lbp1.iso
+      PS3RECOMP_DIR: /work/ps3recomp
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+      - lbp1-ccache:/ccache
+
+  ghidra:
+    <<: *image-defaults
+    image: lbp1:ghidra
+    profiles: ["static", "oracle"]
+    build:
+      context: ./ghidra
+    cpus: ${GHIDRA_CPUS:-4}
+    mem_limit: ${GHIDRA_MEM:-12g}
+    environment:
+      HOME: /tmp
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+
+  win-builder:
+    <<: *image-defaults
+    image: lbp1:win-builder
+    profiles: ["windows"]
+    build:
+      context: ./win-builder
+      args:
+        TOOLCHAIN: xwin
+        # user accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md)
+        ACCEPT_MSVC_LICENSE: "yes"
+    cpus: ${WIN_BUILDER_CPUS:-8}
+    mem_limit: ${WIN_BUILDER_MEM:-16g}
+    environment:
+      HOME: /tmp
+      PYTHONUNBUFFERED: "1"
+      CCACHE_DIR: /ccache
+      PS3_DISC: /disc
+      PS3RECOMP_DIR: /work/ps3recomp
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+      - lbp1-ccache:/ccache
+
+  # llvm-mingw fallback toolchain; same context, different tag/build arg.
+  win-builder-mingw:
+    <<: *image-defaults
+    image: lbp1:win-builder-mingw
+    profiles: ["windows-fallback"]
+    build:
+      context: ./win-builder
+      args:
+        TOOLCHAIN: mingw
+    cpus: ${WIN_BUILDER_MINGW_CPUS:-8}
+    mem_limit: ${WIN_BUILDER_MINGW_MEM:-16g}
+    environment:
+      HOME: /tmp
+      PYTHONUNBUFFERED: "1"
+      CCACHE_DIR: /ccache
+      PS3_DISC: /disc
+      PS3RECOMP_DIR: /work/ps3recomp
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+      - lbp1-ccache:/ccache
+
+  linux-vk:
+    <<: *image-defaults
+    image: lbp1:linux-vk
+    profiles: ["linux"]
+    build:
+      context: ./linux-vk
+    cpus: ${LINUX_VK_CPUS:-4}
+    mem_limit: ${LINUX_VK_MEM:-8g}
+    environment:
+      HOME: /tmp
+      PYTHONUNBUFFERED: "1"
+      CCACHE_DIR: /ccache
+      PS3_DISC: /disc
+      PS3_ISO: /iso/lbp1.iso
+      PS3RECOMP_DIR: /work/ps3recomp
+      PS3_VFS_ROOT: /work/out/hdd
+      PS3_DEV_FLASH: /config/rpcs3/dev_flash
+      SPU_INTERP_UNLIFTED: "1"
+      PS3_NET_SOCKETS: "1"
+      XDG_CONFIG_HOME: /config
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+      - lbp1-ccache:/ccache
+      - lbp1-rpcs3-config:/config
+
+  wine-runner:
+    <<: *image-defaults
+    image: lbp1:wine-runner
+    profiles: ["windows"]
+    build:
+      context: ./wine-runner
+    cpus: ${WINE_RUNNER_CPUS:-4}
+    mem_limit: ${WINE_RUNNER_MEM:-8g}
+    environment:
+      HOME: /tmp
+      WINEPREFIX: /work/out/wineprefix
+      WINEARCH: win64
+      PS3_DISC: /disc
+      PS3_ISO: /iso/lbp1.iso
+      PS3_VFS_ROOT: /work/out/hdd
+      PS3_DEV_FLASH: /config/rpcs3/dev_flash
+      SPU_INTERP_UNLIFTED: "1"
+      PS3_NET_SOCKETS: "1"
+      XDG_CONFIG_HOME: /config
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+      - lbp1-rpcs3-config:/config
+
+  rpcs3:
+    <<: *image-defaults
+    image: lbp1:rpcs3
+    profiles: ["oracle"]
+    build:
+      context: ./rpcs3
+    cpus: ${RPCS3_CPUS:-4}
+    mem_limit: ${RPCS3_MEM:-8g}
+    environment:
+      HOME: /tmp
+      PS3_DISC: /disc
+      PS3_ISO: /iso/lbp1.iso
+      XDG_CONFIG_HOME: /config
+      XDG_CACHE_HOME: /config
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+      - lbp1-rpcs3-config:/config
+
+  # PHASE B (later, not now): devkitA64 / libnx / deko3d. Do not build in Phase A.
+  switch-dev:
+    <<: *image-defaults
+    image: lbp1:switch-dev
+    profiles: ["phaseB"]
+    build:
+      context: ./switch-dev
+    cpus: ${SWITCH_DEV_CPUS:-4}
+    mem_limit: ${SWITCH_DEV_MEM:-8g}
+    environment:
+      HOME: /tmp
+    volumes:
+      - ..:/work
+      - ../lbp1disc:/disc:ro
+      - ../lbp1.iso:/iso/lbp1.iso:ro
+      - ../out:/out
+
+volumes:
+  lbp1-ccache:
+    name: lbp1-ccache
+  lbp1-rpcs3-config:
+    name: lbp1-rpcs3-config

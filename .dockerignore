@@ -1,0 +1,53 @@
+# Repo-root Docker build context excludes.
+# Per-image builds use context: ./<name> under docker/ (their own
+# docker/<name>/.dockerignore if present — the repo-root file is not used for
+# those contexts). This file only matters for anyone building with the repo
+# root as context.
+.git
+.gitmodules
+.git/**
+.tmp
+.tmp/**
+
+# Game data / huge or sensitive trees
+lbp1.iso
+*.iso
+lbp1disc
+game
+disc
+hdd
+vfs
+dev_flash
+rpcs3
+rpcs3/**
+
+# Derived / generated artefacts
+analysis
+**/analysis
+out
+**/out
+**/src/recomp
+**/src/gen
+**/src/spu_gen
+build*
+**/build*
+**/.ccache
+**/__pycache__
+**/*.pyc
+
+# Captures / dumps / logs
+**/*.rrc
+**/*.rrc.gz
+**/*.wav
+**/*.ppm
+**/*.dmp
+**/*.log
+
+# Editor / OS junk
+.vscode
+.idea
+**/.DS_Store
+**/Thumbs.db
+**/*.swp
+**/*.swo
+**/*~
