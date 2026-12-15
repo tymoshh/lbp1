@@ -1,0 +1,9 @@
+[submodule "deko3d"]
+	path = deko3d
+	url = https://github.com/devkitPro/deko3d
+[submodule "LittleBigRecomp"]
+	path = LittleBigRecomp
+	url = https://github.com/benjidotsh/LittleBigRecomp
+[submodule "ps3recomp"]
+	path = ps3recomp
+	url = https://github.com/benjidotsh/ps3recomp
