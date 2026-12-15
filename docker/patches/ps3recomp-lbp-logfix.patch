@@ -1,0 +1,1598 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 75940fd..8856fce 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -549,6 +549,7 @@ if(UNIX)
+             libs/video/rsx_shader_msl.cpp
+             libs/video/rsx_vp_decompiler.c
+             libs/video/rsx_fp_decompiler.c
++            runtime/ps3_log.c
+         )
+         target_include_directories(test_shader_msl PRIVATE
+             "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index f2b4c11..cd94e45 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -12,6 +12,7 @@
+ 
+ #include <time.h>
+ #include "cellPad.h"
++#include "../../runtime/ps3_log.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -653,7 +654,8 @@ skip_inject: ;
+                   data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((ev[i].mask >> 8) & 0xFF);
+                   static int said[32];
+                   if (!said[i]) { said[i] = 1;
+-                      printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", ev[i].t, ev[i].mask); }
++                      if (ps3_log_verbose())
++                          printf("[cellPad] PAD_SCRIPT t=%.1fs press 0x%04X\n", ev[i].t, ev[i].mask); }
+               }
+           }
+       } }
+@@ -685,7 +687,8 @@ skip_inject: ;
+                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
+                       int n = (int)strtol(rest, 0, 0);
+                       if (m) { held_mask = m; held_n = n > 0 ? n : 40;
+-                               printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
++                               if (ps3_log_verbose()) {
++                                   printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); } }
+                   }
+                   fclose(f);
+                   if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index ca03acd..97f42e7 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -314,7 +314,7 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
+             uint32_t taskset_ea = (uint32_t)vm_read64(ea + EF_ADDR);
+             u32 taskId = vm_read8(ea + EF_WAITING_TASK_ID + s);
+             if (ps3_log_verbose())
+-                fprintf(stderr, "[cellSpurs] EventFlagSet 0x%08X satisfies SPU task "
++                ps3_log_errf("[cellSpurs] EventFlagSet 0x%08X satisfies SPU task "
+                         "slot %d (taskset=0x%08X task=%u)\n", ea, s, taskset_ea, taskId);
+             spu_taskset_signal_task(taskset_ea, taskId);
+         }
+@@ -370,10 +370,10 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
+                 spu_taskset_latch_wake(taskset_ea);
+             }
+             static int _n = 0;
+-            if (woke && _n++ < 12)
+-                fprintf(stderr, "[cellSpurs] EventFlagSet 0x%08X woke %d parked "
+-                                "task(s) on taskset 0x%08X (no wait slot)\n",
+-                        ea, woke, taskset_ea);
++            if (woke && ps3_log_verbose() && _n++ < 12)
++                ps3_log_errf("[cellSpurs] EventFlagSet 0x%08X woke %d parked "
++                             "task(s) on taskset 0x%08X (no wait slot)\n",
++                             ea, woke, taskset_ea);
+         }
+     }
+ }
+@@ -1968,8 +1968,8 @@ s32 cellSpursEventFlagSet(CellSpursEventFlag* eventFlag, u16 bits)
+     if (!sync)
+         return CELL_SPURS_TASK_ERROR_STAT;
+ 
+-    { static int _n=0; if (_n++ < 40 || (_n%1000)==0)
+-        fprintf(stderr, "[cellSpurs] EventFlagSet#%d flagEA=0x%08X bits=0x%04X "
++    if (ps3_log_verbose()) { static int _n=0; if (_n++ < 40 || (_n%1000)==0)
++        ps3_log_errf("[cellSpurs] EventFlagSet#%d flagEA=0x%08X bits=0x%04X "
+                 "events=0x%04X used=0x%04X pend=0x%04X mode=0x%04X\n",
+                 _n, ea, (unsigned)bits,
+                 vm_read16(ea + EF_EVENTS), vm_read16(ea + EF_SPU_USED_SLOTS),
+@@ -2054,21 +2054,21 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+ 
+         if (!ef_wait_timed(sync, 2)) {
+             /* Report the stall once per second, naming what would have to run. */
+-            if (++waits % 500 == 0) {
++            if ((++waits % 500) == 0 && ps3_log_verbose()) {
+                 static int _n = 0;
+                 if (_n < 24) { _n++;
+-                    fprintf(stderr, "[cellSpurs] EventFlagWait BLOCKED tid=%lu %us on pattern 0x%04X "
++                    ps3_log_errf("[cellSpurs] EventFlagWait BLOCKED tid=%lu %us on pattern 0x%04X "
+                                     "(mode=%s, bits=0x%04X) flagEA=0x%08X -- waiting for an SPU "
+                                     "workload to cellSpursEventFlagSet it\n",
+                             (unsigned long)GetCurrentThreadId(), waits / 500, pattern,
+                             mode == CELL_SPURS_EVENT_FLAG_AND ? "AND" : "OR",
+                             current, ea);
+-                    fflush(stderr);
+                 }
+             }
+             if (s_force && waits >= 1000) {
+-                fprintf(stderr, "[cellSpurs] EventFlagWait: SPURS_EF_FORCE -- faking pattern "
+-                                "0x%04X (NOT real; A/B only)\n", pattern);
++                if (ps3_log_verbose())
++                    ps3_log_errf("[cellSpurs] EventFlagWait: SPURS_EF_FORCE -- faking pattern "
++                                    "0x%04X (NOT real; A/B only)\n", pattern);
+                 vm_write16(ea + EF_EVENTS, (u16)(current | pattern));
+             }
+         }
+@@ -2080,8 +2080,8 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
+     vm_write16(bits_ea, current);
+     u16 received = (mode == CELL_SPURS_EVENT_FLAG_AND) ? pattern
+                                                        : (u16)(current & pattern);
+-    { static int _n = 0; if (_n++ < 40)
+-        fprintf(stderr, "[cellSpurs] EventFlagWait WAKE tid=%lu flagEA=0x%08X "
++    if (ps3_log_verbose()) { static int _n = 0; if (_n++ < 40)
++        ps3_log_errf("[cellSpurs] EventFlagWait WAKE tid=%lu flagEA=0x%08X "
+                 "pattern=0x%04X got=0x%04X (waits=%u)\n",
+                 (unsigned long)GetCurrentThreadId(), ea, pattern, current, waits); }
+     if (vm_read8(ea + EF_CLEAR_MODE) == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO) {
+diff --git a/libs/system/sysPrxForUser.c b/libs/system/sysPrxForUser.c
+index f6e4e31..1be90d5 100644
+--- a/libs/system/sysPrxForUser.c
++++ b/libs/system/sysPrxForUser.c
+@@ -6,6 +6,7 @@
+  * Heap uses standard malloc with tracking.
+  */
+ 
++#include "../../runtime/ps3_log.h"
+ #include "sysPrxForUser.h"
+ #include <ps3emu/guest_call.h>
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32: translate + byte-swap */
+@@ -194,6 +195,7 @@ void sys_process_exit(s32 exitcode)
+ #endif
+         }
+     }
++    fflush(stdout);
+     exit(exitcode);
+ }
+ 
+@@ -730,7 +732,8 @@ s32 sys_lwcond_signal_all(sys_lwcond_t_hle* lwcond)
+ s32 sys_lwcond_wait(sys_lwcond_t_hle* lwcond, u64 timeout)
+ {
+     YZ_XLAT(lwcond, sys_lwcond_t_hle*);
+-    fprintf(stderr, "[WAIT] lwcond_wait(timeout=%llu)\n", (unsigned long long)timeout);
++    if (ps3_log_verbose())
++        ps3_log_errf("[WAIT] lwcond_wait(timeout=%llu)\n", (unsigned long long)timeout);
+     if (!lwcond) return CELL_EFAULT;
+ 
+     u32 cslot = lwcond->lwcond_queue - 1;
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index da009b4..c2809b4 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -11,6 +11,7 @@
+ #include "rsx_live_draw.h"
+ #include "rsx_draw_engine.h"
+ #include "cellGcmSys.h"
++#include "../../runtime/ps3_log.h"
+ #include "../../runtime/platform/win32_compat.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (translate + byte-swap, OOB-safe) */
+ #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
+@@ -1029,7 +1030,7 @@ static void nv3089_blit(void)
+                  cellGcmResolveLocated(_dl, s_gcm2d.dst_offset), dst_pitch, _dl?"LOCAL":"MAIN",
+                  out_x, out_y, 10); }
+         static int _w = 0;
+-        if (_w++ < 4) printf("[NV3089] unsupported colour format 0x%X, blit skipped\n", f);
++        if (_w++ < 4) ps3_log_errf("[NV3089] unsupported colour format 0x%X, blit skipped\n", f);
+         return;
+     }
+     int src_local = (s_nv3089.src_dma != 0xFEED0001u);
+@@ -1196,10 +1197,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+     static int warned = 0, wcap = -1;
+     if (wcap < 0) { const char* e = getenv("GCM2D_DBG"); wcap = e ? atoi(e) : 8; }
+     if (warned < wcap) { warned++;
+-        printf("[GCM2D-UNH] subch %u method 0x%04X data=0x%08X\n", subch, method, data); }
+-    if (0)
+-        printf("[cellGcmSys] FIFO subch %u method 0x%04X (unhandled 2D engine)\n",
+-               subch, method);
++        ps3_log_errf("[GCM2D-UNH] subch %u method 0x%04X data=0x%08X\n", subch, method, data); }
+ }
+ 
+ /* Present gate for the ticker: a flip is ready once the drain has consumed
+@@ -2549,7 +2547,8 @@ void cellGcmSetSecondVHandler(CellGcmSecondVHandler handler)
+ /* NID: 0x0B4B62D5 */
+ void cellGcmSetUserHandler(CellGcmUserHandler handler)
+ {
+-    printf("[cellGcmSys] SetUserHandler(opd=0x%08X)\n", (unsigned)(size_t)handler);
++    if (ps3_log_verbose())
++        printf("[cellGcmSys] SetUserHandler(opd=0x%08X)\n", (unsigned)(size_t)handler);
+     s_user_handler_opd = (u32)(size_t)handler;
+     s_user_handler = handler;
+     gcm_update_handler_mask();
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 859fe57..42d1bef 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <stdlib.h>
++#include "../../runtime/ps3_log.h"
+ #include "rsx_fp_decompiler.h"
+ #include <stdio.h>
+ #include <string.h>
+@@ -558,7 +559,7 @@ static int rsx_fp_decompile_internal(
+              (tex_cube_mask & (1u << u)))) {
+             static u32 n_layout_errors;
+             if (n_layout_errors++ < 32)
+-                fprintf(stderr, "[RSX fp] unsupported depth comparison layout on texture unit %u\n", u);
++                ps3_log_errf("[RSX fp] unsupported depth comparison layout on texture unit %u\n", u);
+             return -1;
+         }
+     u32 buffered_constant_count = 0;
+@@ -633,7 +634,7 @@ static int rsx_fp_decompile_internal(
+              opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
+             static u32 n_fetch_errors;
+             if (n_fetch_errors++ < 32)
+-                fprintf(stderr, "[RSX fp] unsupported depth comparison fetch on texture unit %u\n", tex_unit);
++                ps3_log_errf("[RSX fp] unsupported depth comparison fetch on texture unit %u\n", tex_unit);
+             return -1;
+         }
+         int is_branch = (w2 & FP_BRANCH) ? 1 : 0;
+@@ -762,7 +763,7 @@ static int rsx_fp_decompile_internal(
+             (opcode == OP_TXD || opcode == OP_TEXBEM || opcode == OP_TXPBEM)) {
+             static u32 reported;
+             if (reported++ < 32)
+-                fprintf(stderr, "[RSX fp] gamma fetch opcode %u unsupported on unit %u\n", opcode, tex_unit);
++                ps3_log_errf("[RSX fp] gamma fetch opcode %u unsupported on unit %u\n", opcode, tex_unit);
+             return -1;
+         }
+ 
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 593e757..eaa0a0f 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -64,6 +64,7 @@
+ #  include <dlfcn.h>
+ #endif
+ 
++#include "../../runtime/ps3_log.h"
+ #include "rsx_vulkan_backend.h"
+ #include "rsx_vertex_fetch.h"
+ #include "rsx_texture_layout.h"
+@@ -254,7 +255,7 @@ typedef struct vk_state {
+ 
+ static vk_state s_vk;
+ 
+-#define VK_LOG(...)  fprintf(stderr, "[RSX vulkan] " __VA_ARGS__)
++#define VK_LOG(...)  ps3_log_errf("[RSX vulkan] " __VA_ARGS__)
+ #define VK_CHECK(call, what)                                               \
+     do { VkResult r_ = (call);                                             \
+          if (r_ != VK_SUCCESS) {                                           \
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index fbea2d7..65fddeb 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -13,6 +13,7 @@
+  * Context-aware HLE: guest pointers (path, buffers, out params) are read/written
+  * through vm_base in big-endian.
+  */
++#include "../ps3_log.h"
+ #include "ppu_recomp.h"      /* ppu_context */
+ #include "../../libs/filesystem/edat.h"
+ #include "ps3emu/nid.h"      /* ps3_compute_nid */
+@@ -313,7 +314,7 @@ static void cellFsOpen(ppu_context* ctx)
+           { const char* want = getenv("FS_STACK");
+             if (want && *want && strstr(gpath, want)) ydkj_host_bt("fs-open");
+           } }
+-      else fprintf(stderr, "[fs] open '%s' -> fd %d\n", gpath, fd); }
++      else if (ps3_log_info_on()) ps3_log_errf("[fs] open '%s' -> fd %d\n", gpath, fd); }
+     if (getenv("PS3_FSLOG_BT") && strstr(gpath, ".usm")) {
+         /* Resolve to GUEST functions (raw host RVAs are useless here): this tells us
+          * which criMv/criFs function opened the movie, so the reader-attach path
+@@ -495,15 +496,15 @@ static void cellFsRead(ppu_context* ctx)
+       tot+=n;
+       if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
+       int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
+-      if(_n++<50 || first_for_fd || getenv("FS_READ_ALL"))
+-        fprintf(stderr,"[fs] read fd=%d nbytes=%llu -> %zu (magic=%02X%02X%02X%02X, total=%llu)%s\n",
++      if ((_n++<50 || first_for_fd || getenv("FS_READ_ALL")) && ps3_log_info_on())
++        ps3_log_errf("[fs] read fd=%d nbytes=%llu -> %zu (magic=%02X%02X%02X%02X, total=%llu)%s\n",
+                 fd,(unsigned long long)nbytes,n,vm_base[buf],vm_base[buf+1],vm_base[buf+2],vm_base[buf+3],
+                 (unsigned long long)tot, first_for_fd?"  <= FIRST READ ON THIS FD":"");
+-      if (getenv("FS_READ_PATH") && fd>=0 && fd<64 && g_fd_path[fd][0])
+-          fprintf(stderr, "        from %s\n", g_fd_path[fd]);
+-      if ((_n % 2000)==0) { fprintf(stderr,"[fs] read summary after %d reads:",_n);
+-          for (int i=0;i<64;i++) if (cnt_fd[i]) fprintf(stderr," fd%d=%ux/%lluB",i,cnt_fd[i],(unsigned long long)per_fd[i]);
+-          fprintf(stderr,"\n"); } }
++      if (ps3_log_info_on() && getenv("FS_READ_PATH") && fd>=0 && fd<64 && g_fd_path[fd][0])
++          ps3_log_errf("        from %s\n", g_fd_path[fd]);
++      if ((_n % 2000)==0 && ps3_log_info_on()) { ps3_log_errf("[fs] read summary after %d reads:",_n);
++          for (int i=0;i<64;i++) if (cnt_fd[i]) ps3_log_errf(" fd%d=%ux/%lluB",i,cnt_fd[i],(unsigned long long)per_fd[i]);
++          ps3_log_errf("\n"); } }
+     if (getenv("PS3_FSLOG_TOC") && nbytes >= 50000) {  /* data.toc read -> who parses it? */
+         fprintf(stderr, "[TOC] data.toc read into buf=0x%08X n=%zu; lr=0x%08llX; guest-stack RAs:\n", buf, n, (unsigned long long)ctx->lr);
+         uint32_t sp = (uint32_t)ctx->gpr[1];
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index 22d3aa3..379344e 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -17,6 +17,7 @@
+  * Compiled as C++ (matches the lifted output). Game-agnostic.
+  */
+ #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
++#include "../ps3_log.h"
+ #include "ppu_recomp.h"   /* ppu_context */
+ #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
+ #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
+@@ -24,6 +25,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>       /* getenv, atoi (boot trace) */
++#include <atomic>         /* lock around the unresolved-NID first-seen table */
+ 
+ /* Single flat NID -> handler table (all modules share it; resolution is by
+  * NID which is globally unique). Sized for the firmware import surface. */
+@@ -152,30 +154,53 @@ extern "C" void flow_spurs_kernel_spawn_postinit(void) {}
+ static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
+ {
+     enum { CELL_ERROR_ERROR = (int)0x8001003Fu };  /* generic CELL failure */
+-    static int s_fake = -1;
+-    if (s_fake < 0) {
+-        const char* m = getenv("PS3_HLE_UNRESOLVED");
+-        s_fake = (m && (m[0]=='f' || m[0]=='F')) ? 0 : 1;   /* "fail" -> error, else fake */
+-    }
+     /* First-seen set: report each NID once, then count silently. Linear scan
+      * over a small array -- the count of DISTINCT unresolved NIDs a title hits
+      * is tens, not thousands (the log-flooders are all the SAME NID). */
++    static int s_fake = -1;
+     static uint32_t seen[512];
+     static uint32_t hits[512];
+     static uint32_t n_seen = 0;
++    static uint32_t n_suppressed_calls = 0;
++    static std::atomic<int> s_lock{0};
++    int expected = 0;
++    while (!s_lock.compare_exchange_weak(expected, 1, std::memory_order_acquire,
++                                         std::memory_order_relaxed))
++        expected = 0;
++    if (s_fake < 0) {
++        const char* m = getenv("PS3_HLE_UNRESOLVED");
++        s_fake = (m && (m[0]=='f' || m[0]=='F')) ? 0 : 1;   /* "fail" -> error, else fake */
++    }
++    int fake = s_fake;
++    uint32_t count = 0, suppressed = 0;
++    int log_first = 0, log_suppressed = 0;
+     uint32_t i = 0;
+     for (; i < n_seen; i++) if (seen[i] == nid) break;
+-    if (i == n_seen && n_seen < 512) { seen[n_seen] = nid; hits[n_seen] = 0; n_seen++; }
+-    uint32_t count = (i < 512) ? ++hits[i] : 0;
+-    (void)count;
+-    if (count == 1)
+-        fprintf(stderr, "[hle] UNRESOLVED NID 0x%08X -> faking %s "
++    if (i < n_seen) {
++        count = ++hits[i];
++        log_first = (count == 1);
++    } else if (n_seen < 512) {
++        seen[n_seen] = nid; hits[n_seen] = 1; n_seen++; count = 1; log_first = 1;
++    } else {
++        /* Table full: still count suppressed calls and say so sparsely rather
++         * than going silent (the old global cap hid missing imports). */
++        suppressed = ++n_suppressed_calls;
++        log_suppressed = (suppressed == 1 || (suppressed & (suppressed - 1)) == 0);
++    }
++    s_lock.store(0, std::memory_order_release);
++
++    if (log_first)
++        ps3_log_errf("[hle] UNRESOLVED NID 0x%08X -> faking %s "
+                         "(unregistered import%s)\n",
+-                nid, s_fake ? "CELL_OK" : "CELL_ERROR_ERROR",
+-                s_fake ? "; PS3_HLE_UNRESOLVED=fail to find load-bearing ones"
++                nid, fake ? "CELL_OK" : "CELL_ERROR_ERROR",
++                fake ? "; PS3_HLE_UNRESOLVED=fail to find load-bearing ones"
+                        : "");
++    else if (log_suppressed)
++        ps3_log_errf("[hle] UNRESOLVED NID 0x%08X -> faking %s "
++                        "(+%u more suppressed past first-seen cap)\n",
++                nid, fake ? "CELL_OK" : "CELL_ERROR_ERROR", suppressed);
+ 
+-    ctx->gpr[3] = s_fake ? 0u : (uint64_t)(uint32_t)CELL_ERROR_ERROR;
++    ctx->gpr[3] = fake ? 0u : (uint64_t)(uint32_t)CELL_ERROR_ERROR;
+ }
+ 
+ extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+@@ -659,8 +684,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                 fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
+             return;
+         }
+-        static int logged = 0;
+-        if (logged < 40) { fprintf(stderr, "[hle] unresolved NID 0x%08X\n", nid); logged++; }
+         /* cellSaveData call-shape capture: dump r3-r10 + resolve r7/r8 as OPD
+          * callbacks (statCallback/fileCallback) to learn the cellSaveDataAutoLoad2
+          * protocol so it can be implemented. */
+@@ -707,7 +730,9 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+               ctx->gpr[3] = 0x80010002u; /* generic failure (net unavailable) */
+               return;
+           } } }
+-        ctx->gpr[3] = 0;   /* CELL_OK-ish so the game keeps going */
++        /* Report each distinct unresolved NID once (always on, quiet mode too)
++         * and apply PS3_HLE_UNRESOLVED=ok|fail (default ok fakes CELL_OK). */
++        ps3_hle_unresolved(nid, ctx);
+         return;
+     }
+     g_last_hle_name = e->name;
+@@ -727,9 +752,10 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+             return;
+         }
+     }
+-    if (nid == 0xD0B1D189u /*cellGcmSetTile*/ || nid == 0xDC09357Eu /*SetDisplayBuffer*/) {
++    if (ps3_log_verbose() &&
++        (nid == 0xD0B1D189u /*cellGcmSetTile*/ || nid == 0xDC09357Eu /*SetDisplayBuffer*/)) {
+         static int _g=0; if (_g++ < 8)
+-            fprintf(stderr, "[hle-trace] %s lr=0x%08X cia=0x%08X r3..r8=%08X %08X %08X %08X %08X %08X\n",
++            ps3_log_errf("[hle-trace] %s lr=0x%08X cia=0x%08X r3..r8=%08X %08X %08X %08X %08X %08X\n",
+                     e->name, (uint32_t)ctx->lr, (uint32_t)ctx->cia,
+                     (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],
+                     (uint32_t)ctx->gpr[6],(uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8]);
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 311be73..2a937d8 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -855,9 +855,13 @@ extern "C" void ppu_report_guest_lrs_tag(const char* tag)
+         ppu_context* c = g_resv_ctxs[i];
+         if (!c) continue;
+         const char* gn = ppu_thread_name_by_guest_tid((uint32_t)c->thread_id);
+-        fprintf(stderr, "[%s]   guest-tid %-3u lr=0x%08X  r3=0x%08X sp=0x%08X  name=\"%s\"\n",
+-                tg, (unsigned)c->thread_id, (uint32_t)c->lr,
+-                (uint32_t)c->gpr[3], (uint32_t)c->gpr[1], gn ? gn : "?");
++        {
++            char _lb[256];
++            int _n = snprintf(_lb, sizeof _lb, "[%s]   guest-tid %-3u lr=0x%08X  r3=0x%08X sp=0x%08X  name=\"%s\"\n",
++                    tg, (unsigned)c->thread_id, (uint32_t)c->lr,
++                    (uint32_t)c->gpr[3], (uint32_t)c->gpr[1], gn ? gn : "?");
++            if (_n > 0) fwrite(_lb, 1, (size_t)_n < sizeof _lb ? (size_t)_n : sizeof _lb - 1, stderr);
++        }
+         /* With BCTRL_RING armed, follow it with that thread's recent INDIRECT
+          * targets. lr cannot see those (bctrl does not write it), so for a
+          * thread looping on a vtable call the ring is the only record of where
+@@ -866,6 +870,7 @@ extern "C" void ppu_report_guest_lrs_tag(const char* tag)
+         { extern void ppu_dump_bctrl_ring(uint32_t, const char*);
+           if (getenv("BCTRL_RING")) ppu_dump_bctrl_ring((uint32_t)c->thread_id, "watchdog"); }
+     }
++    fflush(stdout);
+     fflush(stderr);
+ }
+ extern "C" void ppu_report_guest_lrs(void)
+@@ -2839,7 +2844,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+                     (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[31]);
+             ppu_log_host_chain("stuck-caller");
+             ppu_dump_guest_stack(ctx, "stuck-caller");
+-            fflush(stderr); exit(3);
++            fflush(stdout); fflush(stderr); exit(3);
+         }
+         return;   /* don't spam the log on a tight retry loop */
+     }
+@@ -3756,11 +3761,11 @@ extern "C" ppu_context* volatile g_ppu_main_ctx = nullptr;
+ 
+ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
+ {
+-    /* Line-buffer stdout: HLE logs mix printf (stdout) with probe fprintf
+-     * (stderr); with a redirected block-buffered stdout, printf lines sat in
+-     * the buffer for minutes and were LOST when the run was killed -- which
+-     * made "the log line is absent" unusable as evidence. */
+-    setvbuf(stdout, NULL, _IONBF, 0);
++    /* stdio buffering is configured once in main (ps3_log_configure_stdio):
++     * stdout is fully buffered with a large buffer when redirected and the
++     * periodic flusher + crash/hang handlers drain it. Re-setting stdout
++     * _IONBF here would put UCRT formatted fprintf back on the per-character
++     * WriteFile path. */
+ 
+     g_ppu_thread_entry_trampoline = ppu_thread_entry_trampoline;
+     uint32_t code = 0, toc = 0;
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index de9e6e8..2c0eb2a 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -11,6 +11,7 @@
+  * without hand-written NID literals.
+  */
+ #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
++#include "../ps3_log.h"
+ #include "ppu_recomp.h"     /* ppu_context */
+ #include "ps3emu/nid.h"     /* ps3_compute_nid */
+ #include <stdint.h>
+@@ -160,7 +161,7 @@ static volatile long g_lwm_tab_lock = 0;
+  * contended block it logs who holds it and for how long; on unlock it flags a
+  * long hold. The leaf holder (the one blocked on a non-lwmutex wait) is the
+  * convoy root. Default OFF. */
+-static int lwm_trace(void){ static int v=-1; if(v<0){const char*e=getenv("PS3_LWMUTEX_TRACE"); v=e?1:0;} return v; }
++static int lwm_trace(void){ static int v=-1; if(v<0){const char*e=getenv("PS3_LWMUTEX_TRACE"); v=(e && ps3_log_verbose())?1:0;} return v; }
+ static long long lwm_now_us(void){
+     static LARGE_INTEGER freq={0}; if(!freq.QuadPart) QueryPerformanceFrequency(&freq);
+     LARGE_INTEGER c; QueryPerformanceCounter(&c);
+@@ -231,7 +232,8 @@ static void sys_lwmutex_lock(ppu_context* ctx)
+              * then block. Bounded diagnostics for park hunts; uncapped while the
+              * probe window is open (g_nd_inpump). */
+             static long _bl = 0; long _b = ++_bl;
+-            if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
++            if (ps3_log_verbose() && (g_nd_inpump || _b <= 40))
++                ps3_log_errf("[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
+                 (unsigned long long)ctx->thread_id, lwm, vm_read32(lwm + LWM_OWNER), vm_read32(lwm + LWM_RECUR),
+                 (unsigned long long)timeout_us);
+             if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm);
+@@ -250,7 +252,8 @@ static void sys_lwmutex_lock(ppu_context* ctx)
+             }
+             if (lwm_trace()) fprintf(stderr, "[LWM-CONVOY] tid=%llu ACQUIRED lwm=0x%08X after waiting %lldus\n",
+                 (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
+-            if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-GOT] tid=%llu lwm=0x%08X\n", (unsigned long long)ctx->thread_id, lwm);
++            if (ps3_log_verbose() && (g_nd_inpump || _b <= 40))
++                ps3_log_errf("[LWM-GOT] tid=%llu lwm=0x%08X\n", (unsigned long long)ctx->thread_id, lwm);
+         }
+     }
+     if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm); if (sl) { sl->holder = (long)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); } }
+@@ -625,7 +628,8 @@ static void hle_sys_spu_image_import(ppu_context* ctx)
+ {
+     uint32_t img_ea = (uint32_t)ctx->gpr[3];
+     uint32_t src_ea = (uint32_t)ctx->gpr[4];
+-    fprintf(stderr, "[HLE] _sys_spu_image_import(img=0x%08X src=0x%08X r5=0x%08X r6=0x%08X)\n",
++    if (ps3_log_info_on())
++        ps3_log_errf("[HLE] _sys_spu_image_import(img=0x%08X src=0x%08X r5=0x%08X r6=0x%08X)\n",
+             img_ea, src_ea, (uint32_t)ctx->gpr[5], (uint32_t)ctx->gpr[6]);
+     if (!img_ea || !src_ea || !vm_base) { ctx->gpr[3] = 0; return; }
+     const uint8_t* e = vm_base + src_ea;
+@@ -689,7 +693,8 @@ static void hle_sys_spu_image_import(ppu_context* ctx)
+     vm_write32(img_ea + 0x04, entry);
+     vm_write32(img_ea + 0x08, nsegs ? segs_ea : 0);
+     vm_write32(img_ea + 0x0C, (uint32_t)nsegs);
+-    fprintf(stderr, "[HLE] _sys_spu_image_import -> entry=0x%05X nsegs=%d machine=%u (SPU=23)\n",
++    if (ps3_log_info_on())
++        ps3_log_errf("[HLE] _sys_spu_image_import -> entry=0x%05X nsegs=%d machine=%u (SPU=23)\n",
+             entry, nsegs, machine);
+     /* SPU_IMAGE_DIAG=1: r6 is a caller-supplied guest buffer that differs on
+      * every call, which this handler ignores -- it points the segments at the
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 20fde3c..9fe7b7b 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -43,6 +43,11 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include "../../ps3_log.h"
++
++/* Single definition of the buffered-stdout storage passed to
++ * ps3_log_configure_stdio(); the header no longer carries a per-TU buffer. */
++static char s_log_stdout_buf[PS3_LOG_STDOUT_BUF_SIZE];
+ 
+ extern "C" {
+ uint32_t ppu_load_elf(const char* path);
+@@ -219,6 +224,29 @@ static void ps3_crash_printf(const char* fmt, ...)
+     if (n > 0) ps3_crash_write(buf);
+ }
+ 
++/* Best-effort flush of buffered stdout that can never hang the crash report.
++ * A crashing thread may hold the CRT stdio lock (or another thread holding it
++ * may be wedged), so fflush() directly in the handler could deadlock. Run it
++ * on a short-lived helper thread and wait at most 200 ms, then proceed with
++ * the raw-WriteFile report regardless. If the thread cannot be created, skip
++ * the flush: the raw [CRASH] output never depends on the CRT. */
++static DWORD WINAPI ps3_crash_flush_thread(LPVOID)
++{
++    fflush(stdout);
++    fflush(stderr);
++    FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE));
++    FlushFileBuffers(GetStdHandle(STD_ERROR_HANDLE));
++    return 0;
++}
++
++static void ps3_crash_flush_bounded(void)
++{
++    HANDLE h = CreateThread(NULL, 64 * 1024, ps3_crash_flush_thread, NULL, 0, NULL);
++    if (!h) return;
++    WaitForSingleObject(h, 200);
++    CloseHandle(h);
++}
++
+ static void ps3_exe_dir(char* out, size_t n)
+ {
+     char exe[MAX_PATH] = "";
+@@ -405,6 +433,11 @@ static void ps3_crash_report(EXCEPTION_POINTERS* ep, const char* reason,
+                      code, (unsigned long)host_tid, guest_tid,
+                      guest_name ? guest_name : "?");
+ 
++    /* Header is on stderr via raw WriteFile first. Now drain the buffered
++     * stdout with a bounded helper thread so pre-crash log lines precede the
++     * rest of the report without any risk of hanging the report itself. */
++    ps3_crash_flush_bounded();
++
+     if (er) {
+         HMODULE mod = NULL;
+         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+@@ -477,11 +510,7 @@ static void ps3_crash_report(EXCEPTION_POINTERS* ep, const char* reason,
+ 
+     ps3_crash_write_minidump(ep, reason, host_tid);
+     ps3_crash_printf("[CRASH] flushing stdout/stderr before termination\n");
+-    fflush(stdout);
+-    fflush(stderr);
+-    _flushall();
+-    FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE));
+-    FlushFileBuffers(GetStdHandle(STD_ERROR_HANDLE));
++    ps3_crash_flush_bounded();
+ }
+ 
+ static LONG WINAPI ydkj_crash_filter(EXCEPTION_POINTERS* ep)
+@@ -1082,6 +1111,7 @@ static void dump_threads(const char* tag, const char* label, HMODULE self)
+         } while (Thread32Next(snap, &te));
+     }
+     if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
++    fflush(stdout);
+     fflush(stderr);
+ }
+ 
+@@ -1119,9 +1149,18 @@ static void dbg_printf(const char* fmt, ...)
+         va_end(ap);
+         return;
+     }
+-    if (s_dbg_out) { va_list c; va_copy(c, ap); vfprintf(s_dbg_out, fmt, c); va_end(c); }
+-    vfprintf(stderr, fmt, ap);
++    /* Format into a stack buffer and write with one fwrite so an unbuffered
++     * stderr stream is not driven through UCRT's per-character formatted
++     * path (one WriteFile per output character). */
++    char buf[2048];
++    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+     va_end(ap);
++    if (n < 0) return;
++    size_t len = (size_t)n;
++    if (len > sizeof buf - 1) len = sizeof buf - 1;
++    if (!len) return;
++    if (s_dbg_out) fwrite(buf, 1, len, s_dbg_out);
++    fwrite(buf, 1, len, stderr);
+ }
+ 
+ static void dbg_mem(uint32_t ea, uint32_t len)
+@@ -1369,9 +1408,15 @@ static DWORD WINAPI hang_watchdog(LPVOID)
+     /* ponytail: two fixed samples cover a boot wedge, but a hang that happens
+      * minutes in (e.g. after a level load) needs them moved. WATCHDOG_AT="a,b"
+      * gives the two sample times in seconds. */
+-    int t1 = 8, t2 = 15;
++    int t1 = 8, t2 = 15, explicit_at = 0;
+     { const char* e = getenv("WATCHDOG_AT"); int a = 0, b = 0;
+-      if (e && sscanf(e, "%d,%d", &a, &b) == 2 && a > 0 && b > a) { t1 = a; t2 = b; } }
++      if (e && sscanf(e, "%d,%d", &a, &b) == 2 && a > 0 && b > a)
++          { t1 = a; t2 = b; explicit_at = 1; } }
++    /* The two full thread-stack dumps are ~900 lines each and suspend every
++     * host thread to read its context; that is a visible hitch during boot.
++     * Keep them for trace level or an explicit WATCHDOG_AT; the 60 s [HANG]
++     * dump below still runs in quiet mode. */
++    if (!explicit_at && !ps3_log_verbose()) return 0;
+     char lbl[64];
+     Sleep((DWORD)t1 * 1000);
+     snprintf(lbl, sizeof lbl, "%ds sample", t1); dump_threads("WATCHDOG", lbl, self);
+@@ -1402,6 +1447,7 @@ static DWORD WINAPI hang_progress_watchdog(LPVOID)
+     int dumped = 0;
+     for (;;) {
+         Sleep(500);
++        fflush(stdout);   /* periodic drain of the buffered stdout log */
+         unsigned flips = cellGcm_flip_request_count();
+         LONG presents = g_any_present;
+         ULONGLONG now = GetTickCount64();
+@@ -1414,18 +1460,25 @@ static DWORD WINAPI hang_progress_watchdog(LPVOID)
+         if (dumped) continue;
+         if (now - last_activity < (ULONGLONG)secs * 1000ull) continue;
+         dumped = 1;
++        fflush(stdout);
+         char hdr[256];
+         int n = snprintf(hdr, sizeof hdr,
+                 "\n[HANG] no RSX flip/present activity for %d s (uptime %llu s, "
+                 "flips=%u presents=%ld last HLE=0x%08X %s) -- dumping guest threads once\n",
+                 secs, (unsigned long long)((now - started) / 1000ull), flips, (long)presents,
+                 g_last_hle_nid, g_last_hle_name ? g_last_hle_name : "");
+-        if (n > 0) { fprintf(stderr, "%s", hdr); fflush(stderr); }
++        if (n > 0) {
++            size_t len = (size_t)n;
++            if (len > sizeof hdr - 1) len = sizeof hdr - 1;
++            fwrite(hdr, 1, len, stderr);
++            fflush(stderr);
++        }
+         char lbl[128];
+         snprintf(lbl, sizeof lbl,
+                  "no RSX flip/present for %d s (flips=%u presents=%ld)",
+                  secs, flips, (long)presents);
+         dump_threads("HANG", lbl, self);
++        fflush(stdout);
+         fflush(stderr);
+     }
+     return 0;
+@@ -1519,6 +1572,12 @@ static int guest_main(int argc, char** argv)
+ int main(int argc, char** argv)
+ #endif
+ {
++    /* Configure stdio and warm the cached log level before any printf (including
++     * the usage text below) and before runtime threads start. The level env is
++     * read once here and cached in ps3_log_level(). */
++    ps3_log_configure_stdio(s_log_stdout_buf, sizeof s_log_stdout_buf);
++    (void)ps3_log_level();
++
+     /* <PPU ELF> [--username NAME] [--psnr host[:port]], flags in any order. */
+     const char* elf = NULL;
+     const char* username = NULL;
+@@ -1548,8 +1607,6 @@ int main(int argc, char** argv)
+     AddVectoredExceptionHandler(0 /*last*/, ps3_stack_overflow_veh);
+     { ULONG g=256*1024; SetThreadStackGuarantee(&g); }  /* reserve stack so the SO handler can run */
+     signal(SIGABRT, ydkj_abort_handler);
+-    setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: don't lose prints on kill */
+-    setvbuf(stderr, NULL, _IONBF, 0);
+ #endif
+ 
+     /* Flat VM: one host buffer, guest addr -> vm_base + addr. This maps the
+@@ -1701,6 +1758,8 @@ int main(int argc, char** argv)
+ #endif
+     int rc = ppu_run(entry, stack_top);
+     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
++    fflush(stdout);
++    fflush(stderr);
+     /* A guest that called sys_process_exit never reaches this line: that path
+      * ends in the host exit(). Getting here means the entry function returned
+      * instead, so hand back the status the guest published if it published one
+diff --git a/runtime/ps3_log.c b/runtime/ps3_log.c
+new file mode 100644
+index 0000000..865b251
+--- /dev/null
++++ b/runtime/ps3_log.c
+@@ -0,0 +1,63 @@
++/* ps3_log.c -- single process-wide log-level cache for runtime/ps3_log.h.
++ *
++ * Kept out of the header so every translation unit shares one cached value
++ * and an unknown PS3RECOMP_LOG value produces one warning, not one per TU.
++ * The first-call initialization uses the compiler's atomic builtins so the
++ * cache is safe if two threads race before main() warms it, and the file also
++ * compiles cleanly when a test fixture passes it to a C++ compiler.
++ */
++#include "ps3_log.h"
++
++static int g_ps3_log_level = -1;
++
++static int ps3_log_ieq(const char* a, const char* b)
++{
++    for (;; a++, b++) {
++        int ca = (unsigned char)*a, cb = (unsigned char)*b;
++        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
++        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
++        if (ca != cb) return 0;
++        if (!ca) return 1;
++    }
++}
++
++int ps3_log_level(void)
++{
++    int l = __atomic_load_n(&g_ps3_log_level, __ATOMIC_ACQUIRE);
++    if (l >= 0) return l;
++    const char* bad_env = NULL;
++    {
++        const char* e = getenv("PS3RECOMP_LOG");
++        if (e && *e) {
++            if (ps3_log_ieq(e, "off") || ps3_log_ieq(e, "false") ||
++                ps3_log_ieq(e, "no") || ps3_log_ieq(e, "0") ||
++                ps3_log_ieq(e, "warn") || ps3_log_ieq(e, "error") ||
++                ps3_log_ieq(e, "quiet") || ps3_log_ieq(e, "q"))
++                l = PS3_LOG_QUIET;
++            else if (ps3_log_ieq(e, "info") || ps3_log_ieq(e, "i"))
++                l = PS3_LOG_INFO;
++            else if (ps3_log_ieq(e, "trace") || ps3_log_ieq(e, "1") ||
++                     ps3_log_ieq(e, "on") || ps3_log_ieq(e, "verbose") ||
++                     ps3_log_ieq(e, "debug") || ps3_log_ieq(e, "t") ||
++                     ps3_log_ieq(e, "2"))
++                l = PS3_LOG_TRACE;
++            else {
++                l = PS3_LOG_INFO;
++                bad_env = e;
++            }
++        } else if ((e = getenv("PS3_VERBOSE")) != NULL) {
++            /* Legacy knob: 0 or empty means quiet; any nonzero value means
++             * trace (the old explicit verbose setting). */
++            l = (e[0] && e[0] != '0') ? PS3_LOG_TRACE : PS3_LOG_QUIET;
++        } else {
++            l = PS3_LOG_QUIET;
++        }
++    }
++    int expected = -1;
++    if (!__atomic_compare_exchange_n(&g_ps3_log_level, &expected, l, 0,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++        return expected;
++    if (bad_env)
++        ps3_log_errf("[ps3_log] unknown PS3RECOMP_LOG=\"%s\"; using info\n", bad_env);
++    return l;
++}
+diff --git a/runtime/ps3_log.h b/runtime/ps3_log.h
+index 4b7df8c..4a2c25d 100644
+--- a/runtime/ps3_log.h
++++ b/runtime/ps3_log.h
+@@ -1,48 +1,125 @@
+-/* ps3_log.h -- gate for high-volume diagnostic logging.
++/* ps3_log.h -- runtime log-level gate for high-volume diagnostic logging.
+  *
+- * Chatty per-wait / per-round logs stay FULL when stderr is redirected
+- * (debug runs capture to a file) or PS3_VERBOSE is set, and go quiet on a
+- * live console: conhost flushes stall the emitting threads, and the ~20k
+- * [WAIT] lines/minute of an LBP intro run showed up as harsh ~1 Hz hitches
+- * in user-visible runs while file-redirected runs played smoothly.
++ * Levels (env PS3RECOMP_LOG, or legacy PS3_VERBOSE):
++ *   quiet  : only errors / CRASH / HANG / one-time init and unsupported-feature
++ *            reports (shipped launcher default)
++ *   info   : quiet + low-volume one-time diagnostics (fs opens, SPU image
++ *            imports, ...)
++ *   trace  : everything, including per-wait / per-poll / per-job diagnostics
++ *
++ * PS3RECOMP_LOG (exact match, case-insensitive):
++ *   off|false|no|0|warn|error|quiet|q -> quiet
++ *   info|i                            -> info
++ *   trace|1|on|verbose|debug|t|2      -> trace
++ *   anything else                     -> info, plus a one-time stderr warning
++ * PS3RECOMP_LOG overrides PS3_VERBOSE. Legacy PS3_VERBOSE maps:
++ *   unset or empty or "0" -> quiet; nonzero -> trace.
++ * With neither set the level is quiet. The old default of "verbose whenever
++ * stderr is redirected" is deliberately gone: redirected stderr is the
++ * normal launcher/pipe case, and it made every redirected run flood the log
++ * and the CRT stdio lock at hundreds of lines per second.
++ *
++ * The environment is read ONCE per process (ps3_log_level() caches the
++ * result; main() warms it before threads start).
++ *
++ * Hot-path sites check the cached level BEFORE evaluating/formatting any
++ * arguments: one predictable branch (~0.4 ns) when the level is below them.
++ *
++ * stderr stays unbuffered so [CRASH]/[HANG] text reaches a redirected file
++ * even if the process dies mid-run; ps3_log_errf() formats into a stack buffer
++ * and issues one fwrite, avoiding UCRT's one-WriteFile-per-output-character
++ * path for formatted fprintf on an unbuffered stream.
+  */
+ #ifndef PS3_LOG_H
+ #define PS3_LOG_H
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <stdarg.h>
+ #ifdef _WIN32
+ #include <io.h>
+ #define PS3_ISATTY_STDERR() _isatty(_fileno(stderr))
++#define PS3_ISATTY_STDOUT() _isatty(_fileno(stdout))
+ #else
+ #include <unistd.h>
+ #define PS3_ISATTY_STDERR() isatty(fileno(stderr))
++#define PS3_ISATTY_STDOUT() isatty(fileno(stdout))
++#endif
++
++#define PS3_LOG_QUIET 0
++#define PS3_LOG_INFO  1
++#define PS3_LOG_TRACE 2
++
++/* Format one line into a stack buffer, then write it with a single fwrite.
++ * On the Windows UCRT an unbuffered formatted fprintf walks the per-character
++ * putc path (one WriteFile per output character for formatted output), so
++ * diagnostics on the unbuffered stderr stream use this instead. */
++#ifdef __cplusplus
++static inline void ps3_log_errf(const char* fmt, ...)
++#else
++static __inline void ps3_log_errf(const char* fmt, ...)
++#endif
++{
++    char buf[2048];
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(buf, sizeof buf, fmt, ap);
++    va_end(ap);
++    if (n < 0) return;
++    size_t len = (size_t)n;
++    if (len > sizeof buf - 1) len = sizeof buf - 1;
++    if (!len) return;
++    fwrite(buf, 1, len, stderr);
++}
++
++/* Defined in runtime/ps3_log.c: one process-wide cached level. */
++#ifdef __cplusplus
++extern "C" {
++#endif
++int ps3_log_level(void);
++#ifdef __cplusplus
++}
+ #endif
+ 
++/* True only at trace level. */
+ #ifdef __cplusplus
+ static inline int ps3_log_verbose(void)
+ #else
+ static __inline int ps3_log_verbose(void)
+ #endif
+ {
+-    /* PS3_VERBOSE, when set, decides -- INCLUDING "0" to force quiet. Without it
+-     * the old default stands: a redirected stderr means someone is capturing a
+-     * log, so be verbose.
+-     *
+-     * That default has a sharp edge worth knowing about. The per-event lines are
+-     * emitted from every guest thread through one FILE lock, and Windows locks
+-     * are not fair, so at the ~6k lines/s a SPURS audio loop produces a thread
+-     * can starve on the lock for seconds. Tokyo Jungle presents four frames in
+-     * 40 s with the log discarded and one with it redirected to a file -- the
+-     * logging changes what the title does. Measure timing-sensitive behaviour
+-     * with PS3_VERBOSE=0. */
+-    static int v = -1;
+-    if (v < 0) {
+-        const char* e = getenv("PS3_VERBOSE");
+-        if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
+-        else   v = !PS3_ISATTY_STDERR();
+-    }
+-    return v;
++    return ps3_log_level() >= PS3_LOG_TRACE;
++}
++
++/* True at info and trace levels. */
++#ifdef __cplusplus
++static inline int ps3_log_info_on(void)
++#else
++static __inline int ps3_log_info_on(void)
++#endif
++{
++    return ps3_log_level() >= PS3_LOG_INFO;
++}
++
++/* Configure stdio buffering once, at the top of main() before any printf or
++ * thread starts. The caller supplies the stdout buffer (single storage in
++ * boot_main.cpp; no per-TU 256 KiB array in this header).
++ *
++ * stdout is fully buffered with the caller's buffer when redirected to a
++ * file or pipe (one write per buffer fill instead of per-character UCRT
++ * writes); stdout on a console stays unbuffered so interactive output appears
++ * at once. stderr stays unbuffered so crash/hang diagnostics are never sitting
++ * in a userspace buffer when the process dies. */
++#define PS3_LOG_STDOUT_BUF_SIZE (256 * 1024)
++#ifdef __cplusplus
++static inline void ps3_log_configure_stdio(char* buf, size_t len)
++#else
++static __inline void ps3_log_configure_stdio(char* buf, size_t len)
++#endif
++{
++    setvbuf(stderr, NULL, _IONBF, 0);
++    if (!PS3_ISATTY_STDOUT() && buf && len) setvbuf(stdout, buf, _IOFBF, len);
++    else                                    setvbuf(stdout, NULL, _IONBF, 0);
+ }
+ 
+ #endif /* PS3_LOG_H */
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 01c3cd6..6bb1ff7 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1794,8 +1794,8 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+      * budget is spent by FMOD's WAIT_SIGNAL loop long before a later task). */
+     static int s_si = -2;
+     if (s_si == -2) { const char* e = getenv("SPU_SYSCALL_IMG"); s_si = e ? atoi(e) : -1; }
+-    { static int _n = 0; if (_n++ < 24 || ctx->image_id == s_si)
+-        fprintf(stderr, "[spu] SPURS taskset syscall num=%u (raw=0x%X args=0x%08X) image=%d link/r0=0x%05X wobj@2FDC=0x%02X%02X%02X%02X\n",
++    if (ps3_log_verbose()) { static int _n = 0; if (_n++ < 24 || ctx->image_id == s_si)
++        ps3_log_errf("[spu] SPURS taskset syscall num=%u (raw=0x%X args=0x%08X) image=%d link/r0=0x%05X wobj@2FDC=0x%02X%02X%02X%02X\n",
+                 num, raw, ctx->gpr[4]._u32[0], ctx->image_id, ctx->gpr[0]._u32[0] & SPU_LS_MASK,
+                 ctx->ls[0x2FDC], ctx->ls[0x2FDD], ctx->ls[0x2FDE], ctx->ls[0x2FDF]); }
+     /* The task-API argument is passed in LOCAL STORE at 0x2FD0, not in r4: the
+@@ -2080,9 +2080,9 @@ static int spu_smc_microstep(spu_context* ctx)
+          * III`s job kernel dies here on an `ilh` at LS 0x6638 -- a perfectly
+          * ordinary instruction the interpreter handles -- and with it the
+          * decompression job it was running never completes. */
+-        { static int _n = 0;
++        if (ps3_log_verbose()) { static int _n = 0;
+           if (_n++ < 8)
+-              fprintf(stderr, "[spu-smc] microstep img=%d pc=0x%05X word 0x%08X not in the"
++              ps3_log_errf("[spu-smc] microstep img=%d pc=0x%05X word 0x%08X not in the"
+                       " microstep set -- handing to the interpreter (steps=%d)\n",
+                       ctx->image_id, pc, w, steps); }
+         ctx->pc = pc;
+@@ -2104,8 +2104,8 @@ static int spu_smc_microstep(spu_context* ctx)
+         }
+         return result ? 1 : 0;
+     }
+-    { static int _n = 0; if (_n++ < 4)
+-        fprintf(stderr, "[spu-smc] microstep img=%d runaway (4096 steps from 0x%05X)\n",
++    if (ps3_log_verbose()) { static int _n = 0; if (_n++ < 4)
++        ps3_log_errf("[spu-smc] microstep img=%d runaway (4096 steps from 0x%05X)\n",
+                 ctx->image_id, ctx->pc & SPU_LS_MASK); }
+     return 0;
+ }
+@@ -2139,9 +2139,9 @@ void spu_indirect_branch(spu_context* ctx)
+              * Print gated: fires once per policy run = thousands/sec. */
+             g_spurs_pm_exited = 1;
+             { static SPU_THREAD_LOCAL int s_t = -1; if (s_t < 0) s_t = getenv("SPURS_PM_TRACE") ? 1 : 0;
+-              if (s_t) { static SPU_THREAD_LOCAL unsigned long _n = 0; unsigned long n = ++_n;
++              if (s_t && ps3_log_verbose()) { static SPU_THREAD_LOCAL unsigned long _n = 0; unsigned long n = ++_n;
+                 if (n <= 64 || (n & 0xFFF) == 0)
+-                    fprintf(stderr, "[spurs-pm] exit-to-kernel#%lu (r3=0x%08X polls=%u)\n",
++                    ps3_log_errf("[spurs-pm] exit-to-kernel#%lu (r3=0x%08X polls=%u)\n",
+                             n, ctx->gpr[3]._u32[0], g_spurs_pm_polls); } }
+             ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+             spu_halt(ctx);
+@@ -2151,8 +2151,8 @@ void spu_indirect_branch(spu_context* ctx)
+             /* cellSpursModulePoll: report "no contention — keep running".
+              * (The host scheduler admits bounded workers; this service does not preempt.) */
+             unsigned n = ++g_spurs_pm_polls;
+-            if (n <= 4 || (n % 4096) == 0)
+-                fprintf(stderr, "[spurs-pm] poll #%u (r3=0x%08X) -> continue\n",
++            if (ps3_log_verbose() && (n <= 4 || (n % 4096) == 0))
++                ps3_log_errf("[spurs-pm] poll #%u (r3=0x%08X) -> continue\n",
+                         n, ctx->gpr[3]._u32[0]);
+             ctx->gpr[3] = spu_make_preferred_u32(0);
+             ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index e6a67a3..ea024ad 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -15,6 +15,7 @@
+ #ifndef SPU_DMA_H
+ #define SPU_DMA_H
+ 
++#include "../ps3_log.h"
+ #include "spu_context.h"
+ #include "spu_coherency.h"
+ #include <stdint.h>
+@@ -810,8 +811,8 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
+               unsigned d = spu_sn_defer_ticks();
+               if (d) { g_sn_defer_ctx = (void*)spu; g_sn_defer = d; } }
+             spu_ch_wake(spu);
+-            { static int _n = 0; if (_n++ < 16)
+-                fprintf(stderr, "[mfc-list] STALL img=%d tag=%u elem@0x%05X "
++            if (ps3_log_verbose()) { static int _n = 0; if (_n++ < 16)
++                ps3_log_errf("[mfc-list] STALL img=%d tag=%u elem@0x%05X "
+                         "left=%u dest=0x%05X (SN raised, parked mask=0x%X) "
+                         "loadJobState@12A0=%02X%02X%02X%02X %02X%02X%02X%02X\n",
+                         spu->image_id, t, el, num_left - i - 1, dest_lsa,
+@@ -840,8 +841,8 @@ static inline int mfc_list_stall_ack(struct mfc_engine* mfc, spu_context* spu,
+         return 0;
+     }
+     spu->list_stall_mask &= ~(1u << t);          /* clears; re-set if it re-parks */
+-    { static int _n = 0; if (_n++ < 16)
+-        fprintf(stderr, "[mfc-list] RESUME img=%d tag=%u elem@0x%05X left=%u\n",
++    if (ps3_log_verbose()) { static int _n = 0; if (_n++ < 16)
++        ps3_log_errf("[mfc-list] RESUME img=%d tag=%u elem@0x%05X left=%u\n",
+                 spu->image_id, t, spu->list_stall_elem_lsa[t],
+                 spu->list_stall_remaining[t]); }
+     /* What the stall handler left in the remaining elements, and where they are
+@@ -858,7 +859,7 @@ static inline int mfc_list_stall_ack(struct mfc_engine* mfc, spu_context* spu,
+           if (_previous == _seen) { _emit = 1; break; }
+           _seen = _previous;
+       }
+-      if (_emit) {
++      if (_emit && ps3_log_verbose()) {
+         uint32_t _e = spu->list_stall_elem_lsa[t] & SPU_LS_MASK;
+         fprintf(stderr, "[mfc-list] RESUME-ELEMS dest=0x%05X elems\n0x%05X:",
+                 spu->list_stall_dest_lsa[t], _e);
+@@ -1417,12 +1418,12 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+         extern uint32_t g_barrier_sync_watch;
+         static int _post = 0;
+         int open = (_pn < 96) || (g_barrier_sync_watch && _post < 256);
+-        if (open) {
++        if (open && ps3_log_verbose()) {
+             if (_pn >= 96) _post++;
+-            fprintf(stderr, "[spurs-pm] DMA cmd=0x%02X lsa=0x%05X ea=0x%09llX size=0x%X tag=%u\n",
++            ps3_log_errf("[spurs-pm] DMA cmd=0x%02X lsa=0x%05X ea=0x%09llX size=0x%X tag=%u\n",
+                     cmd, lsa, (unsigned long long)ea, size, tag);
+-        } else if (_pn == 96)
+-            fprintf(stderr, "[spurs-pm] DMA trace suppressed from here\n");
++        } else if (_pn == 96 && ps3_log_verbose())
++            ps3_log_errf("[spurs-pm] DMA trace suppressed from here\n");
+         _pn++;
+     }
+ 
+@@ -1436,8 +1437,8 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+          * they are easy to miss entirely while diagnosing a pipeline that
+          * never fills. Always report the issue: the DESTINATION lsa is the
+          * value the whole transfer hangs on. */
+-        { static int _l = 0; if (_l++ < 32)
+-            fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
++        if (ps3_log_verbose()) { static int _l = 0; if (_l++ < 32)
++            ps3_log_errf("[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
+                     "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
+                     spu->image_id, cmd, lsa, (uint32_t)ea & SPU_LS_MASK,
+                     size, size / 8, tag); }
+diff --git a/runtime/spu/spu_raw.c b/runtime/spu/spu_raw.c
+index f6dc8be..d5a8728 100644
+--- a/runtime/spu/spu_raw.c
++++ b/runtime/spu/spu_raw.c
+@@ -26,6 +26,7 @@
+  * instead of inventing a second one.
+  */
+ 
++#include "../ps3_log.h"
+ #include "spu_raw.h"
+ #include "spu_context.h"
+ #include "spu_workload.h"
+@@ -219,11 +220,11 @@ void spu_raw_note_image(uint32_t src_ea, uint32_t entry)
+     s_pending_image_id  = image_id;
+     s_pending_elf_entry = entry;
+ 
+-    fprintf(stderr, "[spu-raw] image_import src=0x%08X len=%u entry=0x%05X "
+-                    "fp=0x%016llX -> %s\n",
+-            src_ea, len, entry, (unsigned long long)fp,
+-            fn ? "lifted entry registered" : "NO LIFTED IMAGE (SPU will not run)");
+-    fflush(stderr);
++    if (ps3_log_verbose())
++        ps3_log_errf("[spu-raw] image_import src=0x%08X len=%u entry=0x%05X "
++                        "fp=0x%016llX -> %s\n",
++                src_ea, len, entry, (unsigned long long)fp,
++                fn ? "lifted entry registered" : "NO LIFTED IMAGE (SPU will not run)");
+ }
+ 
+ /* ---------------------------------------------------------------------------
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index 1cdfe48..425ded6 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -225,9 +225,10 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
+         return 0;
+     }
+ 
+-    fprintf(stderr,
+-        "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
+-        (unsigned long long)fp, entry, args_ea, image_id);
++    if (ps3_log_verbose())
++        ps3_log_errf(
++            "[spu_workload] dispatch HIT fp=0x%016llX entry=0x%05X args=0x%08X image=%d -> running\n",
++            (unsigned long long)fp, entry, args_ea, image_id);
+ 
+     spu_run_lifted_job_img(fn, ls, args_ea, image_id);
+ 
+@@ -1017,9 +1018,9 @@ void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
+     pthread_cond_broadcast(&s_sig_cv);
+     pthread_mutex_unlock(&s_sig_lock);
+ #endif
+-    { static int _n = 0; if (_n++ < 24)
+-        fprintf(stderr, "[spu_workload] signal task %u (taskset 0x%08X)\n",
+-                taskId, taskset_ea); fflush(stderr); }
++    if (ps3_log_verbose()) { static int _n = 0; if (_n++ < 24)
++        ps3_log_errf("[spu_workload] signal task %u (taskset 0x%08X)\n",
++                taskId, taskset_ea); }
+     /* SPU_SIG_STATS=1: signals per second per (taskset, task, caller). */
+     { static int s_on = -1; if (s_on < 0) s_on = getenv("SPU_SIG_STATS") ? 1 : 0;
+       if (s_on) {
+@@ -1085,8 +1086,8 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+     static _Thread_local unsigned long long s_wait_exit_ms;
+     { extern unsigned long long ps3_ms_now(void);
+       unsigned long long _now = ps3_ms_now();
+-      static int _n = 0; if (_n++ < 200 || (_n % 500) == 0)
+-        fprintf(stderr, "[spu_workload] WAIT_SIGNAL#%d enter task=%u taskset=0x%08X ran=%llums\n",
++      static int _n = 0; if (ps3_log_verbose() && (_n++ < 200 || (_n % 500) == 0))
++        ps3_log_errf("[spu_workload] WAIT_SIGNAL#%d enter task=%u taskset=0x%08X ran=%llums\n",
+                 _n, taskId, taskset_ea,
+                 s_wait_exit_ms ? (_now - s_wait_exit_ms) : 0ull); }
+     /* LBP_SYNC_ACK: taskset sync-lane bookkeeping. On real SPURS the taskset
+@@ -1137,9 +1138,9 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+     while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
+         if (!SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock, 1000, 0)) {
+             static int _n = 0;
+-            if (++secs && _n < 16) { _n++;
+-                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
+-                        "%us in WAIT_SIGNAL\n", taskId, taskset_ea, secs); fflush(stderr); }
++            if (++secs && ps3_log_verbose() && _n < 16) { _n++;
++                ps3_log_errf("[spu_workload] task %u (taskset 0x%08X) sleeping "
++                        "%us in WAIT_SIGNAL\n", taskId, taskset_ea, secs); }
+             if (drain && secs >= drain) { drained = 1; break; }
+         }
+     }
+@@ -1151,18 +1152,18 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
+         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1;
+         if (pthread_cond_timedwait(&s_sig_cv, &s_sig_lock, &ts) != 0) {
+             static int _n = 0;
+-            if (++secs && _n < 16) { _n++;
+-                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
+-                        "%us in WAIT_SIGNAL\n", taskId, taskset_ea, secs); fflush(stderr); }
++            if (++secs && ps3_log_verbose() && _n < 16) { _n++;
++                ps3_log_errf("[spu_workload] task %u (taskset 0x%08X) sleeping "
++                        "%us in WAIT_SIGNAL\n", taskId, taskset_ea, secs); }
+             if (drain && secs >= drain) { drained = 1; break; }
+         }
+     }
+     if (!drained) spurs_bitset_clear(taskset_ea + CSTS_SIGNALLED, taskId);
+     pthread_mutex_unlock(&s_sig_lock);
+ #endif
+-    if (drained) { static int _d = 0; if (_d++ < 24)
+-        fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
+-                "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
++    if (drained && ps3_log_verbose()) { static int _d = 0; if (_d++ < 24)
++        ps3_log_errf("[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
++                "after %us (no signal)\n", taskId, taskset_ea, secs); }
+     spu_serial_acquire();       /* resume: re-take the serial lock */
+     { extern unsigned long long ps3_ms_now(void);
+       s_wait_exit_ms = ps3_ms_now(); }   /* stamp for the next entry's ran= */
+@@ -1230,9 +1231,10 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+         if ((j->r3[0] >> 16) == 0x40) j->have_r3 = 1;   /* valid marker */
+     }
+ 
+-    fprintf(stderr,
+-        "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
+-        (unsigned long long)fp, args_ea, image_id);
++    if (ps3_log_verbose())
++        ps3_log_errf(
++            "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\n",
++            (unsigned long long)fp, args_ea, image_id);
+     if (args_ea) { extern uint8_t* vm_base; const uint8_t* c = vm_base + args_ea;
+         static int _d=0; if (_d++ < 1) {
+             /* Dump a larger window of the task context buffer + scan for any word
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 5d1c63d..c821ab6 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -22,6 +22,7 @@
+  * base; spu_indirect_branch intercepts them (ctx->policy_mode) and HLEs the
+  * kernel side: select = "no contention, keep running", exit = end of run.
+  */
++#include "../ps3_log.h"
+ #include "spu_context.h"
+ #include "spu_coherency.h"
+ #include "../platform/win32_compat.h"
+@@ -216,12 +217,12 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+                resident->pm != pm_host || resident->size != pm_size ||
+                resident->entry != entry || resident->image_id != image_id) {
+         if (!s_fresh) {
+-            static SPU_THREAD_LOCAL int _n = 0;
+-            if (_n++ < 8)
+-                fprintf(stderr, "[spurs-pm] wid=%u spu=%u workload data changed "
++            if (ps3_log_verbose()) { static SPU_THREAD_LOCAL int _n = 0;
++              if (_n++ < 8)
++                ps3_log_errf("[spurs-pm] wid=%u spu=%u workload data changed "
+                         "0x%llX -> 0x%llX: fresh PM context\n", wid, spu_num,
+                         (unsigned long long)resident->data,
+-                        (unsigned long long)wkl_data);
++                        (unsigned long long)wkl_data); }
+         }
+         first = 1;
+         spu_coh_unregister(ctx);
+@@ -298,11 +299,10 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     if (s_trace < 0) s_trace = getenv("SPURS_PM_TRACE") ? 1 : 0;
+     static SPU_THREAD_LOCAL unsigned long s_runs = 0;
+     unsigned long runno = ++s_runs;
+-    int log_this = s_trace && (runno <= 64 || (runno & 0xFFF) == 0);
++    int log_this = s_trace && ps3_log_verbose() && (runno <= 64 || (runno & 0xFFF) == 0);
+     if (log_this) {
+-        fprintf(stderr, "[spurs-pm] RUN#%lu wid=%u data=0x%llX spurs=0x%08X image=%d entry=0xA00 size=%u\n",
++        ps3_log_errf("[spurs-pm] RUN#%lu wid=%u data=0x%llX spurs=0x%08X image=%d entry=0xA00 size=%u\n",
+                 runno, wid, (unsigned long long)wkl_data, spurs_ea, image_id, pm_size);
+-        fflush(stderr);
+     }
+ 
+     /* SPURS_PM_FLOW=1: capture this run's cross-function transfer trail (drain
+@@ -526,9 +526,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     }
+ 
+     if (log_this) {
+-        fprintf(stderr, "[spurs-pm] END wid=%u status=0x%X pc=0x%05X polls=%u exited=%u\n",
++        ps3_log_errf("[spurs-pm] END wid=%u status=0x%X pc=0x%05X polls=%u exited=%u\n",
+                 wid, ctx->status, ctx->pc, g_spurs_pm_polls, g_spurs_pm_exited);
+-        fflush(stderr);
+     }
+ 
+     int result = g_spurs_pm_exited ? 0 : -2;
+diff --git a/runtime/syscalls/sys_event.c b/runtime/syscalls/sys_event.c
+index 4240edf..cb25fa1 100644
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -295,7 +295,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
+      * (PS3 priority semantics). Their job objects are fully initialized by now. */
+     { extern void ydkj_release_pending_threads(void); ydkj_release_pending_threads(); }
+     if (ps3_log_verbose())
+-        fprintf(stderr, "[WAIT] event_queue_receive(q=%u timeout=%llu) tid=%llu cia=0x%08X lr=0x%08X\n",
++        ps3_log_errf("[WAIT] event_queue_receive(q=%u timeout=%llu) tid=%llu cia=0x%08X lr=0x%08X\n",
+                 queue_id, (unsigned long long)timeout_us,
+                 (unsigned long long)ctx->thread_id, (uint32_t)ctx->cia, (uint32_t)ctx->lr);
+ 
+@@ -594,10 +594,10 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
+         static int _sel = -2;
+         if (_sel == -2) { const char* e = getenv("PS3_EVT_RECV");
+                           _sel = !e ? 1 : (strcmp(e, "all") == 0 ? -1 : atoi(e)); }
+-    if (_sel == -1 || (int)queue_id == _sel) {
++    if ((_sel == -1 || (int)queue_id == _sel) && ps3_log_verbose()) {
+         static int _r = 0;
+         if (_r++ < 64)
+-            fprintf(stderr, "[evt] q=%u receive RETURNED to tid=%llu: src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX (qcount now %u)\n",
++            ps3_log_errf("[evt] q=%u receive RETURNED to tid=%llu: src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX (qcount now %u)\n",
+                     queue_id,
+                     (unsigned long long)ctx->thread_id, (unsigned long long)evt.source,
+                     (unsigned long long)evt.data1, (unsigned long long)evt.data2,
+@@ -1123,9 +1123,11 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
+     uint64_t bitpat     = LV2_ARG_U64(ctx, 1);
+     uint32_t mode       = LV2_ARG_U32(ctx, 2);
+     uint32_t result_addr = LV2_ARG_PTR(ctx, 3);
+-    { static int n=0; if(n++<30) fprintf(stderr,"[WAIT] event_flag_wait(flag=%u pat=0x%llX mode=%u)\n", flag_id,(unsigned long long)bitpat,mode); }
++    if (ps3_log_verbose()) { static int n=0; if(n++<30)
++        ps3_log_errf("[WAIT] event_flag_wait(flag=%u pat=0x%llX mode=%u)\n", flag_id,(unsigned long long)bitpat,mode); }
+     uint64_t timeout_us = LV2_ARG_U64(ctx, 4);
+-    { static int _w=0; if (_w++ < 40) fprintf(stderr, "[WAIT] event_flag_wait(flag=%u bits=0x%llX timeout=%llu)\n", flag_id, (unsigned long long)bitpat, (unsigned long long)timeout_us); }
++    if (ps3_log_verbose()) { static int _w=0; if (_w++ < 40)
++        ps3_log_errf("[WAIT] event_flag_wait(flag=%u bits=0x%llX timeout=%llu)\n", flag_id, (unsigned long long)bitpat, (unsigned long long)timeout_us); }
+     /* SPU-completion shim (targeted): the main thread spins in func_003319D0 until
+      * *(r29+0x24) (a completion counter the SPU would increment) reaches the target
+      * *(r29). Since we don't yet run the SPU workload, satisfy that counter so the
+@@ -1184,7 +1186,8 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
+ #endif
+         return (int64_t)(int32_t)CELL_ESRCH;
+     }
+-    { static int _a=0; if(_a++<8) fprintf(stderr,"[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\n", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat); }
++    if (ps3_log_verbose()) { static int _a=0; if(_a++<8)
++        ps3_log_errf("[evt] flag_wait flag=%u ACTIVE, pattern=0x%llX awaiting bits=0x%llX -> BLOCK\n", flag_id,(unsigned long long)f->pattern,(unsigned long long)bitpat); }
+ 
+     if (bitpat == 0)
+         return (int64_t)(int32_t)CELL_EINVAL;
+@@ -1374,7 +1377,7 @@ int64_t sys_event_flag_set(ppu_context* ctx)
+     uint32_t flag_id = LV2_ARG_U32(ctx, 0);
+     uint64_t bitpat  = LV2_ARG_U64(ctx, 1);
+ 
+-    { static int _n=0; if(_n++<200) fprintf(stderr,"[evt] flag_set(flag=%u bits=0x%llX)\n",
++    if (ps3_log_verbose()) { static int _n=0; if(_n++<200) ps3_log_errf("[evt] flag_set(flag=%u bits=0x%llX)\n",
+         flag_id,(unsigned long long)bitpat); }
+ 
+     if (flag_id == 0 || flag_id > SYS_EVENT_FLAG_MAX)
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+index 0e18629..dadb6a8 100644
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -2,6 +2,7 @@
+  * ps3recomp - PPU thread management syscalls (implementation)
+  */
+ 
++#include "../ps3_log.h"
+ #include <setjmp.h>
+ 
+ /* sys_ppu_thread_exit never returns on hardware. Returning CELL_OK to the
+@@ -589,7 +590,8 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
+ {
+     uint64_t tid          = LV2_ARG_U64(ctx, 0);
+     uint32_t status_addr  = LV2_ARG_PTR(ctx, 1);
+-    { static int n=0; if(n++<30) fprintf(stderr,"[WAIT] ppu_thread_join(tid=%llu)\n", (unsigned long long)tid); }
++    if (ps3_log_verbose()) { static int n=0; if(n++<30)
++        ps3_log_errf("[WAIT] ppu_thread_join(tid=%llu)\n", (unsigned long long)tid); }
+ 
+     table_lock();
+     ppu_thread_info* t = find_thread(tid);
+diff --git a/runtime/syscalls/sys_semaphore.c b/runtime/syscalls/sys_semaphore.c
+index 19ecafc..7e04354 100644
+--- a/runtime/syscalls/sys_semaphore.c
++++ b/runtime/syscalls/sys_semaphore.c
+@@ -353,7 +353,7 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
+                 (unsigned long long)ctx->thread_id, sem_id, (unsigned long long)timeout_us,
+                 (unsigned)ctx->cia, (unsigned)ctx->lr);
+       else if (!getenv("SEMTID") && ps3_log_verbose())
+-        fprintf(stderr, "[WAIT] semaphore_wait(sem=%u timeout=%llu)\n", sem_id, (unsigned long long)timeout_us); }
++        ps3_log_errf("[WAIT] semaphore_wait(sem=%u timeout=%llu)\n", sem_id, (unsigned long long)timeout_us); }
+     /* PS3_BREADCRUMB: every 500th wait, dump the per-tid indirect-call breadcrumb
+      * table. Fires reliably DURING the loader hang (respump spins sem16 waits),
+      * so two consecutive [BC] lines reveal which worker's count is FROZEN = the
+@@ -506,8 +506,8 @@ int64_t sys_semaphore_post(ppu_context* ctx)
+     { static int _n=0; if (getenv("SEMTID") && _n < 60000)
+         fprintf(stderr, "[WAKE tid=%llu] semaphore_post(sem=%u count=%d)\n",
+                 (unsigned long long)ctx->thread_id, sem_id, count);
+-      else if (!getenv("SEMTID") && _n < 40)
+-        fprintf(stderr, "[WAKE] semaphore_post(sem=%u count=%d)\n", sem_id, count);
++      else if (!getenv("SEMTID") && ps3_log_verbose() && _n < 40)
++        ps3_log_errf("[WAKE] semaphore_post(sem=%u count=%d)\n", sem_id, count);
+       _n++; }
+     /* SEMCHAIN: dump the guest call-chain at every sem=3 post (the sema the main
+      * loading thread starves on) -- reveals which thread/loop produces it. */
+diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
+index 7e82569..80d1498 100644
+--- a/runtime/syscalls/sys_timer.c
++++ b/runtime/syscalls/sys_timer.c
+@@ -5,6 +5,7 @@
+ #ifndef _DEFAULT_SOURCE
+ #define _DEFAULT_SOURCE /* tm_gmtoff on glibc */
+ #endif
++#include "../ps3_log.h"
+ #include "sys_timer.h"
+ #include <time.h>
+ #include "sys_event.h"
+@@ -274,8 +275,8 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+ {
+     uint64_t usec = LV2_ARG_U64(ctx, 0);
+     { extern unsigned long long ps3_qpc_us(void);
+-      static unsigned n; if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 60)
+-        fprintf(stderr, "[WAIT] t=%lluus timer_usleep(%llu us) lr=0x%08llX cia=0x%08llX\n", ps3_qpc_us(),
++      static unsigned n; if (ps3_log_verbose() && __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 60)
++        ps3_log_errf("[WAIT] t=%lluus timer_usleep(%llu us) lr=0x%08llX cia=0x%08llX\n", ps3_qpc_us(),
+         (unsigned long long)usec, (unsigned long long)ctx->lr, (unsigned long long)ctx->cia); }
+     /* PS3_POLLTOP=<seconds>: name the usleep poll sites.
+      *
+diff --git a/tests/sync_stress/CMakeLists.txt b/tests/sync_stress/CMakeLists.txt
+index 52fb821..7220563 100644
+--- a/tests/sync_stress/CMakeLists.txt
++++ b/tests/sync_stress/CMakeLists.txt
+@@ -58,6 +58,7 @@ add_executable(sync_stress
+     "${RUNTIME_SYNC_DIR}/sys_semaphore.c"
+     "${RUNTIME_SYNC_DIR}/sys_event.c"
+     "${RUNTIME_SYNC_DIR}/sys_rwlock.c"
++    "${PS3RECOMP_TREE_ROOT}/runtime/ps3_log.c"
+ )
+ if(NOT WIN32)
+     # The Win32 handle, wait and thread API the harness drives.
+diff --git a/tools/test_mfc_resume_elements.py b/tools/test_mfc_resume_elements.py
+index aaabe25..0ecff01 100644
+--- a/tools/test_mfc_resume_elements.py
++++ b/tools/test_mfc_resume_elements.py
+@@ -16,12 +16,13 @@ class ResumeElementsTests(unittest.TestCase):
+         if not cc:raise unittest.SkipTest('C compiler required')
+         cls.tmp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.tmp.cleanup)
+         cls.exe=Path(cls.tmp.name)/('resume-elements.exe' if os.name=='nt' else 'resume-elements')
+-        cmd=[cc,'-std=gnu17','-O2','-I',str(ROOT/'include'),'-I',str(ROOT/'runtime/spu'),'-I',str(ROOT/'runtime/platform'),str(ROOT/'runtime/spu/tests/test_mfc_resume_elements.c'),str(ROOT/'runtime/platform/win32_compat.c'),'-o',str(cls.exe)]
++        cmd=[cc,'-std=gnu17','-O2','-I',str(ROOT/'include'),'-I',str(ROOT/'runtime/spu'),'-I',str(ROOT/'runtime/platform'),str(ROOT/'runtime/spu/tests/test_mfc_resume_elements.c'),str(ROOT/'runtime/ps3_log.c'),str(ROOT/'runtime/platform/win32_compat.c'),'-o',str(cls.exe)]
+         if os.name!='nt':cmd.insert(1,'-pthread')
+         if os.environ.get('MFC_TEST_SANITIZE'):cmd[1:1]=['-fsanitize=undefined','-fno-sanitize-recover=all']
+         subprocess.run(cmd,check=True,capture_output=True,text=True)
+     def run_mode(self,mode):
+         env={k:v for k,v in os.environ.items() if not k.startswith(('SPU_','YDKJ_','LBP_'))}
++        env['PS3RECOMP_LOG']='trace'   # [mfc-list] diagnostics are trace-gated
+         p=subprocess.run([str(self.exe),mode],capture_output=True,text=True,env=env,timeout=30)
+         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+         self.assertIn('OK: actual parked/resume',p.stdout)
+diff --git a/tools/test_ppu_fs_imports.py b/tools/test_ppu_fs_imports.py
+index e19b364..c1b3fc1 100755
+--- a/tools/test_ppu_fs_imports.py
++++ b/tools/test_ppu_fs_imports.py
+@@ -55,7 +55,7 @@ def main():
+         exe = os.path.join(td, "test_fs_imports")
+         cmd = [cxx, "-std=gnu++17", "-w", "-I" + td]
+         cmd += ["-I" + os.path.join(ROOT, d) for d in INCLUDE_DIRS]
+-        cmd += ["-o", exe, FIXTURE]
++        cmd += ["-o", exe, FIXTURE, os.path.join(ROOT, "runtime", "ps3_log.c")]
+         r = subprocess.run(cmd, capture_output=True, text=True)
+         if r.returncode != 0:
+             print("FAIL: fixture did not build")
+diff --git a/tools/test_ppu_fs_large_file.py b/tools/test_ppu_fs_large_file.py
+index 6df4eb6..67f3c49 100755
+--- a/tools/test_ppu_fs_large_file.py
++++ b/tools/test_ppu_fs_large_file.py
+@@ -67,7 +67,7 @@ def main():
+         exe = args.exe_out or os.path.join(td, "test_fs_large_file")
+         cmd = [cxx, "-std=gnu++17", "-w", "-I" + td]
+         cmd += ["-I" + os.path.join(ROOT, d) for d in INCLUDE_DIRS]
+-        cmd += ["-o", exe, FIXTURE]
++        cmd += ["-o", exe, FIXTURE, os.path.join(ROOT, "runtime", "ps3_log.c")]
+         if "mingw" in os.path.basename(cxx):
+             cmd += ["-static"]
+         r = subprocess.run(cmd, capture_output=True, text=True)
+diff --git a/tools/test_rsx_immediate_vertices.py b/tools/test_rsx_immediate_vertices.py
+index 4722489..9c85f4d 100644
+--- a/tools/test_rsx_immediate_vertices.py
++++ b/tools/test_rsx_immediate_vertices.py
+@@ -17,7 +17,7 @@ def main():
+         binary = Path(directory) / "test_rsx_draw_engine"
+         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu17",
+                         "-Iinclude", "-Ilibs/video", "-o", str(binary),
+-                        *["libs/video/" + s for s in sources]], cwd=root, check=True)
++                        *["libs/video/" + s for s in sources], "runtime/ps3_log.c"], cwd=root, check=True)
+         subprocess.run([str(binary)], cwd=root, check=True)
+ 
+ 
+diff --git a/tools/test_sail_boot_callback.py b/tools/test_sail_boot_callback.py
+index dd3a127..cdf55e8 100644
+--- a/tools/test_sail_boot_callback.py
++++ b/tools/test_sail_boot_callback.py
+@@ -21,7 +21,7 @@ def main():
+         subprocess.run([sys.executable,str(root/'tools/gen_hle_nids.py'),'cellSail','--out',str(tmp/'nids.cpp')],check=True,timeout=15)
+         includes=['-I'+str(p) for p in (root/'include',root/'runtime/ppu',tmp)]
+         subprocess.run([os.environ.get('CC','cc'),'-std=gnu17','-O1','-UNDEBUG',*includes,'-c',str(root/'libs/codec/cellSail.c'),'-o',str(tmp/'sail.o')],check=True,timeout=30)
+-        subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O1','-UNDEBUG',*includes,str(root/'tests/test_sail_boot_callback.cpp'),str(root/'runtime/ppu/ppu_hle.cpp'),str(tmp/'nids.cpp'),str(tmp/'sail.o'),'-o',str(tmp/'fixture')],check=True,timeout=45)
++        subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O1','-UNDEBUG',*includes,str(root/'tests/test_sail_boot_callback.cpp'),str(root/'runtime/ppu/ppu_hle.cpp'),str(root/'runtime/ps3_log.c'),str(tmp/'nids.cpp'),str(tmp/'sail.o'),'-o',str(tmp/'fixture')],check=True,timeout=45)
+         env={k:v for k,v in os.environ.items() if k in ('PATH','HOME','TMPDIR','SYSTEMROOT')}
+         subprocess.run([str(tmp/'fixture')],env=env,check=True,timeout=10)
+     return 0
+diff --git a/tools/test_spu_context_registries.py b/tools/test_spu_context_registries.py
+index 2f27270..a75b1c1 100644
+--- a/tools/test_spu_context_registries.py
++++ b/tools/test_spu_context_registries.py
+@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='spu-context-registry-') as tmp:
+         if name != 'test_spu_coherency':
+             command += [str(spu / c) for c in common if not
+                         (name == 'test_spu_registry_allocation' and c == 'spu_coherency.c')]
+-            command += [str(root / 'runtime/platform/win32_compat.c'), '-pthread', '-lm']
++            command += [str(root / 'runtime/ps3_log.c'), str(root / 'runtime/platform/win32_compat.c'), '-pthread', '-lm']
+         subprocess.run(command + ['-o', str(binary)], check=True)
+         if name == 'test_spu_registry_allocation':
+             for mode, diagnostic in [('mfc', 'cannot allocate private MFC engine'),
+diff --git a/tools/test_spu_interpreter_handoff.py b/tools/test_spu_interpreter_handoff.py
+index 977c712..ce6aea7 100644
+--- a/tools/test_spu_interpreter_handoff.py
++++ b/tools/test_spu_interpreter_handoff.py
+@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='spu-interp-handoff-') as tmp:
+                     '-I'+str(root/'runtime/platform'),
+                     str(spu/'tests/test_spu_interpreter_handoff.c'),
+                     *[str(spu / name) for name in sources],
+-                    str(root/'runtime/platform/win32_compat.c'), '-pthread', '-lm',
++                    str(root/'runtime/ps3_log.c'), str(root/'runtime/platform/win32_compat.c'), '-pthread', '-lm',
+                     '-o', str(binary)], check=True)
+     failed = []
+     for mode in ['top', 'top-zero', 'nested-return', 'nested-return-unlifted', 'nested-calls', 'stop-zero',
+diff --git a/tools/test_spu_machine_status.py b/tools/test_spu_machine_status.py
+index ef707bb..b781fe9 100644
+--- a/tools/test_spu_machine_status.py
++++ b/tools/test_spu_machine_status.py
+@@ -22,6 +22,6 @@ with tempfile.TemporaryDirectory(prefix='spu-machine-status-') as tmp:
+                     '-I'+str(root/'runtime/platform'),
+                     str(spu/'tests/test_spu_machine_status.c'),
+                     *[str(spu / name) for name in sources],
+-                    str(root/'runtime/platform/win32_compat.c'), '-pthread', '-lm',
++                    str(root/'runtime/ps3_log.c'), str(root/'runtime/platform/win32_compat.c'), '-pthread', '-lm',
+                     '-o', str(binary)], check=True)
+     subprocess.run([str(binary)], check=True, timeout=5, cwd=tmp, env=env)
+diff --git a/tools/test_spu_sdcrz.py b/tools/test_spu_sdcrz.py
+index e728660..81cdae0 100644
+--- a/tools/test_spu_sdcrz.py
++++ b/tools/test_spu_sdcrz.py
+@@ -24,6 +24,6 @@ with tempfile.TemporaryDirectory(prefix="spu-sdcrz-") as tmp:
+                     "-I" + str(root / "runtime/platform"),
+                     str(spu / "tests/test_spu_sdcrz.c"),
+                     *[str(spu / name) for name in common],
+-                    str(root / "runtime/platform/win32_compat.c"), "-lm",
++                    str(root / "runtime/ps3_log.c"), str(root / "runtime/platform/win32_compat.c"), "-lm",
+                     "-o", str(binary)], check=True)
+     subprocess.run([str(binary)], check=True, timeout=10, env=env, cwd=tmp)
+diff --git a/tools/test_spu_smc_lqa_stqa.py b/tools/test_spu_smc_lqa_stqa.py
+index a321418..68a1bd6 100644
+--- a/tools/test_spu_smc_lqa_stqa.py
++++ b/tools/test_spu_smc_lqa_stqa.py
+@@ -42,6 +42,7 @@ HARNESS = r'''
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include "ps3_log.h"
+ #include "spu_context.h"
+ #include "spu_helpers.h"
+ #include "spu_interp.h"
+@@ -127,7 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
+     c_path.write_text(HARNESS % func)
+     cmd = [cc, '-std=gnu17', '-O1', '-w',
+            '-I', str(root / 'runtime/spu'), '-I', str(root / 'runtime'),
+-           '-I', str(root / 'include'), str(c_path), '-o', str(exe)]
++           '-I', str(root / 'include'), str(c_path), str(root / 'runtime/ps3_log.c'), '-o', str(exe)]
+     r = subprocess.run(cmd, capture_output=True, text=True)
+     if r.returncode:
+         print(r.stdout + r.stderr)
+diff --git a/tools/test_spurs_scheduler.py b/tools/test_spurs_scheduler.py
+index 1f62588..fd7a5e2 100644
+--- a/tools/test_spurs_scheduler.py
++++ b/tools/test_spurs_scheduler.py
+@@ -16,5 +16,5 @@ with tempfile.TemporaryDirectory(prefix='spurs-scheduler-') as tmp:
+         '-I'+str(r/'include'),'-I'+str(r/'runtime/spu'),'-I'+str(r/'runtime/platform'),
+         str(r/'tests/test_spurs_scheduler.c'),
+         *[str(r/'runtime/spu'/f'{u}.c') for u in units],
+-        str(r/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(out)],check=True)
++        str(r/'runtime/ps3_log.c'), str(r/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(out)],check=True)
+     subprocess.run([str(out)],check=True,timeout=15)
+diff --git a/tools/test_spurs_task_exit_code_initialize.py b/tools/test_spurs_task_exit_code_initialize.py
+index 88e777c..c673abd 100644
+--- a/tools/test_spurs_task_exit_code_initialize.py
++++ b/tools/test_spurs_task_exit_code_initialize.py
+@@ -108,9 +108,12 @@ with tempfile.TemporaryDirectory(prefix='spurs-exit-initialize-') as name:
+     obj=tmp/'spurs.o'; binary=tmp/'fixture'
+     common=['-O1','-UNDEBUG','-ffunction-sections','-fdata-sections',
+             '-I'+str(ROOT),'-I'+str(ROOT/'include'),'-I'+str(ROOT/'runtime/spu')]
++    plog=tmp/'ps3_log.o'
+     subprocess.run([os.environ.get('CC','cc'),'-std=gnu17',*common,'-c',
+                     str(ROOT/'libs/spurs/cellSpurs.c'),'-o',str(obj)],check=True)
++    subprocess.run([os.environ.get('CC','cc'),'-std=gnu17',*common,'-c',
++                    str(ROOT/'runtime/ps3_log.c'),'-o',str(plog)],check=True)
+     linker=['-Wl,-dead_strip'] if platform.system()=='Darwin' else ['-Wl,--gc-sections']
+     subprocess.run([os.environ.get('CXX','c++'),'-std=c++20',*common,
+-        str(fixture),str(registration),str(obj),*linker,'-pthread','-lm','-o',str(binary)],check=True)
++        str(fixture),str(registration),str(obj),str(plog),*linker,'-pthread','-lm','-o',str(binary)],check=True)
+     subprocess.run([str(binary)],check=True,timeout=10,cwd=tmp)
+diff --git a/tools/test_spurs_taskset_size.py b/tools/test_spurs_taskset_size.py
+index d7f11d6..6dd2c1b 100644
+--- a/tools/test_spurs_taskset_size.py
++++ b/tools/test_spurs_taskset_size.py
+@@ -77,6 +77,6 @@ with tempfile.TemporaryDirectory(prefix='spurs-taskset-size-') as name:
+     linker=['-Wl,-dead_strip'] if platform.system()=='Darwin' else ['-Wl,--gc-sections']
+     subprocess.run([os.environ.get('CC','cc'),'-std=gnu17','-O1','-UNDEBUG',
+         '-ffunction-sections','-fdata-sections','-I'+str(ROOT),'-I'+str(ROOT/'include'),
+-        '-I'+str(ROOT/'runtime/spu'),str(fixture),str(ROOT/'libs/spurs/spurs_taskset.c'),
++        '-I'+str(ROOT/'runtime/spu'),str(fixture),str(ROOT/'libs/spurs/spurs_taskset.c'),str(ROOT/'runtime/ps3_log.c'),
+         *linker,'-pthread','-lm','-o',str(binary)],check=True)
+     subprocess.run([str(binary)],check=True,timeout=10,cwd=tmp)
+diff --git a/tools/test_sysmodule_unload_module_ex.py b/tools/test_sysmodule_unload_module_ex.py
+index 6c62652..9897e55 100644
+--- a/tools/test_sysmodule_unload_module_ex.py
++++ b/tools/test_sysmodule_unload_module_ex.py
+@@ -18,7 +18,7 @@ def main():
+         subprocess.run([sys.executable,str(root/'tools/gen_hle_nids.py'),'cellSysmodule','--out',str(tmp/'nids.cpp')],check=True,timeout=15)
+         includes=['-I'+str(p) for p in (root/'include',root/'runtime/ppu',root/'runtime/syscalls',root/'libs/system',tmp)]
+         subprocess.run([os.environ.get('CC','cc'),'-std=gnu17','-O1','-UNDEBUG',*includes,'-c',str(root/'libs/system/cellSysmodule.c'),'-o',str(tmp/'module.o')],check=True,timeout=30)
+-        subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O1','-UNDEBUG',*includes,str(root/'tests/test_sysmodule_unload_module_ex.cpp'),str(root/'runtime/ppu/ppu_hle.cpp'),str(tmp/'nids.cpp'),str(tmp/'module.o'),'-pthread','-o',str(tmp/'fixture')],check=True,timeout=45)
++        subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O1','-UNDEBUG',*includes,str(root/'tests/test_sysmodule_unload_module_ex.cpp'),str(root/'runtime/ppu/ppu_hle.cpp'),str(root/'runtime/ps3_log.c'),str(tmp/'nids.cpp'),str(tmp/'module.o'),'-pthread','-o',str(tmp/'fixture')],check=True,timeout=45)
+         env={k:v for k,v in os.environ.items() if k in ('PATH','HOME','TMPDIR','SYSTEMROOT')}
+         subprocess.run([str(tmp/'fixture')],env=env,check=True,timeout=10)
+     return 0
+diff --git a/tools/test_ydkj_netoffline.py b/tools/test_ydkj_netoffline.py
+index 3ca46d5..d72a073 100755
+--- a/tools/test_ydkj_netoffline.py
++++ b/tools/test_ydkj_netoffline.py
+@@ -43,6 +43,7 @@ def main():
+         subprocess.run([cxx, "-std=c++17", "-O1", "-UNDEBUG", *includes,
+                         str(ROOT / "tests" / "test_ydkj_netoffline.cpp"),
+                         str(ROOT / "runtime" / "ppu" / "ppu_hle.cpp"),
++                        str(ROOT / "runtime" / "ps3_log.c"),
+                         "-pthread", "-o", str(exe)],
+                        check=True, timeout=45, capture_output=True, text=True)
+         base_env = {k: v for k, v in os.environ.items()

@@ -1,0 +1,1062 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index fff6030..5931785 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -23,6 +23,49 @@
+ #include <string.h>
+ #include <time.h>
+ 
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  include <Windows.h>
++#endif
++
++/* Opt-in diagnostic timers for the Vulkan per-second STATS line. Off unless
++ * PS3RECOMP_VK_STATS is truthy (checked once); timing calls are only made
++ * while enabled. Counter increments are near-zero and allocation-free. */
++static int eng_perf_env = -1;
++static int eng_perf_on(void)
++{
++    if (eng_perf_env < 0) {
++        const char* e = getenv("PS3RECOMP_VK_STATS");
++        eng_perf_env = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return eng_perf_env;
++}
++
++static double eng_now_ms(void)
++{
++#ifdef _WIN32
++    static LARGE_INTEGER freq;
++    LARGE_INTEGER t;
++    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&t);
++    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
++#endif
++}
++
++static rsx_engine_perf s_eperf;
++
++void rsx_draw_engine_perf_take(rsx_engine_perf* out)
++{
++    if (out) *out = s_eperf;
++    memset(&s_eperf, 0, sizeof s_eperf);
++}
++
+ /* Guest memory and the RSX offset resolvers, declared the way every backend
+  * that reads guest data declares them (rsx_vertex_fetch.h). */
+ extern u8* vm_base;
+@@ -697,7 +740,7 @@ static u8* eng_coherence_buffer(u32 bytes)
+     return s_coherence_rows;
+ }
+ 
+-void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
++static void eng_guest_read_impl(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+ {
+     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
+     u32 x = 0, y = 0;
+@@ -731,7 +774,18 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32
+     }
+ }
+ 
+-void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
++void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
++{
++    double t0;
++    if (!eng_perf_on()) { eng_guest_read_impl(location, offset, pitch, w, h); return; }
++    t0 = eng_now_ms();
++    s_eperf.guest_read_calls++;
++    s_eperf.guest_read_bytes += (u64)w * h * 4u;
++    eng_guest_read_impl(location, offset, pitch, w, h);
++    s_eperf.guest_read_ms += eng_now_ms() - t0;
++}
++
++static void eng_guest_wrote_impl(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+ {
+     if (!g.ready || !g.be->color_target_write || !pitch || !w || !h) return;
+     u32 x = 0, y = 0;
+@@ -764,6 +818,17 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
+     g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
+ }
+ 
++void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
++{
++    double t0;
++    if (!eng_perf_on()) { eng_guest_wrote_impl(location, offset, pitch, w, h); return; }
++    t0 = eng_now_ms();
++    s_eperf.guest_wrote_calls++;
++    s_eperf.guest_wrote_bytes += (u64)w * h * 4u;
++    eng_guest_wrote_impl(location, offset, pitch, w, h);
++    s_eperf.guest_wrote_ms += eng_now_ms() - t0;
++}
++
+ static u32 eng_current_surface(void)
+ {
+     u32 slots[RSX_BE_MAX_COLOR_TARGETS];
+@@ -829,10 +894,12 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+ static u32 eng_zdepth_snapshot(u32 slot)
+ {
+     eng_zdepth* z = &g.zdepths[slot];
++    u32 tex;
+     if (!z->handle || !z->had_write) return 0;
+     if (z->snapshot_valid && z->snapshot) return z->snapshot;
+     if (!g.be->depth_snapshot) return 0;
+-    const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, z->w, z->h);
++    if (eng_perf_on()) s_eperf.snapshots++;
++    tex = g.be->depth_snapshot(g.be->user, z->handle, z->w, z->h);
+     if (!tex) return 0;
+     z->snapshot = tex;
+     z->snapshot_valid = 1;
+@@ -875,8 +942,8 @@ static u32 eng_texture_span(u32 fmt, u32 w, u32 h, u32 levels, u32 pitch, int cu
+ /* One hash per cached texture per presented frame. Word-at-a-time FNV over
+  * the whole span is deliberately cheap: this is a mutation detector, not a
+  * content id (rsx_live_draw.c:2002-2026). */
+-static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
+-                                    int* readable)
++static u64 eng_texture_content_hash_impl(u32 location, u32 offset, u32 span,
++                                         int* readable)
+ {
+     const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
+     if (!src) { *readable = 0; return 0; }
+@@ -900,6 +967,21 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
+     return hash;
+ }
+ 
++static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
++                                    int* readable)
++{
++    double t0;
++    u64 hash;
++    if (!eng_perf_on())
++        return eng_texture_content_hash_impl(location, offset, span, readable);
++    t0 = eng_now_ms();
++    s_eperf.tex_hash_calls++;
++    hash = eng_texture_content_hash_impl(location, offset, span, readable);
++    s_eperf.tex_hash_ms += eng_now_ms() - t0;
++    if (readable && *readable) s_eperf.tex_hash_bytes += span;
++    return hash;
++}
++
+ static int eng_staging_reserve(u32 bytes)
+ {
+     if (g.tex_staging_cap >= bytes) return 1;
+@@ -912,8 +994,8 @@ static int eng_staging_reserve(u32 bytes)
+ 
+ /* Decode a guest texture out of guest memory and hand every face and level to
+  * the backend. Returns the backend handle, or 0. */
+-static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+-                              u32 levels, u32 pitch, int cube, u32 remap)
++static u32 eng_texture_upload_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
++                                   u32 levels, u32 pitch, int cube, u32 remap)
+ {
+     rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+     const u32 nlv = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
+@@ -962,6 +1044,22 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+     return handle;
+ }
+ 
++static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
++                              u32 levels, u32 pitch, int cube, u32 remap)
++{
++    double t0;
++    u32 handle;
++    if (!eng_perf_on())
++        return eng_texture_upload_impl(location, offset, fmt, w, h, levels,
++                                       pitch, cube, remap);
++    t0 = eng_now_ms();
++    s_eperf.tex_uploads++;
++    handle = eng_texture_upload_impl(location, offset, fmt, w, h, levels,
++                                     pitch, cube, remap);
++    s_eperf.tex_upload_ms += eng_now_ms() - t0;
++    return handle;
++}
++
+ /* The cache slot for a texture unit's bytes, keyed on where they are and what
+  * the registers say they are. An already-cached entry is re-hashed at most
+  * once per presented frame and re-decoded when the guest changed it, which is
+@@ -972,12 +1070,15 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+                             u32 levels, u32 pitch, int cube, u32 remap)
+ {
++    const int perf = eng_perf_on();
+     if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
+     const u32 span = eng_texture_span(fmt, w, h, levels, pitch, cube);
+     if (!span) return 0;
++    if (perf) s_eperf.tex_slot_calls++;
+ 
+     for (u32 i = 0; i < g.n_textures; i++) {
+         eng_texture* e = &g.textures[i];
++        if (perf) s_eperf.tex_slot_iters++;
+         if (e->location != location || e->offset != offset ||
+             e->format != fmt || e->width != w || e->height != h ||
+             e->pitch != pitch || e->remap != remap ||
+@@ -1072,7 +1173,7 @@ static int eng_format_reinterprets_rgba8(u32 base_fmt)
+ 
+ /* Store a colour surface into guest memory, A,R,G,B per pixel at its own
+  * pitch. Returns 0 when it cannot, and the caller samples as before. */
+-static int eng_surface_to_guest(u32 slot)
++static int eng_surface_to_guest_impl(u32 slot)
+ {
+     eng_surface* s = &g.surfaces[slot];
+     if (!s->guest_dirty) return 1;
+@@ -1084,6 +1185,21 @@ static int eng_surface_to_guest(u32 slot)
+     return 1;
+ }
+ 
++static int eng_surface_to_guest(u32 slot)
++{
++    eng_surface* s = &g.surfaces[slot];
++    double t0;
++    int r;
++    if (!s->guest_dirty) return 1;
++    if (!eng_perf_on()) return eng_surface_to_guest_impl(slot);
++    t0 = eng_now_ms();
++    s_eperf.surface_to_guest_calls++;
++    s_eperf.surface_to_guest_bytes += (u64)s->pitch * s->h;
++    r = eng_surface_to_guest_impl(slot);
++    s_eperf.surface_to_guest_ms += eng_now_ms() - t0;
++    return r;
++}
++
+ static float* s_depth_rows;
+ static u32 s_depth_cap;
+ 
+@@ -1091,7 +1207,7 @@ static u32 s_depth_cap;
+  * Z16 as one big-endian 16-bit value, Z24S8 as a big-endian word with the
+  * depth in the top 24 bits. The stencil byte is written as 0: the host depth
+  * target keeps no stencil to copy. Returns 0 when it cannot. */
+-static int eng_zdepth_to_guest(u32 slot)
++static int eng_zdepth_to_guest_impl(u32 slot)
+ {
+     eng_zdepth* z = &g.zdepths[slot];
+     if (!z->guest_dirty) return 1;
+@@ -1138,6 +1254,21 @@ static int eng_zdepth_to_guest(u32 slot)
+     return 1;
+ }
+ 
++static int eng_zdepth_to_guest(u32 slot)
++{
++    eng_zdepth* z = &g.zdepths[slot];
++    double t0;
++    int r;
++    if (!z->guest_dirty) return 1;
++    if (!eng_perf_on()) return eng_zdepth_to_guest_impl(slot);
++    t0 = eng_now_ms();
++    s_eperf.zdepth_to_guest_calls++;
++    s_eperf.zdepth_to_guest_bytes += (u64)z->pitch * z->h;
++    r = eng_zdepth_to_guest_impl(slot);
++    s_eperf.zdepth_to_guest_ms += eng_now_ms() - t0;
++    return r;
++}
++
+ /* A depth write or clear through the current zeta, recorded with what the
+  * guest-memory copy needs to lay it out. */
+ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
+@@ -1891,7 +2022,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             while (k < n_targets && target_slots[k] != (u32)surface_at) k++;
+             if (k == n_targets) return eng_color_feedback_failure(u, s, &t);
+             if (!feedback[k]) {
+-                const u32 copy = g.be->color_snapshot(g.be->user, s->handle);
++                u32 copy;
++                if (eng_perf_on()) s_eperf.color_snapshots++;
++                copy = g.be->color_snapshot(g.be->user, s->handle);
+                 if (!copy) return eng_color_feedback_failure(u, s, &t);
+                 if (s->feedback) g.be->texture_release(g.be->user, s->feedback);
+                 s->feedback = feedback[k] = copy;
+@@ -2278,8 +2411,10 @@ static void pd_present(u32 presented)
+     }
+ }
+ 
+-static void sink_end(void* user, const rsx_dispatch* r)
++static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
++    const int perf = eng_perf_on();
++    double pipe_t0 = 0.0, bind_t0 = 0.0;
+     (void)user; (void)r;
+     if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
+     /* Mixed geometry sources have no defined concatenation here. Reject the
+@@ -2307,7 +2442,12 @@ static void sink_end(void* user, const rsx_dispatch* r)
+ 
+     rsx_vertex_layout_plan layout;
+     eng_vertex_layout(&layout);
+-    dc_fetch(&layout, rebuild);
++    {
++        double t0 = 0.0;
++        if (perf) t0 = eng_now_ms();
++        dc_fetch(&layout, rebuild);
++        if (perf) s_eperf.fetch_ms += eng_now_ms() - t0;
++    }
+     if (!dc.n_verts || !dc.fetch_ok) return;
+ 
+     int indexed = 0;
+@@ -2342,10 +2482,16 @@ static void sink_end(void* user, const rsx_dispatch* r)
+      * see than a missing object and hides the translation failure. */
+     int pipeline_is_fixed = 1;
+     u32 tex_used = 0;
++    if (perf) pipe_t0 = eng_now_ms();
+     const u32 pipeline = eng_pipeline_get(&layout, &rs,
+                                           eng_surface_format(sf.color_format),
+                                           n_targets, &pipeline_is_fixed, &tex_used);
+-    if (!pipeline) return;
++    if (perf) s_eperf.pipeline_get_calls++;
++    if (perf) s_eperf.pipeline_get_ms += eng_now_ms() - pipe_t0;
++    if (!pipeline) {
++        if (perf) s_eperf.draws_dropped_pipeline++;
++        return;
++    }
+ 
+     /* Textures before any pipeline or target binding: a cache refresh can
+      * replace a resource, and the backend is free to submit while doing it. */
+@@ -2357,8 +2503,10 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     memset(samplers, 0, sizeof samplers);
+     memset(vtextures, 0, sizeof vtextures);
+     memset(vsamplers, 0, sizeof vsamplers);
++    if (perf) bind_t0 = eng_now_ms();
+     const u32 tex_mask = sink_bind_textures(targets, n_targets, zslot, tex_used,
+                                             textures, samplers);
++    if (perf) s_eperf.bind_tex_ms += eng_now_ms() - bind_t0;
+     if (tex_mask == ENG_INVALID) return;
+     const u32 vtex_mask = sink_bind_vertex_textures(eng_vtex_mask(), vtextures,
+                                                     vsamplers);
+@@ -2470,6 +2618,12 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     }
+ 
+     const u32 uploaded = indexed ? dc.n_verts : n_draw;
++    if (perf) {
++        s_eperf.draws_issued++;
++        s_eperf.verts_fetched += uploaded;
++        s_eperf.vertex_bytes += (u64)uploaded * layout.stride;
++        if (indexed) s_eperf.index_bytes += (u64)n_draw * 4u;
++    }
+     g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
+                indexed ? g.indices : NULL, indexed ? n_draw : 0);
+     /* Counted only when the draw ran the guest's OWN programs, which is what
+@@ -2484,10 +2638,21 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     }
+ }
+ 
++static void sink_end(void* user, const rsx_dispatch* r)
++{
++    double t0;
++    if (!eng_perf_on()) { sink_end_impl(user, r); return; }
++    t0 = eng_now_ms();
++    s_eperf.sink_calls++;
++    sink_end_impl(user, r);
++    s_eperf.sink_end_ms += eng_now_ms() - t0;
++}
++
+ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+ {
+     (void)user; (void)r;
+     if (!g.ready) return;
++    if (eng_perf_on()) s_eperf.clear_calls++;
+     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+     const u32 n_targets = eng_current_target_set(targets);
+     if (!n_targets) return;
+@@ -2567,6 +2732,7 @@ static u32 eng_present_surface(u32 buffer_id)
+ static void eng_present(u32 buffer_id)
+ {
+     if (!g.ready) return;
++    if (eng_perf_on()) s_eperf.present_calls++;
+     const u32 target = eng_present_surface(buffer_id);
+     if (target == ENG_INVALID) return;
+     if (getenv("PS3RECOMP_METAL_FRAME_DUMP") && g.frames % 120 == 0) {
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 7454484..892e77c 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -300,6 +300,34 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+ 
++/* ---- diagnostic performance counters (PS3RECOMP_VK_STATS) -------------- *
++ * Enabled only for the opt-in per-second Vulkan STATS line. Counters and
++ * timers are cheap; timing calls are made only while PS3RECOMP_VK_STATS is
++ * truthy. Snapshot and reset with rsx_draw_engine_perf_take(). */
++typedef struct rsx_engine_perf {
++    u64 sink_calls, clear_calls;
++    u64 draws_issued, draws_dropped_pipeline;
++    double sink_end_ms, pipeline_get_ms, bind_tex_ms, fetch_ms;
++    u64 pipeline_get_calls;
++    u64 tex_slot_calls, tex_slot_iters;
++    u64 tex_hash_calls, tex_hash_bytes;
++    double tex_hash_ms;
++    u64 tex_uploads;
++    double tex_upload_ms;
++    u64 guest_read_calls, guest_wrote_calls;
++    u64 guest_read_bytes, guest_wrote_bytes;
++    double guest_read_ms, guest_wrote_ms;
++    u64 zdepth_to_guest_calls, surface_to_guest_calls;
++    u64 zdepth_to_guest_bytes, surface_to_guest_bytes;
++    double zdepth_to_guest_ms, surface_to_guest_ms;
++    u64 snapshots, color_snapshots;
++    u64 verts_fetched, vertex_bytes, index_bytes;
++    u64 present_calls;
++} rsx_engine_perf;
++
++/* Snapshot the counters accumulated since the last call and reset them. */
++void rsx_draw_engine_perf_take(rsx_engine_perf* out);
++
+ /* --- test hooks ---------------------------------------------------------- */
+ 
+ /* Draws that ran the guest's OWN programs in the last presented frame. A draw
+diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
+index f9725b8..9956679 100644
+--- a/libs/video/rsx_shader_spirv.cpp
++++ b/libs/video/rsx_shader_spirv.cpp
+@@ -18,6 +18,7 @@
+ #include "rsx_shader_spirv.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #if defined(PS3RECOMP_HAVE_SPIRV_TRANSLATION)
+@@ -27,6 +28,7 @@
+ #include <glslang/SPIRV/GlslangToSpv.h>
+ 
+ #include <vector>
++#include <chrono>
+ 
+ namespace {
+ 
+@@ -51,22 +53,72 @@ bool glslang_ready()
+ 
+ extern "C" int rsx_hlsl_to_spirv_available(void) { return 1; }
+ 
++namespace {
++double spv_now_ms()
++{
++    using namespace std::chrono;
++    return duration_cast<duration<double, std::milli>>(
++        steady_clock::now().time_since_epoch()).count();
++}
++int spv_perf_env = -1;
++bool spv_perf_on()
++{
++    if (spv_perf_env < 0) {
++        const char* e = getenv("PS3RECOMP_VK_STATS");
++        spv_perf_env = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return spv_perf_env != 0;
++}
++}
++static rsx_spirv_perf s_spv_perf;
++
++extern "C" void rsx_hlsl_to_spirv_perf_take(rsx_spirv_perf* out)
++{
++    if (out) *out = s_spv_perf;
++    memset(&s_spv_perf, 0, sizeof s_spv_perf);
++}
++
+ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
+                                  u32* words, u32 max_words, u32* out_words,
+                                  char* log, u32 log_size)
+ {
++    const bool active = spv_perf_on();
++    double t_start = active ? spv_now_ms() : 0.0;
++    double t_parse = 0.0, t_link = 0.0, t_map = 0.0, t_spv = 0.0;
++    double t0;
++    if (active) {
++        s_spv_perf.calls++;
++        if (stage == RSX_SHADER_STAGE_VERTEX) s_spv_perf.vtx_calls++;
++        else if (stage == RSX_SHADER_STAGE_FRAGMENT) s_spv_perf.frag_calls++;
++    }
++    struct SpvPerfDone {
++        rsx_spirv_perf* perf;
++        bool active;
++        double t_start, *t_parse, *t_link, *t_map, *t_spv;
++        int rc;
++        ~SpvPerfDone() {
++            if (!active) return;
++            perf->parse_ms += *t_parse;
++            perf->link_ms += *t_link;
++            perf->mapio_ms += *t_map;
++            perf->to_spv_ms += *t_spv;
++            perf->total_ms += spv_now_ms() - t_start;
++            if (rc != 0) perf->failed_calls++;
++        }
++    } perf_done = { &s_spv_perf, active, t_start, &t_parse, &t_link, &t_map, &t_spv, -1 };
++
+     if (out_words) *out_words = 0;
+     if (!hlsl || !words || !out_words || max_words == 0) {
+         put_log(log, log_size, "bad arguments", nullptr);
+-        return -1;
++        return perf_done.rc = -1;
+     }
+     if (stage != RSX_SHADER_STAGE_VERTEX && stage != RSX_SHADER_STAGE_FRAGMENT) {
+         put_log(log, log_size, "unknown shader stage", nullptr);
+-        return -1;
++        return perf_done.rc = -1;
+     }
+     if (!glslang_ready()) {
+         put_log(log, log_size, "glslang::InitializeProcess failed", nullptr);
+-        return -1;
++        return perf_done.rc = -1;
+     }
+ 
+     const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex
+@@ -87,38 +139,50 @@ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
+     shader.setShiftBinding(glslang::EResSampler, RSX_SPIRV_SAMPLER_BINDING);
+     if (lang == EShLangVertex) shader.setInvertY(true);
+ 
++    t0 = active ? spv_now_ms() : 0.0;
+     if (!shader.parse(GetDefaultResources(), 100, false, msgs)) {
++        if (active) t_parse += spv_now_ms() - t0;
+         put_log(log, log_size, "HLSL parse", shader.getInfoLog());
+-        return -1;
++        return perf_done.rc = -1;
+     }
++    if (active) t_parse += spv_now_ms() - t0;
++    t0 = active ? spv_now_ms() : 0.0;
+     glslang::TProgram program;
+     program.addShader(&shader);
+     if (!program.link(msgs)) {
++        if (active) t_link += spv_now_ms() - t0;
+         put_log(log, log_size, "HLSL link", program.getInfoLog());
+-        return -1;
++        return perf_done.rc = -1;
+     }
++    if (active) t_link += spv_now_ms() - t0;
++    t0 = active ? spv_now_ms() : 0.0;
+     if (!program.mapIO()) {
++        if (active) t_map += spv_now_ms() - t0;
+         put_log(log, log_size, "HLSL io map", program.getInfoLog());
+-        return -1;
++        return perf_done.rc = -1;
+     }
++    if (active) t_map += spv_now_ms() - t0;
++    t0 = active ? spv_now_ms() : 0.0;
+ 
+     std::vector<unsigned int> spirv;
+     spv::SpvBuildLogger logger;
+     glslang::SpvOptions opts;
+     opts.disableOptimizer = false;     /* run the HLSL legalization passes */
+     glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &logger, &opts);
++    if (active) t_spv += spv_now_ms() - t0;
+     if (spirv.empty()) {
+         put_log(log, log_size, "SPIR-V generation", logger.getAllMessages().c_str());
+-        return -1;
++        return perf_done.rc = -1;
+     }
+     if (spirv.size() > max_words) {
+         char n[64];
+         snprintf(n, sizeof n, "%zu words, room for %u", spirv.size(), max_words);
+         put_log(log, log_size, "SPIR-V output too large", n);
+-        return -1;
++        return perf_done.rc = -1;
+     }
+     memcpy(words, spirv.data(), spirv.size() * sizeof(u32));
+     *out_words = (u32)spirv.size();
++    perf_done.rc = 0;
+     return 0;
+ }
+ 
+@@ -126,6 +190,14 @@ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
+ 
+ extern "C" int rsx_hlsl_to_spirv_available(void) { return 0; }
+ 
++static rsx_spirv_perf s_spv_perf;
++
++extern "C" void rsx_hlsl_to_spirv_perf_take(rsx_spirv_perf* out)
++{
++    if (out) *out = s_spv_perf;
++    memset(&s_spv_perf, 0, sizeof s_spv_perf);
++}
++
+ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
+                                  u32* words, u32 max_words, u32* out_words,
+                                  char* log, u32 log_size)
+diff --git a/libs/video/rsx_shader_spirv.h b/libs/video/rsx_shader_spirv.h
+index f78f126..54cf7e1 100644
+--- a/libs/video/rsx_shader_spirv.h
++++ b/libs/video/rsx_shader_spirv.h
+@@ -58,6 +58,14 @@ int rsx_hlsl_to_spirv(const char* hlsl, int stage,
+                       u32* words, u32 max_words, u32* out_words,
+                       char* log, u32 log_size);
+ 
++/* Diagnostic counters for the opt-in per-second STATS line (PS3RECOMP_VK_STATS).
++ * Snapshot and reset with rsx_hlsl_to_spirv_perf_take(). */
++typedef struct rsx_spirv_perf {
++    u64 calls, vtx_calls, frag_calls, failed_calls;
++    double total_ms, parse_ms, link_ms, mapio_ms, to_spv_ms;
++} rsx_spirv_perf;
++void rsx_hlsl_to_spirv_perf_take(rsx_spirv_perf* out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index eaa0a0f..881eeec 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -80,6 +80,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifndef _WIN32
++#  include <time.h>
++#endif
+ #ifdef _WIN32
+ #  include <wchar.h>
+ #endif
+@@ -255,6 +258,136 @@ typedef struct vk_state {
+ 
+ static vk_state s_vk;
+ 
++/* ---------------------------------------------------------------------------
++ * Opt-in per-second STATS lines (PS3RECOMP_VK_STATS=1)
++ *
++ * Strictly observational: when the env var is unset the cached check skips
++ * every counter/timing/format, and no extra wait, allocation or GPU call is
++ * ever issued. Timing calls are made only while enabled. Lines go to stderr
++ * (diagnostics must reach errors-*.log when stdout is discarded).
++ * -------------------------------------------------------------------------*/
++#ifdef _WIN32
++static double vk_now_ms(void)
++{
++    static LARGE_INTEGER freq;
++    LARGE_INTEGER t;
++    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&t);
++    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
++}
++#else
++static double vk_now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
++}
++#endif
++
++static int s_stats_env = -1;
++static int vk_stats_on(void)
++{
++    if (s_stats_env < 0) {
++        const char* e = getenv("PS3RECOMP_VK_STATS");
++        s_stats_env = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return s_stats_env;
++}
++
++typedef struct {
++    u64 frames;
++    double frame_max_ms;
++    double present_sum_ms, present_max_ms;
++    u64 cmd_begins;
++    u64 submits, waits;
++    double submit_ms, wait_ms;
++    u64 barriers;
++    u64 draws;
++    u64 pipe_creates;
++    u64 translates;
++    double translate_ms;
++    u64 tex_creates;
++    double tex_create_ms;
++    u64 tex_uploads, tex_upload_bytes;
++    u64 hostbufs, hostbuf_bytes;
++    u64 readbacks, depth_rbs, depth_snaps;
++    u64 readback_bytes, depth_rb_bytes;
++    double readback_ms, depth_rb_ms, depth_snap_ms;
++    u64 present_readbacks, present_rb_bytes;
++    u64 window_presents;
++    double window_present_ms;
++} vk_stats_win;
++
++static vk_stats_win s_win;
++static double s_stats_t0, s_stats_last_print, s_stats_last_frame, s_stats_last_worst;
++static u64 s_stats_frames_total;
++
++typedef struct {
++    double ms;
++    u64 frame, draws, submits, waits, pipes;
++    double wait_ms, translate_ms;
++} vk_stats_worst;
++static vk_stats_worst s_worst;
++
++typedef struct {
++    u64 draws, submits, waits, pipes;
++    double wait_ms, translate_ms;
++} vk_stats_frame_base;
++
++static double vk_mb(u64 bytes) { return (double)bytes / (1024.0 * 1024.0); }
++
++static void vk_stats_maybe_print(double now)
++{
++    const double dt = now - s_stats_last_print;
++    if (dt >= 1000.0) {
++        rsx_engine_perf ep;
++        rsx_spirv_perf sp;
++        double frames, fps, frame_avg;
++        u64 nf, draws_total, reads_mb;
++        rsx_draw_engine_perf_take(&ep);
++        rsx_hlsl_to_spirv_perf_take(&sp);
++        frames = (double)(s_win.frames ? s_win.frames : 1);
++        nf = s_win.frames ? s_win.frames : 1;
++        draws_total = ep.draws_issued ? ep.draws_issued : s_win.draws;
++        fps = (double)s_win.frames * 1000.0 / dt;
++        frame_avg = s_win.frames ? dt / frames : 0.0;
++        reads_mb = s_win.readback_bytes + s_win.depth_rb_bytes;
++        ps3_log_errf(
++            "[RSX vulkan][STATS] t=%.0fs fps=%.2f fr=%.0f/%.0f dr=%llu "
++            "sw=%llu/%llu wm=%.0f pl=%llu glxl=%.0f/%.0f tx=%.1fMB "
++            "sn=%llu/%llu rb=%.1fMB hb=%llu|"
++            "s=%.0f,p=%.0f,b=%.0f,f=%.0f,h=%.0f,r=%.0f,w=%.0f,z=%.0f,g=%.0f\n",
++            (now - s_stats_t0) / 1000.0, fps, frame_avg, s_win.frame_max_ms,
++            (unsigned long long)(draws_total / nf),
++            (unsigned long long)(s_win.submits / nf),
++            (unsigned long long)(s_win.waits / nf), s_win.wait_ms,
++            (unsigned long long)s_win.pipe_creates,
++            sp.total_ms, s_win.translate_ms,
++            vk_mb(s_win.tex_upload_bytes),
++            (unsigned long long)s_win.depth_snaps,
++            (unsigned long long)ep.color_snapshots, vk_mb(reads_mb),
++            (unsigned long long)s_win.hostbufs,
++            ep.sink_end_ms, ep.pipeline_get_ms, ep.bind_tex_ms, ep.fetch_ms,
++            ep.tex_hash_ms, ep.guest_read_ms, ep.guest_wrote_ms,
++            ep.zdepth_to_guest_ms, ep.surface_to_guest_ms);
++        memset(&s_win, 0, sizeof s_win);
++        s_stats_last_print = now;
++    }
++    if (now - s_stats_last_worst >= 10000.0) {
++        if (s_worst.ms > 0.0)
++            ps3_log_errf(
++                "[RSX vulkan][STATS][WORST] t=%.0fs frame=%llu ms=%.0f dr=%llu "
++                "sw=%llu/%llu wm=%.0f pl=%llu xl=%.0f\n",
++                (now - s_stats_t0) / 1000.0, (unsigned long long)s_worst.frame,
++                s_worst.ms, (unsigned long long)s_worst.draws,
++                (unsigned long long)s_worst.submits,
++                (unsigned long long)s_worst.waits, s_worst.wait_ms,
++                (unsigned long long)s_worst.pipes, s_worst.translate_ms);
++        memset(&s_worst, 0, sizeof s_worst);
++        s_stats_last_worst = now;
++    }
++}
++
+ #define VK_LOG(...)  ps3_log_errf("[RSX vulkan] " __VA_ARGS__)
+ #define VK_CHECK(call, what)                                               \
+     do { VkResult r_ = (call);                                             \
+@@ -512,6 +645,10 @@ static int vk_create_host_buffer(vk_buffer* b, VkDeviceSize size, VkBufferUsageF
+     VK_CHECK(pvkBindBufferMemory(s_vk.device, b->buf, b->mem, 0), "vkBindBufferMemory");
+     VK_CHECK(pvkMapMemory(s_vk.device, b->mem, 0, VK_WHOLE_SIZE, 0, &b->ptr), "vkMapMemory");
+     b->size = size;
++    if (vk_stats_on()) {
++        s_win.hostbufs++;
++        s_win.hostbuf_bytes += (u64)size;
++    }
+     return 0;
+ }
+ 
+@@ -548,12 +685,24 @@ static int vk_begin(void)
+ 
+ static int vk_submit_and_wait(void)
+ {
++    const int stats = vk_stats_on();
++    double t0 = 0.0;
+     VK_CHECK(pvkEndCommandBuffer(s_vk.cmd), "vkEndCommandBuffer");
+     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
+     VK_CHECK(pvkResetFences(s_vk.device, 1, &s_vk.fence), "vkResetFences");
++    if (stats) t0 = vk_now_ms();
+     VK_CHECK(pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence), "vkQueueSubmit");
++    if (stats) {
++        s_win.submits++;
++        s_win.submit_ms += vk_now_ms() - t0;
++        t0 = vk_now_ms();
++    }
+     VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
++    if (stats) {
++        s_win.waits++;
++        s_win.wait_ms += vk_now_ms() - t0;
++    }
+     return 0;
+ }
+ 
+@@ -1548,6 +1697,7 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
+     if (vk_submit_and_wait()) return 0;
+     s_g.draws++;
+     s_vk.frame_draws++;
++    if (vk_stats_on()) s_win.draws++;
+     return 1;
+ }
+ 
+@@ -2026,10 +2176,24 @@ static void vk_present_window(void)
+         .signalSemaphoreCount = 1, .pSignalSemaphores = &s_vk.sc_done[idx],
+     };
+     pvkResetFences(s_vk.device, 1, &s_vk.fence);
+-    if (pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence) != VK_SUCCESS) {
+-        VK_LOG("vkQueueSubmit (window) failed\n"); return;
++    {
++        const int stats = vk_stats_on();
++        double t0 = 0.0;
++        if (stats) t0 = vk_now_ms();
++        if (pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence) != VK_SUCCESS) {
++            VK_LOG("vkQueueSubmit (window) failed\n"); return;
++        }
++        if (stats) {
++            s_win.submits++;
++            s_win.submit_ms += vk_now_ms() - t0;
++            t0 = vk_now_ms();
++        }
++        pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX);
++        if (stats) {
++            s_win.waits++;
++            s_win.wait_ms += vk_now_ms() - t0;
++        }
+     }
+-    pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX);
+ 
+     VkPresentInfoKHR pi = {
+         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+@@ -2072,8 +2236,27 @@ static void vk_dump_ppm(const unsigned char* rgba)
+ 
+ static void vk_cb_present(void* ud, u32 buffer_id)
+ {
++    const int stats = vk_stats_on();
++    double t_present = 0.0;
++    vk_stats_frame_base base = { 0 };
+     (void)ud; (void)buffer_id;
+     if (!s_vk.device) return;
++    if (stats) {
++        t_present = vk_now_ms();
++        if (!s_stats_t0) {
++            s_stats_t0 = t_present;
++            s_stats_last_print = t_present;
++            s_stats_last_worst = t_present;
++        }
++        base.draws = s_win.draws;
++        base.submits = s_win.submits;
++        base.waits = s_win.waits;
++        base.wait_ms = s_win.wait_ms;
++        base.pipes = s_win.pipe_creates;
++        base.translate_ms = s_win.translate_ms;
++        s_win.present_readbacks++;
++        s_win.present_rb_bytes += (u64)s_vk.width * s_vk.height * 4u;
++    }
+ 
+     if (vk_begin()) return;
+     vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+@@ -2104,6 +2287,30 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+     s_g.draws = 0;
+     if (s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
+     vk_present_window();
++    if (stats) {
++        const double t_end = vk_now_ms();
++        const double present_ms = t_end - t_present;
++        s_stats_frames_total++;
++        if (s_stats_last_frame > 0.0) {
++            const double gap = t_end - s_stats_last_frame;
++            if (gap > s_win.frame_max_ms) s_win.frame_max_ms = gap;
++            if (s_worst.ms <= 0.0 || gap > s_worst.ms) {
++                s_worst.ms = gap;
++                s_worst.frame = s_stats_frames_total;
++                s_worst.draws = s_win.draws - base.draws;
++                s_worst.submits = s_win.submits - base.submits;
++                s_worst.waits = s_win.waits - base.waits;
++                s_worst.wait_ms = s_win.wait_ms - base.wait_ms;
++                s_worst.pipes = s_win.pipe_creates - base.pipes;
++                s_worst.translate_ms = s_win.translate_ms - base.translate_ms;
++            }
++        }
++        s_win.frames++;
++        s_win.present_sum_ms += present_ms;
++        if (present_ms > s_win.present_max_ms) s_win.present_max_ms = present_ms;
++        s_stats_last_frame = t_end;
++        vk_stats_maybe_print(t_end);
++    }
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -2201,9 +2408,9 @@ static vk_eng_obj* vk_eng_get(u32 handle, int kind)
+ 
+ /* Copy `rows` rows of `w` texels from host memory into a w x h rectangle at
+  * (x, y) of one level / layer of an image that is in GENERAL. */
+-static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+-                                u32 w, u32 h, size_t tight, u32 rows,
+-                                const void* src, u32 row_bytes)
++static int vk_eng_upload_region_impl(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
++                                     u32 w, u32 h, size_t tight, u32 rows,
++                                     const void* src, u32 row_bytes)
+ {
+     if (tight > row_bytes) tight = row_bytes;
+     vk_buffer st = {0};
+@@ -2226,6 +2433,23 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+     return rc;
+ }
+ 
++static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
++                                u32 w, u32 h, size_t tight, u32 rows,
++                                const void* src, u32 row_bytes)
++{
++    size_t bytes_per_row;
++    int rc;
++    if (!vk_stats_on())
++        return vk_eng_upload_region_impl(img, layer, mip, x, y, w, h,
++                                         tight, rows, src, row_bytes);
++    bytes_per_row = tight > row_bytes ? row_bytes : tight;
++    rc = vk_eng_upload_region_impl(img, layer, mip, x, y, w, h,
++                                   tight, rows, src, row_bytes);
++    s_win.tex_uploads++;
++    s_win.tex_upload_bytes += (u64)bytes_per_row * (u64)rows;
++    return rc;
++}
++
+ /* The same into the whole of a level, from its origin. */
+ static int vk_eng_upload_rows(VkImage img, u32 layer, u32 mip, u32 w, u32 h,
+                               size_t tight, u32 rows, const void* src, u32 row_bytes)
+@@ -2452,8 +2676,8 @@ static void vk_eng_color_target_write(void* user, u32 surface, u32 x, u32 y,
+     vk_eng_upload_region(o->im.img, 0, 0, x, y, w, h, (size_t)w * o->bpp, h, rows, row_bytes);
+ }
+ 
+-static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+-                            void* out, u32 out_pitch)
++static void vk_eng_readback_impl(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
++                                 void* out, u32 out_pitch)
+ {
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+@@ -2487,6 +2711,16 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+     vk_destroy_buffer(&st);
+ }
+ 
++static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
++                            void* out, u32 out_pitch)
++{
++    if (vk_stats_on()) {
++        s_win.readbacks++;
++        s_win.readback_bytes += (u64)w * h * 4u;
++    }
++    vk_eng_readback_impl(user, surface, x, y, w, h, out, out_pitch);
++}
++
+ /* ---- E3: textures ---------------------------------------------------------
+  * The engine decodes every level to host rows (rsx_texture_decode) and hands
+  * them over one upload each; the crossbar is a property of the view, so it
+@@ -2584,7 +2818,7 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
+  * Each depth target keeps ONE snapshot texture (its handle in `surface`),
+  * refilled on every request, so nothing accumulates however often the engine
+  * invalidates and asks again; it goes when the depth target goes. */
+-static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
++static u32 vk_eng_depth_snapshot_impl(void* user, u32 depth, u32 w, u32 h)
+ {
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+     if (!z) return 0;
+@@ -2647,10 +2881,17 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+     vk_destroy_buffer(&st);
+     return rc ? 0 : snap;
+ }
++
++static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
++{
++    if (vk_stats_on()) s_win.depth_snaps++;
++    return vk_eng_depth_snapshot_impl(user, depth, w, h);
++}
++
+ /* The depth aspect of a D32_SFLOAT target copies out as 32-bit floats, which
+  * is what the engine asks for; other depth formats report failure. */
+-static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
+-                                 float* out, u32 out_pitch)
++static int vk_eng_depth_readback_impl(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
++                                      float* out, u32 out_pitch)
+ {
+     (void)user;
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+@@ -2689,6 +2930,17 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+     vk_destroy_buffer(&st);
+     return rc ? -1 : 0;
+ }
++
++static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
++                                 float* out, u32 out_pitch)
++{
++    if (vk_stats_on()) {
++        s_win.depth_rbs++;
++        s_win.depth_rb_bytes += (u64)w * h * 4u;
++    }
++    return vk_eng_depth_readback_impl(user, depth, x, y, w, h, out, out_pitch);
++}
++
+ /* ---- E2: pipelines and draws ---------------------------------------------
+  * A pipeline handle carries the two translated modules and the render state
+  * the engine keyed it on. Topology is not part of that key (Metal sets it on
+@@ -2850,7 +3102,7 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
+     return s;
+ }
+ 
+-static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out)
++static int vk_eng_translate_impl(const char* hlsl, int stage, VkShaderModule* out)
+ {
+     u32 words = 0;
+     if (rsx_hlsl_to_spirv(hlsl, stage, s_g.spv, VK_SPV_WORDS, &words, s_g.log, sizeof s_g.log) || !words) {
+@@ -2863,6 +3115,18 @@ static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out)
+     return pvkCreateShaderModule(s_vk.device, &ci, NULL, out) == VK_SUCCESS ? 0 : -1;
+ }
+ 
++static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out)
++{
++    double t0;
++    int rc;
++    if (!vk_stats_on()) return vk_eng_translate_impl(hlsl, stage, out);
++    t0 = vk_now_ms();
++    rc = vk_eng_translate_impl(hlsl, stage, out);
++    s_win.translates++;
++    s_win.translate_ms += vk_now_ms() - t0;
++    return rc;
++}
++
+ /* A pixel program with a cube unit declares all sixteen units one by one
+  * (TextureCube or Texture2D rsx_texN : register(tN)) instead of the
+  * Texture2D array, and register(tN) is binding RSX_SPIRV_TEXTURE_BINDING + N
+@@ -2919,9 +3183,9 @@ static u32 vk_eng_cube_units(const char* ps_hlsl)
+     return mask;
+ }
+ 
+-static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
+-                                  const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
+-                                  u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
++static u32 vk_eng_pipeline_create_impl(void* user, const char* vs_hlsl, const char* ps_hlsl,
++                                       const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
++                                       u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
+ {
+     (void)user;
+     /* Same gate as Metal: no guest programs, no engine pipelines. */
+@@ -2953,6 +3217,20 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+     return slot + 1u;
+ }
+ 
++static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
++                                  const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
++                                  u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
++{
++    u32 handle;
++    if (!vk_stats_on())
++        return vk_eng_pipeline_create_impl(user, vs_hlsl, ps_hlsl, rs, layout,
++                                           vertex_stride, rt_fmt, rt_count);
++    handle = vk_eng_pipeline_create_impl(user, vs_hlsl, ps_hlsl, rs, layout,
++                                         vertex_stride, rt_fmt, rt_count);
++    if (handle) s_win.pipe_creates++;
++    return handle;
++}
++
+ static void vk_eng_pipeline_release(void* user, u32 pipeline)
+ {
+     (void)user;
+@@ -3403,7 +3681,10 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
+     pvkCmdEndRenderPass(s_vk.cmd);
+-    if (!vk_submit_and_wait()) s_vk.frame_draws++;
++    if (!vk_submit_and_wait()) {
++        s_vk.frame_draws++;
++        if (vk_stats_on()) s_win.draws++;
++    }
+ }
+ 
+ static const rsx_draw_backend s_vk_engine_backend = {

@@ -1,0 +1,174 @@
+# Vulkan backend STATS lines (`PS3RECOMP_VK_STATS=1`)
+
+Opt-in, strictly observational diagnostics for the Vulkan RSX backend
+(`ps3recomp/libs/video/rsx_vulkan_backend.c`, `rsx_draw_engine.c`,
+`rsx_shader_spirv.cpp`). They are meant to explain where CPU/frame time goes on
+a real Windows machine (the user's RTX box) without needing a debugger or a GPU
+capture.
+
+The instrumentation is in `docker/patches/ps3recomp-lbp-vkstats.patch`, applied
+last in the patch order:
+`win, gfxfix, paths, vkwin, vkwin-m3, crashdiag, inputfix, spufix, logfix,
+vkstats` (so `logfix`'s `ps3_log_errf` helper is already in place).
+STATS lines are written through `ps3_log_errf` from `runtime/ps3_log.h` (format
+into one stack buffer, then a single `fwrite` to stderr), so each line is one
+write.
+
+Default is **off**: when `PS3RECOMP_VK_STATS` is unset (or `0`/empty), both
+counters and timers are skipped: the code costs one cached environment check
+per instrumented call, takes no timing calls, updates no counters/timers, adds
+no waits or allocations, and writes no output. When enabled, all counters and
+timers live in static structures and the only formatting is one line per
+second plus one worst-frame line every 10 seconds. Enabling it adds small CPU
+overhead and changes timing, so use it for diagnosis, not for regression gating.
+
+## Enabling it on Windows
+
+Set the environment variable before launching the game, then run the
+Introduction level for ~10-60 seconds:
+
+```bat
+set PS3RECOMP_VK_STATS=1
+LittleBigRecomp.bat
+```
+
+or put `set "PS3RECOMP_VK_STATS=1"` in the launcher just before the game
+starts (do not make it the default). The lines are written to **stderr** on
+purpose: in the launcher's default quiet mode (`LBP_LOG` unset/0) stdout goes to
+`NUL` and stderr is captured in `logs\errors-HHMMSScc-random.log` (the launcher
+deletes that file only when it is empty, so STATS lines keep it). In full
+logging mode (`set LBP_LOG=1`) stderr is merged into `logs\run-*.log` and the
+console.
+
+To extract just the stats lines from a quiet-mode run:
+
+```bat
+findstr /c:"[RSX vulkan][STATS]" logs\errors-*.log
+```
+
+When sharing a report, sending the whole `logs\errors-*.log` is best (the
+startup/context lines around the STATS lines are useful). A run with no Vulkan
+present produces no STATS lines. Only the Vulkan backend prints
+`[RSX vulkan][STATS]` lines; the shared engine/shader instrumentation is inert
+unless the variable is set, and D3D12/Metal runs emit no STATS output even when
+it is set.
+
+## Output shape
+
+At the end of a presented frame, when at least ~1 second has elapsed since the
+last print, **one** compact line is written to stderr (under 200 characters)
+via `ps3_log_errf` (single fwrite):
+
+```
+[RSX vulkan][STATS] t=12s fps=2.00 fr=500/900 dr=930 sw=930/930 wm=1234 pl=0 glxl=0/0 tx=1.2MB sn=0/0 rb=0.0MB hb=12|s=120,p=2,b=0,f=5,h=0,r=0,w=0,z=0,g=0
+```
+
+All counters are accumulated over the current ~1 second window and reset when
+the line is printed. `t` is wall time in whole seconds since the first
+presented frame with stats on. Times are milliseconds, printed rounded to whole
+ms; `MB` means MiB (1024*1024 bytes). The engine timers after `|` are cumulative
+over the same window.
+
+Every ~10 seconds since the first printed line, one extra line reports the
+single worst (longest-interval) frame in that 10 second window:
+
+```
+[RSX vulkan][STATS][WORST] t=20s frame=41 ms=1800 dr=1120 sw=1120/1120 wm=1780 pl=2 xl=54
+```
+
+It is printed after the per-second line when both are due, and the 10 second
+worst-frame window is reset afterwards.
+
+## Field reference - per-second line
+
+| Field | Meaning |
+|---|---|
+| `t` | Seconds since the first presented frame with stats enabled (wall clock). |
+| `fps` | Frames presented in the window divided by the window wall time. |
+| `fr` | `avg/max` frame interval in ms: `avg = window_ms / frames`; `max` is the longest gap between consecutive presented frames in the window. |
+| `dr` | Draws per frame in the window. Uses the engine's issued draws when the draw engine is active, otherwise the backend draw calls. Truncated to an integer. |
+| `sw` | `submits/waits` per frame in the window (truncated integers). Submits are `vkQueueSubmit` calls (draws, clears, uploads, readbacks and the swapchain present submit); waits are `vkWaitForFences` calls. There is one synchronous submit+wait per operation in this backend. |
+| `wm` | Total ms blocked in `vkWaitForFences` during the window (submit waits plus the swapchain present fence wait). Compare this with the wall time in the window (`frames * fr_avg`) to see how much of the frame time is GPU/driver drain; `wm` is host wait, not a GPU timestamp. |
+| `pl` | Backend pipelines created in the window (`vk_eng_pipeline_create` successes). Each pipeline translates a vertex and fragment program and creates the Vulkan shader modules; driver `vkCreateGraphicsPipelines` variants are created lazily on first draw. |
+| `glxl` | `glslang/translate` in ms: total time inside glslang for all HLSL->SPIR-V calls in the window (parse, link, mapIO, SPIR-V legalization), followed by total time inside `vk_eng_translate` (glslang plus `vkCreateShaderModule`). |
+| `tx` | MiB uploaded into Vulkan images by the engine in the window (`vk_eng_upload_region`): decoded texture levels, colour-target seeds/writes and other host->image uploads. |
+| `sn` | `depth/colour` snapshot callback counts in the window. `depth` is `depth_snapshot` callbacks (a depth target resolved to a sampleable texture because a later pass samples it). `colour` is `color_snapshot` callbacks (same-target colour feedback copies). The Vulkan backend currently implements only `depth_snapshot`, so colour is normally 0. |
+| `rb` | MiB read back to guest memory in the window: requested bytes of backend colour `readback` plus `depth_readback` callbacks (`w*h*4` per call). Presentation readback is excluded. High `rb` together with high snapshots or high engine `z`/`g`/`b` indicates the GPU->guest round-trip path is active. |
+| `hb` | Host-visible buffer allocations in the window (`vk_create_host_buffer` successes). Decoded texture uploads, readbacks and per-draw staging allocate these. |
+| `s` | Engine `sink_end` total time in ms: all draw issue work for the window, including vertex fetch, pipeline lookup, texture binding, constants and the backend draw call. It includes the `p`, `b`, `f`, `h` timers below (do not add them to `s`). |
+| `p` | Engine `eng_pipeline_get` time in ms: pipeline cache/key lookup and creation (includes backend shader translation when a key is new). |
+| `b` | Engine `sink_bind_textures` time in ms: resolving sampled textures, content checks/decoding/uploads, depth snapshots and guest-memory readback routes. |
+| `f` | Engine `dc_fetch` time in ms: vertex fetch/compaction and staging setup. |
+| `h` | Engine texture content-hash time in ms (`eng_texture_content_hash`). |
+| `r` | Engine `rsx_draw_engine_guest_read` time in ms (NV3089 transfer reading guest-memory surface bytes back from the GPU). |
+| `w` | Engine `rsx_draw_engine_guest_wrote` time in ms (NV3089 transfer pushing guest bytes into a colour target). |
+| `z` | Engine `eng_zdepth_to_guest` time in ms (depth target stored into guest memory as zeta bytes). |
+| `g` | Engine `eng_surface_to_guest` time in ms (colour surface stored into guest memory for format-reinterpreting sampling). |
+
+Engine timers (`s,p,b,f,h,r,w,z,g`) are populated when the register-file draw
+engine is the active path (the normal Vulkan package with
+`PS3RECOMP_VK_GUEST_PROGRAMS=1`). On the fixed-function/vtable path they read
+zero; the backend fields (`fps/fr/sw/wm/pl/glxl/tx/sn/rb/hb`) still work.
+
+## Field reference - worst-frame line
+
+`[RSX vulkan][STATS][WORST]` is emitted at most once per 10 seconds while
+frames are being presented. It describes the single frame with the largest
+interval (end-of-present to end-of-present) in that 10 second window:
+
+| Field | Meaning |
+|---|---|
+| `t` | Seconds since stats started. |
+| `frame` | 1-based presented-frame number since stats started. |
+| `ms` | That frame's interval in ms (same measure as `fr` max). |
+| `dr` | Backend draw calls recorded during that frame. |
+| `sw` | `submits/waits` recorded during that frame. |
+| `wm` | Wait ms spent in `vkWaitForFences` during that frame. |
+| `pl` | Pipelines created during that frame. |
+| `xl` | Backend `vk_eng_translate` ms during that frame (shader translation included in the hitch). |
+
+Use the worst line to tie a hitch to its cause: high `pl`/`xl` means a shader
+translation/pipeline-creation hitch; high `wm` with high `sw` means synchronous
+submit/wait stalls; high `dr` alone means a heavy draw burst.
+
+## How to read a report from the user's machine
+
+1. **Confirm the ~2 fps scene and the synchronous wait cost.** Look at `fps`
+   and `fr`; at ~2 fps they are ~2 and ~500 ms. On the heavy 3D line
+   `dr` (draws per frame) is hundreds to ~1000. If `sw` (submits and waits per frame)
+   is of the same order as `dr` plus clears/uploads/readbacks/present, and
+   `wm` is a large fraction of `frames * fr_avg`, the per-operation synchronous
+   `vkQueueSubmit`+`vkWaitForFences` design is dominating. `wm` is total wait
+   ms in the window; divide by frames for wait ms per frame.
+2. **Check the depth/colour readback loop.** In the Introduction level expect
+   many depth snapshots (`sn` depth count > 0), `tx` MB, and especially
+   `rb` MB. A very large `rb` (hundreds of MB per second / GB-range per frame
+   equivalent), with `z` / `g` / `b` / `h` engine timers near `s` or many
+   backend readbacks, means depth or colour targets are being read back through
+   guest memory and re-decoded/re-uploaded. `sn` `colour` stays 0 on this
+   backend because colour snapshots are not implemented there; colour feedback
+   falls back to the guest-memory path, which shows up in `rb`, `tx` and
+   `b`/`g`.
+3. **Check shader and pipeline compile stalls.** `pl > 0` with large `glxl`
+   (first number glslang, second backend translate) in a window means HLSL ->
+   SPIR-V is being compiled on the render thread; the timing split in the
+   engine/code shows parse/link/legalization. Look at `[WORST]` lines for a
+   single frame with large `ms`, `pl` and `xl` (a pipeline-creation hitch). If
+   the hitch has high `wm` instead, it is a submit/drain stall, not shader
+   compilation. Driver `vkCreateGraphicsPipelines` compilation happens lazily
+   inside the engine draw (`s`) and is not part of `xl`.
+4. **Check texture/level-load streaming.** Big `tx` (upload MB), high `hb`
+   (staging allocations) and high `f`/`b`/`h` during loading/streaming mean
+   decoded textures are being re-hashed/uploaded; `h` is the content-hash CPU
+   cost and `tx`/`hb` show upload churn.
+5. **Check engine CPU distribution per draw.** Compare `p`, `b`, `f`, `h`
+   against `s`: `b` near `s` points at texture binding/hashing/snapshot work;
+   `f` near `s` points at vertex fetch/compaction; `p` near `s` points at
+   pipeline lookup creation; `r`/`w`/`z`/`g` show guest-memory transfer and
+   readback work that is outside the simple draw loop.
+
+A minimal report is one `logs\errors-*.log` (filtered or full) from a ~10 second
+Introduction-level run with `PS3RECOMP_VK_STATS=1`, plus a note of whether
+`PS3RECOMP_VK_GUEST_PROGRAMS` was set (it is on by default in the Vulkan
+package) and the resolution. Even the first few per-second and `[WORST]` lines
+usually distinguish the four main causes above.

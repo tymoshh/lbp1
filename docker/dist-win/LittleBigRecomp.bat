@@ -87,6 +87,20 @@ if not defined SPU_INTERP_UNLIFTED set "SPU_INTERP_UNLIFTED=1"
 rem LBP runs single-player as a local network session over loopback sockets.
 if not defined PS3_NET_SOCKETS set "PS3_NET_SOCKETS=1"
 
+rem --- 5b. Runtime log level (site-level gates; see docs\LOGGING.md) -------
+rem Quiet by default: hot per-poll/per-wait lines are skipped before they are
+rem formatted. LBP_LOG=1 turns on full tracing. Explicit PS3RECOMP_LOG wins.
+if "%LBP_LOG%"=="1" (
+  if not defined PS3RECOMP_LOG set "PS3RECOMP_LOG=trace"
+  if not defined PS3_VERBOSE   set "PS3_VERBOSE=1"
+) else (
+  if not defined PS3RECOMP_LOG set "PS3RECOMP_LOG=quiet"
+  if not defined PS3_VERBOSE   set "PS3_VERBOSE=0"
+)
+rem Performance report: remove "rem " to print one stats line per second to
+rem stderr (lands in logs\errors-*.log even in quiet mode; see docs\VK_STATS.md).
+rem set "PS3RECOMP_VK_STATS=1"
+
 rem --- 6. Optional diagnostics (remove "rem " to enable) --------------------
 rem set "FN_TRACE_EXIT=1"
 rem set "FN_TRACE_AT=30"
