@@ -55,6 +55,30 @@ PS3_UPDATE\ and PS3_DISC.SFB:
       run-YYYYMMDD-HHMMSS.log  <- created on each run
     dev_flash\                 <- OPTIONAL, see below
 
+KEEP THE GAME FOLDER PATH SHORT (IMPORTANT ON WINDOWS)
+------------------------------------------------------
+Install the game at a short path such as C:\LBP1. Do not put it deep under
+C:\Users\<your name>\Desktop\... .
+The runtime supports host paths up to 4096 characters and this exe embeds a
+longPathAware manifest, but Windows only allows paths longer than 260
+characters when BOTH of these are true:
+  * the exe has the longPathAware manifest (this build does), AND
+  * HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled is 1
+    (DWORD; off by default, and needs a reboot).
+The game's own hdd\game\<TITLEID>\... and hdd\home\00000001\savedata\...
+paths add roughly 80 characters below the game root, so a deeply nested game
+folder can still hit the 260-character limit and fail to load or save even
+with the manifest. C:\LBP1 avoids all of this.
+The log prints "[cellGame] WARNING: content root is N characters; Windows
+paths over 260 need LongPathsEnabled=1 ..." when the host path gets close.
+
+If the game shows that your profile is corrupt after an earlier failed run,
+quit the game and delete hdd\home\00000001\savedata\ while it is closed,
+then start again: an old long-path truncation bug could leave a half-created
+profile there. Also delete hdd\PS3_GAME\USRDIR\data.sdat.dec (that is inside
+your disc folder) if an older build left one: the decrypted data.sdat cache
+now lives in hdd\cache\sdat\ and is never written into PS3_GAME\.
+
 FIRST RUN
 ---------
 1. Make sure PS3_GAME\USRDIR\EBOOT.elf is the decrypted ELF (not EBOOT.BIN) and

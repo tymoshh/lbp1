@@ -1,0 +1,3194 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 399b52f..ffe2363 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,37 @@
+ # Changelog
+ 
++### Unreleased
++
++- **Host paths no longer truncate at the guest limits.** `cellGame` (128-byte
++  host content paths), `cellSaveData`, `cellFs`, `sys_fs`, `ppu_fs`, `edat` and
++  the image codecs now use `PS3_HOST_PATH_MAX` (4096) for host-only buffers and
++  reject truncation instead of silently cutting a path. LittleBigRecomp embeds
++  a `longPathAware`/UTF-8 application manifest; Windows still needs
++  `LongPathsEnabled=1` (short game folders advised). Static BSS grows by about
++  2.2 MB (fd/dir path tables) to hold the larger host paths.
++- **SAVEDATA:** `cellSaveDataAutoLoad2` / `UserAutoLoad2` now return
++  `CELL_SAVEDATA_ERROR_NODATA` when no save exists so the title knows to create
++  a profile; the legacy non-`_2` `cellSaveDataAutoLoad` keeps its flOw-compat
++  CELL_OK mapping. Blast radius: every title using the `_2` entries; a
++  flOw-shaped first-boot state machine on `_2` could park. PARAM.SFO is now
++  written only after the funcFile loop succeeds and is replaced atomically;
++  empty/truncated PARAM.SFO is no longer treated as an existing save;
++  `FILEOP_WRITE` with a non-zero offset truncates the tail; Windows rename uses
++  `MoveFileExA(REPLACE_EXISTING)`.
++- **SDAT/EDAT decryption cache** now lives under `<PS3_VFS_ROOT>/cache/sdat`
++  (or `PS3_SDAT_CACHE`) keyed by path hash + size + mtime, written atomically
++  with per-thread/pid/atomic-sequence unique temp names (O_EXCL); it no longer
++  writes `data.sdat.dec` into `PS3_GAME/USRDIR`.
++- **cellHttp**: the 11 previously unresolved import NIDs LBP uses
++  (`cellHttpInitCookie` + `cellHttpClientSet*`) now have handlers that validate
++  and store client configuration, log once, and return real `CELL_HTTP_ERROR_*`
++  codes on invalid state. **UNVERIFIED manual golden edit:** the YDKJ golden
++  key `hle:unresolved:0x9638F766` was renamed by hand to
++  `hle:cellHttpInitCookie`; the gate could not be run here (game tree absent).
++  Someone who owns YDKJ must confirm with `python tools/regress.py check
++  youdontknowjack`; `YDKJ_NETOFFLINE` keeps forcing the old failure return for
++  that NID.
++
+ ### v0.14.0 — *"Outside In"* (October 2026)
+ 
+ *This release is mostly community work: 28 pull requests from five
+diff --git a/docs/MODULE_STATUS.md b/docs/MODULE_STATUS.md
+index b58012c..d1ffb34 100644
+--- a/docs/MODULE_STATUS.md
++++ b/docs/MODULE_STATUS.md
+@@ -94,7 +94,7 @@ Status of HLE (High-Level Emulation) implementations for PS3 system modules in p
+ | sys_net | BSD Sockets | **Complete** | Full BSD socket API — socket, bind, listen, accept, connect, send/recv/sendto/recvfrom, poll, select, setsockopt/getsockopt, shutdown, close, gethostbyname, inet_aton, errno |
+ | cellNet | Network Core | **Complete** | Winsock/POSIX init, DNS resolver with real getaddrinfo, async poll |
+ | cellNetCtl | Network Control | **Complete** | Real host IP detection, NAT type, connection state, handler callbacks |
+-| cellHttp | HTTP Client | **Complete** | Real HTTP/1.1 via native sockets (Winsock2/POSIX), DNS resolve, send/recv, header parsing, Content-Length, custom headers, timeouts |
++| cellHttp | HTTP Client | **Complete** | Real HTTP/1.1 via native sockets (Winsock2/POSIX), DNS resolve, send/recv, header parsing, Content-Length, custom headers, timeouts; 11 client-config/cookie NIDs (`cellHttpInitCookie`, `cellHttpClientSet*`) registered. **UNVERIFIED manual golden edit:** `tools/regress/youdontknowjack.txt` key 95 was hand-renamed from `hle:unresolved:0x9638F766` to `hle:cellHttpInitCookie`; confirm with `python tools/regress.py check youdontknowjack` on a machine that owns YDKJ. |
+ | cellHttps | HTTPS Client | **Complete** | TLS/SSL client stub — init/end lifecycle, CA cert and client cert management, verify level config, no actual TLS (needs crypto lib) |
+ | cellHttpUtil | HTTP Utility | **Complete** | URL parsing/building, percent-encoding, form encoding, Base64 codec |
+ | cellSsl | SSL/TLS | **Complete** | Init/end lifecycle, certificate stubs, RNG via BCryptGenRandom/urandom |
+@@ -119,7 +119,7 @@ Status of HLE (High-Level Emulation) implementations for PS3 system modules in p
+ 
+ | Module | Category | Status | Notes |
+ |---|---|---|---|
+-| cellSaveData | Save Data | **Complete** | Callback-driven save/load, directory enumeration, file ops, simplified PARAM.SFO |
++| cellSaveData | Save Data | **Complete** | Callback-driven save/load, directory enumeration, file ops, binary PARAM.SFO. AutoLoad2/UserAutoLoad2 return `CELL_SAVEDATA_ERROR_NODATA` when no save exists (legacy `AutoLoad` keeps the flOw CELL_OK mapping); blast radius: every title on the `_2` entries, flOw-shaped first-boot state machines on `_2` could park. PARAM.SFO written only after file ops succeed and replaced atomically; host paths `PS3_HOST_PATH_MAX`. |
+ | cellGame | Game Utility | **Complete** | Boot check, content permit, param read, data directory management |
+ | cellMsgDialog | Message Dialog | **Complete** | Prints to stdout, auto-responds YES/OK, progress bar tracking |
+ | cellOskDialog | OSK Dialog | **Complete** | UTF-16 support, configurable default response, async pattern |
+diff --git a/docs/REGRESSION_GATE.md b/docs/REGRESSION_GATE.md
+index 106f4bb..2c44bd4 100644
+--- a/docs/REGRESSION_GATE.md
++++ b/docs/REGRESSION_GATE.md
+@@ -16,6 +16,12 @@ python tools/regress.py check --all --shots  # render profile: keep the frames
+ A full run builds the toolkit, rebuilds each port **against that toolkit**, runs
+ it, and diffs. Roughly 25 minutes for five ports.
+ 
++**Pending manual golden re-record:** `tools/regress/youdontknowjack.txt` key 95
++was renamed by hand from `hle:unresolved:0x9638F766` to
++`hle:cellHttpInitCookie` when that NID gained a handler, in a tree where the
++game binaries are absent so the gate could not run. Someone who owns YDKJ must
++confirm it with `python tools/regress.py check youdontknowjack`.
++
+ ## What it compares
+ 
+ An always-on, cheap event stream emitted by the *shared runtime*, so every port
+diff --git a/include/ps3emu/host_path.h b/include/ps3emu/host_path.h
+new file mode 100644
+index 0000000..411b26d
+--- /dev/null
++++ b/include/ps3emu/host_path.h
+@@ -0,0 +1,23 @@
++/*
++ * Host filesystem path capacity.
++ *
++ * Guest-facing path limits (CELL_GAME_PATH_MAX = 128,
++ * CELL_FS_MAX_FS_PATH_LENGTH = 1024, CELL_SAVEDATA_DIRNAME_SIZE = 32) bound
++ * what firmware writes into guest structures. A HOST path is the configured
++ * VFS root plus the guest path, so it can be much longer: a game under
++ * C:\Users\<name>\Desktop\<very long folder name>\... is easily > 200 chars
++ * before the guest path is appended. Host-only buffers use this constant and
++ * must report truncation instead of silently cutting a path.
++ *
++ * On Windows paths up to this size also need the embedded longPathAware
++ * application manifest (LittleBigRecomp) and the LongPathsEnabled registry
++ * setting; otherwise Win32 file APIs still stop at MAX_PATH (260).
++ */
++#ifndef PS3RECOMP_HOST_PATH_H
++#define PS3RECOMP_HOST_PATH_H
++
++#define PS3_HOST_PATH_MAX 4096
++/* Room for a host path plus a short suffix ("/PARAM.SFO", ".tmp", "\\*"). */
++#define PS3_HOST_PATH_TMP_MAX (PS3_HOST_PATH_MAX + 64)
++
++#endif /* PS3RECOMP_HOST_PATH_H */
+diff --git a/libs/codec/cellGifDec.c b/libs/codec/cellGifDec.c
+index b3f3a76..f365190 100644
+--- a/libs/codec/cellGifDec.c
++++ b/libs/codec/cellGifDec.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "cellGifDec.h"
++#include "ps3emu/host_path.h"
+ #include "cellFs.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -86,7 +87,7 @@ static int gifdec_load_source(GifDecSubState* sub)
+     }
+ 
+     if (sub->src.srcSelect == CELL_GIFDEC_FILE) {
+-        char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++        char host_path[PS3_HOST_PATH_MAX];
+         if (cellfs_translate_path(sub->src.fileName, host_path, sizeof(host_path)) != 0) {
+             printf("[cellGifDec] Cannot translate path: %s\n", sub->src.fileName);
+             return -1;
+diff --git a/libs/codec/cellJpgDec.c b/libs/codec/cellJpgDec.c
+index 915d0f1..bb26d1c 100644
+--- a/libs/codec/cellJpgDec.c
++++ b/libs/codec/cellJpgDec.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "cellJpgDec.h"
++#include "ps3emu/host_path.h"
+ #include "cellFs.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -84,7 +85,7 @@ static int jpgdec_load_source(JpgDecSubState* sub)
+     }
+ 
+     if (sub->src.srcSelect == CELL_JPGDEC_FILE) {
+-        char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++        char host_path[PS3_HOST_PATH_MAX];
+         if (cellfs_translate_path(sub->src.fileName, host_path, sizeof(host_path)) != 0) {
+             printf("[cellJpgDec] Cannot translate path: %s\n", sub->src.fileName);
+             return -1;
+diff --git a/libs/codec/cellPngDec.c b/libs/codec/cellPngDec.c
+index 99dba53..93c6dba 100644
+--- a/libs/codec/cellPngDec.c
++++ b/libs/codec/cellPngDec.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include "cellPngDec.h"
++#include "ps3emu/host_path.h"
+ #include "cellFs.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -117,7 +118,7 @@ static int pngdec_load_source(PngDecSubState* sub)
+     if (sub->src.srcSelect == CELL_PNGDEC_FILE) {
+         /* Translate PS3 path (e.g. "/dev_hdd0/game/NPUA80001/ICON0.PNG")
+          * to a host filesystem path. */
+-        char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++        char host_path[PS3_HOST_PATH_MAX];
+         if (cellfs_translate_path(sub->src.fileName, host_path, sizeof(host_path)) != 0) {
+             printf("[cellPngDec] Cannot translate path: %s\n", sub->src.fileName);
+             return -1;
+diff --git a/libs/filesystem/cellFs.c b/libs/filesystem/cellFs.c
+index 942ea51..c697743 100644
+--- a/libs/filesystem/cellFs.c
++++ b/libs/filesystem/cellFs.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "cellFs.h"
++#include "ps3emu/host_path.h"
+ #include "../../runtime/platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
+ #include "ps3emu/endian.h"
+ #include <stdio.h>
+@@ -47,6 +48,20 @@
+ #  define HOST_FSTAT      fstat
+ #endif
+ 
++/* Windows rename() fails when the destination exists; POSIX rename replaces it.
++ * PS3 titles rename caches/saves into place, so use MoveFileExA there. */
++#ifdef _WIN32
++static int host_rename_replace(const char* from, const char* to)
++{
++    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
++}
++#else
++static int host_rename_replace(const char* from, const char* to)
++{
++    return rename(from, to);
++}
++#endif
++
+ /* ---------------------------------------------------------------------------
+  * Path translation
+  * -----------------------------------------------------------------------*/
+@@ -55,12 +70,12 @@
+ 
+ typedef struct {
+     char ps3_prefix[128];
+-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_path[PS3_HOST_PATH_MAX];
+     int  in_use;
+ } PathMapping;
+ 
+ static PathMapping s_path_mappings[MAX_PATH_MAPPINGS];
+-static char s_root_path[CELL_FS_MAX_FS_PATH_LENGTH] = ".";
++static char s_root_path[PS3_HOST_PATH_MAX] = ".";
+ 
+ static void init_default_mappings(void)
+ {
+@@ -81,13 +96,19 @@ static void init_default_mappings(void)
+ void cellfs_set_root_path(const char* root)
+ {
+     if (!root) return;
+-    strncpy(s_root_path, root, sizeof(s_root_path) - 1);
+-    s_root_path[sizeof(s_root_path) - 1] = '\0';
++    int n = snprintf(s_root_path, sizeof(s_root_path), "%s", root);
++    if (n < 0 || (size_t)n >= sizeof s_root_path) s_root_path[0] = '\0';
+ }
+ 
+ void cellfs_add_path_mapping(const char* ps3_prefix, const char* host_path)
+ {
+     if (!ps3_prefix || !host_path) return;
++    if (strlen(ps3_prefix) >= sizeof(s_path_mappings[0].ps3_prefix) ||
++        strlen(host_path) >= sizeof(s_path_mappings[0].host_path)) {
++        printf("[cellFs] path mapping too long (ignored): '%s' -> '%s'\n",
++               ps3_prefix, host_path);
++        return;
++    }
+     /* Establish the defaults FIRST. They were installed lazily on the first
+      * translate_path, i.e. AFTER a port had registered its own mappings -- and
+      * since adding an existing prefix overwrites it, the defaults silently
+@@ -173,7 +194,7 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
+         mapped[mapped_len - 1] != '/' && mapped[mapped_len - 1] != '\\' ? "/" : "";
+     /* Work in a full-size path buffer: the shared fallback can expand a path
+      * by inserting PS3_GAME. Copy only after its final size is known. */
+-    char translated[CELL_FS_MAX_FS_PATH_LENGTH];
++    char translated[PS3_HOST_PATH_MAX];
+     const int length = host_path_is_absolute(mapped)
+         ? snprintf(translated, sizeof(translated), "%s%s%s", mapped, separator, remainder)
+         : snprintf(translated, sizeof(translated), "%s/%s%s%s", s_root_path,
+@@ -338,7 +359,7 @@ typedef struct {
+ 
+ typedef struct {
+     int  in_use;
+-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_path[PS3_HOST_PATH_MAX];
+ #ifdef _WIN32
+     HANDLE           find_handle;
+     WIN32_FIND_DATAA find_data;
+@@ -403,7 +424,7 @@ static const char* flags_to_mode(s32 flags)
+ /* Recursively create directories for a path (like mkdir -p) */
+ static void ensure_parent_dirs(const char* path)
+ {
+-    char tmp[CELL_FS_MAX_FS_PATH_LENGTH];
++    char tmp[PS3_HOST_PATH_MAX];
+     strncpy(tmp, path, sizeof(tmp) - 1);
+     tmp[sizeof(tmp) - 1] = '\0';
+ 
+@@ -443,7 +464,7 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
+     if (!path || !fd)
+         return CELL_EFAULT;
+ 
+-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_path[PS3_HOST_PATH_MAX];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0) {
+         /* gpath(), not the raw parameter: `path` is a GUEST address, and
+          * printing it as a host string faults. The failure path was
+@@ -649,7 +670,7 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
+     if (!path || !sb)
+         return CELL_EFAULT;
+ 
+-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_path[PS3_HOST_PATH_MAX];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+         return (s32)CELL_ENOENT;
+ 
+@@ -681,7 +702,7 @@ s32 cellFsTruncate(const char* path, u64 size)
+     if (!path)
+         return CELL_EFAULT;
+ 
+-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_path[PS3_HOST_PATH_MAX];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+         return (s32)CELL_ENOENT;
+ 
+@@ -755,7 +776,7 @@ s32 cellFsGetFreeSize(const char* path, u32* block_size, u64* free_block_count)
+ 
+ #ifdef _WIN32
+     {
+-        char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++        char host_path[PS3_HOST_PATH_MAX];
+         if (translate_path(gpath(path), host_path, sizeof(host_path)) == 0) {
+             ULARGE_INTEGER free_bytes;
+             if (GetDiskFreeSpaceExA(host_path, &free_bytes, NULL, NULL)) {
+@@ -794,7 +815,7 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
+     if (!path || !fd)
+         return CELL_EFAULT;
+ 
+-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_path[PS3_HOST_PATH_MAX];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+         return (s32)CELL_ENOENT;
+ 
+@@ -802,13 +823,14 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
+     if (slot < 0)
+         return CELL_FS_ERROR_EMFILE;
+ 
+-    strncpy(s_dirs[slot].host_path, host_path, CELL_FS_MAX_FS_PATH_LENGTH - 1);
+-    s_dirs[slot].host_path[CELL_FS_MAX_FS_PATH_LENGTH - 1] = '\0';
++    strncpy(s_dirs[slot].host_path, host_path, sizeof(s_dirs[slot].host_path) - 1);
++    s_dirs[slot].host_path[sizeof(s_dirs[slot].host_path) - 1] = '\0';
+ 
+ #ifdef _WIN32
+     {
+-        char search_path[CELL_FS_MAX_FS_PATH_LENGTH];
+-        snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
++        char search_path[PS3_HOST_PATH_TMP_MAX];
++        int nsp = snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
++        if (nsp < 0 || (size_t)nsp >= sizeof search_path) { s_dirs[slot].in_use = 0; return (s32)CELL_ENOENT; }
+         s_dirs[slot].find_handle = FindFirstFileA(search_path, &s_dirs[slot].find_data);
+         if (s_dirs[slot].find_handle == INVALID_HANDLE_VALUE) {
+             s_dirs[slot].in_use = 0;
+@@ -877,10 +899,10 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
+     }
+ 
+     memset(ent, 0, sizeof(*ent));
+-    char full_path[CELL_FS_MAX_FS_PATH_LENGTH];
+-    snprintf(full_path, sizeof(full_path), "%s/%s", s_dirs[fd].host_path, de->d_name);
++    char full_path[PS3_HOST_PATH_TMP_MAX];
++    int nfp = snprintf(full_path, sizeof(full_path), "%s/%s", s_dirs[fd].host_path, de->d_name);
+     HOST_STAT_T hst;
+-    if (HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR))
++    if (nfp >= 0 && (size_t)nfp < sizeof full_path && HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR))
+         ent->d_type = CELL_FS_TYPE_DIRECTORY;
+     else
+         ent->d_type = CELL_FS_TYPE_REGULAR;
+@@ -926,7 +948,7 @@ s32 cellFsMkdir(const char* path, s32 mode)
+     if (!path)
+         return CELL_EFAULT;
+ 
+-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_path[PS3_HOST_PATH_MAX];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+         return (s32)CELL_ENOENT;
+ 
+@@ -953,8 +975,8 @@ s32 cellFsRename(const char* from, const char* to)
+     if (!from || !to)
+         return CELL_EFAULT;
+ 
+-    char host_from[CELL_FS_MAX_FS_PATH_LENGTH];
+-    char host_to[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_from[PS3_HOST_PATH_MAX];
++    char host_to[PS3_HOST_PATH_MAX];
+ 
+     if (translate_path(gpath(from), host_from, sizeof(host_from)) != 0)
+         return (s32)CELL_ENOENT;
+@@ -963,7 +985,7 @@ s32 cellFsRename(const char* from, const char* to)
+ 
+     ensure_parent_dirs(host_to);
+ 
+-    if (rename(host_from, host_to) != 0) {
++    if (host_rename_replace(host_from, host_to) != 0) {
+         printf("[cellFs] Rename: rename('%s', '%s') failed: %s\n",
+                host_from, host_to, strerror(errno));
+         return (s32)CELL_ENOENT;
+@@ -980,7 +1002,7 @@ s32 cellFsUnlink(const char* path)
+     if (!path)
+         return CELL_EFAULT;
+ 
+-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
++    char host_path[PS3_HOST_PATH_MAX];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+         return (s32)CELL_ENOENT;
+ 
+diff --git a/libs/filesystem/edat.c b/libs/filesystem/edat.c
+index edb4ac5..0afac97 100644
+--- a/libs/filesystem/edat.c
++++ b/libs/filesystem/edat.c
+@@ -19,11 +19,35 @@
+  */
+ 
+ #include "edat.h"
++#include "ps3emu/host_path.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#include <errno.h>
++#ifdef _WIN32
++#  include <windows.h>
++#  include <direct.h>
++#  include <io.h>
++#  include <fcntl.h>
++#  include <process.h>
++#else
++#  include <unistd.h>
++#  include <fcntl.h>
++#  include <pthread.h>
++#endif
++
++/* 64-bit file offsets/sizes on Windows (LLP64 long/off_t are 32-bit). */
++#ifdef _WIN32
++typedef struct __stat64 edat_stat_t;
++#  define edat_stat_64(p, st) _stat64((p), (st))
++#  define edat_fseek_set(f, off) _fseeki64((f), (long long)(off), SEEK_SET)
++#else
++typedef struct stat edat_stat_t;
++#  define edat_stat_64(p, st) stat((p), (st))
++#  define edat_fseek_set(f, off) fseeko((f), (off_t)(off), SEEK_SET)
++#endif
+ 
+ /* ---------------------------------------------------------------------------
+  * AES-128
+@@ -432,7 +456,7 @@ static int edat_rif_key(const char* in_path, uint8_t out[16])
+         if (n == 16) return 1;
+         fprintf(stderr, "[edat] PS3_RIF_KEY is not 32 hex chars -- ignoring\n");
+     }
+-    char side[1100];
++    char side[PS3_HOST_PATH_TMP_MAX];
+     if ((size_t)snprintf(side, sizeof side, "%s.rifkey", in_path) >= sizeof side) return 0;
+     FILE* f = fopen(side, "rb");
+     if (!f) return 0;
+@@ -592,7 +616,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
+                                        : data_base + (uint64_t)b * block_size;
+ 
+         uint8_t meta[0x20];
+-        if (fseek(in, (long)meta_off, SEEK_SET) != 0 ||
++        if (edat_fseek_set(in, meta_off) != 0 ||
+             fread(meta, 1, meta_size, in) != meta_size) { rc = -9; break; }
+ 
+         /* With FLAG_0x20 the stored hash is the xor of the two halves. */
+@@ -607,7 +631,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
+             len = file_size % block_size;
+         uint64_t padded = (len + 15) & ~(uint64_t)15;
+ 
+-        if (fseek(in, (long)data_off, SEEK_SET) != 0 ||
++        if (edat_fseek_set(in, data_off) != 0 ||
+             fread(enc, 1, (size_t)padded, in) != padded) { rc = -10; break; }
+ 
+         /* Block key. Version 0/1 seeds from zero and uses a zero CBC IV;
+@@ -668,6 +692,139 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
+     return rc;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Decrypted cache location
++ *
++ * The cache must never live next to the source: the disc tree is read-only in
++ * the guest's mind (and on Windows the launcher exposes it through a junction
++ * from hdd\PS3_GAME straight into the user's disc folder), so writing
++ * <source>.dec beside an EDAT polluted PS3_GAME/USRDIR with data.sdat.dec.
++ * Keep it under the writable VFS root instead: <PS3_VFS_ROOT>/cache/sdat,
++ * which is the host side of guest /dev_hdd1/cache/sdat. PS3_SDAT_CACHE
++ * overrides the directory.
++ *
++ * The cache file name keys on the source path hash plus the source's current
++ * size and mtime, so a changed source can never reuse an old decryption.
++ *
++ * Caveats:
++ *  - With PS3_VFS_ROOT unset the cache falls back to the RELATIVE path
++ *    ./cache/sdat (relative to the process working directory), not to the
++ *    source directory. That keeps disc trees untouched, but the cache follows
++ *    the launch CWD rather than a game folder.
++ *  - The key uses mtime in whole seconds (stat's st_mtime). A source rewritten
++ *    in the same second with the same size would reuse the old cache; a content
++ *    hash or sub-second mtime would close that, left out because this is only a
++ *    decrypted cache and the fast path is a single stat.
++ * -----------------------------------------------------------------------*/
++static uint64_t edat_hash64(const char* s)
++{
++    uint64_t h = 1469598103934665603ULL;
++    for (const unsigned char* p = (const unsigned char*)s; *p; p++)
++        h = (h ^ *p) * 1099511628211ULL;
++    return h;
++}
++
++static void edat_ensure_dir(const char* dir)
++{
++    char tmp[PS3_HOST_PATH_MAX];
++    size_t len = strlen(dir);
++    if (len == 0 || len >= sizeof tmp) return;
++    memcpy(tmp, dir, len + 1);
++    for (char* p = tmp + 1; *p; p++) {
++        if (*p == '/' || *p == '\\') {
++            char saved = *p;
++            *p = '\0';
++#ifdef _WIN32
++            _mkdir(tmp);
++#else
++            mkdir(tmp, 0777);
++#endif
++            *p = saved;
++        }
++    }
++#ifdef _WIN32
++    _mkdir(tmp);
++#else
++    mkdir(tmp, 0777);
++#endif
++}
++
++static int edat_cache_dir(char* out, size_t cap)
++{
++    const char* d = getenv("PS3_SDAT_CACHE");
++    int n;
++    if (d && *d) {
++        n = snprintf(out, cap, "%s", d);
++    } else {
++        const char* root = getenv("PS3_VFS_ROOT");
++        if (!root || !*root) root = ".";
++        n = snprintf(out, cap, "%s/cache/sdat", root);
++    }
++    if (n < 0 || (size_t)n >= cap) return -1;
++#ifdef _WIN32
++    for (char* p = out; *p; p++) if (*p == '/') *p = '\\';
++#endif
++    return 0;
++}
++
++static int edat_replace(const char* src, const char* dst)
++{
++#ifdef _WIN32
++    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
++#else
++    return rename(src, dst) == 0 ? 0 : -1;
++#endif
++}
++
++/* A unique temp name per (process, thread, atomic sequence), reserved with
++ * O_EXCL/CREATE_NEW so two concurrent edat_resolve() calls can never share a
++ * temp file. InterlockedIncrement/__atomic keep the counter race-free. */
++static unsigned long edat_next_seq(void)
++{
++#ifdef _WIN32
++    static volatile LONG seq;
++    return (unsigned long)(InterlockedIncrement(&seq) - 1);
++#else
++    static unsigned long seq;
++    return __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
++#endif
++}
++
++static unsigned long edat_thread_id(void)
++{
++#ifdef _WIN32
++    return (unsigned long)GetCurrentThreadId();
++#else
++    return (unsigned long)pthread_self();
++#endif
++}
++
++static int edat_reserve_temp(char* tmp, size_t cap, const char* cache_path)
++{
++    unsigned long pid;
++#ifdef _WIN32
++    pid = (unsigned long)GetCurrentProcessId();
++#else
++    pid = (unsigned long)getpid();
++#endif
++    unsigned long tid = edat_thread_id();
++    for (int attempt = 0; attempt < 64; attempt++) {
++        int nt = snprintf(tmp, cap, "%s.tmp.%lu.%lu.%lu",
++                          cache_path, pid, tid, edat_next_seq());
++        if (nt < 0 || (size_t)nt >= cap) return -1;
++#ifdef _WIN32
++        int fd = _open(tmp, _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY,
++                       _S_IREAD | _S_IWRITE);
++        if (fd >= 0) { _close(fd); return 0; }
++#else
++        int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
++        if (fd >= 0) { close(fd); return 0; }
++#endif
++        if (errno != EEXIST) return -1;
++    }
++    return -1;
++}
++
+ const char* edat_resolve(const char* host_path, char* buf, size_t cap)
+ {
+     static int enabled = -1;
+@@ -675,14 +832,28 @@ const char* edat_resolve(const char* host_path, char* buf, size_t cap)
+         const char* e = getenv("PS3_EDAT");
+         enabled = (e && e[0] == '0') ? 0 : 1;
+     }
+-    if (!enabled || !host_path || !edat_is_npd(host_path)) return host_path;
++    if (!enabled || !host_path || !*host_path || !edat_is_npd(host_path)) return host_path;
++
++    edat_stat_t ss;
++    if (edat_stat_64(host_path, &ss) != 0) return host_path;
++
++    char dir[PS3_HOST_PATH_MAX];
++    if (edat_cache_dir(dir, sizeof dir) != 0) return host_path;
++    edat_ensure_dir(dir);
+ 
+-    if ((size_t)snprintf(buf, cap, "%s.dec", host_path) >= cap) return host_path;
++    int n = snprintf(buf, cap, "%s/%016llx_%llu_%lld.dec", dir,
++                     (unsigned long long)edat_hash64(host_path),
++                     (unsigned long long)ss.st_size,
++                     (long long)ss.st_mtime);
++    if (n < 0 || (size_t)n >= cap) return host_path;
+ 
+-    struct stat ss, ds;
+-    if (stat(host_path, &ss) == 0 && stat(buf, &ds) == 0 && ds.st_mtime >= ss.st_mtime)
++    edat_stat_t ds;
++    if (edat_stat_64(buf, &ds) == 0 && ds.st_size > 0)
+         return buf;                                    /* cache still valid */
+ 
+-    if (edat_decrypt_file(host_path, buf) != 0) return host_path;
++    char tmp[PS3_HOST_PATH_TMP_MAX];
++    if (edat_reserve_temp(tmp, sizeof tmp, buf) != 0) return host_path;
++    if (edat_decrypt_file(host_path, tmp) != 0) { remove(tmp); return host_path; }
++    if (edat_replace(tmp, buf) != 0) { remove(tmp); return host_path; }
+     return buf;
+ }
+diff --git a/libs/filesystem/edat.h b/libs/filesystem/edat.h
+index 6f4fd64..2d818da 100644
+--- a/libs/filesystem/edat.h
++++ b/libs/filesystem/edat.h
+@@ -43,8 +43,10 @@ int edat_decrypt_file(const char* in_path, const char* out_path);
+  * Returns host_path unchanged when it is not an EDAT, or when decryption fails (the
+  * caller then opens the original and the guest reports its own error -- better than
+  * an open() failure it cannot attribute). Otherwise returns a cache path, written
+- * into `buf`. The cache lives beside the source as "<name>.dec" and is reused while
+- * it is newer than the source. Set PS3_EDAT=0 to disable the whole path. */
++ * into `buf`. The cache lives under the writable VFS root at
++ * <PS3_VFS_ROOT>/cache/sdat (override: PS3_SDAT_CACHE) and is keyed by the source
++ * path hash, size and mtime, never beside the source (the source may be the
++ * read-only disc tree). Set PS3_EDAT=0 to disable the whole path. */
+ const char* edat_resolve(const char* host_path, char* buf, size_t cap);
+ 
+ /* Hand the runtime a klicensee the guest supplied. On hardware a game that owns
+diff --git a/libs/filesystem/tests/test_edat_guest_klicensee.c b/libs/filesystem/tests/test_edat_guest_klicensee.c
+index f514e54..e464a37 100644
+--- a/libs/filesystem/tests/test_edat_guest_klicensee.c
++++ b/libs/filesystem/tests/test_edat_guest_klicensee.c
+@@ -14,6 +14,16 @@
+  */
+ #include "../edat.c"
+ #include "ps3emu/ps3types.h"
++#include "ps3emu/host_path.h"
++#include <sys/stat.h>
++#include <utime.h>
++#include <time.h>
++#ifndef _WIN32
++#  include <pthread.h>
++#  include <dirent.h>
++#  include <sched.h>
++#  include <stdatomic.h>
++#endif
+ 
+ s32 sceNpDrmIsAvailable(const u8* k_licensee, const char* drm_path);
+ s32 sceNpDrmIsAvailable2(const u8* k_licensee, const char* drm_path);
+@@ -98,6 +108,34 @@ static void check(int ok, const char* what)
+     if (!ok) s_failed++;
+ }
+ 
++#ifndef _WIN32
++typedef struct edat_thread_arg {
++    const char* in;
++    const uint8_t* plain;
++    int failed;
++    char path[PS3_HOST_PATH_MAX];
++} edat_thread_arg;
++
++static atomic_int s_go;
++
++static void* edat_resolve_worker(void* vp)
++{
++    edat_thread_arg* a = (edat_thread_arg*)vp;
++    while (!atomic_load_explicit(&s_go, memory_order_acquire)) sched_yield();
++
++    char buf[PS3_HOST_PATH_MAX];
++    const char* rp = edat_resolve(a->in, buf, sizeof buf);
++    if (rp != buf || strstr(buf, ".tmp.") != NULL) { a->failed = 1; return NULL; }
++    snprintf(a->path, sizeof a->path, "%s", buf);
++    FILE* f = fopen(buf, "rb");
++    uint8_t got[FSIZE + 16];
++    size_t n = f ? fread(got, 1, sizeof got, f) : 0;
++    if (f) fclose(f);
++    if (n != FSIZE || memcmp(got, a->plain, FSIZE) != 0) a->failed = 1;
++    return NULL;
++}
++#endif
++
+ int main(int argc, char** argv)
+ {
+     if (argc < 2) { puts("FAIL: usage: test_edat_guest_klicensee SCRATCH_DIR"); return 1; }
+@@ -145,7 +183,101 @@ int main(int argc, char** argv)
+         check(n == FSIZE && memcmp(got, plain, FSIZE) == 0, what);
+     }
+ 
+-    remove(out); remove(in);
++    /* The decrypted cache must live under <PS3_VFS_ROOT>/cache/sdat, never
++     * beside the source (the source may be the read-only disc tree reached
++     * through a junction), and a changed source must not reuse the old entry. */
++    remove(out);   /* remove the explicit decrypt output from the earlier check */
++    {
++        setenv("PS3_VFS_ROOT", dir, 1);
++        char resolved[PS3_HOST_PATH_MAX], beside[1024], what2[200];
++        const char* rp = edat_resolve(in, resolved, sizeof resolved);
++        snprintf(what2, sizeof what2, "resolve returns a cache path under cache/sdat (got '%s')", rp);
++        check(rp == resolved && strstr(resolved, "cache") != NULL &&
++              strstr(resolved, "sdat") != NULL, what2);
++        struct stat st;
++        snprintf(what2, sizeof what2, "cache file exists with the plaintext length");
++        check(stat(resolved, &st) == 0 && st.st_size == (off_t)FSIZE, what2);
++        snprintf(beside, sizeof beside, "%s.dec", in);
++        snprintf(what2, sizeof what2, "no <source>.dec is written beside the source");
++        check(stat(beside, &st) != 0, what2);
++        static uint8_t cached[FSIZE + 16];
++        FILE* cf = fopen(resolved, "rb");
++        size_t cn = cf ? fread(cached, 1, sizeof cached, cf) : 0;
++        if (cf) fclose(cf);
++        snprintf(what2, sizeof what2, "cached plaintext matches");
++        check(cn == FSIZE && memcmp(cached, plain, FSIZE) == 0, what2);
++
++        char first[PS3_HOST_PATH_MAX];
++        snprintf(first, sizeof first, "%s", resolved);
++        struct utimbuf tb;
++        tb.actime = time(NULL) + 10;
++        tb.modtime = time(NULL) + 10;
++        check(utime(in, &tb) == 0, "can advance source mtime");
++        char resolved2[PS3_HOST_PATH_MAX];
++        const char* rp2 = edat_resolve(in, resolved2, sizeof resolved2);
++        snprintf(what2, sizeof what2, "changed source mtime keys a new cache entry");
++        check(rp2 == resolved2 && strcmp(resolved2, first) != 0 &&
++              stat(resolved2, &st) == 0 && st.st_size == (off_t)FSIZE, what2);
++        remove(resolved);
++        remove(resolved2);
++        char cdir1[PS3_HOST_PATH_MAX], cdir2[PS3_HOST_PATH_MAX];
++        snprintf(cdir1, sizeof cdir1, "%s/cache", dir);
++        snprintf(cdir2, sizeof cdir2, "%s/cache/sdat", dir);
++        rmdir(cdir2); rmdir(cdir1);
++        unsetenv("PS3_VFS_ROOT");
++    }
++
++    remove(out);
++
++#ifndef _WIN32
++    /* Multi-threaded cache population: 4 threads decrypt the same SDAT through
++     * edat_resolve() at once. Each must end up with identical plaintext, the
++     * temp names must be unique (O_EXCL reserve), and no *.tmp.* file may be
++     * left behind. */
++    {
++        setenv("PS3_VFS_ROOT", dir, 1);
++        pthread_t th[4];
++        edat_thread_arg args[4];
++        memset(args, 0, sizeof args);
++        for (int i = 0; i < 4; i++) { args[i].in = in; args[i].plain = plain; }
++        atomic_store(&s_go, 0);
++        int ok = 1, created = 0;
++        for (int i = 0; i < 4; i++) {
++            if (pthread_create(&th[i], NULL, edat_resolve_worker, &args[i]) != 0) ok = 0;
++            else created++;
++        }
++        atomic_store_explicit(&s_go, 1, memory_order_release);
++        for (int i = 0; i < created; i++) pthread_join(th[i], NULL);
++        check(ok, "spawned 4 concurrent edat_resolve threads");
++        int all_ok = ok;
++        for (int i = 0; i < 4; i++) if (args[i].failed) all_ok = 0;
++        check(all_ok, "4 concurrent resolves return identical plaintext");
++        int same_path = 1;
++        for (int i = 1; i < 4; i++)
++            if (strcmp(args[0].path, args[i].path) != 0) same_path = 0;
++        check(same_path, "concurrent resolves agree on the cache path");
++
++        /* No temp files left in cache/sdat. */
++        char cdir[PS3_HOST_PATH_MAX];
++        snprintf(cdir, sizeof cdir, "%s/cache/sdat", dir);
++        int leftover = 0;
++        DIR* dp = opendir(cdir);
++        if (dp) {
++            struct dirent* de;
++            while ((de = readdir(dp)) != NULL)
++                if (strstr(de->d_name, ".tmp.") != NULL) leftover++;
++            closedir(dp);
++        }
++        check(dp != NULL && leftover == 0, "no leftover decrypt temp files");
++        if (args[0].path[0]) remove(args[0].path);
++        char cdir1[PS3_HOST_PATH_MAX];
++        snprintf(cdir1, sizeof cdir1, "%s/cache", dir);
++        rmdir(cdir); rmdir(cdir1);
++        unsetenv("PS3_VFS_ROOT");
++    }
++#endif
++
++    remove(in);
+     free(vm_base);
+     if (s_failed) { printf("FAIL (%d failed)\n", s_failed); return 1; }
+     puts("PASS (0 failed)");
+diff --git a/libs/network/cellHttp.c b/libs/network/cellHttp.c
+index 3e30a72..86367ba 100644
+--- a/libs/network/cellHttp.c
++++ b/libs/network/cellHttp.c
+@@ -56,6 +56,19 @@ typedef struct {
+     u32                  connect_timeout;
+     u32                  send_timeout;
+     u32                  recv_timeout;
++    u32                  version_major;
++    u32                  version_minor;
++    u32                  keep_alive;
++    u32                  cookie_status;
++    char                 user_agent[256];
++    u32                  ssl_cb;
++    u32                  ssl_arg;
++    u32                  auth_cb;
++    u32                  auth_arg;
++    u32                  trans_cb;
++    u32                  trans_arg;
++    u32                  redirect_cb;
++    u32                  redirect_arg;
+ } HttpClientSlot;
+ 
+ /* Custom header key/value pair */
+@@ -264,6 +277,151 @@ static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
+     return 0;
+ }
+ 
++#define HTTP_ONCE(logged, ...) do { \
++    if (!(logged)) { (logged) = 1; printf("[cellHttp] " __VA_ARGS__); printf("\n"); } \
++} while (0)
++
++static s32 http_client_check(CellHttpClientId clientId)
++{
++    if (!s_http_initialized)
++        return CELL_HTTP_ERROR_NOT_INITIALIZED;
++    if (clientId >= CELL_HTTP_MAX_CLIENTS || !s_clients[clientId].in_use)
++        return CELL_HTTP_ERROR_NOT_FOUND;
++    return CELL_OK;
++}
++
++/* cellHttpInitCookie: validate the caller's pool the way firmware does rather
++ * than accepting anything. Deviation: this HLE keeps no cookie jar and no
++ * per-pool state, so it is effectively stateless/idempotent and repeated calls
++ * keep returning CELL_OK (firmware may return CELL_HTTP_ERROR_ALREADY_INITIALIZED
++ * on a second init without End); pool validation matches RPCS3. */
++s32 cellHttpInitCookie(void* pool, u32 poolSize)
++{
++    static int logged;
++    HTTP_ONCE(logged, "InitCookie(pool=%p, poolSize=%u)", pool, poolSize);
++    if (!pool || !poolSize)
++        return CELL_HTTP_ERROR_NO_BUFFER;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetVersion(CellHttpClientId clientId, u32 major, u32 minor)
++{
++    static int logged;
++    HTTP_ONCE(logged, "ClientSetVersion(client=%u, %u.%u)", clientId, major, minor);
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    s_clients[clientId].version_major = major;
++    s_clients[clientId].version_minor = minor;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetKeepAlive(CellHttpClientId clientId, u32 enable)
++{
++    static int logged;
++    HTTP_ONCE(logged, "ClientSetKeepAlive(client=%u, enable=%u)", clientId, enable);
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    s_clients[clientId].keep_alive = enable ? 1u : 0u;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetCookieStatus(CellHttpClientId clientId, u32 enable)
++{
++    static int logged;
++    HTTP_ONCE(logged, "ClientSetCookieStatus(client=%u, enable=%u)", clientId, enable);
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    s_clients[clientId].cookie_status = enable ? 1u : 0u;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetUserAgent(CellHttpClientId clientId, const char* userAgent)
++{
++    static int logged;
++    const char* ua = GUEST_PTR(userAgent, const char*);
++    HTTP_ONCE(logged, "ClientSetUserAgent(client=%u, agent='%s')", clientId, ua ? ua : "(null)");
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    if (!ua) return CELL_HTTP_ERROR_NO_BUFFER;
++    strncpy(s_clients[clientId].user_agent, ua, sizeof(s_clients[clientId].user_agent) - 1);
++    s_clients[clientId].user_agent[sizeof(s_clients[clientId].user_agent) - 1] = '\0';
++    return CELL_OK;
++}
++
++static s32 http_client_set_timeout(CellHttpClientId clientId, s64 usec,
++                                   int* logged, int send, const char* name)
++{
++    HTTP_ONCE(*logged,
++              "ClientSet%sTimeout(client=%u, usec=%lld)", name, clientId, (long long)usec);
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    if (usec < 0) return CELL_HTTP_ERROR_INVALID_PARAMETER;
++    u32 v = usec > (s64)0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)usec;
++    if (send) s_clients[clientId].send_timeout = v;
++    else      s_clients[clientId].recv_timeout = v;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetSendTimeout(CellHttpClientId clientId, s64 usec)
++{
++    static int logged;
++    return http_client_set_timeout(clientId, usec, &logged, 1, "Send");
++}
++
++s32 cellHttpClientSetRecvTimeout(CellHttpClientId clientId, s64 usec)
++{
++    static int logged;
++    return http_client_set_timeout(clientId, usec, &logged, 0, "Recv");
++}
++
++s32 cellHttpClientSetSslCallback(CellHttpClientId clientId, void* cbfunc, void* userArg)
++{
++    static int logged;
++    HTTP_ONCE(logged, "ClientSetSslCallback(client=%u, cb=0x%08X, arg=0x%08X)",
++              clientId, (u32)(uintptr_t)cbfunc, (u32)(uintptr_t)userArg);
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    s_clients[clientId].ssl_cb  = (u32)(uintptr_t)cbfunc;
++    s_clients[clientId].ssl_arg = (u32)(uintptr_t)userArg;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetAuthenticationCallback(CellHttpClientId clientId, void* cbfunc, void* userArg)
++{
++    static int logged;
++    HTTP_ONCE(logged, "ClientSetAuthenticationCallback(client=%u, cb=0x%08X, arg=0x%08X)",
++              clientId, (u32)(uintptr_t)cbfunc, (u32)(uintptr_t)userArg);
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    s_clients[clientId].auth_cb  = (u32)(uintptr_t)cbfunc;
++    s_clients[clientId].auth_arg = (u32)(uintptr_t)userArg;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetTransactionStateCallback(CellHttpClientId clientId, void* cbfunc, void* userArg)
++{
++    static int logged;
++    HTTP_ONCE(logged, "ClientSetTransactionStateCallback(client=%u, cb=0x%08X, arg=0x%08X)",
++              clientId, (u32)(uintptr_t)cbfunc, (u32)(uintptr_t)userArg);
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    s_clients[clientId].trans_cb  = (u32)(uintptr_t)cbfunc;
++    s_clients[clientId].trans_arg = (u32)(uintptr_t)userArg;
++    return CELL_OK;
++}
++
++s32 cellHttpClientSetRedirectCallback(CellHttpClientId clientId, void* cbfunc, void* userArg)
++{
++    static int logged;
++    HTTP_ONCE(logged, "ClientSetRedirectCallback(client=%u, cb=0x%08X, arg=0x%08X)",
++              clientId, (u32)(uintptr_t)cbfunc, (u32)(uintptr_t)userArg);
++    s32 err = http_client_check(clientId);
++    if (err != CELL_OK) return err;
++    s_clients[clientId].redirect_cb  = (u32)(uintptr_t)cbfunc;
++    s_clients[clientId].redirect_arg = (u32)(uintptr_t)userArg;
++    return CELL_OK;
++}
++
+ /* ---------------------------------------------------------------------------
+  * API implementations
+  * -----------------------------------------------------------------------*/
+diff --git a/libs/network/cellHttp.h b/libs/network/cellHttp.h
+index cfcf9c9..2a3d0c6 100644
+--- a/libs/network/cellHttp.h
++++ b/libs/network/cellHttp.h
+@@ -92,6 +92,18 @@ typedef struct CellHttpUri {
+ 
+ s32 cellHttpInit(void* pool, u32 poolSize);
+ s32 cellHttpEnd(void);
++s32 cellHttpInitCookie(void* pool, u32 poolSize);
++
++s32 cellHttpClientSetVersion(CellHttpClientId clientId, u32 major, u32 minor);
++s32 cellHttpClientSetKeepAlive(CellHttpClientId clientId, u32 enable);
++s32 cellHttpClientSetCookieStatus(CellHttpClientId clientId, u32 enable);
++s32 cellHttpClientSetUserAgent(CellHttpClientId clientId, const char* userAgent);
++s32 cellHttpClientSetSendTimeout(CellHttpClientId clientId, s64 usec);
++s32 cellHttpClientSetRecvTimeout(CellHttpClientId clientId, s64 usec);
++s32 cellHttpClientSetSslCallback(CellHttpClientId clientId, void* cbfunc, void* userArg);
++s32 cellHttpClientSetAuthenticationCallback(CellHttpClientId clientId, void* cbfunc, void* userArg);
++s32 cellHttpClientSetTransactionStateCallback(CellHttpClientId clientId, void* cbfunc, void* userArg);
++s32 cellHttpClientSetRedirectCallback(CellHttpClientId clientId, void* cbfunc, void* userArg);
+ 
+ s32 cellHttpCreateClient(CellHttpClientId* clientId);
+ s32 cellHttpDestroyClient(CellHttpClientId clientId);
+diff --git a/libs/system/cellGame.c b/libs/system/cellGame.c
+index 071b9ec..1de841f 100644
+--- a/libs/system/cellGame.c
++++ b/libs/system/cellGame.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "cellGame.h"
++#include "ps3emu/host_path.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32 (guest mem) */
+ #include "ps3emu/guest_call.h"              /* g_ps3_guest_caller (funcStat dispatch) */
+ #include <stdio.h>
+@@ -57,8 +58,9 @@ static char s_app_ver[16]   = "01.00";
+  *
+  * The literal below is only the fallback for a host with no VFS configured;
+  * content_root() resolves the real one on first use. */
+-static char s_content_path[CELL_GAME_PATH_MAX] = "./gamedata/dev_hdd0/game";
++static char s_content_path[PS3_HOST_PATH_MAX] = "./gamedata/dev_hdd0/game";
+ static int  s_content_path_resolved = 0;
++static int  s_content_path_ok = 1;
+ 
+ /* Resolved the same way ppu_fs.cpp resolves the /dev_hdd0 mount: $PS3_HDD0_ROOT
+  * if set, else the VFS root -- in both cases with the "/dev_hdd0/" prefix
+@@ -70,22 +72,39 @@ static const char* content_root(void)
+     if (!s_content_path_resolved) {
+         s_content_path_resolved = 1;
+         const char* hdd0 = getenv("PS3_HDD0_ROOT");
++        int n = -1;
+         if (hdd0 && *hdd0)
+-            snprintf(s_content_path, sizeof s_content_path, "%s/game", hdd0);
++            n = snprintf(s_content_path, sizeof s_content_path, "%s/game", hdd0);
+         else if (ppu_vfs_root && *ppu_vfs_root && strcmp(ppu_vfs_root, ".") != 0)
+             /* NB: <root>/game, not <root>/dev_hdd0/game. ppu_fs STRIPS the mount
+              * prefix -- guest /dev_hdd0/game/<id> resolves to <root>/game/<id>.
+              * Spelling the device out here just recreates the same split one
+              * directory over, with each side quietly making its own tree. */
+-            snprintf(s_content_path, sizeof s_content_path, "%s/game", ppu_vfs_root);
++            n = snprintf(s_content_path, sizeof s_content_path, "%s/game", ppu_vfs_root);
++        if (n >= 0 && (size_t)n >= sizeof s_content_path) {
++            /* Previously CELL_GAME_PATH_MAX (128) truncated the host path here
++             * and every host directory was then created/read at the cut path. */
++            s_content_path[0] = '\0';
++            s_content_path_ok = 0;
++            printf("[cellGame] ERROR: host content root is too long (limit %u)\n",
++                   (unsigned)(sizeof s_content_path - 1));
++        } else {
++            s_content_path_ok = 1;
++        }
+         for (char* q = s_content_path; *q; q++) if (*q == 0x5C) *q = 0x2F;
+         printf("[cellGame] content root (host /dev_hdd0/game): %s\n", s_content_path);
++#ifdef _WIN32
++        if (strlen(s_content_path) >= 200)
++            printf("[cellGame] WARNING: content root is %zu chars; Windows paths "
++                   "over 260 need LongPathsEnabled=1 (and a short game folder avoids "
++                   "the limit entirely)\n", strlen(s_content_path));
++#endif
+     }
+-    return s_content_path;
++    return s_content_path_ok ? s_content_path : NULL;
+ }
+-static char s_content_info_path[CELL_GAME_PATH_MAX] = "";
+-static char s_usrdir_path[CELL_GAME_PATH_MAX] = "";
+-static char s_tmp_path[CELL_GAME_PATH_MAX] = "";
++static char s_content_info_path[PS3_HOST_PATH_MAX] = "";
++static char s_usrdir_path[PS3_HOST_PATH_MAX] = "";
++static char s_tmp_path[PS3_HOST_PATH_MAX] = "";
+ static char s_exit_param[256] = "";
+ 
+ static int  s_boot_checked = 0;
+@@ -100,11 +119,13 @@ static u32  s_game_type = CELL_GAME_GAMETYPE_DISC;
+ static int  s_check_is_disc = 1;
+ static char s_check_dir[64] = "";
+ 
+-static void ensure_dirs(const char* path)
++static int ensure_dirs(const char* path)
+ {
+-    char tmp[CELL_GAME_PATH_MAX];
+-    strncpy(tmp, path, sizeof(tmp) - 1);
+-    tmp[sizeof(tmp) - 1] = '\0';
++    char tmp[PS3_HOST_PATH_MAX];
++    size_t len = strlen(path);
++    if (len == 0 || len >= sizeof tmp)
++        return -1;
++    memcpy(tmp, path, len + 1);
+ 
+     for (char* p = tmp + 1; *p; p++) {
+         if (*p == '/' || *p == '\\') {
+@@ -115,6 +136,7 @@ static void ensure_dirs(const char* path)
+         }
+     }
+     HOST_MKDIR(tmp);
++    return 0;
+ }
+ 
+ static int dir_exists(const char* path)
+@@ -133,8 +155,11 @@ static int dir_exists(const char* path)
+  * so installation checks use the destination volume, without creating data. */
+ static s32 content_free_kb(void)
+ {
+-    char path[CELL_GAME_PATH_MAX];
+-    snprintf(path, sizeof(path), "%s", s_content_path[0] ? s_content_path : ".");
++    const char* root = content_root();
++    char path[PS3_HOST_PATH_MAX];
++    if (!root) return 0;
++    int n = snprintf(path, sizeof(path), "%s", root);
++    if (n < 0 || (size_t)n >= sizeof path) return 0;
+     for (;;) {
+ #ifdef _WIN32
+         ULARGE_INTEGER available;
+@@ -214,8 +239,15 @@ void cellGame_set_content_path(const char* path)
+ {
+     if (!path) return;
+     s_content_path_resolved = 1;   /* explicit override beats content_root() */
+-    strncpy(s_content_path, path, sizeof(s_content_path) - 1);
+-    s_content_path[sizeof(s_content_path) - 1] = '\0';
++    int n = snprintf(s_content_path, sizeof(s_content_path), "%s", path);
++    if (n < 0 || (size_t)n >= sizeof s_content_path) {
++        s_content_path[0] = '\0';
++        s_content_path_ok = 0;
++        printf("[cellGame] ERROR: content path too long (limit %u)\n",
++               (unsigned)(sizeof s_content_path - 1));
++        return;
++    }
++    s_content_path_ok = 1;
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -319,12 +351,20 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
+     printf("[cellGame] BootCheck()\n");
+ 
+     /* Build paths based on title ID */
+-    snprintf(s_content_info_path, sizeof(s_content_info_path),
+-             "%s/%s", content_root(), s_title_id);
+-    snprintf(s_usrdir_path, sizeof(s_usrdir_path),
+-             "%s/%s/USRDIR", content_root(), s_title_id);
+-    snprintf(s_tmp_path, sizeof(s_tmp_path),
+-             "%s/%s_TMP", content_root(), s_title_id);
++    const char* root = content_root();
++    if (!root) return CELL_GAME_ERROR_FAILURE;
++    int n1 = snprintf(s_content_info_path, sizeof(s_content_info_path),
++                      "%s/%s", root, s_title_id);
++    int n2 = snprintf(s_usrdir_path, sizeof(s_usrdir_path),
++                      "%s/%s/USRDIR", root, s_title_id);
++    int n3 = snprintf(s_tmp_path, sizeof(s_tmp_path),
++                      "%s/%s_TMP", root, s_title_id);
++    if (n1 < 0 || (size_t)n1 >= sizeof(s_content_info_path) ||
++        n2 < 0 || (size_t)n2 >= sizeof(s_usrdir_path) ||
++        n3 < 0 || (size_t)n3 >= sizeof(s_tmp_path)) {
++        printf("[cellGame] BootCheck: host content path too long\n");
++        return CELL_GAME_ERROR_FAILURE;
++    }
+ 
+ #ifdef _WIN32
+     for (char* p = s_content_info_path; *p; p++) if (*p == '/') *p = '\\';
+@@ -379,20 +419,25 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
+          * ./gamedata/dev_hdd0/game/... which cellFs never looks at, so a game that
+          * polls cellFsStat for its game-data USRDIR (LBP's boot bringup stage) stalls
+          * forever and exits. Create it where cellFs will actually find it. */
+-        ensure_dirs(s_content_info_path);
+-        ensure_dirs(s_usrdir_path);
++        const char* root = content_root();
++        if (!root) return CELL_GAME_ERROR_FAILURE;
++        if (ensure_dirs(s_content_info_path) != 0 || ensure_dirs(s_usrdir_path) != 0)
++            return CELL_GAME_ERROR_FAILURE;
+         {
+             extern const char* ppu_vfs_root;
+-            char vpath[CELL_GAME_PATH_MAX];
+-            snprintf(vpath, sizeof vpath, "%s/game/%s/USRDIR", ppu_vfs_root, s_check_dir);
+-            ensure_dirs(vpath);
++            char vpath[PS3_HOST_PATH_MAX];
++            int nv = snprintf(vpath, sizeof vpath, "%s/game/%s/USRDIR",
++                              ppu_vfs_root ? ppu_vfs_root : ".", s_check_dir);
++            if (nv < 0 || (size_t)nv >= sizeof vpath || ensure_dirs(vpath) != 0)
++                return CELL_GAME_ERROR_FAILURE;
+         }
+     }
+ 
+     /* Both paths are GUEST addresses; format into a host temp, copy into the
+      * guest buffer through vm_base (a raw snprintf to the guest addr faults).
+      * The paths must match the content the current session checked: the disc
+-     * for BootCheck/DataCheck(DISC), the game-data dir otherwise. */
++     * for BootCheck/DataCheck(DISC), the game-data dir otherwise. The guest
++     * contract buffer is CELL_GAME_PATH_MAX; refuse to truncate silently. */
+     char tmp[CELL_GAME_PATH_MAX];
+     uint32_t cip_ea = (uint32_t)(uintptr_t)contentInfoPath;
+     uint32_t usr_ea = (uint32_t)(uintptr_t)usrdirPath;
+@@ -400,12 +445,16 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
+         int n = s_check_is_disc
+               ? snprintf(tmp, sizeof tmp, "/dev_bdvd/PS3_GAME")
+               : snprintf(tmp, sizeof tmp, "/dev_hdd0/game/%s", s_check_dir);
++        if (n < 0 || (size_t)n >= sizeof tmp)
++            return CELL_GAME_ERROR_FAILURE;
+         memcpy(vm_base + cip_ea, tmp, (size_t)n + 1);
+     }
+     if (usr_ea) {
+         int n = s_check_is_disc
+               ? snprintf(tmp, sizeof tmp, "/dev_bdvd/PS3_GAME/USRDIR")
+               : snprintf(tmp, sizeof tmp, "/dev_hdd0/game/%s/USRDIR", s_check_dir);
++        if (n < 0 || (size_t)n >= sizeof tmp)
++            return CELL_GAME_ERROR_FAILURE;
+         memcpy(vm_base + usr_ea, tmp, (size_t)n + 1);
+     }
+ 
+@@ -427,9 +476,6 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
+     strncpy(s_check_dir, check_dir, sizeof(s_check_dir) - 1);
+     s_check_dir[sizeof(s_check_dir) - 1] = '\0';
+ 
+-    char path[CELL_GAME_PATH_MAX];
+-    snprintf(path, sizeof(path), "%s/%s", content_root(), check_dir);
+-
+     uint32_t size_ea = (uint32_t)(uintptr_t)size;
+     if (size_ea) {
+         vm_write32(size_ea + 0, (u32)content_free_kb());
+@@ -443,6 +489,15 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
+     if (type == 1)
+         return CELL_OK;
+ 
++    const char* root = content_root();
++    if (!root) return CELL_GAME_ERROR_FAILURE;
++    char path[PS3_HOST_PATH_MAX];
++    int np = snprintf(path, sizeof(path), "%s/%s", root, check_dir);
++    if (np < 0 || (size_t)np >= sizeof path) {
++        printf("[cellGame] DataCheck: host path too long\n");
++        return CELL_GAME_ERROR_FAILURE;
++    }
++
+     if (dir_exists(path)) {
+         return CELL_OK;
+     }
+@@ -706,28 +761,35 @@ s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPat
+      * precedes this call, which is exactly what firmware creates. */
+     const char* create_dir = s_check_dir[0] ? s_check_dir : s_title_id;
+ 
+-    char path[CELL_GAME_PATH_MAX];
+-    snprintf(path, sizeof(path), "%s/%s", content_root(), create_dir);
++    const char* root = content_root();
++    if (!root) return CELL_GAME_ERROR_FAILURE;
++    char path[PS3_HOST_PATH_MAX];
++    int np = snprintf(path, sizeof(path), "%s/%s", root, create_dir);
++    if (np < 0 || (size_t)np >= sizeof path) return CELL_GAME_ERROR_FAILURE;
+ 
+-    ensure_dirs(path);
++    if (ensure_dirs(path) != 0) return CELL_GAME_ERROR_FAILURE;
+ 
+     /* Also create USRDIR */
+-    char usrdir[CELL_GAME_PATH_MAX];
+-    snprintf(usrdir, sizeof(usrdir), "%s/USRDIR", path);
+-    ensure_dirs(usrdir);
++    char usrdir[PS3_HOST_PATH_MAX];
++    int nu = snprintf(usrdir, sizeof(usrdir), "%s/USRDIR", path);
++    if (nu < 0 || (size_t)nu >= sizeof usrdir) return CELL_GAME_ERROR_FAILURE;
++    if (ensure_dirs(usrdir) != 0) return CELL_GAME_ERROR_FAILURE;
+ 
+     /* Host paths are only for host filesystem access. Guest code feeds these
+-     * results back to cellFs, which resolves PS3 virtual paths through VFS. */
++     * results back to cellFs, which resolves PS3 virtual paths through VFS.
++     * The guest contract buffers are CELL_GAME_PATH_MAX; never truncate. */
+     uint32_t cip_ea = (uint32_t)(uintptr_t)tmp_contentInfoPath;
+     uint32_t usr_ea = (uint32_t)(uintptr_t)tmp_usrdirPath;
+     char guest_path[CELL_GAME_PATH_MAX];
+     if (cip_ea) {
+-        snprintf(guest_path, sizeof(guest_path), "/dev_hdd0/game/%s", create_dir);
+-        memcpy(vm_base + cip_ea, guest_path, strlen(guest_path) + 1);
++        int ng = snprintf(guest_path, sizeof(guest_path), "/dev_hdd0/game/%s", create_dir);
++        if (ng < 0 || (size_t)ng >= sizeof guest_path) return CELL_GAME_ERROR_FAILURE;
++        memcpy(vm_base + cip_ea, guest_path, (size_t)ng + 1);
+     }
+     if (usr_ea) {
+-        snprintf(guest_path, sizeof(guest_path), "/dev_hdd0/game/%s/USRDIR", create_dir);
+-        memcpy(vm_base + usr_ea, guest_path, strlen(guest_path) + 1);
++        int ng = snprintf(guest_path, sizeof(guest_path), "/dev_hdd0/game/%s/USRDIR", create_dir);
++        if (ng < 0 || (size_t)ng >= sizeof guest_path) return CELL_GAME_ERROR_FAILURE;
++        memcpy(vm_base + usr_ea, guest_path, (size_t)ng + 1);
+     }
+ 
+     return CELL_OK;
+@@ -769,8 +831,10 @@ s32 cellGameGetLocalWebContentPath(char* path)
+     if (!path)
+         return CELL_GAME_ERROR_PARAM;
+ 
+-    snprintf(GUEST_PTR(path, char*), CELL_GAME_PATH_MAX,
+-             "/dev_hdd0/game/%s/USRDIR/web", s_title_id);
++    int n = snprintf(GUEST_PTR(path, char*), CELL_GAME_PATH_MAX,
++                     "/dev_hdd0/game/%s/USRDIR/web", s_title_id);
++    if (n < 0 || n >= CELL_GAME_PATH_MAX)
++        return CELL_GAME_ERROR_FAILURE;
+ 
+     return CELL_OK;
+ }
+diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
+index 166b221..8216b22 100644
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "cellSaveData.h"
++#include "ps3emu/host_path.h"
+ #include "ps3_psf.h"
+ #include "ps3emu/guest_call.h"
+ #include "../../runtime/ppu/ppu_memory.h"
+@@ -51,21 +52,31 @@
+  * Internal helpers
+  * -----------------------------------------------------------------------*/
+ 
+-static char s_save_root[1024] = "./gamedata/dev_hdd0/home/00000001/savedata";
++static char s_save_root[PS3_HOST_PATH_MAX] = "./gamedata/dev_hdd0/home/00000001/savedata";
+ /* Follow the VFS root when there is one, so saves land where the title's own
+  * /dev_hdd0/home/... paths resolve (ppu_fs maps /dev_hdd0/x to <root>/x). */
+ __attribute__((constructor)) static void savedata_root_from_vfs(void)
+ {
+     const char* r = getenv("PS3_VFS_ROOT");
+-    if (r && *r) snprintf(s_save_root, sizeof s_save_root, "%s/home/00000001/savedata", r);
++    if (r && *r) {
++        int n = snprintf(s_save_root, sizeof s_save_root,
++                         "%s/home/00000001/savedata", r);
++        if (n < 0 || (size_t)n >= sizeof s_save_root) {
++            s_save_root[0] = '\0';
++            printf("[cellSaveData] ERROR: PS3_VFS_ROOT too long for savedata path\n");
++        }
++    }
+ }
+ 
+-/* Ensure directory (and parents) exist */
+-static void ensure_dirs(const char* path)
++/* Ensure directory (and parents) exist. Returns 0 on success, -1 if the host
++ * path does not fit PS3_HOST_PATH_MAX (never silently truncate it). */
++static int ensure_dirs(const char* path)
+ {
+-    char tmp[1024];
+-    strncpy(tmp, path, sizeof(tmp) - 1);
+-    tmp[sizeof(tmp) - 1] = '\0';
++    char tmp[PS3_HOST_PATH_MAX];
++    size_t len = strlen(path);
++    if (len == 0 || len >= sizeof tmp)
++        return -1;
++    memcpy(tmp, path, len + 1);
+ 
+     for (char* p = tmp + 1; *p; p++) {
+         if (*p == '/' || *p == '\\') {
+@@ -76,16 +87,24 @@ static void ensure_dirs(const char* path)
+         }
+     }
+     HOST_MKDIR(tmp);
++    return 0;
+ }
+ 
+-static void build_save_path(char* buf, size_t buf_size, const char* dirName)
++static int build_save_path(char* buf, size_t buf_size, const char* dirName)
+ {
+-    snprintf(buf, buf_size, "%s/%s", s_save_root, dirName);
++    if (!s_save_root[0]) return -1;
++    int n = snprintf(buf, buf_size, "%s/%s", s_save_root, dirName);
++    if (n < 0 || (size_t)n >= buf_size) {
++        printf("[cellSaveData] host save path too long\n");
++        buf[0] = '\0';
++        return -1;
++    }
+ #ifdef _WIN32
+     for (char* p = buf; *p; p++) {
+         if (*p == '/') *p = '\\';
+     }
+ #endif
++    return 0;
+ }
+ 
+ /* The generic HLE adapter passes PPC register values raw, so string args
+@@ -124,10 +143,27 @@ static int dir_exists(const char* path)
+ static int dir_has_save(const char* path)
+ {
+     if (!dir_exists(path)) return 0;
+-    char sfo[1024];
+-    snprintf(sfo, sizeof(sfo), "%s/PARAM.SFO", path);
++    char sfo[PS3_HOST_PATH_MAX];
++    int n = snprintf(sfo, sizeof(sfo), "%s/PARAM.SFO", path);
++    if (n < 0 || (size_t)n >= sizeof sfo) return 0;
+     HOST_STAT_T st;
+-    return HOST_STAT(sfo, &st) == 0;
++    if (HOST_STAT(sfo, &st) != 0) return 0;
++
++    /* An empty/truncated PARAM.SFO is not a save: treating it as one made a
++     * title see isNewData=0 with no metadata and call its fresh profile
++     * corrupt. Accept a real PSF magic or the legacy text format (TITLE=). */
++    FILE* fp = fopen(sfo, "rb");
++    if (!fp) return 0;
++    char head[64];
++    size_t got = fread(head, 1, sizeof head, fp);
++    fclose(fp);
++    if (got >= 4 && head[0] == 0 && head[1] == 'P' && head[2] == 'S' && head[3] == 'F')
++        return 1;
++    for (size_t i = 0; i + 6 <= got; i++) {
++        if (memcmp(head + i, "TITLE=", 6) == 0)
++            return 1;
++    }
++    return 0;
+ }
+ 
+ 
+@@ -444,12 +480,13 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
+ {
+     u32 count = 0;
+ 
+-    ensure_dirs(s_save_root);
++    if (ensure_dirs(s_save_root) != 0) return 0;
+ 
+ #ifdef _WIN32
+     {
+-        char search[1024];
+-        snprintf(search, sizeof(search), "%s\\*", s_save_root);
++        char search[PS3_HOST_PATH_TMP_MAX];
++        int ns = snprintf(search, sizeof(search), "%s\\*", s_save_root);
++        if (ns < 0 || (size_t)ns >= sizeof search) return 0;
+         for (char* p = search; *p; p++) {
+             if (*p == '/') *p = '\\';
+         }
+@@ -487,8 +524,10 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
+             if (de->d_name[0] == '.')
+                 continue;
+             /* Check it's a directory */
+-            char full[1024];
+-            snprintf(full, sizeof(full), "%s/%s", s_save_root, de->d_name);
++            char full[PS3_HOST_PATH_TMP_MAX];
++            int nf = snprintf(full, sizeof(full), "%s/%s", s_save_root, de->d_name);
++            if (nf < 0 || (size_t)nf >= sizeof full)
++                continue;
+             if (!dir_exists(full))
+                 continue;
+             if (prefix && prefix[0] && strncmp(de->d_name, prefix, strlen(prefix)) != 0)
+@@ -528,18 +567,20 @@ static u32 savedata_content_type(const char* name)
+  * from the guest's list (savedata_system_file). Without it every file came
+  * back as NORMALFILE, and a title that looks for its secure payload in the
+  * stat list (The Simpsons Arcade Game) called its own fresh save corrupt. */
+-static void pfd_path(const char* save_path, char* out, size_t n)
++static int pfd_path(const char* save_path, char* out, size_t n)
+ {
+-    snprintf(out, n, "%s/PARAM.PFD", save_path);
++    int r = snprintf(out, n, "%s/PARAM.PFD", save_path);
++    if (r < 0 || (size_t)r >= n) { out[0] = '\0'; return -1; }
+ #ifdef _WIN32
+     for (char* p = out; *p; p++) if (*p == '/') *p = '\\';
+ #endif
++    return 0;
+ }
+ 
+ static int pfd_has(const char* save_path, const char* name)
+ {
+-    char path[1024], line[64];
+-    pfd_path(save_path, path, sizeof(path));
++    char path[PS3_HOST_PATH_TMP_MAX], line[64];
++    if (pfd_path(save_path, path, sizeof(path)) != 0) return 0;
+     FILE* fp = fopen(path, "rb");
+     if (!fp) return 0;
+     int found = 0;
+@@ -554,8 +595,8 @@ static int pfd_has(const char* save_path, const char* name)
+ static void pfd_add(const char* save_path, const char* name)
+ {
+     if (pfd_has(save_path, name)) return;
+-    char path[1024];
+-    pfd_path(save_path, path, sizeof(path));
++    char path[PS3_HOST_PATH_TMP_MAX];
++    if (pfd_path(save_path, path, sizeof(path)) != 0) return;
+     FILE* fp = fopen(path, "ab");
+     if (fp) { fprintf(fp, "%s\n", name); fclose(fp); }
+ }
+@@ -575,8 +616,9 @@ static u32 enumerate_save_files(const char* save_path,
+ 
+ #ifdef _WIN32
+     {
+-        char search[1024];
+-        snprintf(search, sizeof(search), "%s\\*", save_path);
++        char search[PS3_HOST_PATH_TMP_MAX];
++        int ns = snprintf(search, sizeof(search), "%s\\*", save_path);
++        if (ns < 0 || (size_t)ns >= sizeof search) return 0;
+         WIN32_FIND_DATAA fd;
+         HANDLE hFind = FindFirstFileA(search, &fd);
+         if (hFind == INVALID_HANDLE_VALUE)
+@@ -610,8 +652,10 @@ static u32 enumerate_save_files(const char* save_path,
+         while ((de = readdir(dp)) != NULL) {
+             if (de->d_name[0] == '.' || savedata_system_file(de->d_name))
+                 continue;
+-            char full[1024];
+-            snprintf(full, sizeof(full), "%s/%s", save_path, de->d_name);
++            char full[PS3_HOST_PATH_TMP_MAX];
++            int nf = snprintf(full, sizeof(full), "%s/%s", save_path, de->d_name);
++            if (nf < 0 || (size_t)nf >= sizeof full)
++                continue;
+             HOST_STAT_T st;
+             if (HOST_STAT(full, &st) != 0)
+                 continue;
+@@ -652,6 +696,18 @@ static u32 enumerate_save_files(const char* save_path,
+     return count;
+ }
+ 
++/* PS3 CellSaveData FILEOP_WRITE truncates the file to fileOffset + written;
++ * FILEOP_WRITE_NOTRUNC keeps the tail. ftruncate() has no UCRT spelling. */
++static int host_truncate_file(FILE* fp, uint64_t size)
++{
++    if (fflush(fp) != 0) return -1;
++#ifdef _WIN32
++    return _chsize_s(_fileno(fp), (long long)size) == 0 ? 0 : -1;
++#else
++    return ftruncate(fileno(fp), (off_t)size) == 0 ? 0 : -1;
++#endif
++}
++
+ /* Execute file callback: read/write/delete files in the save directory */
+ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+ {
+@@ -670,8 +726,10 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+         strchr(name, '/') || strchr(name, '\\') || !strcmp(name, ".") || !strcmp(name, "..") ||
+         (set->fileOperation != CELL_SAVEDATA_FILEOP_DELETE && !set->fileBuf))
+         return CELL_SAVEDATA_ERROR_PARAM;
+-    char file_path[1024];
+-    snprintf(file_path, sizeof(file_path), "%s/%s", save_path, name);
++    char file_path[PS3_HOST_PATH_TMP_MAX];
++    int nfp = snprintf(file_path, sizeof(file_path), "%s/%s", save_path, name);
++    if (nfp < 0 || (size_t)nfp >= sizeof file_path)
++        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+ #ifdef _WIN32
+     for (char* p = file_path; *p; p++) {
+         if (*p == '/') *p = '\\';
+@@ -702,7 +760,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+ 
+     case CELL_SAVEDATA_FILEOP_WRITE:
+     case CELL_SAVEDATA_FILEOP_WRITE_NOTRUNC: {
+-        ensure_dirs(save_path);
++        if (ensure_dirs(save_path) != 0) return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+         const char* mode;
+         if (set->fileOperation == CELL_SAVEDATA_FILEOP_WRITE && set->fileOffset == 0) {
+             mode = "wb";
+@@ -728,6 +786,9 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+         if (write_size > set->fileBufSize) write_size = set->fileBufSize;
+         size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
+         int failed = wrote != write_size;
++        if (!failed && set->fileOperation == CELL_SAVEDATA_FILEOP_WRITE &&
++            host_truncate_file(fp, (uint64_t)set->fileOffset + wrote) != 0)
++            failed = 1;
+         if (fclose(fp) != 0) failed = 1;
+         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
+             pfd_add(save_path, name);
+@@ -743,18 +804,36 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+     }
+ }
+ 
++/* Replace dst with src atomically where the host allows it. Windows rename()
++ * fails when dst already exists, so use MoveFileExA(MOVEFILE_REPLACE_EXISTING). */
++static int host_replace_file(const char* src, const char* dst)
++{
++#ifdef _WIN32
++    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
++#else
++    return rename(src, dst) == 0 ? 0 : -1;
++#endif
++}
++
+ /* Write PARAM.SFO as a real binary PSF (layout in ps3_psf.h). The old simplified text file was not a
+- * PSF, so RPCS3 and a PS3 rejected the save. */
+-static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
++ * PSF, so RPCS3 and a PS3 rejected the save. Written to a temp file and
++ * renamed into place so a crash/disk-full cannot leave a truncated SFO. */
++static int write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
+ {
+-    if (!param) return;
++    if (!param) return -1;
+ 
+-    char sfo_path[1024];
+-    snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
++    char sfo_path[PS3_HOST_PATH_TMP_MAX], tmp_path[PS3_HOST_PATH_TMP_MAX];
++    int ns = snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
++    if (ns < 0 || (size_t)ns >= sizeof sfo_path) return -1;
++    int nt = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", sfo_path);
++    if (nt < 0 || (size_t)nt >= sizeof tmp_path) return -1;
+ #ifdef _WIN32
+     for (char* p = sfo_path; *p; p++) {
+         if (*p == '/') *p = '\\';
+     }
++    for (char* p = tmp_path; *p; p++) {
++        if (*p == '/') *p = '\\';
++    }
+ #endif
+ 
+     /* SAVEDATA_DIRECTORY is the last path component of the save directory */
+@@ -772,12 +851,25 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
+ 
+     uint8_t buf[4096];
+     size_t n = ps3_psf_build(buf, sizeof buf, dir, title, sub, detail, param->attribute, lp);
+-    if (!n) return;
++    if (!n) return -1;
+ 
+-    FILE* fp = fopen(sfo_path, "wb");
+-    if (!fp) return;
+-    fwrite(buf, 1, n, fp);
+-    fclose(fp);
++    FILE* fp = fopen(tmp_path, "wb");
++    if (!fp) return -1;
++    int ok = (fwrite(buf, 1, n, fp) == n);
++    if (ok && fflush(fp) != 0) ok = 0;
++    if (ok) {
++#ifdef _WIN32
++        if (_commit(_fileno(fp)) != 0) ok = 0;
++#else
++        if (fsync(fileno(fp)) != 0) ok = 0;
++#endif
++    }
++    if (fclose(fp) != 0) ok = 0;
++    if (!ok || host_replace_file(tmp_path, sfo_path) != 0) {
++        remove(tmp_path);
++        return -1;
++    }
++    return 0;
+ }
+ 
+ /* Read PARAM.SFO: a binary PSF, or the old simplified text file that earlier builds wrote (existing saves keep
+@@ -787,8 +879,9 @@ static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* p
+     if (!param) return;
+     memset(param, 0, sizeof(CellSaveDataSystemFileParam));
+ 
+-    char sfo_path[1024];
+-    snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
++    char sfo_path[PS3_HOST_PATH_TMP_MAX];
++    int ns = snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
++    if (ns < 0 || (size_t)ns >= sizeof sfo_path) return;
+ #ifdef _WIN32
+     for (char* p = sfo_path; *p; p++) {
+         if (*p == '/') *p = '\\';
+@@ -843,8 +936,9 @@ static s32 savedata_execute(const char* dirName, int is_save,
+     if (!dirName || !funcStat)
+         return CELL_SAVEDATA_ERROR_PARAM;
+ 
+-    char save_path[1024];
+-    build_save_path(save_path, sizeof(save_path), dirName);
++    char save_path[PS3_HOST_PATH_MAX];
++    if (build_save_path(save_path, sizeof(save_path), dirName) != 0)
++        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+ 
+     int is_new = !dir_has_save(save_path);
+ 
+@@ -931,15 +1025,19 @@ static s32 savedata_execute(const char* dirName, int is_save,
+         return CELL_SAVEDATA_ERROR_CBRESULT;
+     }
+ 
+-    /* Write PARAM.SFO whenever the stat callback provides params, load ops
+-     * included (as lv2 does): LittleBigPlanet creates its save from inside
+-     * an AutoLoad, and without the SFO that save reads as new forever. */
++    /* Keep the metadata the stat callback chose for the new save. The guest
++     * pointer lives in callback scratch that the funcFile loop reuses, so copy
++     * it now, but do NOT create PARAM.SFO until the file operations have all
++     * succeeded: writing the SFO first left a directory with SFO-but-no-data
++     * when a file op failed, which reads back as an existing broken profile
++     * instead of new data. */
++    int have_sfo = 0;
++    CellSaveDataSystemFileParam sfo_params;
++    memset(&sfo_params, 0, sizeof sfo_params);
+     if (statSet.setParam) {
+-        ensure_dirs(save_path);
+-        CellSaveDataSystemFileParam params;
+-        memcpy(&params, statSet.setParam, sizeof(params));
+-        params.attribute = ps3_bswap32(params.attribute);
+-        write_param_sfo(save_path, &params);
++        memcpy(&sfo_params, statSet.setParam, sizeof(sfo_params));
++        sfo_params.attribute = ps3_bswap32(sfo_params.attribute);
++        have_sfo = 1;
+     }
+ 
+     /* Each NEXT callback requests one operation. LAST ends the sequence;
+@@ -961,14 +1059,25 @@ static s32 savedata_execute(const char* dirName, int is_save,
+         }
+     }
+ 
+-    free(fileList);
+-
+     if (cbResult.result < 0) {
++        free(fileList);
+         if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
+             return CELL_SAVEDATA_ERROR_NODATA;
+         return CELL_SAVEDATA_ERROR_CBRESULT;
+     }
+ 
++    /* Commit PARAM.SFO only after the whole operation succeeded. */
++    if (have_sfo) {
++        if (ensure_dirs(save_path) != 0) { free(fileList); return CELL_SAVEDATA_ERROR_ACCESS_ERROR; }
++        if (write_param_sfo(save_path, &sfo_params) != 0) {
++            printf("[cellSaveData] failed to write PARAM.SFO for '%s'\n", save_path);
++            free(fileList);
++            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
++        }
++    }
++
++    free(fileList);
++
+     printf("[cellSaveData] %s complete for '%s'\n",
+            is_save ? "SAVE" : "LOAD", dirName);
+     return CELL_OK;
+@@ -1271,8 +1380,9 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
+      * into guest BE memory and dispatch through g_ps3_guest_caller.
+      * Even on first-run-no-data, the game observes funcStat fire with
+      * isNewData=1 so its title state machine can advance. */
+-    char save_path[1024];
+-    build_save_path(save_path, sizeof(save_path), dirName);
++    char save_path[PS3_HOST_PATH_MAX];
++    if (build_save_path(save_path, sizeof(save_path), dirName) != 0)
++        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+     int is_new = !dir_has_save(save_path);
+ 
+     (void)is_new;
+@@ -1280,17 +1390,13 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
+      * Stopping after funcStat (OK_NEXT) left a title with a save on disk
+      * waiting for its data forever -- GH3's second boot sat on "Checking HDD".
+      *
+-     * flОw first-boot: its funcStat returns ERR_NODATA on a new profile
+-     * (isNewData=1). The callback already ran and told the game "no save",
+-     * so report AutoLoad as CELL_OK -- an ERROR return leaves the title
+-     * parked in MODE_AUTO_LOAD (no app loop, no flips).
+-     * Per the SDK the correct return here is CELL_SAVEDATA_ERROR_NODATA,
+-     * and a real title handles it; that flОw does not is a bug somewhere in
+-     * its MODE_AUTO_LOAD state machine we have not tracked down. Keep the
+-     * compat return until that is understood -- it was dropped once already
+-     * in the fold merge and cost a boot regression. */
++     * The SDK-correct return for no save data is CELL_SAVEDATA_ERROR_NODATA so
++     * the title knows to create a new profile. Mapping it to OK made a title
++     * that had no profile believe the load succeeded with nothing loaded.
++     * flОw's first-boot workaround stays on the legacy non-_2 entry below;
++     * modern titles (including LittleBigPlanet's UserAutoLoad) use this one. */
+     s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
+-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
++    return r;
+ }
+ 
+ s32 cellSaveDataDelete2(u32 container)
+@@ -1380,8 +1486,9 @@ s32 cellSaveDataAutoSave(u32 version, const char* dirName,
+      * fires and returns a real result the game can act on. (Persisting the file
+      * bytes needs the funcFile marshalling loop; the stat callback running is
+      * the correct, honest first step and matches the load path's behaviour.) */
+-    char save_path[1024];
+-    build_save_path(save_path, sizeof(save_path), dirName);
++    char save_path[PS3_HOST_PATH_MAX];
++    if (build_save_path(save_path, sizeof(save_path), dirName) != 0)
++        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+     int is_new = !dir_has_save(save_path);
+ 
+     (void)is_new;
+@@ -1408,13 +1515,14 @@ s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
+     if (!dirName || !setBuf || !funcStat)
+         return CELL_SAVEDATA_ERROR_PARAM;
+ 
+-    char save_path[1024];
+-    build_save_path(save_path, sizeof(save_path), dirName);
++    char save_path[PS3_HOST_PATH_MAX];
++    if (build_save_path(save_path, sizeof(save_path), dirName) != 0)
++        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+     int is_new = !dir_has_save(save_path);
+ 
+     (void)is_new;
+-    /* Same as cellSaveDataAutoLoad2 above, including flОw's first-boot compat
+-     * return (it calls this old non-_2 variant). */
++    /* Same as cellSaveDataAutoLoad2 above, including the legacy flОw
++     * first-boot compat return (it calls this old non-_2 variant). */
+     s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
+     return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+ }
+diff --git a/libs/system/tests/test_game_long_paths.c b/libs/system/tests/test_game_long_paths.c
+new file mode 100644
+index 0000000..83bbefd
+--- /dev/null
++++ b/libs/system/tests/test_game_long_paths.c
+@@ -0,0 +1,127 @@
++/* Long host VFS root (> 200 chars) through cellGame's path building.
++ *
++ * Regression: host-only path buffers were sized CELL_GAME_PATH_MAX (128), so
++ * content_root() and the content/USRDIR paths were silently truncated to a
++ * different directory when the game folder was long, and the title then found
++ * no game data and exited with cellGameContentErrorDialog().
++ *
++ * Built and run by tools/test_game_long_paths.py.
++ */
++#include "ps3emu/host_path.h"
++#include "../cellGame.c"
++#include <assert.h>
++#include <unistd.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++
++ps3_guest_caller_fn g_ps3_guest_caller;
++
++/* cellGame's VFS root global (normally defined in runtime/ppu/ppu_fs.cpp). */
++const char* ppu_vfs_root = ".";
++
++int main(void)
++{
++    unsetenv("PS3_HDD0_ROOT");
++    vm_base = calloc(1, 65536);
++    assert(vm_base);
++
++    char tmpl[] = "/tmp/ps3recomp-game-long-XXXXXX";
++    assert(mkdtemp(tmpl) != NULL);
++    char root[PS3_HOST_PATH_MAX];
++    snprintf(root, sizeof root, "%s", tmpl);
++
++    /* Build a VFS root that is exactly 215 characters total: the mkdtemp base
++     * is 31 chars, and five generated components plus their five '/' bring it
++     * to 215 (> 200, well beyond the old 128-byte host buffers). */
++    const size_t target_len = 215;
++    assert(strlen(root) < target_len);
++    size_t add = target_len - strlen(root);
++    assert(add > 5);
++    size_t comp_total = add - 5;
++    static const char fill[] = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ";
++    char comp[5][64];
++    char stack[5][PS3_HOST_PATH_MAX];
++    char cur[PS3_HOST_PATH_MAX];
++    snprintf(cur, sizeof cur, "%s", root);
++    for (int i = 0; i < 5; i++) {
++        size_t clen = comp_total / 5 + ((size_t)i < comp_total % 5 ? 1 : 0);
++        assert(clen >= 3 && clen < sizeof comp[i]);
++        comp[i][0] = (char)('0' + i);
++        comp[i][1] = '_';
++        for (size_t j = 2; j < clen; j++)
++            comp[i][j] = fill[(i * 7 + (int)j) % (sizeof fill - 1)];
++        comp[i][clen] = '\0';
++        size_t plen = strlen(cur);
++        assert(plen + 1 + clen < sizeof cur);
++        cur[plen] = '/';
++        memcpy(cur + plen + 1, comp[i], clen + 1);
++        snprintf(stack[i], sizeof stack[i], "%s", cur);
++        assert(mkdir(stack[i], 0700) == 0);
++    }
++    snprintf(root, sizeof root, "%s", stack[4]);
++    assert(strlen(root) == target_len);
++    assert(strlen(root) > 200);
++
++    char expected_root[PS3_HOST_PATH_MAX];
++    snprintf(expected_root, sizeof expected_root, "%s/game", root);
++    assert(strlen(expected_root) < sizeof expected_root);
++
++    ppu_vfs_root = root;
++    cellGame_set_title_id("TEST00000");
++    printf("long VFS root (%zu chars): %s\n", strlen(root), root);
++
++    /* BootCheck builds all three host paths; with the old 128-byte buffers the
++     * first call still "succeeded" with truncated content. Check the internals. */
++    memcpy(vm_base + 0x100, "TEST00000", 10);
++    assert(cellGameBootCheck((void*)0x800, (void*)0x810, (void*)0x820, (void*)0x900) == CELL_OK);
++    assert(strcmp(s_content_path, expected_root) == 0);
++    char want_info[PS3_HOST_PATH_MAX], want_usrdir[PS3_HOST_PATH_MAX];
++    snprintf(want_info, sizeof want_info, "%s/TEST00000", expected_root);
++    snprintf(want_usrdir, sizeof want_usrdir, "%s/TEST00000/USRDIR", expected_root);
++    assert(strcmp(s_content_info_path, want_info) == 0);
++    assert(strcmp(s_usrdir_path, want_usrdir) == 0);
++    assert(strcmp((const char*)vm_base + 0x900, "TEST00000") == 0);
++
++    /* Non-disc game-data check + permit + create at the full long path. */
++    memcpy(vm_base + 0x100, "TEST00000", 10);
++    assert(cellGameDataCheck(CELL_GAME_GAMETYPE_HOME, (void*)0x100, NULL) == CELL_GAME_RET_NONE);
++    assert(cellGameCreateGameData((void*)0x300, (void*)0x400, (void*)0x500) == CELL_OK);
++    assert(strcmp((char*)vm_base + 0x400, "/dev_hdd0/game/TEST00000") == 0);
++    assert(strcmp((char*)vm_base + 0x500, "/dev_hdd0/game/TEST00000/USRDIR") == 0);
++    assert(dir_exists(want_usrdir));
++    assert(cellGameDataCheck(CELL_GAME_GAMETYPE_HOME, (void*)0x100, NULL) == CELL_OK);
++
++    /* ContentPermit must hand back the same guest paths and create at the same
++     * full host path (no truncated "<root>/game/TEST00000" ghost). */
++    assert(cellGameContentPermit((void*)0x600, (void*)0x700) == CELL_OK);
++    assert(strcmp((char*)vm_base + 0x600, "/dev_hdd0/game/TEST00000") == 0);
++    assert(strcmp((char*)vm_base + 0x700, "/dev_hdd0/game/TEST00000/USRDIR") == 0);
++    assert(dir_exists(want_usrdir));
++
++    /* A root beyond the host-path limit must fail loudly, never truncate. */
++    char overlong[PS3_HOST_PATH_MAX + 128];
++    memset(overlong, 'x', sizeof overlong - 1);
++    overlong[0] = '/';
++    overlong[sizeof overlong - 1] = '\0';
++    cellGame_set_content_path(overlong);
++    assert(cellGameBootCheck((void*)0x800, (void*)0x810, NULL, (void*)0x900) == CELL_GAME_ERROR_FAILURE);
++    assert(cellGameDataCheck(CELL_GAME_GAMETYPE_HOME, (void*)0x100, NULL) == CELL_GAME_ERROR_FAILURE);
++
++    /* Cleanup the created tree. */
++    assert(rmdir(want_usrdir) == 0);
++    assert(rmdir(want_info) == 0);
++    assert(rmdir(expected_root) == 0);
++    for (int i = 4; i >= 0; i--) assert(rmdir(stack[i]) == 0);
++    free(vm_base);
++    puts("Long host VFS root path building: no truncation, errors loud, dirs created");
++    return 0;
++}
+diff --git a/libs/system/tests/test_game_paths.c b/libs/system/tests/test_game_paths.c
+index b46bc4f..6dc0093 100644
+--- a/libs/system/tests/test_game_paths.c
++++ b/libs/system/tests/test_game_paths.c
+@@ -15,6 +15,7 @@ void spu_lockline_lock(void) {}
+ void spu_lockline_unlock(void) {}
+ 
+ ps3_guest_caller_fn g_ps3_guest_caller;
++const char* ppu_vfs_root = ".";
+ 
+ int main(void)
+ {
+diff --git a/libs/system/tests/test_game_space.c b/libs/system/tests/test_game_space.c
+index 97ac987..27b9d37 100644
+--- a/libs/system/tests/test_game_space.c
++++ b/libs/system/tests/test_game_space.c
+@@ -33,6 +33,7 @@ void spu_lockline_lock(void) {}
+ void spu_lockline_unlock(void) {}
+ 
+ ps3_guest_caller_fn g_ps3_guest_caller;
++const char* ppu_vfs_root = ".";
+ int main(void)
+ {
+     vm_base = calloc(1, 65536); assert(vm_base);
+diff --git a/libs/system/tests/test_savedata_atomic.c b/libs/system/tests/test_savedata_atomic.c
+new file mode 100644
+index 0000000..d9a6638
+--- /dev/null
++++ b/libs/system/tests/test_savedata_atomic.c
+@@ -0,0 +1,223 @@
++/*
++ * cellSaveData host paths + first-boot/atomic-save behaviour.
++ *
++ * Covers:
++ *  - host path buffers with a >1000-char PS3_VFS_ROOT (no silent truncation);
++ *  - AutoLoad2 returns CELL_SAVEDATA_ERROR_NODATA when funcStat says there is
++ *    no data (so the title creates a new profile), while the legacy AutoLoad
++ *    keeps its flOw compatibility return;
++ *  - PARAM.SFO is not written when a file operation fails (no half-save left
++ *    behind) and is replaced atomically on success;
++ *  - an empty/truncated PARAM.SFO is not treated as an existing save.
++ *
++ * Built and run by tools/test_savedata_atomic.py.
++ */
++#include "ps3emu/host_path.h"
++#include "../cellSaveData.c"
++#include <assert.h>
++#include <unistd.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*)) { (void)nid; (void)name; (void)fn; }
++
++ps3_guest_caller_fn g_ps3_guest_caller;
++
++static int s_mode;
++static int s_stat_calls, s_file_calls;
++static uint32_t s_write_offset, s_write_size;
++
++/* cbResult.result = s_stat_result; for stat mode 1 setParam is provided and
++ * file ops write DATA.BIN; mode 2 file callback asks to READ missing DATA.BIN;
++ * mode 3 stat returns OK_NEXT with setParam and file callback returns OK_LAST. */
++static void callback(u32 opd, u64 cb, u64 get, u64 set,
++                     u64 a, u64 b, u64 c, u64 d, u64 e)
++{
++    assert(!a && !b && !c && !d && !e);
++    if (opd == 0x900) {
++        s_stat_calls++;
++        assert(vm_read32(cb + 16) == 0x5678);
++        if (s_mode == 1) {
++            assert(vm_read32(get + 4) == 1);        /* isNewData */
++            assert(strcmp((char*)vm_base + get + 32, "TEST00000") == 0);
++            /* setParam at guest 0x600 (title/attribute in PS3 Get layout) */
++            vm_write32(set, 0x600);
++            vm_write32(cb, 0);                      /* OK_NEXT */
++        } else if (s_mode == 2) {
++            vm_write32(set, 0x600);
++            vm_write32(cb, 0);
++        } else if (s_mode == 4) {
++            assert(vm_read32(get + 4) == 0);        /* existing save now */
++            vm_write32(set, 0x600);
++            vm_write32(cb, 0);
++        } else {
++            vm_write32(cb, (u32)-4);                /* ERR_NODATA */
++        }
++    } else {
++        assert(opd == 0xA00);
++        s_file_calls++;
++        if (s_mode == 1 && s_file_calls == 1) {
++            vm_write32(set + 0, 1);                 /* WRITE */
++            vm_write32(set + 8, 1);                 /* NORMALFILE */
++            vm_write32(set + 28, 0x340);            /* fileName */
++            vm_write32(set + 36, 5);                /* fileSize */
++            vm_write32(set + 40, 5);                /* fileBufSize */
++            vm_write32(set + 44, 0x400);            /* fileBuf */
++            vm_write32(cb, 0);
++        } else if (s_mode == 4 && s_file_calls == 1) {
++            vm_write32(set + 0, 1);                 /* WRITE */
++            vm_write32(set + 8, 1);                 /* NORMALFILE */
++            vm_write32(set + 28, 0x340);            /* fileName */
++            vm_write32(set + 32, s_write_offset);   /* fileOffset */
++            vm_write32(set + 36, s_write_size);     /* fileSize */
++            vm_write32(set + 40, s_write_size);     /* fileBufSize */
++            vm_write32(set + 44, 0x400);            /* fileBuf */
++            vm_write32(cb, 0);
++        } else if (s_mode == 2 && s_file_calls == 1) {
++            vm_write32(set + 0, 0);                 /* READ missing file */
++            vm_write32(set + 8, 1);
++            vm_write32(set + 28, 0x340);
++            vm_write32(set + 36, 5);
++            vm_write32(set + 40, 5);
++            vm_write32(set + 44, 0x400);
++            vm_write32(cb, 0);
++        } else {
++            vm_write32(cb, 1);                      /* OK_LAST */
++        }
++    }
++}
++
++int main(void)
++{
++    /* 1. Long host root: path building must not truncate. */
++    {
++        char longroot[1200];
++        memset(longroot, 'r', sizeof longroot - 1);
++        longroot[0] = '/';
++        longroot[sizeof longroot - 1] = '\0';
++        setenv("PS3_VFS_ROOT", longroot, 1);
++        savedata_root_from_vfs();
++        char save_path[PS3_HOST_PATH_MAX];
++        assert(build_save_path(save_path, sizeof save_path, "PROFILE") == 0);
++        char want[PS3_HOST_PATH_MAX];
++        snprintf(want, sizeof want, "%s/home/00000001/savedata/PROFILE", longroot);
++        assert(strcmp(save_path, want) == 0);
++        unsetenv("PS3_VFS_ROOT");
++    }
++
++    char root[] = "/tmp/ps3recomp-savedata-atomic-XXXXXX";
++    assert(mkdtemp(root) != NULL);
++    strcpy(s_save_root, root);
++    vm_base = calloc(1, 0x200000);
++    assert(vm_base);
++    assert(cellSaveData_set_scratch_region(0x100000, 0x20000) == CELL_OK);
++    strcpy((char*)vm_base + 0x300, "TEST00000");
++    strcpy((char*)vm_base + 0x340, "DATA.BIN");
++    memcpy(vm_base + 0x400, "hello", 5);
++    memset(vm_base + 0x600, 0, 1552);
++    strcpy((char*)vm_base + 0x600, "Test Save");        /* title at setParam+0 */
++    vm_write32(0x200, 0);                               /* dirListMax */
++    vm_write32(0x204, 4);                               /* fileListMax */
++    g_ps3_guest_caller = callback;
++
++    /* 2. Missing profile: AutoLoad2 returns NODATA; legacy AutoLoad keeps OK. */
++    s_mode = 3; s_stat_calls = s_file_calls = 0;
++    assert(cellSaveDataAutoLoad2(0, (void*)0x300, 0, (void*)0x200,
++                                 (void*)0x900, (void*)0xA00, 0, (void*)0x5678)
++           == CELL_SAVEDATA_ERROR_NODATA);
++    assert(s_stat_calls == 1 && s_file_calls == 0);
++    s_stat_calls = s_file_calls = 0;
++    assert(cellSaveDataAutoLoad(0, (void*)0x300, 0, (void*)0x200,
++                                (void*)0x900, (void*)0xA00, 0, (void*)0x5678)
++           == CELL_OK);
++    assert(s_stat_calls == 1 && s_file_calls == 0);
++
++    /* 3. Successful AutoSave writes data + atomic PARAM.SFO, no tmp left. */
++    s_mode = 1; s_stat_calls = s_file_calls = 0;
++    assert(cellSaveDataAutoSave(0, (void*)0x300, 0, (void*)0x200,
++                                (void*)0x900, (void*)0xA00, 0, (void*)0x5678)
++           == CELL_OK);
++    char path[PS3_HOST_PATH_MAX];
++    snprintf(path, sizeof path, "%s/TEST00000/DATA.BIN", root);
++    FILE* f = fopen(path, "rb");
++    assert(f);
++    char got[5];
++    assert(fread(got, 1, 5, f) == 5 && memcmp(got, "hello", 5) == 0);
++    fclose(f);
++    snprintf(path, sizeof path, "%s/TEST00000/PARAM.SFO", root);
++    f = fopen(path, "rb");
++    assert(f);
++    unsigned char magic[4];
++    assert(fread(magic, 1, 4, f) == 4 && magic[0] == 0 && magic[1] == 'P' &&
++           magic[2] == 'S' && magic[3] == 'F');
++    fclose(f);
++    snprintf(path, sizeof path, "%s/TEST00000/PARAM.SFO.tmp", root);
++    f = fopen(path, "rb");
++    assert(!f);   /* temp file was renamed into place */
++
++    /* 3b. FILEOP_WRITE at offset 1 with 2 bytes truncates the tail ("hXY"),
++     * unlike FILEOP_WRITE_NOTRUNC. */
++    memcpy(vm_base + 0x400, "XY", 2);
++    s_write_offset = 1; s_write_size = 2;
++    s_mode = 4; s_stat_calls = s_file_calls = 0;
++    assert(cellSaveDataAutoSave(0, (void*)0x300, 0, (void*)0x200,
++                                (void*)0x900, (void*)0xA00, 0, (void*)0x5678)
++           == CELL_OK);
++    snprintf(path, sizeof path, "%s/TEST00000/DATA.BIN", root);
++    f = fopen(path, "rb");
++    assert(f);
++    char got3[8] = {0};
++    assert(fread(got3, 1, sizeof got3, f) == 3 && memcmp(got3, "hXY", 3) == 0);
++    fclose(f);
++
++    /* 4. Failed file op on a fresh save leaves no PARAM.SFO / half-save. */
++    strcpy((char*)vm_base + 0x300, "FAIL0000");
++    s_mode = 2; s_stat_calls = s_file_calls = 0;
++    s32 r = cellSaveDataAutoSave(0, (void*)0x300, 0, (void*)0x200,
++                                 (void*)0x900, (void*)0xA00, 0, (void*)0x5678);
++    assert(r < 0);
++    snprintf(path, sizeof path, "%s/FAIL0000/PARAM.SFO", root);
++    f = fopen(path, "rb");
++    assert(!f);
++    snprintf(path, sizeof path, "%s/FAIL0000", root);
++    assert(!dir_exists(path));
++
++    /* 5. Empty/truncated SFO is not a save; text-format SFO still is. */
++    char dir[PS3_HOST_PATH_MAX];
++    snprintf(dir, sizeof dir, "%s/HALF0000", root);
++    assert(mkdir(dir, 0700) == 0);
++    char sfo[PS3_HOST_PATH_MAX];
++    snprintf(sfo, sizeof sfo, "%s/PARAM.SFO", dir);
++    f = fopen(sfo, "wb");
++    assert(f); fclose(f);              /* zero-byte */
++    assert(!dir_has_save(dir));
++    f = fopen(sfo, "wb");
++    assert(f); fputs("TITLE=Legacy\n", f); fclose(f);
++    assert(dir_has_save(dir));
++
++    /* Cleanup */
++    snprintf(path, sizeof path, "%s/HALF0000/PARAM.SFO", root);
++    remove(path);
++    snprintf(path, sizeof path, "%s/HALF0000", root);
++    assert(rmdir(path) == 0);
++    snprintf(path, sizeof path, "%s/TEST00000/DATA.BIN", root);
++    remove(path);
++    snprintf(path, sizeof path, "%s/TEST00000/PARAM.SFO", root);
++    remove(path);
++    snprintf(path, sizeof path, "%s/TEST00000", root);
++    assert(rmdir(path) == 0);
++    snprintf(path, sizeof path, "%s/FAIL0000", root);
++    rmdir(path);   /* may not exist */
++    assert(rmdir(root) == 0);
++    free(vm_base);
++    puts("savedata long paths, NODATA, deferred/atomic SFO, SFO validation passed");
++    return 0;
++}
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index 5950caf..fbea2d7 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -16,6 +16,7 @@
+ #include "ppu_recomp.h"      /* ppu_context */
+ #include "../../libs/filesystem/edat.h"
+ #include "ps3emu/nid.h"      /* ps3_compute_nid */
++#include "ps3emu/host_path.h"
+ #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
+ #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
+ #include <stdint.h>
+@@ -32,6 +33,7 @@ extern "C" void ydkj_host_bt(const char* tag);
+ #include <fcntl.h>
+ #ifdef _WIN32
+ #include <io.h>          /* open/close on MinGW */
++#include <windows.h>     /* MoveFileExA for replace-rename */
+ #else
+ #include <unistd.h>
+ #endif
+@@ -39,6 +41,16 @@ extern "C" void ydkj_host_bt(const char* tag);
+ #define O_BINARY 0       /* POSIX has no text/binary distinction */
+ #endif
+ 
++/* Windows rename() will not overwrite an existing file; PS3 rename replaces it. */
++static int host_rename_replace(const char* from, const char* to)
++{
++#ifdef _WIN32
++    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
++#else
++    return rename(from, to);
++#endif
++}
++
+ /* 64-bit file offsets and sizes. Windows is LLP64: `long` is 32 bits, so
+  * fseek(long)/ftell and `struct stat` (st_size is a 32-bit _off_t on MinGW, and
+  * stat() is stat64i32) cannot express a file past 2 GiB. Disc archives are
+@@ -70,7 +82,7 @@ typedef struct _stat64 fs_stat64_t;
+ /* _stat64 rejects a trailing slash (MinGW's stat wrapper stripped it). */
+ static int FS_STAT64(const char* p, fs_stat64_t* s)
+ {
+-    char t[1100]; size_t n = strlen(p);
++    char t[PS3_HOST_PATH_MAX]; size_t n = strlen(p);
+     if (n >= sizeof t) return _stat64(p, s);
+     memcpy(t, p, n + 1);
+     while (n > 1 && (t[n - 1] == '/' || t[n - 1] == '\\') && t[n - 2] != ':') t[--n] = 0;
+@@ -155,7 +167,8 @@ static void host_path(char* out, size_t cap, const char* guest)
+     static const char* hdd0_root = nullptr; static int hdd0_init = 0;
+     if (!hdd0_init) { hdd0_root = getenv("PS3_HDD0_ROOT"); hdd0_init = 1; }
+     if (hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
+-        snprintf(out, cap, "%s/%s", hdd0_root, guest + 10);
++        int n = snprintf(out, cap, "%s/%s", hdd0_root, guest + 10);
++        if (n < 0 || (size_t)n >= cap) { out[0] = 0; return; }
+         for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+         return;
+     }
+@@ -168,7 +181,8 @@ static void host_path(char* out, size_t cap, const char* guest)
+     if (strncmp(guest, "/dev_flash/", 11) == 0) {
+         const char* fw = getenv("PS3_DEV_FLASH");
+         if (!fw || !*fw) fw = "D:/recomp/tools/rpcs3/dev_flash";
+-        snprintf(out, cap, "%s/%s", fw, guest + 11);
++        int n = snprintf(out, cap, "%s/%s", fw, guest + 11);
++        if (n < 0 || (size_t)n >= cap) { out[0] = 0; return; }
+         for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+         return;
+     }
+@@ -199,7 +213,8 @@ static void host_path(char* out, size_t cap, const char* guest)
+         }
+     }
+     if (rel == guest && guest[0] == '/') rel = guest + 1;   /* strip leading '/' */
+-    snprintf(out, cap, "%s/%s", ppu_vfs_root, rel);
++    int n = snprintf(out, cap, "%s/%s", ppu_vfs_root, rel);
++    if (n < 0 || (size_t)n >= cap) { out[0] = 0; return; }
+     for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+     ps3_vfs_ps3game_fallback(out, cap);
+ }
+@@ -210,7 +225,7 @@ static FILE* g_files[FS_MAX];
+ static uint8_t g_fd_usm[FS_MAX];
+ static char    g_fd_path[FS_MAX][192];   /* guest path per fd (diagnostics) */   /* 1 if this fd is an open .usm movie (read tracker) */
+ static DIR*  g_dirs[FS_MAX];
+-static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir stat) */
++static char  g_dir_path[FS_MAX][PS3_HOST_PATH_MAX];   /* host path per open dir (for readdir stat) */
+ 
+ static int fd_alloc_file(FILE* f)
+ {
+@@ -226,7 +241,7 @@ static int fd_alloc_dir(DIR* d)
+ /* ---- handlers ---- */
+ static void cellFsOpen(ppu_context* ctx)
+ {
+-    char gpath[1024], hpath[1100];
++    char gpath[1024], hpath[PS3_HOST_PATH_MAX];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t flags  = (uint32_t)ctx->gpr[4];
+     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+@@ -234,9 +249,10 @@ static void cellFsOpen(ppu_context* ctx)
+ 
+     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
+      * file and that is opened in its place. */
+-    { char dec_path[1200];
++    { char dec_path[PS3_HOST_PATH_TMP_MAX];
+       const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
+-      if (use != hpath) snprintf(hpath, sizeof hpath, "%s", use); }
++      if (use != hpath && (size_t)snprintf(hpath, sizeof hpath, "%s", use) >= sizeof hpath)
++          hpath[0] = 0; }
+ 
+     /* fopen() mode strings can't express the PS3/POSIX open semantics (e.g.
+      * O_WRONLY without create+truncate, or O_CREAT without O_TRUNC), so build
+@@ -323,7 +339,7 @@ static void cellFsOpen(ppu_context* ctx)
+  * (gpr[6]) and its size (gpr[7]) are ignored. */
+ static void cellFsSdataOpen(ppu_context* ctx)
+ {
+-    char gpath[1024], hpath[1100];
++    char gpath[1024], hpath[PS3_HOST_PATH_MAX];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+     host_path(hpath, sizeof hpath, gpath);
+@@ -335,9 +351,10 @@ static void cellFsSdataOpen(ppu_context* ctx)
+      * -- so a title whose data file was EDAT rather than SDATA got "success
+      * without a handle" here while the very same file opened fine through
+      * cellFsOpen. One decryptor, reached from both doors. */
+-    { char dec_path[1200];
++    { char dec_path[PS3_HOST_PATH_TMP_MAX];
+       const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
+-      if (use != hpath) snprintf(hpath, sizeof hpath, "%s", use); }
++      if (use != hpath && (size_t)snprintf(hpath, sizeof hpath, "%s", use) >= sizeof hpath)
++          hpath[0] = 0; }
+ 
+     int hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
+     if (hfd < 0) {
+@@ -617,7 +634,7 @@ static void write_stat(uint32_t sb, uint32_t mode, uint64_t size)
+ 
+ static void cellFsStat(ppu_context* ctx)
+ {
+-    char gpath[1024], hpath[1100];
++    char gpath[1024], hpath[PS3_HOST_PATH_MAX];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t sb = (uint32_t)ctx->gpr[4];
+     host_path(hpath, sizeof hpath, gpath);
+@@ -664,7 +681,7 @@ static void cellFsFstat(ppu_context* ctx)
+ 
+ static void cellFsOpendir(ppu_context* ctx)
+ {
+-    char gpath[1024], hpath[1100];
++    char gpath[1024], hpath[PS3_HOST_PATH_MAX];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t fd_ptr = (uint32_t)ctx->gpr[4];
+     host_path(hpath, sizeof hpath, gpath);
+@@ -687,9 +704,10 @@ static void cellFsReaddir(ppu_context* ctx)
+     if (fd < 0 || fd >= FS_MAX || !g_dirs[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+     struct dirent* e = readdir(g_dirs[fd]);
+     if (!e) { if (nread_ptr) vm_write64(nread_ptr, 0); ctx->gpr[3] = CELL_OK; return; }
+-    char full[1300]; struct stat st;
+-    snprintf(full, sizeof full, "%s/%s", g_dir_path[fd], e->d_name);
+-    uint8_t type = (stat(full, &st) == 0 && (st.st_mode & S_IFDIR))
++    char full[PS3_HOST_PATH_TMP_MAX]; struct stat st;
++    int nfull = snprintf(full, sizeof full, "%s/%s", g_dir_path[fd], e->d_name);
++    uint8_t type = (nfull >= 0 && (size_t)nfull < sizeof full &&
++                    stat(full, &st) == 0 && (st.st_mode & S_IFDIR))
+                    ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
+     size_t nl = strlen(e->d_name); if (nl > 255) nl = 255;
+     vm_base[dirent + 0] = type;
+@@ -729,10 +747,10 @@ static void cellFsGetDirectoryEntries(ppu_context* ctx)
+             if (errno) ctx->gpr[3] = 0x8001002Bu; // CELL_EIO
+             break;
+         }
+-        char path[1300];
+-        snprintf(path, sizeof path, "%s/%s", g_dir_path[fd], entry->d_name);
++        char path[PS3_HOST_PATH_TMP_MAX];
++        int npath = snprintf(path, sizeof path, "%s/%s", g_dir_path[fd], entry->d_name);
+         struct stat st;
+-        if (stat(path, &st) != 0) {
++        if (npath < 0 || (size_t)npath >= sizeof path || stat(path, &st) != 0) {
+             ctx->gpr[3] = 0x8001002Bu; // entry disappeared or cannot be inspected
+             break;
+         }
+@@ -771,8 +789,9 @@ static void cellFsClosedir(ppu_context* ctx)
+  * success or if the directory already exists. */
+ static int host_mkdir_p(const char* path)
+ {
+-    char tmp[1100];
+-    snprintf(tmp, sizeof tmp, "%s", path);
++    char tmp[PS3_HOST_PATH_MAX];
++    int ntmp = snprintf(tmp, sizeof tmp, "%s", path);
++    if (ntmp < 0 || (size_t)ntmp >= sizeof tmp) return -1;
+     size_t len = strlen(tmp);
+     while (len > 1 && (tmp[len-1] == '/' || tmp[len-1] == '\\')) tmp[--len] = 0;
+     for (char* p = tmp + 1; *p; p++) {
+@@ -788,7 +807,7 @@ static int host_mkdir_p(const char* path)
+  * for /dev_hdd0/game/<title>/USRDIR to appear). Create parents too. */
+ static void cellFsMkdir(ppu_context* ctx)
+ {
+-    char gpath[1024], hpath[1100];
++    char gpath[1024], hpath[PS3_HOST_PATH_MAX];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     host_path(hpath, sizeof hpath, gpath);
+     int r = host_mkdir_p(hpath);
+@@ -798,7 +817,7 @@ static void cellFsMkdir(ppu_context* ctx)
+ static void cellFsRmdir(ppu_context* ctx)  { ctx->gpr[3] = CELL_OK; }
+ static void cellFsUnlink(ppu_context* ctx)
+ {
+-    char gpath[1024], hpath[1100];
++    char gpath[1024], hpath[PS3_HOST_PATH_MAX];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     host_path(hpath, sizeof hpath, gpath);
+     ctx->gpr[3] = unlink(hpath) == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_ENOENT;
+@@ -817,12 +836,12 @@ static void cellFsFtruncate(ppu_context* ctx)
+ }
+ static void cellFsRename(ppu_context* ctx)
+ {
+-    char g1[1024], g2[1024], h1[1100], h2[1100];
++    char g1[1024], g2[1024], h1[PS3_HOST_PATH_MAX], h2[PS3_HOST_PATH_MAX];
+     guest_strcpy(g1, (uint32_t)ctx->gpr[3], sizeof g1);
+     guest_strcpy(g2, (uint32_t)ctx->gpr[4], sizeof g2);
+     host_path(h1, sizeof h1, g1);
+     host_path(h2, sizeof h2, g2);
+-    ctx->gpr[3] = rename(h1, h2) == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_ENOENT;
++    ctx->gpr[3] = host_rename_replace(h1, h2) == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_ENOENT;
+ }
+ static void cellFsFsync(ppu_context* ctx)
+ {
+@@ -833,7 +852,7 @@ static void cellFsFsync(ppu_context* ctx)
+ /* (path, u64 size): sets the file's size, as lv2 does (RPCS3 truncates). */
+ static void cellFsAllocateFileAreaWithoutZeroFill(ppu_context* ctx)
+ {
+-    char gpath[1024], hpath[1100];
++    char gpath[1024], hpath[PS3_HOST_PATH_MAX];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     host_path(hpath, sizeof hpath, gpath);
+     ctx->gpr[3] = fs_truncate_path(hpath, ctx->gpr[4]) == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_ENOENT;
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index d9ce0c3..22d3aa3 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -714,6 +714,19 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+     ps3_msf("hle:%s", e->name);
+     { unsigned t = (unsigned)ctx->thread_id;
+       if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = e->name; }
++    /* YDKJ_NETOFFLINE post-lookup guard: cellHttpInitCookie (0x9638F766) is now
++     * a registered handler, so it no longer reaches the unresolved-path switch
++     * below. Keep the same forced-failure return when YDKJ_NETOFFLINE is set so
++     * YDKJ's online-content check still takes its offline path; when the knob
++     * is unset this block is inert and behaviour is unchanged. */
++    if (nid == 0x9638F766u) {
++        static int _netoff = -1;
++        if (_netoff < 0) _netoff = getenv("YDKJ_NETOFFLINE") ? 1 : 0;
++        if (_netoff) {
++            ctx->gpr[3] = 0x80010002u; /* generic failure (net unavailable) */
++            return;
++        }
++    }
+     if (nid == 0xD0B1D189u /*cellGcmSetTile*/ || nid == 0xDC09357Eu /*SetDisplayBuffer*/) {
+         static int _g=0; if (_g++ < 8)
+             fprintf(stderr, "[hle-trace] %s lr=0x%08X cia=0x%08X r3..r8=%08X %08X %08X %08X %08X %08X\n",
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index f742bfe..79c8fe2 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -21,6 +21,7 @@
+  * tests/smoke/, which is the same harness with a synthetic program in it and
+  * is what proves this path runs at all on POSIX.
+  */
++#include "ps3emu/host_path.h"
+ #include <stdarg.h>
+ #include "ppu_recomp.h"
+ #include "ps3emu/milestone.h"   /* ps3_ms / ps3_ms_kv -- boot milestone log */
+@@ -238,12 +239,17 @@ static void ydkj_abort_handler(int)
+ 
+ /* Derive the VFS root (the dir containing PS3_GAME) from the EBOOT path
+  * <root>/PS3_GAME/USRDIR/EBOOT.elf  -> <root>. $PS3_VFS_ROOT overrides. */
+-static char s_vfs_root[1024];
++static char s_vfs_root[PS3_HOST_PATH_MAX];
+ static void derive_vfs_root(const char* eboot)
+ {
+     const char* env = getenv("PS3_VFS_ROOT");
+     if (env && *env) { ppu_vfs_root = env; return; }
+-    strncpy(s_vfs_root, eboot, sizeof s_vfs_root - 1);
++    int n = snprintf(s_vfs_root, sizeof s_vfs_root, "%s", eboot);
++    if (n < 0 || (size_t)n >= sizeof s_vfs_root) {
++        fprintf(stderr, "[boot] EBOOT path too long for VFS root buffer\n");
++        ppu_vfs_root = ".";
++        return;
++    }
+     for (char* p = s_vfs_root; *p; p++) if (*p == '\\') *p = '/';
+     /* strip three trailing components: EBOOT.elf / USRDIR / PS3_GAME */
+     for (int i = 0; i < 3; i++) { char* s = strrchr(s_vfs_root, '/'); if (s) *s = 0; }
+@@ -896,8 +902,9 @@ static void dbg_prof(DWORD tid, unsigned sec)
+ static DWORD WINAPI debug_console(LPVOID param)
+ {
+     const char* path = (const char*)param;
+-    char outpath[1024];
+-    snprintf(outpath, sizeof outpath, "%s.out", path);
++    char outpath[PS3_HOST_PATH_MAX];
++    int nout = snprintf(outpath, sizeof outpath, "%s.out", path);
++    if (nout < 0 || (size_t)nout >= sizeof outpath) outpath[0] = '\0';
+ 
+     HMODULE self = NULL;
+     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+@@ -1210,15 +1217,18 @@ int main(int argc, char** argv)
+             "%s/../PARAM.SFO",         /* vfs root = .../USRDIR     */
+             "%s/PARAM.SFO",            /* vfs root = the game dir   */
+         };
+-        char sfo[1100];
++        char sfo[PS3_HOST_PATH_MAX];
+         int found = 0;
+         for (size_t i = 0; i < sizeof kSfoLayouts / sizeof kSfoLayouts[0]; i++) {
+-            snprintf(sfo, sizeof sfo, kSfoLayouts[i], ppu_vfs_root);
++            int ns = snprintf(sfo, sizeof sfo, kSfoLayouts[i], ppu_vfs_root);
++            if (ns < 0 || (size_t)ns >= sizeof sfo) continue;
+             FILE* f = fopen(sfo, "rb");
+             if (f) { fclose(f); found = 1; break; }
+         }
+-        if (!found)
+-            snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
++        if (!found) {
++            int ns = snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
++            if (ns < 0 || (size_t)ns >= sizeof sfo) sfo[0] = '\0';
++        }
+         cellGame_init_from_paramsfo(sfo);
+     }
+ 
+@@ -1254,10 +1264,16 @@ int main(int argc, char** argv)
+ #ifdef _WIN32
+     CreateThread(NULL, 0, hang_watchdog, NULL, 0, NULL);
+     /* PS3_DEBUG=<file>: ask a running title what it is doing. */
+-    { static char dbgpath[1024];
++    { static char dbgpath[PS3_HOST_PATH_MAX];
+       const char* dp = getenv("PS3_DEBUG");
+-      if (dp && *dp) { snprintf(dbgpath, sizeof dbgpath, "%s", dp);
+-                       CreateThread(NULL, 0, debug_console, dbgpath, 0, NULL); } }   /* tlhelp32-based */
++      if (dp && *dp) {
++          int ndp = snprintf(dbgpath, sizeof dbgpath, "%s", dp);
++          if (ndp < 0 || (size_t)ndp >= sizeof dbgpath) {
++              fprintf(stderr, "[dbg] PS3_DEBUG path too long; debug console disabled\n");
++              dbgpath[0] = '\0';
++          }
++          if (dbgpath[0]) CreateThread(NULL, 0, debug_console, dbgpath, 0, NULL);
++      } }   /* tlhelp32-based */
+ #endif
+ 
+     ps3_ms("boot:entry");
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index bcb1df4..ce66c43 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -23,6 +23,7 @@
+ #include "sys_memory.h"
+ #include "sys_vm.h"
+ #include "sys_fs.h"
++#include "ps3emu/host_path.h"
+ extern void sys_rsx_init(lv2_syscall_table* tbl);   /* libs/video/sys_rsx.c */
+ extern void sys_raw_spu_init(lv2_syscall_table* tbl);   /* runtime/spu/spu_raw.c */
+ extern void spu_raw_note_image(uint32_t src_ea, uint32_t entry);
+@@ -2100,7 +2101,7 @@ static int64_t sys_spu_image_open_handler(ppu_context* ctx)
+     }
+ 
+     const char* ps3_path = (const char*)(vm_base + path_ea);
+-    char host_path[1024];
++    char host_path[PS3_HOST_PATH_MAX];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+ 
+     FILE* f = fopen(host_path, "rb");
+diff --git a/runtime/syscalls/sys_fs.c b/runtime/syscalls/sys_fs.c
+index 489f8a5..b5eb41d 100644
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -29,7 +29,7 @@
+  * -----------------------------------------------------------------------*/
+ sys_fs_fd_info  g_sys_fs_fds[SYS_FS_FD_MAX];
+ sys_fs_dir_info g_sys_fs_dirs[SYS_FS_DIR_MAX];
+-char            g_sys_fs_root[512] = ".";
++char            g_sys_fs_root[PS3_HOST_PATH_MAX] = ".";
+ 
+ static void write_be32(uint32_t addr, uint32_t val)
+ {
+@@ -68,6 +68,15 @@ static void write_be64(uint32_t addr, uint64_t val)
+  *   /dev_usb000/.. -> <root>/dev_usb000/...
+  *   Others         -> <root>/<path>
+  * -----------------------------------------------------------------------*/
++static int host_rename_replace(const char* from, const char* to)
++{
++#ifdef _WIN32
++    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
++#else
++    return rename(from, to);
++#endif
++}
++
+ static void fs_normalize_sep(char* p) {
+ #ifdef _WIN32
+     for (char* c = p; *c; c++) if (*c == '/') *c = '\\';
+@@ -102,24 +111,41 @@ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
+         char* u = strstr(path, "/USRDIR/");
+         if (!u) u = strstr(path, "\\USRDIR\\");
+         if (!u) return;
+-        char alt[1024];
++        char alt[PS3_HOST_PATH_MAX];
+         size_t head = (size_t)(u - path);
+         if (head + 10 + strlen(u) >= sizeof alt) return;
+         memcpy(alt, path, head);
+-        snprintf(alt + head, sizeof alt - head, "/PS3_GAME%s", u);
++        int an = snprintf(alt + head, sizeof alt - head, "/PS3_GAME%s", u);
++        if (an < 0 || (size_t)an >= sizeof alt - head) return;
+         fs_normalize_sep(alt);
+-        if (stat(alt, &st) == 0) snprintf(path, cap, "%s", alt);
++        if (stat(alt, &st) == 0) {
++            int wn = snprintf(path, cap, "%s", alt);
++            if (wn < 0 || (size_t)wn >= cap) return;
++        }
+         return;
+     }
+-    char alt[1024];
++    char alt[PS3_HOST_PATH_MAX];
+     size_t head = (size_t)(p - path);
+     if (head + 1 >= sizeof alt)
+         return;
+     memcpy(alt, path, head);
+-    snprintf(alt + head, sizeof alt - head, "/%s", p + 10);
++    int an = snprintf(alt + head, sizeof alt - head, "/%s", p + 10);
++    if (an < 0 || (size_t)an >= sizeof alt - head)
++        return;
+     if (stat(alt, &st) != 0)
+         return;
+-    snprintf(path, cap, "%s", alt);
++    int wn = snprintf(path, cap, "%s", alt);
++    if (wn < 0 || (size_t)wn >= cap)
++        return;
++}
++
++static int fs_set_path(char* out, size_t cap, int n)
++{
++    if (n < 0 || (size_t)n >= cap) {
++        if (cap) out[0] = '\0';
++        return -1;
++    }
++    return 0;
+ }
+ 
+ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
+@@ -128,7 +154,13 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+      * sys_fs layer points at the same place as the cellFs layer (ppu_vfs_root). */
+     if (g_sys_fs_root[0] == '.' && g_sys_fs_root[1] == '\0') {
+         const char* env = getenv("PS3_VFS_ROOT");
+-        if (env && *env) { strncpy(g_sys_fs_root, env, sizeof(g_sys_fs_root) - 1); g_sys_fs_root[sizeof(g_sys_fs_root)-1] = 0; }
++        if (env && *env) {
++            if (strlen(env) >= sizeof g_sys_fs_root) {
++                if (host_path_size > 0) host_path[0] = '\0';
++                return;
++            }
++            strcpy(g_sys_fs_root, env);
++        }
+     }
+ 
+     /* /dev_hdd0 overlays the installed game-update dir (patchN.farc live there
+@@ -138,7 +170,8 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+         static const char* hdd0_root = NULL; static int hdd0_init = 0;
+         if (!hdd0_init) { hdd0_root = getenv("PS3_HDD0_ROOT"); hdd0_init = 1; }
+         if (hdd0_root && strncmp(ps3_path, "/dev_hdd0/", 10) == 0) {
+-            snprintf(host_path, (size_t)host_path_size, "%s/%s", hdd0_root, ps3_path + 10);
++            int n = snprintf(host_path, (size_t)host_path_size, "%s/%s", hdd0_root, ps3_path + 10);
++            if (fs_set_path(host_path, (size_t)host_path_size, n) != 0) return;
+             fs_normalize_sep(host_path);
+             return;
+         }
+@@ -153,7 +186,8 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+         static const char* fw = NULL; static int fw_init = 0;
+         if (!fw_init) { fw = getenv("PS3_DEV_FLASH"); fw_init = 1; }
+         if (fw && *fw && strncmp(ps3_path, "/dev_flash/", 11) == 0) {
+-            snprintf(host_path, (size_t)host_path_size, "%s/%s", fw, ps3_path + 11);
++            int n = snprintf(host_path, (size_t)host_path_size, "%s/%s", fw, ps3_path + 11);
++            if (fs_set_path(host_path, (size_t)host_path_size, n) != 0) return;
+             fs_normalize_sep(host_path);
+             return;
+         }
+@@ -189,7 +223,8 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+          * "failed" on every boot. Opt-in so flattened trees keep the old path. */
+         const char* ub = getenv("PS3_USRDIR_BASE");
+         if (ub && *ub) {
+-            snprintf(host_path, (size_t)host_path_size, "%s/%s", ub, usrp);
++            int n = snprintf(host_path, (size_t)host_path_size, "%s/%s", ub, usrp);
++            if (fs_set_path(host_path, (size_t)host_path_size, n) != 0) return;
+             fs_normalize_sep(host_path);
+             return;
+         }
+@@ -211,7 +246,8 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+         }
+     }
+ 
+-    snprintf(host_path, (size_t)host_path_size, "%s/%s", g_sys_fs_root, rel);
++    int np = snprintf(host_path, (size_t)host_path_size, "%s/%s", g_sys_fs_root, rel);
++    if (fs_set_path(host_path, (size_t)host_path_size, np) != 0) return;
+     fs_normalize_sep(host_path);
+     /* NOTE: do NOT stat() the direct path and fall back to the dev_hdd0 junction
+      * on failure. stat() intermittently returns ENOENT for an existing file here
+@@ -229,11 +265,15 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+     if (stat(host_path, &st) != 0) {
+         const char* usr = strstr(ps3_path, "/USRDIR/");
+         if (usr) {
+-            char alt[1024];
+-            snprintf(alt, sizeof(alt), "%s/extracted/USRDIR/%s", g_sys_fs_root, usr + 8);
+-            fs_normalize_sep(alt);
+-            if (stat(alt, &st) == 0)
+-                snprintf(host_path, (size_t)host_path_size, "%s", alt);
++            char alt[PS3_HOST_PATH_MAX];
++            int na = snprintf(alt, sizeof(alt), "%s/extracted/USRDIR/%s", g_sys_fs_root, usr + 8);
++            if (na >= 0 && (size_t)na < sizeof alt) {
++                fs_normalize_sep(alt);
++                if (stat(alt, &st) == 0) {
++                    int nw = snprintf(host_path, (size_t)host_path_size, "%s", alt);
++                    if (nw < 0 || (size_t)nw >= (size_t)host_path_size) host_path[0] = '\0';
++                }
++            }
+         }
+     }
+ 
+@@ -253,11 +293,15 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+      * reports Working Path "/" and opens "/Data/Resources/first.xml", which is
+      * absolute but still means "relative to my USRDIR". */
+     if (stat(host_path, &st) != 0) {
+-        char alt2[1024];
+-        snprintf(alt2, sizeof(alt2), "%s/USRDIR/%s", g_sys_fs_root, rel);
+-        fs_normalize_sep(alt2);
+-        if (stat(alt2, &st) == 0)
+-            snprintf(host_path, (size_t)host_path_size, "%s", alt2);
++        char alt2[PS3_HOST_PATH_MAX];
++        int na = snprintf(alt2, sizeof(alt2), "%s/USRDIR/%s", g_sys_fs_root, rel);
++        if (na >= 0 && (size_t)na < sizeof alt2) {
++            fs_normalize_sep(alt2);
++            if (stat(alt2, &st) == 0) {
++                int nw = snprintf(host_path, (size_t)host_path_size, "%s", alt2);
++                if (nw < 0 || (size_t)nw >= (size_t)host_path_size) host_path[0] = '\0';
++            }
++        }
+     }
+     ps3_vfs_ps3game_fallback(host_path, (size_t)host_path_size);
+ }
+@@ -282,7 +326,7 @@ int64_t sys_fs_open(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EINVAL;
+ 
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+-    char host_path[1024];
++    char host_path[PS3_HOST_PATH_MAX];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+ 
+     { extern char* getenv(const char*); if (getenv("FLOW_TITLEOPEN") && ps3_path && strstr(ps3_path, "Titles")) {
+@@ -312,9 +356,10 @@ int64_t sys_fs_open(ppu_context* ctx)
+      * sees its ciphertext -- sceNpDrmIsAvailable primes the kernel and cellFsOpen
+      * returns plaintext. Decrypt once into a cache file and open that instead, so
+      * every read/seek/stat path below stays unchanged. (libs/filesystem/edat.c) */
+-    { char dec_path[1200];
++    { char dec_path[PS3_HOST_PATH_TMP_MAX];
+       const char* use = edat_resolve(host_path, dec_path, sizeof dec_path);
+-      if (use != host_path) snprintf(host_path, sizeof host_path, "%s", use); }
++      if (use != host_path && (size_t)snprintf(host_path, sizeof host_path, "%s", use) >= sizeof host_path)
++          host_path[0] = '\0'; }
+ 
+     /* Find free fd slot */
+     int slot = -1;
+@@ -680,7 +725,7 @@ int64_t sys_fs_stat(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EINVAL;
+ 
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+-    char host_path[1024];
++    char host_path[PS3_HOST_PATH_MAX];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+ 
+     struct stat st;
+@@ -747,7 +792,7 @@ int64_t sys_fs_opendir(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EINVAL;
+ 
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+-    char host_path[1024];
++    char host_path[PS3_HOST_PATH_MAX];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+ 
+     int slot = -1;
+@@ -761,8 +806,10 @@ int64_t sys_fs_opendir(ppu_context* ctx)
+     memset(d, 0, sizeof(*d));
+ 
+ #ifdef _WIN32
+-    char search_path[1024];
+-    snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
++    char search_path[PS3_HOST_PATH_TMP_MAX];
++    int nsp = snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
++    if (nsp < 0 || (size_t)nsp >= sizeof search_path)
++        return (int64_t)(int32_t)CELL_ENOENT;
+     d->find_handle = FindFirstFileA(search_path, &d->find_data);
+     if (d->find_handle == INVALID_HANDLE_VALUE)
+         return (int64_t)(int32_t)CELL_ENOENT;
+@@ -891,7 +938,7 @@ int64_t sys_fs_mkdir(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EINVAL;
+ 
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+-    char host_path[1024];
++    char host_path[PS3_HOST_PATH_MAX];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+ 
+ #ifdef _WIN32
+@@ -932,11 +979,11 @@ int64_t sys_fs_rename(ppu_context* ctx)
+     const char* old_ps3 = (const char*)vm_to_host(old_addr);
+     const char* new_ps3 = (const char*)vm_to_host(new_addr);
+ 
+-    char old_host[1024], new_host[1024];
++    char old_host[PS3_HOST_PATH_MAX], new_host[PS3_HOST_PATH_MAX];
+     sys_fs_translate_path(old_ps3, old_host, sizeof(old_host));
+     sys_fs_translate_path(new_ps3, new_host, sizeof(new_host));
+ 
+-    if (rename(old_host, new_host) != 0)
++    if (host_rename_replace(old_host, new_host) != 0)
+         return (int64_t)(int32_t)CELL_ENOENT;
+ 
+     return CELL_OK;
+@@ -955,7 +1002,7 @@ int64_t sys_fs_unlink(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EINVAL;
+ 
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+-    char host_path[1024];
++    char host_path[PS3_HOST_PATH_MAX];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+ 
+ #ifdef _WIN32
+@@ -981,7 +1028,7 @@ int64_t sys_fs_rmdir(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EINVAL;
+ 
+     const char* ps3_path = (const char*)vm_to_host(path_addr);
+-    char host_path[1024];
++    char host_path[PS3_HOST_PATH_MAX];
+     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+ 
+ #ifdef _WIN32
+diff --git a/runtime/syscalls/sys_fs.h b/runtime/syscalls/sys_fs.h
+index 16f8486..c918c02 100644
+--- a/runtime/syscalls/sys_fs.h
++++ b/runtime/syscalls/sys_fs.h
+@@ -11,6 +11,7 @@
+ #include "../ppu/ppu_context.h"
+ #include "../../include/ps3emu/ps3types.h"
+ #include "../../include/ps3emu/error_codes.h"
++#include "../../include/ps3emu/host_path.h"
+ 
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -85,14 +86,14 @@ extern "C" {
+ typedef struct sys_fs_fd_info {
+     int    active;
+     FILE*  fp;
+-    char   path[512];  /* host path */
++    char   path[PS3_HOST_PATH_MAX];  /* host path */
+     int    flags;
+ } sys_fs_fd_info;
+ 
+ /* Directory descriptor entry */
+ typedef struct sys_fs_dir_info {
+     int    active;
+-    char   path[512];
++    char   path[PS3_HOST_PATH_MAX];
+ 
+ #ifdef _WIN32
+     HANDLE           find_handle;
+@@ -108,7 +109,7 @@ extern sys_fs_fd_info  g_sys_fs_fds[SYS_FS_FD_MAX];
+ extern sys_fs_dir_info g_sys_fs_dirs[SYS_FS_DIR_MAX];
+ 
+ /* Configurable root directory for path mapping */
+-extern char g_sys_fs_root[512];
++extern char g_sys_fs_root[PS3_HOST_PATH_MAX];
+ 
+ /* Path translation: convert PS3 path to host path */
+ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size);
+diff --git a/tests/test_ydkj_netoffline.cpp b/tests/test_ydkj_netoffline.cpp
+new file mode 100644
+index 0000000..4c3f395
+--- /dev/null
++++ b/tests/test_ydkj_netoffline.cpp
+@@ -0,0 +1,93 @@
++/*
++ * YDKJ_NETOFFLINE still forces the old unresolved return for the now-resolved
++ * cellHttpInitCookie NID (0x9638F766), and leaves the handler untouched when
++ * the knob is unset.
++ *
++ * Built and run by tools/test_ydkj_netoffline.py twice: once with
++ * YDKJ_NETOFFLINE=1 and once without it.
++ */
++#include "ppu_context.h"
++#include "ps3emu/guest_call.h"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cstdint>
++
++extern "C" {
++uint8_t* vm_base;
++uint32_t ppu_vm_size=0x10000;
++uint32_t g_ww_lo=0,g_ww_hi=0;
++int g_resv_store_active=0;
++ps3_guest_caller_fn g_ps3_guest_caller=nullptr;
++void ppu_hle_register_all();
++int ps3_hle_has(uint32_t);
++void ps3_hle_call(uint32_t,ppu_context*);
++void ps3_hle_register(uint32_t,const char*,void*);
++uint32_t prx_resolve_export(uint32_t) { return 0; }
++void ps3_indirect_call(ppu_context*) { std::abort(); }
++uint64_t ppu_guest_call(uint32_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) { std::abort(); }
++void ppu_prof_stamp(void*,unsigned) {}
++void ppu_gcm_pump() {}
++uint32_t ppu_prof_resolve_host(void*) { return 0; }
++void ps3_msf(const char*,...) {}
++int spu_coh_is_reserved(uint32_t) { return 0; }
++void spu_coh_notify_write(uint32_t) {}
++void spu_lockline_lock() {}
++void spu_lockline_unlock() {}
++void ppu_resv_break_store(uint64_t) {}
++void ps3_ww_report_inline(uint32_t,uint64_t,int) {}
++uint32_t vm_read32(uint64_t a) { uint32_t x;std::memcpy(&x,vm_base+a,4);return __builtin_bswap32(x); }
++void vm_write32(uint64_t a,uint32_t x) { x=__builtin_bswap32(x);std::memcpy(vm_base+a,&x,4); }
++}
++extern "C" uint64_t vm_read64(uint64_t a) { uint64_t x;std::memcpy(&x,vm_base+a,8);return __builtin_bswap64(x); }
++void vm_write64(uint64_t a,uint64_t x) { x=__builtin_bswap64(x);std::memcpy(vm_base+a,&x,8); }
++extern "C" void ppu_dump_guest_stack(ppu_context*,const char*) {}
++extern "C" void ppu_dump_bctrl_ring(uint32_t,const char*) {}
++extern "C" void ppu_guest_callstack(const char*) {}
++uint32_t g_ydkj_real_spurs_ea=0,g_ydkj_real_taskset_ea=0;
++
++static unsigned checks;
++static unsigned handler_calls;
++static constexpr uint32_t NET_UNRESOLVED = 0x139A9E9Bu;
++
++extern "C" uint64_t dummy_init_cookie(uint64_t a, uint64_t b) {
++    (void)a; (void)b; ++handler_calls; return 0x1234u;
++}
++
++static uint32_t call(uint32_t nid) {
++    ppu_context ctx{};
++    ctx.gpr[1] = 0x8000;
++    ctx.gpr[2] = 0x12345678;
++    ctx.gpr[3] = 0x1000;
++    ctx.gpr[4] = 0x2000;
++    ps3_hle_call(nid, &ctx);
++    if (ctx.gpr[2] != 0x12345678) std::abort();
++    return uint32_t(ctx.gpr[3]);
++}
++
++#define CHECK(x) do { ++checks; if(!(x)) { std::fprintf(stderr,"FAIL line%d: %s\n",__LINE__,#x);return 1; } } while(0)
++
++int main(int argc, char** argv) {
++    if (argc < 2 || (strcmp(argv[1], "on") != 0 && strcmp(argv[1], "off") != 0)) {
++        std::fprintf(stderr, "usage: %s on|off\n", argv[0]);
++        return 2;
++    }
++    static uint8_t memory[0x10000];
++    vm_base = memory;
++    std::memset(memory, 0xA5, sizeof memory);
++    ps3_hle_register(0x9638F766u, "cellHttpInitCookie", (void*)dummy_init_cookie);
++    CHECK(ps3_hle_has(0x9638F766u));
++    const bool offline = strcmp(argv[1], "on") == 0;
++    const uint32_t r = call(0x9638F766u);
++    if (offline) {
++        CHECK(r == 0x80010002u);
++        CHECK(handler_calls == 0);
++        CHECK(call(NET_UNRESOLVED) == 0x80010002u);
++    } else {
++        CHECK(r == 0x1234u);
++        CHECK(handler_calls == 1);
++        CHECK(call(NET_UNRESOLVED) == 0u); /* unresolved default */
++    }
++    std::printf("PASS (%s, %u checks)\n", argv[1], checks);
++    return 0;
++}
+diff --git a/tools/regress/youdontknowjack.txt b/tools/regress/youdontknowjack.txt
+index 05d9127..e975359 100644
+--- a/tools/regress/youdontknowjack.txt
++++ b/tools/regress/youdontknowjack.txt
+@@ -97,7 +97,7 @@ count	boot:init_done	1
+ 92	hle:cellPadGetData
+ 93	hle:cellPadSetActDirect
+ 94	hle:cellHttpInit
+-95	hle:unresolved:0x9638F766
++95	hle:cellHttpInitCookie
+ 96	hle:cellSslCertificateLoader
+ 97	hle:cellSslInit
+ 98	hle:cellHttpsInit
+diff --git a/tools/test_cellhttp_client_nids.py b/tools/test_cellhttp_client_nids.py
+new file mode 100755
+index 0000000..6aa643d
+--- /dev/null
++++ b/tools/test_cellhttp_client_nids.py
+@@ -0,0 +1,56 @@
++#!/usr/bin/env python3
++"""The cellHttp client-config NIDs LittleBigPlanet imports are registered.
++
++LBP's EBOOT imports these 11 cellHttp functions. They used to be unresolved
++(the dispatcher's fake-OK default); cellHttp.c now implements them. This runs
++tools/gen_hle_nids.py --all and checks each NID maps to its handler.
++
++Usage:
++    python3 tools/test_cellhttp_client_nids.py
++"""
++
++import os
++import subprocess
++import sys
++import tempfile
++
++TOOLS = os.path.dirname(os.path.abspath(__file__))
++GEN = os.path.join(TOOLS, "gen_hle_nids.py")
++
++WANT = {
++    "0x9638F766": "cellHttpInitCookie",
++    "0xCAC9FC34": "cellHttpClientSetUserAgent",
++    "0x660D42A9": "cellHttpClientSetAuthenticationCallback",
++    "0xB6FEB84B": "cellHttpClientSetTransactionStateCallback",
++    "0x473CD9F1": "cellHttpClientSetRedirectCallback",
++    "0x434419C8": "cellHttpClientSetCookieStatus",
++    "0x5D473170": "cellHttpClientSetKeepAlive",
++    "0x40547D8B": "cellHttpClientSetVersion",
++    "0x71714CDC": "cellHttpClientSetSendTimeout",
++    "0x224E1610": "cellHttpClientSetRecvTimeout",
++    "0x1395D8D1": "cellHttpClientSetSslCallback",
++}
++
++
++def main():
++    with tempfile.TemporaryDirectory() as td:
++        out = os.path.join(td, "ppu_hle_nids.cpp")
++        r = subprocess.run([sys.executable, GEN, "--all", "--out", out],
++                           capture_output=True, text=True)
++        if r.returncode != 0:
++            print("FAIL: gen_hle_nids.py --all failed")
++            print((r.stdout + r.stderr)[-2000:])
++            return 1
++        text = open(out, encoding="utf-8").read()
++        failed = 0
++        for nid, name in WANT.items():
++            needle = f'ps3_hle_register({nid}u, "{name}", (void*){name});'
++            ok = needle in text
++            print("%s: %s (%s)" % ("ok  " if ok else "FAIL", name, nid))
++            failed += not ok
++    print("PASS" if not failed else "FAIL")
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_edat_guest_klicensee.py b/tools/test_edat_guest_klicensee.py
+index 34b2c0c..278b97b 100755
+--- a/tools/test_edat_guest_klicensee.py
++++ b/tools/test_edat_guest_klicensee.py
+@@ -46,6 +46,8 @@ def main():
+         exe = os.path.join(td, "test_edat_guest_klicensee")
+         cmd = [cc, "-std=gnu17", "-w", "-I" + os.path.join(ROOT, "include"),
+                "-o", exe] + SOURCES
++        if os.name != "nt":
++            cmd.append("-pthread")
+         r = subprocess.run(cmd, capture_output=True, text=True)
+         if r.returncode != 0:
+             print("FAIL: fixture did not build")
+diff --git a/tools/test_game_long_paths.py b/tools/test_game_long_paths.py
+new file mode 100755
+index 0000000..e7ce727
+--- /dev/null
++++ b/tools/test_game_long_paths.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++"""cellGame host paths with a >200-char VFS root (no silent truncation).
++
++The host path buffers in cellGame.c used CELL_GAME_PATH_MAX (128, the guest
++limit), so a long game folder truncated the content root at ~127 chars, the
++host directories went somewhere else, LBP saw no game data and exited with
++cellGameContentErrorDialog(BROKEN_EXIT_GAMEDATA).
++
++Builds libs/system/tests/test_game_long_paths.c (it includes cellGame.c) and
++runs it with a synthetic 215-char root.
++
++Usage:
++    python3 tools/test_game_long_paths.py
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++
++TOOLS = os.path.dirname(os.path.abspath(__file__))
++ROOT = os.path.dirname(TOOLS)
++SOURCE = os.path.join(ROOT, "libs", "system", "tests", "test_game_long_paths.c")
++
++
++def _cc():
++    return (shutil.which(os.environ.get("CC", "cc")) or shutil.which("clang")
++            or shutil.which("gcc"))
++
++
++def main():
++    if os.name == "nt":
++        print("SKIP: fixture uses POSIX mkdtemp/mkdir")
++        return 0
++    cc = _cc()
++    if cc is None:
++        if os.environ.get("CI"):
++            print("FAIL: no C compiler found")
++            return 1
++        print("skip test_game_long_paths: no C compiler")
++        return 0
++    with tempfile.TemporaryDirectory() as td:
++        exe = os.path.join(td, "test_game_long_paths")
++        cmd = [cc, "-std=gnu17", "-w", "-I" + os.path.join(ROOT, "include"),
++               "-o", exe, SOURCE]
++        r = subprocess.run(cmd, capture_output=True, text=True)
++        if r.returncode != 0:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-4000:])
++            return 1
++        r = subprocess.run([exe], capture_output=True, text=True)
++        sys.stdout.write(r.stdout)
++        sys.stderr.write(r.stderr)
++        return r.returncode
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_savedata_atomic.py b/tools/test_savedata_atomic.py
+new file mode 100755
+index 0000000..16b0c76
+--- /dev/null
++++ b/tools/test_savedata_atomic.py
+@@ -0,0 +1,54 @@
++#!/usr/bin/env python3
++"""cellSaveData long host paths, missing-profile return and atomic PARAM.SFO.
++
++Builds libs/system/tests/test_savedata_atomic.c (includes cellSaveData.c) and
++runs it.
++
++Usage:
++    python3 tools/test_savedata_atomic.py
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++
++TOOLS = os.path.dirname(os.path.abspath(__file__))
++ROOT = os.path.dirname(TOOLS)
++SOURCE = os.path.join(ROOT, "libs", "system", "tests", "test_savedata_atomic.c")
++
++
++def _cc():
++    return (shutil.which(os.environ.get("CC", "cc")) or shutil.which("clang")
++            or shutil.which("gcc"))
++
++
++def main():
++    if os.name == "nt":
++        print("SKIP: fixture uses POSIX mkdtemp/mkdir")
++        return 0
++    cc = _cc()
++    if cc is None:
++        if os.environ.get("CI"):
++            print("FAIL: no C compiler found")
++            return 1
++        print("skip test_savedata_atomic: no C compiler")
++        return 0
++    with tempfile.TemporaryDirectory() as td:
++        exe = os.path.join(td, "test_savedata_atomic")
++        cmd = [cc, "-std=gnu17", "-w", "-I" + os.path.join(ROOT, "include"),
++               "-o", exe, SOURCE]
++        r = subprocess.run(cmd, capture_output=True, text=True)
++        if r.returncode != 0:
++            print("FAIL: fixture did not build")
++            print((r.stdout + r.stderr)[-4000:])
++            return 1
++        r = subprocess.run([exe], capture_output=True, text=True)
++        sys.stdout.write(r.stdout)
++        sys.stderr.write(r.stderr)
++        return r.returncode
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_ydkj_netoffline.py b/tools/test_ydkj_netoffline.py
+new file mode 100755
+index 0000000..3ca46d5
+--- /dev/null
++++ b/tools/test_ydkj_netoffline.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""YDKJ_NETOFFLINE still applies to the now-resolved cellHttpInitCookie NID.
++
++Builds tests/test_ydkj_netoffline.cpp against runtime/ppu/ppu_hle.cpp and runs
++it with YDKJ_NETOFFLINE=1 and with the knob unset.
++
++Usage:
++    python3 tools/test_ydkj_netoffline.py
++"""
++
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def _cxx():
++    return (os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++")
++            or shutil.which("clang++"))
++
++
++def main():
++    if os.name == "nt":
++        print("SKIP: standalone HLE bridge regression needs a POSIX toolchain")
++        return 0
++    cxx = _cxx()
++    if cxx is None:
++        if os.environ.get("CI"):
++            print("FAIL: no C++ compiler found")
++            return 1
++        print("skip test_ydkj_netoffline: no C++ compiler")
++        return 0
++    with tempfile.TemporaryDirectory(prefix="ps3-ydkj-netoffline-") as tmp:
++        tmp = Path(tmp)
++        (tmp / "ppu_recomp.h").write_text('#include "ppu_context.h"\n')
++        includes = ["-I" + str(p) for p in (ROOT / "include", ROOT / "runtime" / "ppu",
++                                              ROOT / "runtime" / "syscalls", tmp)]
++        exe = tmp / "fixture"
++        subprocess.run([cxx, "-std=c++17", "-O1", "-UNDEBUG", *includes,
++                        str(ROOT / "tests" / "test_ydkj_netoffline.cpp"),
++                        str(ROOT / "runtime" / "ppu" / "ppu_hle.cpp"),
++                        "-pthread", "-o", str(exe)],
++                       check=True, timeout=45, capture_output=True, text=True)
++        base_env = {k: v for k, v in os.environ.items()
++                    if k in ("PATH", "HOME", "TMPDIR", "SYSTEMROOT")}
++        on_env = dict(base_env, YDKJ_NETOFFLINE="1")
++        r = subprocess.run([str(exe), "on"], env=on_env, capture_output=True, text=True)
++        sys.stdout.write(r.stdout); sys.stderr.write(r.stderr)
++        if r.returncode != 0:
++            return r.returncode
++        r = subprocess.run([str(exe), "off"], env=base_env, capture_output=True, text=True)
++        sys.stdout.write(r.stdout); sys.stderr.write(r.stderr)
++        return r.returncode
++
++
++if __name__ == "__main__":
++    sys.exit(main())

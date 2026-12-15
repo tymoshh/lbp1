@@ -1,0 +1,43 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 631f855..3a0e696 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -66,6 +66,17 @@ if(WIN32)
+     # directives too, but list them explicitly so the link deps are visible.
+     target_link_libraries(LittleBigRecomp PRIVATE d3d12 dxgi d3dcompiler winmm user32 gdi32)
+     target_compile_definitions(LittleBigRecomp PRIVATE _CRT_SECURE_NO_WARNINGS)
++    # Long-path + UTF-8 ACP application manifest. longPathAware lifts the
++    # Win32 260-char limit when the machine also has LongPathsEnabled=1;
++    # activeCodePage UTF-8 matches the UTF-8 guest paths/folder names. Embedded
++    # with /MANIFESTINPUT (clang-cl + lld-link; llvm-rc/.rc not needed). The
++    # GNU-frontend llvm-mingw fallback does not accept /MANIFESTINPUT, so guard
++    # it there (that toolchain also still runs at clang-cl parity otherwise).
++    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++        target_link_options(LittleBigRecomp PRIVATE
++            "/MANIFEST:EMBED"
++            "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/src/port/LittleBigRecomp.manifest")
++    endif()
+ endif()
+ set_target_properties(LittleBigRecomp PROPERTIES LINKER_LANGUAGE CXX)
+ 
+diff --git a/src/port/LittleBigRecomp.manifest b/src/port/LittleBigRecomp.manifest
+new file mode 100644
+index 0000000..9c50a17
+--- /dev/null
++++ b/src/port/LittleBigRecomp.manifest
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <application xmlns="urn:schemas-microsoft-com:asm.v3">
++    <windowsSettings>
++      <!-- Allow host paths longer than MAX_PATH (260) when Windows also has
++           HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled=1.
++           Still keep the game folder short: this only lifts Win32's path cap,
++           and UCRT/Win32 calls still rely on the registry opt-in. -->
++      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
++      <!-- Guest PS3 path strings are UTF-8; interpret narrow host paths as
++           UTF-8 too (Windows 10 1903+) so non-ASCII folder names round-trip. -->
++      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
++    </windowsSettings>
++  </application>
++</assembly>

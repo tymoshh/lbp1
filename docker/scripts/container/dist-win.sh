@@ -99,7 +99,7 @@ BUILD="$STAGE/build-win"
 [ -f "$DIST_SRC/README-WIN.txt" ] || die "missing $DIST_SRC/README-WIN.txt"
 
 EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
-PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" | sha256sum | awk '{print $1}')
+PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
 PS3_REV=$(git -C "$PS3RECOMP_SRC" rev-parse "$PS3RECOMP_REF") || die "cannot resolve $PS3RECOMP_REF in $PS3RECOMP_SRC"
 
 
@@ -169,6 +169,7 @@ mkdir -p "$PS3" "$LBC"
 git -C "$PS3RECOMP_SRC" archive "$PS3RECOMP_REF" | tar -x -C "$PS3"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-win.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-gfxfix.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-paths.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
@@ -176,6 +177,7 @@ tar -C "$WORK/LittleBigRecomp" \
     --exclude=./src/recomp --exclude=./src/gen --exclude=./src/spu_gen \
     --exclude='./build*' -cf - . | tar -C "$LBC" -xf -
 apply_patch "$LBC" "$PATCHES/littlebigrecomp-win.patch"
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-paths.patch"
 
 # ---- lift (unless a complete, matching lifted tree is already reusable) ------
 need_lift=1
