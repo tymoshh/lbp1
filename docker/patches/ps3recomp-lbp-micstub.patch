@@ -1,0 +1,196 @@
+diff --git a/docs/MODULE_STATUS.md b/docs/MODULE_STATUS.md
+index d1ffb34..398b5af 100644
+--- a/docs/MODULE_STATUS.md
++++ b/docs/MODULE_STATUS.md
+@@ -56,7 +56,9 @@ Status of HLE (High-Level Emulation) implementations for PS3 system modules in p
+ |---|---|---|---|
+ | cellAudio | Audio Output | **Complete** | WASAPI (Win) / SDL2 backends, mixing thread @ 5.33ms, multi-port mixing, 7.1 downmix |
+ | cellVoice | Voice Chat | **Complete** | Port management, connect/disconnect, start/stop, read/write (no actual voice data) |
+-| cellMic | Microphone | **Complete** | Init/end, all queries report no microphone attached |
++| cellMic | Microphone | **Offline stub** | Init/end; all queries report no microphone attached; `cellMicSetNotifyEventQueue` (0x7903400E) returns CELL_OK, nothing is queued |
++| cellMusicUtility | Music Utility | **Offline stub** | `cellMusicInitialize2` (0xBE50B11E) returns CELL_OK, no playback backend; return value not SDK-verified |
++| cellSearchUtility | Search Utility | **Offline stub** | `cellSearchInitialize` (0xC81CCF8A) returns CELL_OK, no content index, no callback; return value not SDK-verified |
+ 
+ ## Media / Codec
+ 
+@@ -155,7 +157,7 @@ Status of HLE (High-Level Emulation) implementations for PS3 system modules in p
+ | cellRtc | Real-Time Clock | **Complete** | Host time -> PS3 ticks, DateTime, time arithmetic, RFC formatting, day-of-week |
+ | cellOvis | Overlay | **Complete** | Init/term, overlay create/destroy/invalidate (no-op stubs) |
+ | cellSheap | Shared Heap | **Complete** | Bump allocator with block tracking, alloc/free/query, up to 8 heaps |
+-| cellKey2char | Key to Char | **Complete** | HID scancode to Unicode, US-101 layout, shift/caps handling, dead key mode |
++| cellKey2char | Key to Char | **Complete** | Implements the PS3 SDK ABI: 128-byte handle struct, error base 0x801213xx, `cellKey2CharGetChar` converts HID usage + modifiers to UTF-16 (see `ps3recomp-lbp-inputfix.patch`) |
+ | cellSubdisplay | Sub-display | **Complete** | PS Vita Remote Play stub — init/end/start/stop lifecycle, always reports not connected, touch data returns empty |
+ | cellImeJp | IME Japanese | **Complete** | Japanese IME — open/close/reset, input mode config, add/backspace/confirm, passthrough conversion (no kanji), 4 handles |
+ | cellGameExec | Game Execute | **Complete** | Exit params, boot game info, ExitToShelf |
+diff --git a/libs/audio/cellMic.c b/libs/audio/cellMic.c
+index 4d2b478..2259b76 100644
+--- a/libs/audio/cellMic.c
++++ b/libs/audio/cellMic.c
+@@ -111,6 +111,14 @@ s32 cellMicSetSignalAttr(s32 devNum, u32 attr, u32 value)
+     return CELL_OK;
+ }
+ 
++/* NID 0x7903400E. No microphone is ever attached, so there is no device event
++ * to deliver; registering a notify queue succeeds with nothing queued. */
++s32 cellMicSetNotifyEventQueue(u32 key, u64 source)
++{
++    (void)key; (void)source;
++    return CELL_OK;
++}
++
+ s32 cellMicGetDeviceGUID(s32 devNum, u64* guid)
+ {
+     (void)devNum;
+diff --git a/libs/audio/cellMic.h b/libs/audio/cellMic.h
+index 626aa14..47c6dc8 100644
+--- a/libs/audio/cellMic.h
++++ b/libs/audio/cellMic.h
+@@ -66,6 +66,7 @@ s32 cellMicGetSignalState(s32 devNum, s32* signalState);
+ s32 cellMicSetSignalAttr(s32 devNum, u32 attr, u32 value);
+ 
+ s32 cellMicGetDeviceGUID(s32 devNum, u64* guid);
++s32 cellMicSetNotifyEventQueue(u32 key, u64 source);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/misc/cellMusicUtility.c b/libs/misc/cellMusicUtility.c
+new file mode 100644
+index 0000000..8459890
+--- /dev/null
++++ b/libs/misc/cellMusicUtility.c
+@@ -0,0 +1,29 @@
++/*
++ * ps3recomp - cellMusicUtility HLE (offline)
++ *
++ * NID 0xBE50B11E = cellMusicInitialize2 (name hash verified with
++ * tools/nid_database.py compute_nid; RPCS3 registers it under cellMusicUtility).
++ *
++ * No music library or XMB backend exists in this runtime, so the initialise
++ * call reports success without starting playback. This is the same observable
++ * result the dispatcher's unresolved-import path gave before this handler was
++ * registered (CELL_OK, out-params untouched). It is an explicit, documented
++ * choice, not an SDK-verified return value: the cellMusicUtility error codes
++ * are not yet in this tree.
++ */
++
++#include "ps3emu/ps3types.h"
++#include "ps3emu/error_codes.h"
++#include "../../runtime/ps3_log.h"
++
++static int s_logged_offline = 0;
++
++s32 cellMusicInitialize2(s32 mode, s32 spuPriority, void* func, void* userData)
++{
++    (void)mode; (void)spuPriority; (void)func; (void)userData;
++    if (!s_logged_offline) {
++        s_logged_offline = 1;
++        ps3_log_errf("[cellMusicUtility] cellMusicInitialize2: offline, no music backend\n");
++    }
++    return CELL_OK;
++}
+diff --git a/libs/misc/cellSearchUtility.c b/libs/misc/cellSearchUtility.c
+new file mode 100644
+index 0000000..43ae84f
+--- /dev/null
++++ b/libs/misc/cellSearchUtility.c
+@@ -0,0 +1,29 @@
++/*
++ * ps3recomp - cellSearchUtility HLE (offline)
++ *
++ * NID 0xC81CCF8A = cellSearchInitialize (name hash verified with
++ * tools/nid_database.py compute_nid; RPCS3 registers it under cellSearchUtility,
++ * arity (mode, container, func, userData)).
++ *
++ * No content index exists in this runtime, so the search service never
++ * reports results. The initialise call returns CELL_OK with no callback, the
++ * same observable result the dispatcher's unresolved-import path gave before
++ * this handler was registered. It is an explicit choice, not an SDK-verified
++ * return value: the cellSearch error codes are not yet in this tree.
++ */
++
++#include "ps3emu/ps3types.h"
++#include "ps3emu/error_codes.h"
++#include "../../runtime/ps3_log.h"
++
++static int s_logged_offline = 0;
++
++s32 cellSearchInitialize(s32 mode, u32 container, void* func, void* userData)
++{
++    (void)mode; (void)container; (void)func; (void)userData;
++    if (!s_logged_offline) {
++        s_logged_offline = 1;
++        ps3_log_errf("[cellSearchUtility] cellSearchInitialize: offline, no content index\n");
++    }
++    return CELL_OK;
++}
+diff --git a/tools/test_cellmic_nids.py b/tools/test_cellmic_nids.py
+new file mode 100644
+index 0000000..d6998f3
+--- /dev/null
++++ b/tools/test_cellmic_nids.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++"""The microphone / music / search NIDs LittleBigPlanet imports are registered.
++
++LBP's EBOOT imports these three functions and they used to fall through the
++dispatcher's unresolved path (fake CELL_OK with untouched out-params):
++
++  0x7903400E  cellMicSetNotifyEventQueue   (libs/audio/cellMic.c)
++  0xBE50B11E  cellMusicInitialize2         (libs/misc/cellMusicUtility.c)
++  0xC81CCF8A  cellSearchInitialize         (libs/misc/cellSearchUtility.c)
++
++Each NID is also recomputed from its name with nid_database.compute_nid, so a
++wrong name or a wrong constant fails here rather than silently mis-registering.
++This runs tools/gen_hle_nids.py --all and checks each NID maps to its handler.
++
++Usage:
++    python3 tools/test_cellmic_nids.py
++"""
++
++import os
++import subprocess
++import sys
++import tempfile
++
++TOOLS = os.path.dirname(os.path.abspath(__file__))
++GEN = os.path.join(TOOLS, "gen_hle_nids.py")
++sys.path.insert(0, TOOLS)
++
++from nid_database import compute_nid  # noqa: E402
++
++WANT = {
++    "0x7903400E": "cellMicSetNotifyEventQueue",
++    "0xBE50B11E": "cellMusicInitialize2",
++    "0xC81CCF8A": "cellSearchInitialize",
++}
++
++
++def main():
++    failed = 0
++    for nid_hex, name in WANT.items():
++        computed = compute_nid(name)
++        ok = computed == int(nid_hex, 16)
++        print("%s: %s computes to 0x%08X (%s)" % (
++            "ok  " if ok else "FAIL", name, computed, nid_hex))
++        failed += not ok
++
++    with tempfile.TemporaryDirectory() as td:
++        out = os.path.join(td, "ppu_hle_nids.cpp")
++        r = subprocess.run([sys.executable, GEN, "--all", "--out", out],
++                           capture_output=True, text=True)
++        if r.returncode != 0:
++            print("FAIL: gen_hle_nids.py --all failed")
++            print((r.stdout + r.stderr)[-2000:])
++            return 1
++        text = open(out, encoding="utf-8").read()
++        for nid_hex, name in WANT.items():
++            needle = f'ps3_hle_register({nid_hex}u, "{name}", (void*){name});'
++            ok = needle in text
++            print("%s: %s (%s) registered" % ("ok  " if ok else "FAIL", name, nid_hex))
++            failed += not ok
++    print("PASS" if not failed else "FAIL")
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

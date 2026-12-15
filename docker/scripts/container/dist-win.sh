@@ -126,7 +126,7 @@ EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # they are recorded in VK_PATCH_HASH / build-info.txt instead.
 PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
 if [ "$RSX_BACKEND" = "vulkan" ]; then
-  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" | sha256sum | awk '{print $1}')
+  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" | sha256sum | awk '{print $1}')
 else
   VK_PATCH_HASH=none
 fi
@@ -209,6 +209,7 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-inputfix.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufix.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-logfix.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vkstats.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-micstub.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
