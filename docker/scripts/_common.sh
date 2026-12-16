@@ -198,7 +198,9 @@ build_container_run() {
   local cpus mem
   read -r cpus mem <<< "$(service_limits "$service")"
 
-  local args=(run --rm -T --pull never)
+  # NOTE: no -T here: `docker run` has no --no-tty flag (that is `docker
+  # compose run`); docker run simply does not allocate a TTY without -t.
+  local args=(run --rm --pull never)
   args+=(--user "$UID:$GID" --workdir /work)
   args+=(--security-opt label=disable --init)
   args+=(--cpus "$cpus")
