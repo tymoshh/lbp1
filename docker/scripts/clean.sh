@@ -3,7 +3,9 @@
 # (lbp1.iso, lbp1disc/, game/, disc/, dev_flash/) or tracked files.
 # hdd/ and vfs/ under the host repo root and LittleBigRecomp/ are generated
 # runtime roots and are intentionally cleaned (guest install/cache/save data).
-# Optional: CLEAN_VOLUMES=1 removes lbp1-ccache / lbp1-rpcs3-config;
+# Optional: CLEAN_VOLUMES=1 removes lbp1-rpcs3-config and the LEGACY
+#           lbp1-ccache volume (ccache is no longer used by builds; the volume
+#           may still exist from older images and is removed if present);
 #           CLEAN_IMAGES=1 removes lbp1:* images.
 set -euo pipefail
 # shellcheck source=docker/scripts/_common.sh
@@ -45,7 +47,7 @@ done
 
 if [ "${CLEAN_VOLUMES:-0}" = "1" ]; then
   docker volume rm -f lbp1-ccache lbp1-rpcs3-config >/dev/null 2>&1 || true
-  echo "clean: removed named volumes lbp1-ccache, lbp1-rpcs3-config (if present)."
+  echo "clean: removed named volumes lbp1-rpcs3-config and legacy lbp1-ccache (if present)."
 fi
 if [ "${CLEAN_IMAGES:-0}" = "1" ]; then
   while IFS= read -r svc; do

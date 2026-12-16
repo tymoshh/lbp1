@@ -8,8 +8,14 @@
 #   * build context = docker/<name> ONLY (no repo-root context)
 #   * bind mounts: repo -> /work, disc -> /disc (ro), iso -> /iso/lbp1.iso (ro),
 #     out/ -> /out
-#   * named volumes: lbp1-ccache (/ccache), lbp1-rpcs3-config (/config,
-#     holds RPCS3 config + dev_flash + dev_hdd0)
+#   * named volumes: lbp1-rpcs3-config (/config, holds RPCS3 config +
+#     dev_flash + dev_hdd0). There is NO ccache volume: builds never use a
+#     compiler cache (CCACHE_DISABLE=1 everywhere).
+#   * compiling services mount a sized tmpfs at /tmp (LBP_TMPFS_SIZE, default
+#     10g) for RAM work trees; the build scripts pass --tmpfs themselves and
+#     honour LBP_TMPFS=0 (see docker/README.md).
+#   * every build sets no_cache: true (and build-images.sh passes --no-cache):
+#     images are always built fresh.
 #   * runs as the invoking host UID/GID, working_dir /work, never privileged.
 #   * profiles let `docker compose --profile windows build` build only what you
 #     ask for (static, windows, windows-fallback, linux, oracle, phaseB).
@@ -34,12 +40,15 @@ services:
     profiles: ["static"]
     build:
       context: ./tools
+      no_cache: true
     cpus: ${TOOLS_CPUS:-4}
     mem_limit: ${TOOLS_MEM:-8g}
+    tmpfs:
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
-      CCACHE_DIR: /ccache
+      CCACHE_DISABLE: "1"
       PS3_DISC: /disc
       PS3_ISO: /iso/lbp1.iso
       PS3RECOMP_DIR: /work/ps3recomp
@@ -48,7 +57,6 @@ services:
       - ../lbp1disc:/disc:ro
       - ../lbp1.iso:/iso/lbp1.iso:ro
       - ../out:/out
-      - lbp1-ccache:/ccache
 
   ghidra:
     <<: *image-defaults
@@ -56,6 +64,7 @@ services:
     profiles: ["static", "oracle"]
     build:
       context: ./ghidra
+      no_cache: true
     cpus: ${GHIDRA_CPUS:-4}
     mem_limit: ${GHIDRA_MEM:-12g}
     environment:
@@ -72,16 +81,19 @@ services:
     profiles: ["windows"]
     build:
       context: ./win-builder
+      no_cache: true
       args:
         TOOLCHAIN: xwin
         # user accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md)
         ACCEPT_MSVC_LICENSE: "yes"
     cpus: ${WIN_BUILDER_CPUS:-8}
     mem_limit: ${WIN_BUILDER_MEM:-16g}
+    tmpfs:
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
-      CCACHE_DIR: /ccache
+      CCACHE_DISABLE: "1"
       PS3_DISC: /disc
       PS3RECOMP_DIR: /work/ps3recomp
     volumes:
@@ -89,7 +101,6 @@ services:
       - ../lbp1disc:/disc:ro
       - ../lbp1.iso:/iso/lbp1.iso:ro
       - ../out:/out
-      - lbp1-ccache:/ccache
 
   # Vulkan RSX backend build variant (Vulkan-only LittleBigRecomp.exe):
   # same xwin + clang-cl toolchain context as win-builder, but expects glslang
@@ -101,16 +112,19 @@ services:
     profiles: ["windows"]
     build:
       context: ./win-builder
+      no_cache: true
       args:
         TOOLCHAIN: xwin
         # user accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md)
         ACCEPT_MSVC_LICENSE: "yes"
     cpus: ${WIN_BUILDER_VK_CPUS:-8}
     mem_limit: ${WIN_BUILDER_VK_MEM:-16g}
+    tmpfs:
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
-      CCACHE_DIR: /ccache
+      CCACHE_DISABLE: "1"
       PS3_DISC: /disc
       PS3RECOMP_DIR: /work/ps3recomp
     volumes:
@@ -118,7 +132,6 @@ services:
       - ../lbp1disc:/disc:ro
       - ../lbp1.iso:/iso/lbp1.iso:ro
       - ../out:/out
-      - lbp1-ccache:/ccache
 
   # llvm-mingw fallback toolchain; same context, different tag/build arg.
   win-builder-mingw:
@@ -127,14 +140,17 @@ services:
     profiles: ["windows-fallback"]
     build:
       context: ./win-builder
+      no_cache: true
       args:
         TOOLCHAIN: mingw
     cpus: ${WIN_BUILDER_MINGW_CPUS:-8}
     mem_limit: ${WIN_BUILDER_MINGW_MEM:-16g}
+    tmpfs:
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
-      CCACHE_DIR: /ccache
+      CCACHE_DISABLE: "1"
       PS3_DISC: /disc
       PS3RECOMP_DIR: /work/ps3recomp
     volumes:
@@ -142,7 +158,6 @@ services:
       - ../lbp1disc:/disc:ro
       - ../lbp1.iso:/iso/lbp1.iso:ro
       - ../out:/out
-      - lbp1-ccache:/ccache
 
   linux-vk:
     <<: *image-defaults
@@ -150,12 +165,15 @@ services:
     profiles: ["linux"]
     build:
       context: ./linux-vk
+      no_cache: true
     cpus: ${LINUX_VK_CPUS:-4}
     mem_limit: ${LINUX_VK_MEM:-8g}
+    tmpfs:
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
-      CCACHE_DIR: /ccache
+      CCACHE_DISABLE: "1"
       PS3_DISC: /disc
       PS3_ISO: /iso/lbp1.iso
       PS3RECOMP_DIR: /work/ps3recomp
@@ -169,7 +187,6 @@ services:
       - ../lbp1disc:/disc:ro
       - ../lbp1.iso:/iso/lbp1.iso:ro
       - ../out:/out
-      - lbp1-ccache:/ccache
       - lbp1-rpcs3-config:/config
 
   wine-runner:
@@ -178,6 +195,7 @@ services:
     profiles: ["windows"]
     build:
       context: ./wine-runner
+      no_cache: true
     cpus: ${WINE_RUNNER_CPUS:-4}
     mem_limit: ${WINE_RUNNER_MEM:-8g}
     environment:
@@ -204,6 +222,7 @@ services:
     profiles: ["oracle"]
     build:
       context: ./rpcs3
+      no_cache: true
     cpus: ${RPCS3_CPUS:-4}
     mem_limit: ${RPCS3_MEM:-8g}
     environment:
@@ -226,6 +245,7 @@ services:
     profiles: ["phaseB"]
     build:
       context: ./switch-dev
+      no_cache: true
     cpus: ${SWITCH_DEV_CPUS:-4}
     mem_limit: ${SWITCH_DEV_MEM:-8g}
     environment:
@@ -237,7 +257,5 @@ services:
       - ../out:/out
 
 volumes:
-  lbp1-ccache:
-    name: lbp1-ccache
   lbp1-rpcs3-config:
     name: lbp1-rpcs3-config

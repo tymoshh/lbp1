@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Runs INSIDE lbp1:win-builder (xwin + clang-cl + Ninja; mounts /work, /disc:ro,
-# /out, ccache at /ccache).
+# /out; the build work tree lives on a tmpfs at /tmp unless LBP_TMPFS=0).
 #
-# Reproducible Windows distribution build:
-#   1. Stage a work tree under /out/dist-win-work:
+# Reproducible Windows distribution build (no ccache, fresh lift by default):
+#   1. Stage a work tree under $LBP_BUILD_ROOT/dist-win-work (default
+#      /tmp/lbp-build/dist-win-work, i.e. the tmpfs mounted by the host
+#      wrapper; with LBP_TMPFS=0 it is /out/dist-win-work on disk):
 #        ps3recomp/  <- `git archive $LBP_PS3RECOMP_REF` (default origin/lbp) of
 #                       /work/ps3recomp -- read-only git command, never touches
 #                       the submodule checkout or its branches.
@@ -28,10 +30,16 @@
 #   LBP_VOICE_JOBS     VA:length pairs for raw SPURS jobs (default 0x91D380:175744;
 #                      auto-detected via tools/lbp_recover_spu_blobs.py when any
 #                      of the four SPU blob vars is unset)
-#   LBP_DIST_REUSE=1   reuse /out/dist-win-work/lifted ONLY if its lift-info
-#                      marker matches the current EBOOT sha256, ps3recomp commit
-#                      and patch-set hash; otherwise re-lift
+#   LBP_DIST_REUSE=1   OPT-IN reuse of /out/dist-win-work/lifted, and only if
+#                      its lift-info marker matches the current EBOOT sha256,
+#                      ps3recomp commit and patch-set hash; otherwise re-lift.
+#                      Not reproducible (a stale lift can be picked up); for
+#                      developers only. Default 0: every build lifts fresh in
+#                      its own work tree and writes no marker.
 #   LBP_FORCE_LIFT=1   ignore any existing lifted tree and lift again
+#   LBP_TMPFS          1 (default) build in the tmpfs work tree, 0 = on disk;
+#                      auto (unset) uses /tmp only when it is a real tmpfs
+#   LBP_BUILD_ROOT     tmpfs work root (default /tmp/lbp-build)
 #   BUILD_JOBS         parallel compile jobs (default 8; fits the 8-core/16 GB service)
 #   LBP_RSX_BACKEND    vulkan (default; the project builds Vulkan only) or d3d12 (legacy): which single RSX backend the
 #                      exe is compiled with. d3d12 keeps the existing patch list
@@ -45,7 +53,6 @@ OUT_ROOT=${LBP_OUT:-/out}
 DISC=${PS3_DISC:-/disc}
 PS3RECOMP_SRC=${PS3RECOMP_SRC:-$WORK/ps3recomp}
 PS3RECOMP_REF=${LBP_PS3RECOMP_REF:-origin/lbp}
-STAGE=${LBP_DIST_STAGE:-$OUT_ROOT/dist-win-work}
 RSX_BACKEND=${LBP_RSX_BACKEND:-vulkan}
 case "$RSX_BACKEND" in
   d3d12|vulkan) ;;
@@ -62,6 +69,12 @@ DIST_SRC=${LBP_DIST_SRC:-$WORK/docker/dist-win}
 EBOOT="$DISC/PS3_GAME/USRDIR/EBOOT.elf"
 JOBS=${BUILD_JOBS:-8}
 TOOLCHAIN=${LBP_WIN_TOOLCHAIN:-/opt/toolchains/win64-clangcl.cmake}
+REUSE=${LBP_DIST_REUSE:-0}
+
+# No compiler cache, ever: builds are reproducible and must not be served from
+# a cache. Images built before this policy may still carry the binary, so make
+# sure a stray ccache cannot act even if some flag reintroduces it.
+export CCACHE_DISABLE=1
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -87,11 +100,50 @@ safe_rm_rf_under() {
 OUT_ROOT=$(readlink -m -- "$OUT_ROOT")
 case "$OUT_ROOT" in ""|"/"|"."|"..") die "refusing unsafe LBP_OUT '$OUT_ROOT'";; esac
 mkdir -p "$OUT_ROOT"
-STAGE=$(readlink -m -- "$STAGE")
-case "$STAGE" in
-  "$OUT_ROOT"/*) ;;
-  *) die "LBP_DIST_STAGE '$STAGE' must be under LBP_OUT '$OUT_ROOT'";;
+
+# Work tree location. LBP_TMPFS=1 (set by the host wrapper) -> tmpfs at /tmp;
+# LBP_TMPFS=0 -> on disk under /out (old behaviour); unset/auto (e.g. a manual
+# `docker compose run`) -> /tmp only when it really is a tmpfs.
+TMPFS_MODE=${LBP_TMPFS:-auto}
+case "$TMPFS_MODE" in
+  1) BUILD_ROOT=${LBP_BUILD_ROOT:-/tmp/lbp-build} ;;
+  0) BUILD_ROOT= ;;
+  auto)
+    BUILD_ROOT=
+    if [ -d /tmp ] && { [ "$(stat -f -c %T /tmp 2>/dev/null)" = "tmpfs" ] || \
+         grep -qE ' /tmp tmpfs ' /proc/mounts 2>/dev/null; }; then
+      BUILD_ROOT=${LBP_BUILD_ROOT:-/tmp/lbp-build}
+    fi
+    ;;
+  *) die "LBP_TMPFS must be 1 or 0 (got '$TMPFS_MODE')" ;;
 esac
+
+# Persistent /out stage: logs always live here; the reusable lifted tree only
+# exists here with LBP_DIST_REUSE=1 (nothing stale can be picked up by default).
+OUT_STAGE=${LBP_DIST_OUT_STAGE:-$OUT_ROOT/dist-win-work}
+OUT_STAGE=$(readlink -m -- "$OUT_STAGE")
+case "$OUT_STAGE" in
+  "$OUT_ROOT"/*) ;;
+  *) die "LBP_DIST_OUT_STAGE '$OUT_STAGE' must be under LBP_OUT '$OUT_ROOT'";;
+esac
+mkdir -p "$OUT_STAGE"
+
+if [ -n "$BUILD_ROOT" ]; then
+  BUILD_ROOT=$(readlink -m -- "$BUILD_ROOT")
+  case "$BUILD_ROOT" in ""|"/"|"."|"..") die "refusing unsafe LBP_BUILD_ROOT '$BUILD_ROOT'";; esac
+  mkdir -p "$BUILD_ROOT"
+  STAGE=${LBP_DIST_STAGE:-$BUILD_ROOT/dist-win-work}
+else
+  STAGE=${LBP_DIST_STAGE:-$OUT_STAGE}
+fi
+STAGE=$(readlink -m -- "$STAGE")
+STAGE_ROOT=
+for _root in "$OUT_ROOT" ${BUILD_ROOT:+"$BUILD_ROOT"}; do
+  case "$STAGE" in "$_root"/*) STAGE_ROOT="$_root"; break;; esac
+done
+[ -n "$STAGE_ROOT" ] || die "LBP_DIST_STAGE '$STAGE' must be under LBP_OUT '$OUT_ROOT'${BUILD_ROOT:+ or LBP_BUILD_ROOT '$BUILD_ROOT'}"
+mkdir -p "$STAGE"
+
 PKG=$(readlink -m -- "$PKG")
 case "$PKG" in
   "$OUT_ROOT"/*) ;;
@@ -99,10 +151,22 @@ case "$PKG" in
 esac
 LBC="$STAGE/LittleBigRecomp"
 PS3="$STAGE/ps3recomp"
-LIFT_OUT="$STAGE/lifted"
+if [ "$REUSE" = "1" ]; then
+  LIFT_OUT="$OUT_STAGE/lifted"
+  LIFT_ROOT="$OUT_ROOT"
+else
+  LIFT_OUT="$STAGE/lifted"
+  LIFT_ROOT="$STAGE_ROOT"
+fi
 LIFT_STAGE="$STAGE/lift-stage"
 LIFT_MARKER="$LIFT_OUT/lift-info.txt"
 BUILD="$STAGE/build-win"
+
+if [ -n "$BUILD_ROOT" ]; then
+  log "Build work tree: $STAGE (tmpfs; only the package and logs are written to $OUT_ROOT)"
+else
+  log "Build work tree: $STAGE (on disk; LBP_TMPFS=0)"
+fi
 
 [ -f "$WORK/LittleBigRecomp/tools/relift.sh" ] || die "LittleBigRecomp source not found at $WORK/LittleBigRecomp"
 [ -d "$PS3RECOMP_SRC" ] || die "ps3recomp checkout not found at $PS3RECOMP_SRC (needed for git archive $PS3RECOMP_REF)"
@@ -202,8 +266,8 @@ apply_patch() {
 }
 
 log "Staging ps3recomp from $PS3_REV ($PS3RECOMP_REF)"
-safe_rm_rf_under "$OUT_ROOT" "$PS3"
-safe_rm_rf_under "$OUT_ROOT" "$LBC"
+safe_rm_rf_under "$STAGE_ROOT" "$PS3"
+safe_rm_rf_under "$STAGE_ROOT" "$LBC"
 mkdir -p "$PS3" "$LBC"
 git -C "$PS3RECOMP_SRC" archive "$PS3RECOMP_REF" | tar -x -C "$PS3"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-win.patch"
@@ -243,9 +307,9 @@ if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-vkcond.patch"
 fi
 
-# ---- lift (unless a complete, matching lifted tree is already reusable) ------
+# ---- lift (fresh by default; LBP_DIST_REUSE=1 opts into reuse) ---------------
 need_lift=1
-if [ "${LBP_DIST_REUSE:-0}" = "1" ] && [ "${LBP_FORCE_LIFT:-0}" != "1" ] && \
+if [ "$REUSE" = "1" ] && [ "${LBP_FORCE_LIFT:-0}" != "1" ] && \
    [ -s "$LIFT_OUT/recomp/ppu_recomp_table.cpp" ] && \
    [ -s "$LIFT_OUT/gen/ppu_hle_nids.cpp" ] && \
    [ -s "$LIFT_OUT/spu_gen/spu_workloads.c" ] && \
@@ -260,15 +324,17 @@ if [ "${LBP_DIST_REUSE:-0}" = "1" ] && [ "${LBP_FORCE_LIFT:-0}" != "1" ] && \
    grep -qxF "pm_wws_ls=${LBP_PM_WWS_LS:-default}" "$LIFT_MARKER" && \
    grep -qxF "voice_jobs=${LBP_VOICE_JOBS:-default}" "$LIFT_MARKER"; then
   need_lift=0
-  log "Reusing lifted tree $LIFT_OUT (marker matches EBOOT/ps3recomp/patches)"
-elif [ "${LBP_DIST_REUSE:-0}" = "1" ] && [ "${LBP_FORCE_LIFT:-0}" != "1" ]; then
+  log "Reusing lifted tree $LIFT_OUT (LBP_DIST_REUSE=1; marker matches EBOOT/ps3recomp/patches)"
+elif [ "$REUSE" = "1" ] && [ "${LBP_FORCE_LIFT:-0}" != "1" ]; then
   log "Existing lifted tree missing or lift-info marker does not match current EBOOT/ps3recomp/patches; re-lifting"
+elif [ -d "$OUT_STAGE/lifted" ]; then
+  log "LBP_DIST_REUSE not set: ignoring the previous lift at $OUT_STAGE/lifted; lifting fresh in the work tree"
 fi
 
 if [ "$need_lift" = "1" ]; then
   log "Lifting (PPU + SPU) against the staged ps3recomp snapshot"
-  safe_rm_rf_under "$OUT_ROOT" "$LIFT_STAGE"
-  safe_rm_rf_under "$OUT_ROOT" "$LIFT_OUT"
+  safe_rm_rf_under "$STAGE_ROOT" "$LIFT_STAGE"
+  safe_rm_rf_under "$LIFT_ROOT" "$LIFT_OUT"
   mkdir -p "$LIFT_STAGE/game" "$LIFT_STAGE/src" "$LIFT_OUT"
   ln -s "$PS3" "$LIFT_STAGE/ps3recomp"
   ln -s "$LBC/tools" "$LIFT_STAGE/tools"
@@ -278,39 +344,45 @@ if [ "$need_lift" = "1" ]; then
   (
     cd "$LIFT_STAGE"
     PYTHON="${PYTHON:-python3}" sh tools/relift.sh
-  ) 2>&1 | tee "$STAGE/lift.log"
+  ) 2>&1 | tee "$OUT_STAGE/lift.log"
   lift_rc=${PIPESTATUS[0]}
   set -e
   if [ "$lift_rc" -ne 0 ]; then
-    tail -30 "$STAGE/lift.log" >&2 || true
-    die "relift.sh failed (exit $lift_rc); see $STAGE/lift.log and $LIFT_STAGE"
+    tail -30 "$OUT_STAGE/lift.log" >&2 || true
+    die "relift.sh failed (exit $lift_rc); see $OUT_STAGE/lift.log (host: out/dist-win-work/lift.log) and $LIFT_STAGE"
   fi
   for f in src/recomp/ppu_recomp_table.cpp src/gen/ppu_hle_nids.cpp src/spu_gen/spu_workloads.c; do
-    [ -s "$LIFT_STAGE/$f" ] || die "lift did not produce $f (see $STAGE/lift.log; stage kept at $LIFT_STAGE)"
+    [ -s "$LIFT_STAGE/$f" ] || die "lift did not produce $f (see $OUT_STAGE/lift.log; stage kept at $LIFT_STAGE)"
   done
-  grep -E "relift_spu: WARNING|WARNING:" "$STAGE/lift.log" | sed 's/^/LIFT WARNING: /' >&2 || true
+  grep -E "relift_spu: WARNING|WARNING:" "$OUT_STAGE/lift.log" | sed 's/^/LIFT WARNING: /' >&2 || true
   mv "$LIFT_STAGE/src/recomp" "$LIFT_OUT/recomp"
   mv "$LIFT_STAGE/src/gen" "$LIFT_OUT/gen"
   mv "$LIFT_STAGE/src/spu_gen" "$LIFT_OUT/spu_gen"
   if [ -d "$LIFT_STAGE/analysis" ]; then mv "$LIFT_STAGE/analysis" "$LIFT_OUT/analysis"; fi
-  {
-    echo "eboot_sha256=$EBOOT_SHA"
-    echo "ps3recomp_ref=$PS3RECOMP_REF"
-    echo "ps3recomp_commit=$PS3_REV"
-    echo "patch_set_sha256=$PATCH_HASH"
-    echo "code_end=${LBP_CODE_END:-auto}"
-    echo "chunks=${LBP_CHUNKS:-48}"
-    echo "pm_wws_va=${LBP_PM_WWS_VA:-default}"
-    echo "pm_wws_len=${LBP_PM_WWS_LEN:-default}"
-    echo "pm_wws_ls=${LBP_PM_WWS_LS:-default}"
-    echo "voice_jobs=${LBP_VOICE_JOBS:-default}"
-    echo "lifted=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  } > "$LIFT_MARKER"
-  safe_rm_rf_under "$OUT_ROOT" "$LIFT_STAGE"
+  if [ "$REUSE" = "1" ]; then
+    {
+      echo "eboot_sha256=$EBOOT_SHA"
+      echo "ps3recomp_ref=$PS3RECOMP_REF"
+      echo "ps3recomp_commit=$PS3_REV"
+      echo "patch_set_sha256=$PATCH_HASH"
+      echo "code_end=${LBP_CODE_END:-auto}"
+      echo "chunks=${LBP_CHUNKS:-48}"
+      echo "pm_wws_va=${LBP_PM_WWS_VA:-default}"
+      echo "pm_wws_len=${LBP_PM_WWS_LEN:-default}"
+      echo "pm_wws_ls=${LBP_PM_WWS_LS:-default}"
+      echo "voice_jobs=${LBP_VOICE_JOBS:-default}"
+      echo "lifted=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$LIFT_MARKER"
+  else
+    # No marker by default: nothing stale can be picked up by a later
+    # LBP_DIST_REUSE=1 run until that run lifts (and writes its own marker).
+    log "Fresh lift complete (no lift marker written; LBP_DIST_REUSE is off)"
+  fi
+  safe_rm_rf_under "$STAGE_ROOT" "$LIFT_STAGE"
 fi
-safe_rm_rf_under "$OUT_ROOT" "$LBC/src/recomp"
-safe_rm_rf_under "$OUT_ROOT" "$LBC/src/gen"
-safe_rm_rf_under "$OUT_ROOT" "$LBC/src/spu_gen"
+safe_rm_rf_under "$STAGE_ROOT" "$LBC/src/recomp"
+safe_rm_rf_under "$STAGE_ROOT" "$LBC/src/gen"
+safe_rm_rf_under "$STAGE_ROOT" "$LBC/src/spu_gen"
 mkdir -p "$LBC/src"
 cp -a "$LIFT_OUT/recomp" "$LBC/src/recomp"
 cp -a "$LIFT_OUT/gen" "$LBC/src/gen"
@@ -326,14 +398,12 @@ cmake -S "$LBC" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
     -DCMAKE_BUILD_TYPE=Release \
     -DPS3RECOMP_DIR="$PS3" \
-    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-    ${RSX_CMAKE_ARGS[@]+"${RSX_CMAKE_ARGS[@]}"} 2>&1 | tee "$STAGE/configure.log"
+    ${RSX_CMAKE_ARGS[@]+"${RSX_CMAKE_ARGS[@]}"} 2>&1 | tee "$OUT_STAGE/configure.log"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
-  grep -q "Vulkan:.*RSX backend enabled" "$STAGE/configure.log" \
-    || die "CMake did not enable the Vulkan RSX backend (see $STAGE/configure.log)"
-  grep -q "Vulkan:.*guest programs available" "$STAGE/configure.log" \
+  grep -q "Vulkan:.*RSX backend enabled" "$OUT_STAGE/configure.log" \
+    || die "CMake did not enable the Vulkan RSX backend (see $OUT_STAGE/configure.log)"
+  grep -q "Vulkan:.*guest programs available" "$OUT_STAGE/configure.log" \
     || die "Vulkan build has no glslang guest programs; use lbp1:win-builder-vk built with win-builder-glslang.patch"
 fi
 
@@ -459,7 +529,7 @@ EXE_SHA=$(sha256sum "$PKG/LittleBigRecomp.exe" | awk '{print $1}')
   echo "exe_sha256=$EXE_SHA"
   echo "exe_bytes=$(stat -c%s "$PKG/LittleBigRecomp.exe")"
   echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-} | tee "$STAGE/build-info.txt"
+} | tee "$OUT_STAGE/build-info.txt"
 
 log "Package contents ($PKG):"
 ls -l "$PKG"

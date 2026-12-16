@@ -38,11 +38,13 @@ build_one() {
   case "$service" in
     win-builder|win-builder-vk|win-builder-mingw) ctx=win-builder ;;
   esac
-  echo "==> Building lbp1:$service (profile: $profile, context: docker/$ctx)"
+  # Always a fresh image build: no layer cache, no ccache. Predictable images
+  # matter more than rebuild speed here (see docker/README.md).
+  echo "==> Building lbp1:$service (profile: $profile, context: docker/$ctx; --no-cache)"
   if [ ${#args[@]} -gt 0 ]; then
-    compose_p "$profile" build "${args[@]}" "$service"
+    compose_p "$profile" build --no-cache "${args[@]}" "$service"
   else
-    compose_p "$profile" build "$service"
+    compose_p "$profile" build --no-cache "$service"
   fi
 }
 

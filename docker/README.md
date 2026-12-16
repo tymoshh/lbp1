@@ -18,16 +18,14 @@ tools; host data is bind-mounted at run time.
 | Repo mount | `..:/work` (repo root at `/work`) |
 | Disc mounts | `../lbp1disc:/disc:ro`, `../lbp1.iso:/iso/lbp1.iso:ro` |
 | Output mount | `../out:/out` (created by the wrapper scripts on the host) |
-| CCache volume | named volume `lbp1-ccache` at `/ccache` (shared by compiling images) |
+| Compiler cache | **none** — no ccache, no `lbp1-ccache` volume; every build container gets `CCACHE_DISABLE=1` and images are always built with `--no-cache` (see "Build policy") |
+| RAM work tree | compiling services mount a tmpfs at `/tmp` (`LBP_TMPFS_SIZE`, default `10g`); the build scripts pass `docker run --tmpfs /tmp:exec,mode=1777,size=...` themselves and honour `LBP_TMPFS=0` |
 | RPCS3/firmware volume | named volume `lbp1-rpcs3-config` at `/config` (`XDG_CONFIG_HOME=/config`, so config, `dev_flash`, `dev_hdd0` live in `/config/rpcs3/`); shared by `rpcs3`, `wine-runner` and `linux-vk` |
 | Working dir | `/work` |
 | User | `"${UID:-1000}:${GID:-1000}"` (the scripts export the real host UID/GID; files written to `/out` or `/work` are owned by you) |
 | Privileges | never `privileged`; SELinux `label=disable` (see below) |
 | Resources | per-service `cpus` / `mem_limit`, overridable via env, e.g. `WIN_BUILDER_CPUS`, `WIN_BUILDER_MEM`, `TOOLS_MEM`, `RPCS3_CPUS` |
 | Profiles | `static`, `windows`, `windows-fallback`, `linux`, `oracle`, `phaseB` |
-
-Images should also keep `/ccache` writable by an arbitrary UID (the wrapper
-scripts best-effort `chown` its top directory to the host UID on first use).
 
 ### Build contexts and `.dockerignore`
 
@@ -85,11 +83,48 @@ This is mirrored in the Makefile (`WIN_BUILDER_BUILD_ARGS`) and in
 Studio licence terms redirect. Do not remove the acceptance without the
 owner's consent.
 
+## Build policy: RAM work trees, no cache
+
+| Knob | Default | Meaning |
+|---|---|---|
+| `LBP_TMPFS` | `1` | Build in a tmpfs mounted at `/tmp` inside the container (`WORK=/tmp/lbp-build`): the ps3recomp snapshot, the LittleBigRecomp copy, the lifted tree, the CMake build dir and all objects live in RAM; only the package and logs are written back to `out/`. `LBP_TMPFS=0` is the explicit opt-out (old on-disk behaviour under `/out/dist-win-work`). There is **no silent fallback** to disk. |
+| `LBP_TMPFS_SIZE` | `10g` | Size of that tmpfs (docker size suffix `k`/`m`/`g`). Must hold the work tree; the compilers also run inside it. |
+| `BUILD_JOBS` | `8` | Parallel compile jobs (unchanged default). |
+| `LBP_DIST_REUSE` | `0` | `1` opts into reusing the previous lift in `out/dist-win-work/lifted` (written only when `REUSE=1`, validated by the `lift-info.txt` marker). **Not reproducible** — a developer convenience; the default is a fresh lift every build. |
+| `LBP_DRY_RUN` | `0` | `1` prints the exact `docker run` command instead of running it. |
+
+**Memory guard.** Before a build container starts, the host wrapper reads
+`MemAvailable` from `/proc/meminfo` and requires
+
+```
+MemAvailable >= LBP_TMPFS_SIZE + BUILD_JOBS * 2.2 GB
+```
+
+If not, it aborts with a message telling you to lower `BUILD_JOBS`, lower
+`LBP_TMPFS_SIZE`, or set `LBP_TMPFS=0`. It never silently switches to disk.
+On hosts without `/proc/meminfo` (macOS/Windows Docker Desktop) the guard is
+skipped with a notice; size the tmpfs and jobs yourself there. The same
+formula sets the container's `--memory` limit, because tmpfs pages are charged
+to the container cgroup.
+
+On a 30 GB shared host the default 10g tmpfs + 8 jobs needs ~27.6 GB, so the
+guard will usually ask you to pick e.g. `BUILD_JOBS=4 LBP_TMPFS_SIZE=6g` (or
+`LBP_TMPFS=0`). That is intended: RAM builds are fast but budgeted.
+
+**No cache, ever.** ccache is removed from the build flow: no `CCACHE_DIR`, no
+`lbp1-ccache` volume mounts, no `CMAKE_*_COMPILER_LAUNCHER=ccache`. Images
+built before this policy may still contain the binary, so every build
+container exports `CCACHE_DISABLE=1`. Image builds always pass `--no-cache`
+(`docker compose build --no-cache`, `no_cache: true` in `docker/compose.yml`)
+so images are fresh and predictable. `make clean CLEAN_VOLUMES=1` still
+removes a leftover `lbp1-ccache` volume if one exists. Only the explicit
+`LBP_DIST_REUSE=1` dev opt-in keeps a derived artefact between builds.
+
 ## Quick start
 
 ```sh
 make help                 # list targets and images
-make images               # build all Phase A images (takes a while)
+make images               # build all Phase A images (--no-cache, takes a while)
 make lift                 # run LittleBigRecomp/tools/relift.sh in lbp1:tools
 make win-build            # Windows cross-build in lbp1:win-builder (see below)
 make static-audit         # run ps3recomp static audits (non-fatal summary)
@@ -106,6 +141,7 @@ make rpcs3-firmware       # install /disc/PS3_UPDATE/PS3UPDAT.PUP into the named
 make rpcs3-run            # run RPCS3 on /iso/lbp1.iso (override LBP_RPCS3_TARGET=/disc)
 make wine-smoke           # run LittleBigRecomp.exe under Wine (smoke only)
 make clean                # remove out/, lifted trees, build dirs (game data untouched)
+make dist-win             # fresh Vulkan Windows package -> ./dist/win (RAM build)
 ```
 
 Targets check that the required image exists and fail with the exact build
@@ -134,6 +170,23 @@ modified and no submodule change is needed.** The derived `game/` and nested
 `ps3recomp/` paths never exist in the real submodule; an optional upstream
 cleanup would be to let `relift.sh` read `PS3RECOMP_DIR` / `GAME_DIR` from
 the environment.
+
+### `make dist-win`
+
+`docker/scripts/dist-win.sh` (host) checks the RAM guard, then starts
+`lbp1:win-builder-vk` (or `win-builder` for `LBP_RSX_BACKEND=d3d12`) with an
+explicit `docker run --tmpfs /tmp:exec,mode=1777,size=$LBP_TMPFS_SIZE`.
+`docker/scripts/container/dist-win.sh` stages the `ps3recomp` snapshot
+(`git archive` of `origin/lbp` plus the portability patches), the
+`LittleBigRecomp` copy and a **fresh** lift in `/tmp/lbp-build/dist-win-work`,
+cross-compiles there, and writes only the package (`out/dist-win`) and logs
+(`out/dist-win-work/{lift,configure}.log`, `build-info.txt`) back to `/out`.
+The host wrapper copies `out/dist-win` to `dist/win`. With `LBP_TMPFS=0` the
+work tree is `out/dist-win-work` on disk again. With `LBP_DIST_REUSE=1` the
+lifted tree and its `lift-info.txt` marker are kept in
+`out/dist-win-work/lifted` and reused when the marker matches (EBOOT sha256,
+ps3recomp commit, patch-set hash, knobs); this is an explicit developer
+opt-in and is not a reproducible build.
 
 ### `make win-build`
 
@@ -192,9 +245,10 @@ lifted trees, dumps).
    Keep the context `docker/<name>`; never copy the repo or game data in.
 2. Add a service to `docker/compose.yml` using the `x-image-defaults` anchor:
    `image: lbp1:<name>`, `profiles: ["<profile>"]`,
-   `build: { context: ./<name> }`, the standard mounts, env and any named
-   volume, plus `cpus`/`mem_limit` with `${<NAME>_CPUS:-N}` /
-   `${<NAME>_MEM:-...}`.
+   `build: { context: ./<name>, no_cache: true }`, the standard mounts, env
+   (`CCACHE_DISABLE: "1"`, no ccache) and any named volume, plus
+   `cpus`/`mem_limit` with `${<NAME>_CPUS:-N}` / `${<NAME>_MEM:-...}`. If the
+   image compiles, add the `tmpfs: ["/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"]` entry.
 3. Add `<name>` to `known_services` and `service_profile` in
    `docker/scripts/_common.sh`, to `IMAGES` in the root `Makefile`, and to the
    table/help in this README + `docker/scripts/help.sh`. Add it to the `all`
@@ -237,9 +291,9 @@ Other permission notes:
   and the scripts exporting the real host `UID`/`GID`. If `out/` does not
   exist Docker would create it as root; the wrapper scripts `mkdir -p out`
   first (do the same if calling compose directly).
-* **Named volumes** `lbp1-ccache` / `lbp1-rpcs3-config` are created by Docker.
-  The wrapper scripts best-effort `chown` `/ccache` to your UID before using
-  an image; `/config` is populated by RPCS3 running as your UID.
+* **Named volume** `lbp1-rpcs3-config` is created by Docker; `/config` is
+  populated by RPCS3 running as your UID. (No `lbp1-ccache`: ccache is not
+  used; `make clean CLEAN_VOLUMES=1` removes an old one if present.)
 * **`bwrap`/rootless Docker** may remap UIDs; set `UID=... GID=...` in the
   environment manually only if you know your mapping (`user:` reads
   `UID`/`GID`; the scripts export the real host values).

@@ -31,7 +31,7 @@
 #     the commits in glslang's known_good.json; CMake config installed)
 #
 # Toolchain files installed in /opt/toolchains; LBP_WIN_TOOLCHAIN points at the
-# active one. ccache uses /ccache (mount the shared volume lbp1-ccache there).
+# active one. No ccache: builds never use a compiler cache.
 
 ARG TOOLCHAIN=xwin
 
@@ -66,7 +66,6 @@ ARG APT_PYTHON3=3.12.3-0ubuntu2.1
 ARG APT_PIP=24.0+dfsg-1ubuntu1.3
 ARG APT_VENV=3.12.3-0ubuntu2.1
 ARG APT_GIT=1:2.43.0-1ubuntu7.5
-ARG APT_CCACHE=4.9.1-1
 ARG APT_PKGCONFIG=1.8.1-2build1
 ARG APT_NASM=2.16.01-1build1
 ARG APT_CACERT=20261130ubuntu0.24.04.1
@@ -88,7 +87,6 @@ ARG APT_PYTHON3
 ARG APT_PIP
 ARG APT_VENV
 ARG APT_GIT
-ARG APT_CCACHE
 ARG APT_PKGCONFIG
 ARG APT_NASM
 ARG APT_CACERT
@@ -97,8 +95,7 @@ ARG APT_XZ
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
-    LC_ALL=C.UTF-8 \
-    CCACHE_DIR=/ccache
+    LC_ALL=C.UTF-8
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates=${APT_CACERT} \
@@ -110,7 +107,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-pip=${APT_PIP} \
         python3-venv=${APT_VENV} \
         git=${APT_GIT} \
-        ccache=${APT_CCACHE} \
         pkg-config=${APT_PKGCONFIG} \
         nasm=${APT_NASM} \
     && rm -rf /var/lib/apt/lists/*
@@ -126,8 +122,8 @@ RUN set -eux; \
     if getent group ubuntu >/dev/null; then groupdel ubuntu || true; fi; \
     groupadd -g "${GID}" dev; \
     useradd -m -u "${UID}" -g "${GID}" -s /bin/bash dev; \
-    mkdir -p /work /ccache; \
-    chown -R dev:"${GID}" /work /ccache
+    mkdir -p /work; \
+    chown -R dev:"${GID}" /work
 
 WORKDIR /work
 

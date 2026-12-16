@@ -37,8 +37,8 @@ Build context is `docker/win-builder/` only (never the repo root).
 - Ubuntu 24.04, non-root user `dev` (build args `UID`/`GID`, default 1000),
   `WORKDIR /work`.
 - CMake 3.28.3, Ninja 1.11.1, Python 3.12 + the packages in
-  `ps3recomp/requirements.txt`, git, ccache (`CCACHE_DIR=/ccache`, intended as
-  the shared docker volume `lbp1-ccache`), pkg-config, nasm.
+  `ps3recomp/requirements.txt`, git, pkg-config, nasm. No ccache: builds
+  never use a compiler cache.
 - xwin variant: Ubuntu `clang-20` / `llvm-20` / `lld-20` (symlinked as
   `clang-cl`, `lld-link`, `llvm-lib`, `llvm-rc`, `llvm-mt`), because the
   current MSVC STL requires Clang 19+. The xwin splat includes the debug CRT
@@ -67,10 +67,10 @@ Build context is `docker/win-builder/` only (never the repo root).
 ```sh
 # Build the runtime + CMake test targets for Windows x64
 docker run --rm \
+    --tmpfs /tmp:exec,mode=1777,size=10g \
     -v "$PWD/ps3recomp:/work" \
-    -v lbp1-ccache:/ccache \
     lbp1:win-builder \
-    /usr/local/bin/build-ps3recomp-win.sh /work /work/build-win
+    /usr/local/bin/build-ps3recomp-win.sh /work /tmp/lbp-build/build-win
 
 # Smoke test (mounting a ps3recomp source tree at /work)
 docker run --rm -v "$PWD/ps3recomp:/work" lbp1:win-builder

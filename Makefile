@@ -2,6 +2,18 @@
 # Targets are thin wrappers; all logic lives in docker/scripts/*.sh.
 # (Makefile chosen over a standalone bash wrapper because `make help` and
 # tab-completable `image-<name>` / `shell-<name>` targets are expected here.)
+#
+# Build knobs (see docker/README.md):
+#   LBP_TMPFS=1 (default)  compile in a tmpfs work tree at /tmp inside the
+#                          container, copy only outputs back to out/.
+#   LBP_TMPFS=0            explicit opt-out: build on disk (old behaviour).
+#   LBP_TMPFS_SIZE=10g     tmpfs size; the host wrapper aborts if MemAvailable
+#                          is less than tmpfs size + BUILD_JOBS * 2.2 GB.
+#   BUILD_JOBS=8           parallel compile jobs (default unchanged).
+#   LBP_DIST_REUSE=1       opt-in reuse of the previous lift (NOT reproducible;
+#                          default 0 = fresh lift every build).
+#   LBP_DRY_RUN=1          print the exact docker command, run nothing.
+# Images are always built with --no-cache; ccache is never used.
 
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -68,3 +80,13 @@ static-audit:
 
 clean:
 	@bash docker/scripts/clean.sh
+
+# `make -n` cannot see inside the thin wrapper scripts, so print the command
+# shape here (the exact line is printed by `LBP_DRY_RUN=1 make <target>`).
+ifeq ($(filter n,$(MAKEFLAGS)),n)
+$(info [make -n] image builds:  docker compose -f docker/compose.yml --profile <profile> build --no-cache <service>)
+$(info [make -n] dist-win:      docker run --rm -T --pull never --user UID:GID --workdir /work --security-opt label=disable --init --cpus <n> --tmpfs /tmp:exec,mode=1777,size=$${LBP_TMPFS_SIZE:-10g} --memory <tmpfs+BUILD_JOBS*2.2GB> -e HOME=/tmp -e CCACHE_DISABLE=1 -v <repo>:/work -v <repo>/lbp1disc:/disc:ro -v <repo>/lbp1.iso:/iso/lbp1.iso:ro -v <repo>/out:/out lbp1:win-builder-vk bash /work/docker/scripts/container/dist-win.sh)
+$(info [make -n] win-build:     same docker run with lbp1:win-builder (win-build.sh))
+$(info [make -n] linux-vk-test: same docker run with lbp1:linux-vk (linux-vk-test.sh))
+$(info [make -n] exact command: run `LBP_DRY_RUN=1 make <target>`)
+endif

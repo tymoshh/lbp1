@@ -2,9 +2,15 @@
 # Host wrapper: cross-build the drop-in Windows package into ./dist/win/.
 # The project builds VULKAN ONLY (default, lbp1:win-builder-vk); the legacy
 # D3D12 package is opt-in (LBP_RSX_BACKEND=d3d12 -> ./dist/win-d3d12/). Reproduces the lift
-# (if missing or its marker is stale), Windows build and package inside the
+# (always fresh unless LBP_DIST_REUSE=1), Windows build and package inside the
 # selected win-builder image using the lbp snapshot of ps3recomp archived from
 # $LBP_PS3RECOMP_REF (default origin/lbp); submodules are never modified.
+#
+# Builds run in a RAM work tree (tmpfs /tmp inside the container); the host
+# checks free RAM first and aborts rather than falling back to disk. Knobs:
+# LBP_TMPFS (default 1, 0 = on disk), LBP_TMPFS_SIZE (default 10g),
+# BUILD_JOBS (default 8), LBP_DIST_REUSE (default 0; 1 reuses a previous lift,
+# not reproducible). Images are built with --no-cache and ccache is disabled.
 set -euo pipefail
 # shellcheck source=docker/scripts/_common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
@@ -29,7 +35,6 @@ esac
 
 require_image "$WIN_SERVICE"
 prepare_out
-ensure_ccache_volume "$WIN_SERVICE"
 
 # Guarded rm -rf: only paths strictly inside an allowed root.
 safe_rm_rf_under() {
@@ -55,7 +60,7 @@ case "$CONT_PKG" in
   *) echo "ERROR: LBP_DIST_PKG must be a container path under /out (got '$CONT_PKG')" >&2; exit 1 ;;
 esac
 
-run_args=(run --rm -T --pull never)
+run_args=()
 run_args+=(-e "LBP_RSX_BACKEND=$RSX_BACKEND")
 run_args+=(-e "LBP_DIST_PKG=$CONT_PKG")
 for var in \
@@ -70,7 +75,9 @@ for var in \
 done
 
 mkdir -p "$ROOT_DIR/out"
-compose_p windows "${run_args[@]}" "$WIN_SERVICE" bash /work/docker/scripts/container/dist-win.sh
+build_container_run "$WIN_SERVICE" "${run_args[@]}" -- \
+  bash /work/docker/scripts/container/dist-win.sh
+[ "${LBP_DRY_RUN:-0}" = "1" ] && exit 0
 
 if [ ! -f "$OUT_PKG/LittleBigRecomp.exe" ]; then
   echo "ERROR: container did not produce ${OUT_PKG#$ROOT_DIR/}/LittleBigRecomp.exe" >&2

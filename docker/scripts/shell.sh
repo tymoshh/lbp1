@@ -18,7 +18,6 @@ profile="$(service_profile "$service")" || {
 
 require_image "$service"
 prepare_out
-ensure_ccache_volume "$service"
 
 # Use bash if the image has it, else sh; --entrypoint avoids image entrypoints
 # intended for batch commands.

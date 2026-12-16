@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Runs INSIDE lbp1:win-builder (xwin + clang-cl default).
+# Runs INSIDE lbp1:win-builder (xwin + clang-cl default). The wrapper mounts
+# a tmpfs at /tmp (LBP_BUILD_ROOT, default /tmp/lbp-build) and disables ccache;
+# build trees belong there, results under /work/out.
 set -euo pipefail
+export CCACHE_DISABLE=1
 
 find_generic_script() {
   local cand

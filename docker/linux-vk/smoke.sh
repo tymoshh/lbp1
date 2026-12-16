@@ -2,7 +2,7 @@
 # lbp1:linux-vk smoke test.
 #
 # Expects the ps3recomp source tree mounted at /work (bind mount, rw):
-#   docker run --rm -v /path/to/ps3recomp:/work -v lbp1-ccache:/ccache lbp1:linux-vk
+#   docker run --rm -v /path/to/ps3recomp:/work lbp1:linux-vk
 #
 # Exits 0 only if the toolchain, lavapipe Vulkan, a real ps3recomp_host build,
 # the C/CTest suites, every headless Vulkan host mode (fixed-function and
@@ -21,8 +21,8 @@ HOST_BIN="$BUILD/ps3recomp_host"
 
 [ -f "$SRC/CMakeLists.txt" ] || fail "ps3recomp CMakeLists.txt not found at $SRC (mount sources at /work)"
 [ -d "$SRC/runtime/host" ] || fail "$SRC does not look like the ps3recomp source tree"
-command -v ccache >/dev/null 2>&1 && export CCACHE_DIR="${CCACHE_DIR:-/ccache}"
-[ -w "${CCACHE_DIR:-/ccache}" ] || echo "warning: ${CCACHE_DIR:-/ccache} is not writable by $(id -un); ccache disabled"
+# No compiler cache, ever.
+export CCACHE_DISABLE=1
 
 say "toolchain"
 clang-18 --version | head -1
@@ -45,7 +45,6 @@ print("python deps: pycryptodome", Crypto.__version__,
 PY
 valgrind --version
 gdb --version | head -1
-ccache --version | head -1
 xvfb-run --help >/dev/null 2>&1 || fail "xvfb-run missing"
 command -v xauth >/dev/null 2>&1 || fail "xauth missing"
 echo "xvfb + xauth: present"
@@ -68,12 +67,6 @@ CFG_ARGS=(
     -DPS3RECOMP_RSX_VULKAN=ON
     -DPS3RECOMP_BUILD_TESTS=ON
 )
-if command -v ccache >/dev/null 2>&1 && [ -w "${CCACHE_DIR:-/ccache}" ]; then
-    CFG_ARGS+=(
-        -DCMAKE_C_COMPILER_LAUNCHER=ccache
-        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-    )
-fi
 cmake "${CFG_ARGS[@]}" 2>&1 | tee /tmp/smoke-configure.log
 grep -q "Vulkan:.*RSX backend enabled" /tmp/smoke-configure.log \
     || fail "CMake did not enable the Vulkan RSX backend"

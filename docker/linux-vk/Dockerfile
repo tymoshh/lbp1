@@ -5,7 +5,7 @@
 #
 # Mounts at run time:
 #   -v /path/to/ps3recomp:/work       (rw; sources, build dir)
-#   -v lbp1-ccache:/ccache            (shared compiler cache)
+# No ccache: builds never use a compiler cache.
 # Never bake game data, keys or firmware into the image.
 
 FROM ubuntu:24.04
@@ -22,8 +22,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     LIBGL_ALWAYS_SOFTWARE=1 \
-    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-    CCACHE_DIR=/ccache
+    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -48,7 +47,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         xauth \
         gdb \
         valgrind \
-        ccache \
     && rm -rf /var/lib/apt/lists/*
 
 # Python tool dependencies from ps3recomp/requirements.txt (copied into the
@@ -74,15 +72,11 @@ RUN set -eux; \
     if ! getent passwd dev >/dev/null; then \
         useradd -m -u "${USER_UID}" -g "${USER_GID}" -s /bin/bash dev; \
     fi; \
-    mkdir -p /work /ccache; \
-    chown -R "${USER_UID}:${USER_GID}" /work /ccache /home/dev
+    mkdir -p /work; \
+    chown -R "${USER_UID}:${USER_GID}" /work /home/dev
 
 COPY smoke.sh /usr/local/bin/smoke.sh
 RUN chmod 0755 /usr/local/bin/smoke.sh
 
 WORKDIR /work
 USER dev
-
-# Named volume used for ccache; ownership is copied from /ccache when a new
-# empty volume is created (or the host mount must be writable by the dev UID).
-VOLUME ["/ccache"]
