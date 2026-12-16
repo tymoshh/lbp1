@@ -1,0 +1,219 @@
+diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
+index eeb24f1..6872433 100644
+--- a/runtime/syscalls/sys_timer.c
++++ b/runtime/syscalls/sys_timer.c
+@@ -12,6 +12,9 @@
+ #include "../memory/vm.h"
+ #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
+ #include <string.h>
++#ifndef _WIN32
++#include <sched.h>    /* sched_yield() -- PS3_USLEEP0_YIELD host yield seam */
++#endif
+ #include <stdlib.h>
+ 
+ /* ---------------------------------------------------------------------------
+@@ -336,6 +339,169 @@
+     return actual;
+ }
+ 
++/* --- usleep request histogram (PS3_USLEEP_HIST) ---------------------------
++ *
++ * Six buckets of the REQUESTED usec plus the calls that took the yield path,
++ * printed as per-second DELTAS:
++ *   [USLEEP] b0=N b1_9=N b10=N b11_99=N b100_999=N b1000p=N yield0=N
++ * b0 is every usec==0 call; yield0 is the subset that ran a host yield (the
++ * streak naps are counted in b0 only). Counters are relaxed atomics: this is a
++ * diagnostic, and a lost increment under a race cannot change the shape of a
++ * histogram fed by millions of calls per second.
++ *
++ * Print hook: the 1-second window test inside sys_timer_usleep, the same place
++ * the [POLLTOP] window print happens. The [GUEST] 1 Hz line lives in
++ * runtime/ppu/tests/boot_main.cpp and is gated by PS3_GUEST_PROF, so this knob
++ * does not depend on it and works on every backend and platform. A clock read
++ * costs ~20-30 ns, so the window is tested at most once per
++ * UH_CLOCK_CHECK_CALLS calls (the line lands within a few ms of the second
++ * boundary) and only one thread prints per window. A second with no usleep call
++ * at all prints nothing; for a polling guest that never happens.
++ *
++ * Default OFF (unset/empty/0): no counters, no clock read, no output.
++ * -------------------------------------------------------------------------*/
++#define UH_CLOCK_CHECK_CALLS 4096u   /* hot-path clock reads per printed second */
++enum { UH_B0, UH_B1_9, UH_B10, UH_B11_99, UH_B100_999, UH_B1000P, UH_N };
++static uint64_t uh_cnt[UH_N];        /* cumulative, relaxed atomic */
++static uint64_t uh_prev[UH_N];       /* snapshot for the per-second delta */
++static uint64_t uh_yield0, uh_yield0_prev;
++static unsigned uh_lock;             /* one printer wins each window */
++static uint64_t uh_win;              /* window start, monotonic us */
++static int s_uh_read = 0, s_uh_on = 0;
++static PPU_THREAD_LOCAL uint32_t uh_since_check;
++
++static int uh_hist_enabled(void)
++{
++    if (!s_uh_read) {
++        s_uh_on = ps3_env_flag_on("PS3_USLEEP_HIST") ? 1 : 0;
++        s_uh_read = 1;               /* benign race, as above */
++    }
++    return s_uh_on;
++}
++
++static int uh_bucket(uint64_t usec)
++{
++    if (usec == 0)   return UH_B0;
++    if (usec <= 9)   return UH_B1_9;
++    if (usec == 10)  return UH_B10;
++    if (usec <= 99)  return UH_B11_99;
++    if (usec <= 999) return UH_B100_999;
++    return UH_B1000P;
++}
++
++static void uh_add(int b) { __atomic_fetch_add(&uh_cnt[b], 1u, __ATOMIC_RELAXED); }
++
++static void uh_print_window(void)
++{
++    uint64_t now = ub_now_us();
++    if (!uh_win) { uh_win = now; return; }
++    if (now - uh_win < 1000000ULL) return;
++    /* Only one printer per window: the second thread to arrive leaves the
++     * delta to whoever holds the flag, so a line is never printed twice. */
++    if (__atomic_exchange_n(&uh_lock, 1u, __ATOMIC_RELAXED)) return;
++    uint64_t d[UH_N];
++    for (int i = 0; i < UH_N; i++) {
++        uint64_t c = __atomic_load_n(&uh_cnt[i], __ATOMIC_RELAXED);
++        d[i] = c - uh_prev[i]; uh_prev[i] = c;
++    }
++    uint64_t cy = __atomic_load_n(&uh_yield0, __ATOMIC_RELAXED);
++    uint64_t dy = cy - uh_yield0_prev; uh_yield0_prev = cy;
++    fprintf(stderr, "[USLEEP] b0=%llu b1_9=%llu b10=%llu b11_99=%llu b100_999=%llu"
++                    " b1000p=%llu yield0=%llu\n",
++            (unsigned long long)d[UH_B0], (unsigned long long)d[UH_B1_9],
++            (unsigned long long)d[UH_B10], (unsigned long long)d[UH_B11_99],
++            (unsigned long long)d[UH_B100_999], (unsigned long long)d[UH_B1000P],
++            (unsigned long long)dy);
++    fflush(stderr);
++    uh_win = now;
++    __atomic_store_n(&uh_lock, 0u, __ATOMIC_RELAXED);
++}
++/* --- usleep(0) as a scheduler yield (PS3_USLEEP0_YIELD) -------------------
++ *
++ * Real LV2 treats sys_timer_usleep(0) as "hand the core to another runnable
++ * thread": it is a yield, not a sleep. The implementation above returns
++ * immediately for usec == 0, so a guest that polls with usleep(0) keeps the
++ * host core for itself. LBP's main thread does exactly that in the owner's
++ * logs (~5e6 syscall-141 calls/s, 0.2-0.4 us each = 1 to 1.7 of the 4-core
++ * budget) and starves the producer threads that hold the frame.
++ *
++ * With the knob ON a zero-argument call does what LV2 means:
++ *   - a host yield (SwitchToThread() on Windows, sched_yield() elsewhere),
++ *     never a spin and never a sleep;
++ *   - plus ONE bounded real nap at the end of a long streak: after
++ *     U0_YIELD_STREAK_N consecutive usec == 0 calls on the same host thread
++ *     (no other syscall-141 argument between them) this thread sleeps
++ *     U0_STREAK_SLEEP_US. A yield only hands the core to a READY sibling, so
++ *     on a 4-core host where every runnable thread is a poller the yield
++ *     returns at once and the core is still burned; the periodic nap is the
++ *     part that guarantees the producers run. Both values are constants below.
++ *
++ * Default OFF (unset/empty/0) = byte-identical old behaviour: the call returns
++ * immediately and no state is touched at all. State is per host thread (TLS),
++ * because sys_timer_usleep is called from several guest threads. The call still
++ * runs ub_reset(), so the backoff patch behaves exactly as before.
++ * -------------------------------------------------------------------------*/
++#define U0_YIELD_STREAK_N   2000u   /* consecutive usec==0 calls on one thread */
++#define U0_STREAK_SLEEP_US  50ULL   /* bounded nap at the end of a long streak */
++
++static int s_u0_read = 0;
++static int s_u0_on   = 0;
++
++static PPU_THREAD_LOCAL uint32_t s_u0_streak;   /* consecutive usec==0 calls */
++
++static int u0_yield_enabled(void)
++{
++    if (!s_u0_read) {
++        s_u0_on = ps3_env_flag_on("PS3_USLEEP0_YIELD") ? 1 : 0;
++        /* Benign race, same pattern as the other env caches in this file:
++         * every thread parses the same environment to the same value. */
++        s_u0_read = 1;
++    }
++    return s_u0_on;
++}
++
++static void u0_reset(void) { s_u0_streak = 0; }
++
++/* Portable yield seam: the LV2 meaning of usleep(0). No spin, no sleep. */
++static void u0_host_yield(void)
++{
++#ifdef _WIN32
++    SwitchToThread();
++#else
++    sched_yield();
++#endif
++}
++
++/* Bounded real sleep, reusing the existing blocking sleep helpers so a nap
++ * burns no core. Reached at most once per U0_YIELD_STREAK_N yields. */
++static void u0_real_sleep(uint64_t usec)
++{
++#ifdef _WIN32
++    ensure_qpc_init();
++    int64_t deadline = sleep_deadline_usec(usec);
++    HANDLE timer = sleep_timer_get();
++    if (timer) sleep_long_timer(timer, deadline);
++    else        sleep_long_fallback(deadline);
++#else
++    struct timespec ts;
++    ts.tv_sec  = (time_t)(usec / 1000000);
++    ts.tv_nsec = (long)((usec % 1000000) * 1000);
++    nanosleep(&ts, NULL);
++#endif
++}
++
++static void u0_zero_call(void)
++{
++    if (++s_u0_streak >= U0_YIELD_STREAK_N) {
++        u0_real_sleep(U0_STREAK_SLEEP_US);
++        s_u0_streak = 0;             /* restart the streak after the nap */
++    } else {
++        u0_host_yield();
++        if (s_uh_on) __atomic_fetch_add(&uh_yield0, 1u, __ATOMIC_RELAXED);
++    }
++}
++
++
+ 
+ /* ---------------------------------------------------------------------------
+  * PPU timebase (mftb/mftbu) -- THE guest clock.
+@@ -622,6 +788,17 @@
+         extern void ppu_log_host_chain(const char*);
+         ppu_log_host_chain("usleep1ms"); } }
+ 
++    /* PS3_USLEEP_HIST: histogram the REQUESTED usec and print the per-second
++     * delta from this hook -- the same 1-second place [POLLTOP] prints from.
++     * Off (default) = one cached flag test, no counters, no clock read. */
++    if (uh_hist_enabled()) {
++        uh_add(uh_bucket(usec));
++        if (++uh_since_check >= UH_CLOCK_CHECK_CALLS) {
++            uh_since_check = 0;
++            uh_print_window();
++        }
++    }
++
+     /* Adaptive backoff (PS3_USLEEP_BACKOFF_US, 0 = off = exact old behaviour):
+      * escalate the real sleep of a tight short-poll streak toward the cap.
+      * Off, or a non-poll request, sleeps exactly `usec` as before -- and off
+@@ -630,6 +807,16 @@
+     const int ub_on = ub_cap_us() > 0;
+     if (ub_on) actual_us = ub_next_actual_us(usec);
+ 
++    /* PS3_USLEEP0_YIELD: usec == 0 means "yield to the scheduler" in real LV2.
++     * Off (default) = byte-identical old behaviour: return at once, nothing
++     * touched. On = host yield, or one bounded nap at the end of a long
++     * streak; ub_reset() still runs so the backoff state is unchanged. A
++     * non-zero argument breaks the yield streak. */
++    if (u0_yield_enabled()) {
++        if (usec == 0) { u0_zero_call(); ub_reset(); }
++        else u0_reset();
++    }
++
+ #ifdef _WIN32
+     if (usec > 0) {
+         ensure_qpc_init();

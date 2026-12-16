@@ -98,7 +98,8 @@ patchstack_verify_sentinels() {
     fi
   done
   for pat in "PS3RECOMP_VK_BATCH:libs/video/rsx_vulkan_backend.c" \
-             "fp_wpos:libs/video/rsx_fp_decompiler.c"; do
+             "fp_wpos:libs/video/rsx_fp_decompiler.c" \
+             "PS3_USLEEP0_YIELD:runtime/syscalls/sys_timer.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

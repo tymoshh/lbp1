@@ -33,7 +33,8 @@ so it is part of the base for the runtime patches below.
 | 17 | `ps3recomp-lbp-asynclog.patch` | both | Buffered stderr (1 MiB, flushed every 250 ms, at exit and before a crash report), `PS3RECOMP_LOG_ASYNC=0` restores the old behaviour (runtime-only). |
 | 18 | `ps3recomp-lbp-statsv2.patch` | both | STATS v2 (`pres=`/`rbms=`/`fp50/90/99=`), 1 Hz `[GUEST]` line, per-thread syscall/poll counters, present readback gate (`PS3RECOMP_VK_PRESENT_READBACK`), sampler fix (runtime-only). |
 | 19 | `ps3recomp-lbp-usleepbackoff.patch` | both | Adaptive backoff for tight sub-100 us `sys_timer_usleep` polls (`PS3_USLEEP_BACKOFF_US`, runtime default OFF, launcher sets 20); spin-tail QPC liveness fix (runtime-only, depends on statsv2 context). |
-| 20 | `ps3recomp-lbp-bisect.patch` | vulkan | Pipeline-bisect cuts (`PS3RECOMP_BISECT=skipdraw,skiptex,skipengine`) + STATS `eng=`/`vrec=`/`drain=` fields behind `PS3RECOMP_VK_STATS` (runtime-only, Vulkan-only). |
+| 20 | `ps3recomp-lbp-usleepyield.patch` | both | `sys_timer_usleep(0)` becomes a real host scheduler yield (`PS3_USLEEP0_YIELD`) with a bounded streak nap, plus a per-second usleep request histogram `[USLEEP]` (`PS3_USLEEP_HIST`) (runtime-only, not lift-hashed). |
+| 21 | `ps3recomp-lbp-bisect.patch` | vulkan | Pipeline-bisect cuts (`PS3RECOMP_BISECT=skipdraw,skiptex,skipengine`) + STATS `eng=`/`vrec=`/`drain=` fields behind `PS3RECOMP_VK_STATS` (runtime-only, Vulkan-only). |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -161,10 +162,27 @@ Patches 13-15 in `out/` are the merge-ready versions:
 - **Review state:** conditional pass. F1-F4 of review v5-2 applied (F3: cap 20; F4: runtime default off). Unverified on Windows and RTX.
 
 
+## ps3recomp-lbp-usleepyield (runtime, shared sys_timer; usleep(0) as a scheduler yield + request histogram)
+
+- **File:** `docker/patches/ps3recomp-lbp-usleepyield.patch` (1 file: `runtime/syscalls/sys_timer.c`, 4 hunks).
+- **Order:** after `usleepbackoff` (its hunks sit on the backoff context in `sys_timer.c`). `dist-win.sh` line right after the `usleepbackoff` line; added to the same preflight `for _p` loop and to the `make patch-check` sentinel list. No patch applied after it touches `sys_timer.c`.
+- **Applies to:** all backends (`sys_timer.c` is generic runtime code). Runtime-only: NOT in the lift `PATCH_HASH`, no relift needed. Portable: the yield is a guarded seam (`SwitchToThread()` under `#ifdef _WIN32`, `sched_yield()` elsewhere) with no Win32-only behaviour.
+- **Purpose:** real LV2 treats `sys_timer_usleep(0)` as a scheduler yield; this runtime returned immediately for `usec == 0`, so a guest that busy-polls with `usleep(0)` keeps the host core for itself. Four owner logs show ~5e6 syscall-141 calls/s at 0.2-0.4 us each (1 to 1.7 of the 4-core budget), and the starved threads are the producers that hold the frame. With the knob on, a zero-argument call yields the core; after `U0_YIELD_STREAK_N` (2000) consecutive `usec == 0` calls on the same host thread with no other syscall-141 argument between, it takes one bounded `U0_STREAK_SLEEP_US` (50 us) real sleep through the existing blocking sleep helpers — a yield only hands the core to a *ready* sibling, so on a loaded 4-core host full of pollers the nap is what guarantees progress. No spin, no poll loop.
+- **Default: OFF in the runtime.** Both knobs unset/empty/`0` = byte-identical old behaviour (return at once, no counters, no clock read, no state touched). The Windows launcher enables both (`PS3_USLEEP0_YIELD=1`, `PS3_USLEEP_HIST=1`).
+- **Env knobs:**
+  - `PS3_USLEEP0_YIELD=1`: host yield for `usec == 0` + the streak nap. Constants `U0_YIELD_STREAK_N` = 2000 calls, `U0_STREAK_SLEEP_US` = 50 us. State is per host thread (TLS) because syscall 141 is called from several guest threads; a non-zero argument breaks the streak; `ub_reset()` still runs, so `usleepbackoff` behaves exactly as before.
+  - `PS3_USLEEP_HIST=1`: count calls by requested usec bucket `{0, 1-9, 10, 11-99, 100-999, >=1000}` plus `yield0` (the calls that ran a host yield), and print per-second deltas:
+    `[USLEEP] b0=N b1_9=N b10=N b11_99=N b100_999=N b1000p=N yield0=N`
+    Counters are relaxed atomics (diagnostic; a lost increment under a race cannot change the shape of a histogram fed by millions of calls/s). Printed from the 1-second hook inside `sys_timer_usleep` — the same place `[POLLTOP]` prints from. The `[GUEST]` 1 Hz line lives in `runtime/ppu/tests/boot_main.cpp` and is gated by `PS3_GUEST_PROF`, so this knob does not depend on it and works on every backend/platform. To keep the hot path cheap the window is tested at most once per `UH_CLOCK_CHECK_CALLS` (4096) calls, so the line lands within a few ms of the second boundary; one printer wins each window. A second with no usleep call prints nothing.
+- **Cost:** measured on this Linux host with a scratch harness (not committed): off = 7.5 ns per call (old immediate return); on = ~575 ns per call because `sched_yield()` is a syscall, plus ~50-60 us wall per streak nap. That extra cost is the price of handing the core to a ready sibling; the Windows `SwitchToThread()` cost is NOT measured. The knobs are off in the runtime and only paid when a build sets them.
+- **How to disable / roll back:** `PS3_USLEEP0_YIELD=0` and `PS3_USLEEP_HIST=0` in the launcher (no rebuild). To remove the patch: delete its `apply_patch` line, its entry in the preflight loop, and the `PS3_USLEEP0_YIELD` sentinel line in `docker/scripts/patchstack-lib.sh`; `usleepbackoff` stays valid alone.
+- **Review state:** reviewed by NSBuild mechanically (patch applies to the pinned `origin/lbp` snapshot through `make patch-check`, `bash -n` clean, markers present in the patched `sys_timer.c`). Behaviour checked on Linux with a scratch harness (6 checks, PASS). NOT measured on Windows or on the RTX 4070 SUPER run.
+
+
 ## ps3recomp-lbp-bisect (runtime, vulkan diagnostics; pipeline-bisect cuts + STATS fields)
 
 - **File:** `docker/patches/ps3recomp-lbp-bisect.patch` (7 files: `libs/video/rsx_bisect.c` (new), `libs/video/tests/test_rsx_bisect.c` (new), `libs/video/rsx_draw_engine.c|.h`, `libs/video/rsx_vulkan_backend.c`, `libs/video/cellGcmSys.c`, `CMakeLists.txt`).
-- **Order:** after `usleepbackoff`, applied inside the `RSX_BACKEND=vulkan` guard in `dist-win.sh` (last in the Vulkan list; counted in `VK_PATCH_HASH`, NOT in the lift `PATCH_HASH` — runtime-only).
+- **Order:** after `usleepbackoff` and `usleepyield`, applied inside the `RSX_BACKEND=vulkan` guard in `dist-win.sh` (last in the Vulkan list; counted in `VK_PATCH_HASH`, NOT in the lift `PATCH_HASH` — runtime-only).
 - **Applies to:** Vulkan backend only (the cut sites and the STATS line it extends are Vulkan-path code). Not in the lift hash; no relift needed.
 - **Purpose:** bisect the ~65–75 ms/frame bottleneck on the owner's RTX 4070 SUPER by cutting the RSX pipeline at one stage at a time while the game keeps running, and measure where the time goes with new per-window STATS fields.
 - **Env knobs:**
