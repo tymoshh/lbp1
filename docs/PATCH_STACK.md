@@ -23,12 +23,12 @@ so it is part of the base for the runtime patches below.
 | 7 | `ps3recomp-lbp-inputfix.patch` | both | Keyboard/`cellKb`/`cellKey2char` ABI corrections. |
 | 8 | `ps3recomp-lbp-spufix.patch` | both | SPU channel and timer fixes, SPU interpreter handoff tests. |
 | 9 | `ps3recomp-lbp-logfix.patch` | both | Runtime log levels (buffered stdout) across the PPU/HLE/RSX layers. |
-| 10 | `ps3recomp-lbp-vkstats.patch` | both | Opt-in Vulkan/engine perf counters (`PS3RECOMP_VK_STATS`), stderr only. |
+| 10 | `ps3recomp-lbp-vkstats.patch` | both | Opt-in Vulkan/engine perf counters (`PS3RECOMP_VK_STATS`), stderr only; the Windows launcher (`LittleBigRecomp.bat`) now enables it by default. |
 | 11 | `ps3recomp-lbp-micstub.patch` | both | cellMic / cellMusicUtility / cellSearchUtility offline stubs (lift-hashed: changes the HLE table). |
 | 12 | `ps3recomp-lbp-storefast.patch` | both | PPU vm_writeN store fast path + watch/PT env gating (lift-hashed: changes `tools/ppu_lifter.py`); applied right after micstub, all backends. |
 | 13 | `ps3recomp-lbp-wposfix.patch` | Vulkan only | PS3 WPOS window-coordinate conversion and derivative scaling for AA targets (`RSX_FP_DECOMPILE_FLAG_WPOS`, `fp_wpos` slot). Fixes deferred-lighting UVs on 2x1 AA targets. |
 | 14 | `ps3recomp-lbp-vksnap.patch` | Vulkan only | GPU depth/colour snapshots (`depth_argb`, `depth_r32f`, `color_copy`) with embedded SPIR-V, plus `PS3RECOMP_VK_SNAPSHOT_VERIFY`. Bypasses the shader cache. |
-| 15 | `ps3recomp-lbp-shadercache.patch` | Vulkan only | Shader variant key/descriptor (schema 2, `decomp_flags`), SPIR-V memo + disk cache + persisted `VkPipelineCache`, offline `shaders.pack`, automatic source digest in the ABI hash (`PS3RECOMP_VK_SHADER_CACHE_VERIFY`). |
+| 15 | `ps3recomp-lbp-shadercache.patch` | Vulkan only | Shader variant key/descriptor (schema 2, `decomp_flags`), SPIR-V memo + disk cache + persisted `VkPipelineCache`, offline `shaders.pack`, automatic source digest in the ABI hash (`PS3RECOMP_VK_SHADER_CACHE_VERIFY`); the Windows launcher now enables the disk cache by default (`PS3RECOMP_VK_SHADER_CACHE=1`). |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)

@@ -14,7 +14,7 @@ STATS lines are written through `ps3_log_errf` from `runtime/ps3_log.h` (format
 into one stack buffer, then a single `fwrite` to stderr), so each line is one
 write.
 
-Default is **off**: when `PS3RECOMP_VK_STATS` is unset (or `0`/empty), both
+The runtime default is **off** (the Windows launcher now sets it to 1 unless already defined): when `PS3RECOMP_VK_STATS` is unset (or `0`/empty), both
 counters and timers are skipped: the code costs one cached environment check
 per instrumented call, takes no timing calls, updates no counters/timers, adds
 no waits or allocations, and writes no output. When enabled, all counters and
@@ -33,7 +33,7 @@ LittleBigRecomp.bat
 ```
 
 or put `set "PS3RECOMP_VK_STATS=1"` in the launcher just before the game
-starts (do not make it the default). The lines are written to **stderr** on
+starts (the Windows launcher does this by default). The lines are written to **stderr** on
 purpose: in the launcher's default quiet mode (`LBP_LOG` unset/0) stdout goes to
 `NUL` and stderr is captured in `logs\errors-HHMMSScc-random.log` (the launcher
 deletes that file only when it is empty, so STATS lines keep it). In full

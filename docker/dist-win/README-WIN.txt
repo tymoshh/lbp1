@@ -51,10 +51,14 @@ PS3_UPDATE\ and PS3_DISC.SFB:
       PS3_GAME\  (junction -> ..\PS3_GAME)
       home\00000001\savedata\  <- game saves land here
       game\<TITLEID>\          <- game install/cache data lands here
+      cache\shaders\           <- Vulkan disk shader cache (on by default;
+                                  see "VULKAN SHADER CACHE AND STATS" below)
     logs\
       errors-<HHMMSScc>-<random>.log <- LBP_LOG=0 (default): stderr only;
-                                    deleted if empty, so no file is kept on a
-                                    clean run
+                                    fresh file per run, deleted if empty. With
+                                    the per-second STATS lines on by default a
+                                    clean run keeps a STATS-only file there
+                                    (kept, not an error)
       run-YYYYMMDD-HHMMSS.log  <- LBP_LOG=1 only: full stdout+stderr log
                                  (fallback: run-<HHMMSScc>-<random>.log)
     dev_flash\                 <- OPTIONAL, see below
@@ -97,10 +101,12 @@ FIRST RUN
    administrator rights required), then starts:
        LittleBigRecomp.exe PS3_GAME\USRDIR\EBOOT.elf
    By default logging is OFF (LBP_LOG=0): stdout is discarded and stderr
-   (crash/hang/fatal diagnostics) is written to
-   logs\errors-<HHMMSScc>-<random>.log; that file is deleted again when empty.
-   The window closes on a clean exit and pauses on a non-zero exit code. See
-   "LOGS AND LBP_LOG" below.
+   (crash/hang/fatal diagnostics, plus the per-second [RSX vulkan][STATS]
+   performance lines that are on by default) is written to
+   logs\errors-<HHMMSScc>-<random>.log. That file is deleted again when
+   empty; when it holds only STATS lines the launcher keeps it and reports it
+   as stats, not as an error. The window closes on a clean exit and pauses on
+   a non-zero exit code. See "LOGS AND LBP_LOG" below.
 4. In a level, START on the pad opens the in-level pause menu.
 
 LOGS AND LBP_LOG
@@ -113,13 +119,16 @@ Only the exact value 1 enables full logging; any other value (including an
 empty or unset LBP_LOG) uses the quiet path.
 
   0 (default, quiet): LittleBigRecomp.exe runs directly with stdout sent to
-    NUL and stderr redirected to logs\errors-<HHMMSScc>-<random>.log (local
-    time HHMMSScc plus %RANDOM%; if that name already exists a new %RANDOM%
-    is drawn). The crash and hang diagnostics ([CRASH], [HANG], fatal startup
-    errors) are written to stderr, so they are captured even in quiet mode.
-    If the game exits cleanly and nothing was written to stderr, the empty
-    errors log is deleted, so logs\ stays empty on a normal run. The console
-    window pauses only when the exit code is non-zero.
+    NUL and stderr redirected to a FRESH logs\errors-<HHMMSScc>-<random>.log
+    (local time HHMMSScc plus %RANDOM%; if that name already exists a new
+    %RANDOM% is drawn), so logs never grow unbounded across runs. The crash
+    and hang diagnostics ([CRASH], [HANG], fatal startup errors) are written
+    to stderr, so they are captured even in quiet mode. With STATS enabled by
+    default (see "VULKAN SHADER CACHE AND STATS" below) stderr also holds
+    per-second "[RSX vulkan][STATS]" lines; a log that holds ONLY those lines
+    is kept and reported as stats, not as an error. If the game exits cleanly
+    and nothing at all was written to stderr, the empty errors log is deleted.
+    The console window pauses only when the exit code is non-zero.
   1 (full logging): stdout and stderr are echoed to the console and saved
     together in logs\run-YYYYMMDD-HHMMSS.log (PowerShell tee, with a direct
     redirect fallback; if PowerShell is unavailable the fallback name is
@@ -132,6 +141,35 @@ logging, then run LittleBigRecomp.bat again. Crash minidumps, when written,
 go to crash\crash-<pid>-<tick>.dmp next to the exe (PS3RECOMP_MINIDUMP=0
 disables them; PS3RECOMP_MINIDUMP=<dir> redirects them).
 
+VULKAN SHADER CACHE AND STATS (on by default)
+---------------------------------------------
+The launcher sets two Vulkan knobs by default (both overridable - set them
+before running the .bat, or edit the "if not defined" lines in it):
+
+  PS3RECOMP_VK_SHADER_CACHE=1   disk shader cache
+  PS3RECOMP_VK_STATS=1          per-second performance lines on stderr
+
+Shader cache: compiled Vulkan shaders (SPIR-V plus the VkPipelineCache file)
+are saved under <game root>\hdd\cache\shaders\ (PS3_VFS_ROOT\cache\shaders;
+PS3RECOMP_VK_SHADER_CACHE_DIR or RSX_SHADER_CACHE_DIR override that). After a
+level has been run once, later runs skip recompiling the same shaders, so
+startup and first level loads get faster. The folder is bounded (64 MiB by
+default, PS3RECOMP_VK_SHADER_CACHE_MAX_MB) and deleting it is always safe -
+it simply refills on the next run. To turn the cache off set
+PS3RECOMP_VK_SHADER_CACHE=0 before launching (PS3RECOMP_VK_NO_SHADER_CACHE=1
+is an alternative kill switch).
+
+STATS lines: with PS3RECOMP_VK_STATS=1 the Vulkan backend writes one
+"[RSX vulkan][STATS] t=... fps=..." line to stderr per second, plus one
+"[RSX vulkan][STATS][WORST]" worst-frame line every 10 s - about 3.6k lines
+per hour of play. In the default quiet mode they land in
+logs\errors-*.log; a file holding nothing but STATS lines is kept by the
+launcher and reported as stats, not as an error (old STATS logs are safe to
+delete). They are useful when reporting performance: attach the errors log,
+or extract just the stats lines with
+findstr /c:"[RSX vulkan][STATS]" logs\errors-*.log. To disable, set
+PS3RECOMP_VK_STATS=0 (or empty) before launching.
+
 ENVIRONMENT THE LAUNCHER SETS (and how guest paths map)
 -------------------------------------------------------
   PS3_VFS_ROOT=<game root>\hdd
@@ -139,6 +177,10 @@ ENVIRONMENT THE LAUNCHER SETS (and how guest paths map)
                            interpreter; no static lift exists for those addresses)
   PS3_NET_SOCKETS=1       (LBP runs single-player as a local network session
                            over loopback sockets)
+  PS3RECOMP_VK_SHADER_CACHE=1  (Vulkan disk shader cache, on by default; set
+                           =0 to disable - see "VULKAN SHADER CACHE AND STATS")
+  PS3RECOMP_VK_STATS=1         (per-second Vulkan performance lines on stderr,
+                           on by default; set =0 to disable)
   PS3_DEV_FLASH=<game root>\dev_flash if that folder exists, else
                 %APPDATA%\rpcs3\dev_flash if it exists, else unset with a warning
 
@@ -182,7 +224,10 @@ The runtime prints a [CRASH] block with RIP/RVA, last HLE NID and a host
 backtrace to stderr (and [HANG] when no frame is presented for 60 s), so quiet
 mode captures those in logs\errors-*.log. A crash minidump, if created, is in
 crash\ next to the exe. Note that some non-fatal diagnostic messages are
-printed to stdout only and therefore appear only with LBP_LOG=1.
+printed to stdout only and therefore appear only with LBP_LOG=1. An errors log
+that contains only "[RSX vulkan][STATS]" lines is not an error: it is the
+per-second performance output (on by default) kept from a run that otherwise
+exited cleanly.
 
 KNOWN LIMITS (from the macOS port, may differ on Windows/D3D12)
 ---------------------------------------------------------------
@@ -218,7 +263,8 @@ diagnostic output needs LBP_LOG=1:
   AUDIO_WAV=<file>           write raw f32le stereo 48 kHz mix
   AUDIO_UNDERRUN=1           log audio queue underruns
   PAD_FILE=<file>            drive the pad from a file (0x4000 = CROSS, 0x0008 = START)
-  PS3RECOMP_VK_SHADER_CACHE=1  enable the disk shader cache (off by default)
+  PS3RECOMP_VK_SHADER_CACHE=0  disable the disk shader cache (on by default)
+  PS3RECOMP_VK_STATS=0         disable the per-second STATS lines (on by default)
   RSX_TEX_LOG=1 / RSX_TEX_DUMP=1 / RSX_ZSAMPLE_LOG=1
   PS3_FSLOG=1                log cellFs open/mkdir failures
   SPURS_KTRACE=1             SPURS kernel trace

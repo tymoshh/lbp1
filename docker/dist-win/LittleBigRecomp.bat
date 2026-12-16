@@ -6,8 +6,12 @@ setlocal EnableExtensions DisableDelayedExpansion
 
 rem --- 0. Logging switch (edit the LBP_LOG line below) ---------------------
 rem LBP_LOG=0 (default): quiet. The game's stdout is discarded to NUL;
-rem   stderr (crash/hang/fatal diagnostics) is saved to
-rem   logs\errors-HHMMSScc-random.log and deleted again if it is empty.
+rem   stderr (crash/hang/fatal diagnostics, plus the per-second STATS lines
+rem   from PS3RECOMP_VK_STATS=1, enabled by default) is saved to a FRESH
+rem   logs\errors-HHMMSScc-random.log per run. It is never appended across
+rem   runs (~3.6k lines/hour at 1 STATS line/s; old files safe to delete),
+rem   is deleted again if it is empty, and a stats-only log is reported as
+rem   stats, not as an error.
 rem LBP_LOG=1: full logging. stdout and stderr are echoed to this console and
 rem   saved together in logs\run-*.log. This slows the game, so use it only
 rem   when reporting a problem.
@@ -97,9 +101,18 @@ if "%LBP_LOG%"=="1" (
   if not defined PS3RECOMP_LOG set "PS3RECOMP_LOG=quiet"
   if not defined PS3_VERBOSE   set "PS3_VERBOSE=0"
 )
-rem Performance report: remove "rem " to print one stats line per second to
-rem stderr (lands in logs\errors-*.log even in quiet mode; see docs\VK_STATS.md).
-rem set "PS3RECOMP_VK_STATS=1"
+rem Vulkan shader disk cache: ON by default. Overridable: set
+rem PS3RECOMP_VK_SHADER_CACHE=0 before launching to disable (any value
+rem starting with 0, or empty, is off). Entries live in hdd\cache\shaders
+rem (= <PS3_VFS_ROOT>\cache\shaders), bounded to 64 MiB by default
+rem (PS3RECOMP_VK_SHADER_CACHE_MAX_MB); deleting that folder is safe - the
+rem cache just re-fills. See README-WIN.txt and docs\SHADER_CACHE.md.
+if not defined PS3RECOMP_VK_SHADER_CACHE set "PS3RECOMP_VK_SHADER_CACHE=1"
+rem Per-second performance STATS lines on stderr: ON by default. They land
+rem in logs\errors-*.log even in quiet mode (fresh file per run, ~3.6k
+rem lines/hour; old files safe to delete - see docs\VK_STATS.md). The quiet
+rem path below keeps stats-only logs but does not report them as errors.
+if not defined PS3RECOMP_VK_STATS set "PS3RECOMP_VK_STATS=1"
 
 rem --- 6. Optional diagnostics (remove "rem " to enable) --------------------
 rem set "FN_TRACE_EXIT=1"
@@ -140,8 +153,11 @@ if "%LBP_LOG%"=="1" goto :run_logged
 
 rem --- 7a. Quiet run (LBP_LOG=0, default) ----------------------------------
 rem Plain direct invocation: no PowerShell, so it adds no startup overhead.
-rem stdout goes to NUL; stderr (crash/hang/fatal diagnostics) goes to
-rem logs\errors-HHMMSScc-random.log, which is deleted again if it is empty.
+rem stdout goes to NUL; stderr (crash/hang/fatal diagnostics plus the
+rem per-second STATS lines, PS3RECOMP_VK_STATS=1 by default) goes to a
+rem fresh logs\errors-HHMMSScc-random.log per run (never appended across
+rem runs; ~3.6k lines/hour, old files safe to delete), which is deleted
+rem again only if it is empty. A stats-only log is kept but is not an error.
 rem Stamp is locale-independent: HHMMSScc from %TIME% plus %RANDOM% (no %DATE%).
 set "TS=%TIME: =0%"
 set "TS=%TS::=%"
@@ -168,10 +184,30 @@ echo.
 set "RC=%ERRORLEVEL%"
 if exist "%ERRLOG%" for %%F in ("%ERRLOG%") do if "%%~zF"=="0" del "%ERRLOG%" >nul 2>&1
 
+rem With PS3RECOMP_VK_STATS=1 (default) stderr holds per-second
+rem "[RSX vulkan][STATS]" lines. If the log contains ONLY those lines,
+rem report it as stats instead of an error log. findstr /v prints lines NOT
+rem containing the literal prefix; errorlevel 1 = none = stats-only.
+set "STATS_ONLY="
+if exist "%ERRLOG%" (
+  findstr /v /c:"[RSX vulkan][STATS]" "%ERRLOG%" >nul 2>&1
+  if errorlevel 1 set "STATS_ONLY=1"
+)
+
 echo.
 echo [done] LittleBigRecomp exited with code %RC%.
-if exist "%ERRLOG%" echo [done] Error log saved to: logs\errors-%STAMP%.log
-if not exist "%ERRLOG%" echo [done] No stderr diagnostics were saved.
+if not exist "%ERRLOG%" goto :quiet_nolog
+if defined STATS_ONLY (
+  echo [done] STATS-only stderr kept at: logs\errors-%STAMP%.log
+  echo [done] ^(per-second performance lines, not errors - useful to attach
+  echo [done] when reporting performance; see README-WIN.txt^)
+) else (
+  echo [done] Error log saved to: logs\errors-%STAMP%.log
+)
+goto :quiet_reported
+:quiet_nolog
+echo [done] No stderr diagnostics were saved.
+:quiet_reported
 if "%RC%"=="0" goto :quiet_exit
 if exist "%ERRLOG%" echo [done] If it crashed, please send that log file plus your GPU name from dxdiag.
 if not exist "%ERRLOG%" echo [done] If it crashed, rerun with LBP_LOG=1 for the full log.
