@@ -1,0 +1,535 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 99a015d..46e4413 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -548,6 +548,20 @@ if(PS3RECOMP_BUILD_TESTS)
+         target_compile_definitions(test_shader_cache PRIVATE _CRT_SECURE_NO_WARNINGS)
+     endif()
+     add_test(NAME shader_cache COMMAND test_shader_cache)
++    # PS3RECOMP_BISECT flag parser: cached env parse, flag matching, empty/
++    # unknown/whitespace/case handling. No GPU and no backend needed.
++    add_executable(test_rsx_bisect
++        libs/video/tests/test_rsx_bisect.c
++        libs/video/rsx_bisect.c
++    )
++    target_include_directories(test_rsx_bisect PRIVATE
++        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++        "${CMAKE_CURRENT_SOURCE_DIR}/include"
++    )
++    if(MSVC OR WIN32)
++        target_compile_definitions(test_rsx_bisect PRIVATE _CRT_SECURE_NO_WARNINGS)
++    endif()
++    add_test(NAME rsx_bisect COMMAND test_rsx_bisect)
+     # Windows Vulkan backend smoke: drives the same cellGcm -> RSX -> backend
+     # bridge as runtime/host/host_posix.c --draw with no POSIX/SDL deps. Built
+     # only when the Vulkan backend is the one compiled into the runtime.
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index c2809b4..6dcc168 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1534,11 +1534,57 @@ void cellGcm_ref_on_poll(void)
+         SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
+ }
+ 
++/* PS3RECOMP_VK_STATS: drain= -- whole-FIFO-drain ms per STATS window, for
++ * the Vulkan backend's [RSX vulkan][STATS] line (it externs the take function
++ * below). Cached env check; timing calls are made only while enabled, so an
++ * unset PS3RECOMP_VK_STATS leaves this at exactly one cached int test per
++ * drain. Every caller enters through cellGcm_rsx_process_fifo under
++ * s_gcm_fifo_lock, so the accumulators need no lock of their own. */
++static int s_drain_perf_env = -1;
++static double s_drain_ms;
++static u64 s_drain_calls;
++
++static int gcm_drain_perf_on(void)
++{
++    if (s_drain_perf_env < 0) {
++        const char* e = getenv("PS3RECOMP_VK_STATS");
++        s_drain_perf_env = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return s_drain_perf_env;
++}
++
++static double gcm_now_ms(void)
++{
++#ifdef _WIN32
++    static LARGE_INTEGER freq;
++    LARGE_INTEGER t;
++    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&t);
++    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
++#endif
++}
++
++void cellGcm_rsx_drain_perf_take(double* ms, u64* calls)
++{
++    if (ms) *ms = s_drain_ms;
++    if (calls) *calls = s_drain_calls;
++    s_drain_ms = 0.0;
++    s_drain_calls = 0;
++}
++
+ void cellGcm_rsx_process_fifo(void)
+ {
++    double t0 = 0.0;
++    const int perf = gcm_drain_perf_on();
++    if (perf) t0 = gcm_now_ms();
+     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+     gcm_rsx_process_fifo_unlocked();
+     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
++    if (perf) { s_drain_ms += gcm_now_ms() - t0; s_drain_calls++; }
+ }
+ 
+ static void gcm_rsx_process_fifo_unlocked(void)
+diff --git a/libs/video/rsx_bisect.c b/libs/video/rsx_bisect.c
+new file mode 100644
+index 0000000..aab64ea
+--- /dev/null
++++ b/libs/video/rsx_bisect.c
+@@ -0,0 +1,97 @@
++/*
++ * ps3recomp - opt-in RSX bisect diagnostics (PS3RECOMP_BISECT)
++ *
++ * One comma-separated env var that lets the owner cut the rendering pipeline
++ * at one stage at a time while the game keeps running, so a frame-time
++ * bottleneck can be bisected by which cut restores fps:
++ *
++ *   skipdraw    the Vulkan backend counts draws (STATS dr=) but records no
++ *               vkCmdDraw*; all state tracking and bookkeeping stay.
++ *   skiptex     host texture uploads are skipped (bookkeeping stays);
++ *               texture contents are then garbage -- diagnostic only.
++ *   skipengine  the shared draw engine consumes RSX draw commands but does
++ *               not translate or submit them (the earliest cut).
++ *
++ * The var is parsed exactly once per process (first rsx_bisect_on() call).
++ * With the var unset every check is one cached int test, so the default
++ * behaviour is identical to a build without these diagnostics. Flags are
++ * matched case-sensitively; whitespace around tokens is ignored; unknown
++ * tokens are ignored. The cuts themselves live in rsx_draw_engine.c
++ * (skipengine) and rsx_vulkan_backend.c (skipdraw, skiptex); this file only
++ * answers the question.
++ */
++#include "rsx_draw_engine.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++/* One bit per known flag; names in s_bisect_flags below are the contract. */
++enum {
++    RSX_BISECT_BIT_DRAW   = 1u << 0,   /* skipdraw */
++    RSX_BISECT_BIT_TEX    = 1u << 1,   /* skiptex */
++    RSX_BISECT_BIT_ENGINE = 1u << 2    /* skipengine */
++};
++
++static const struct {
++    const char* name;
++    unsigned bit;
++} s_bisect_flags[] = {
++    { "skipdraw",   RSX_BISECT_BIT_DRAW },
++    { "skiptex",    RSX_BISECT_BIT_TEX },
++    { "skipengine", RSX_BISECT_BIT_ENGINE },
++};
++#define RSX_BISECT_NFLAGS ((int)(sizeof s_bisect_flags / sizeof s_bisect_flags[0]))
++
++static unsigned s_bisect_mask;      /* parsed result; 0 until parsed */
++static int s_bisect_parsed;         /* 0 until the first rsx_bisect_on() */
++
++/* Comma-separated list -> bit mask. Tokens are split on ',' and whitespace;
++ * over-long tokens are truncated and then simply match nothing. */
++static unsigned rsx_bisect_parse(const char* env)
++{
++    unsigned mask = 0;
++    char tok[32];
++    const char* p = env;
++    while (*p) {
++        size_t n = 0;
++        int i;
++        while (*p == ' ' || *p == '\t' || *p == ',') p++;
++        if (!*p) break;
++        while (*p && *p != ',' && *p != ' ' && *p != '\t' && n < sizeof tok - 1)
++            tok[n++] = *p++;
++        tok[n] = '\0';
++        for (i = 0; i < RSX_BISECT_NFLAGS; i++)
++            if (strcmp(tok, s_bisect_flags[i].name) == 0)
++                mask |= s_bisect_flags[i].bit;
++    }
++    return mask;
++}
++
++static unsigned rsx_bisect_mask_get(void)
++{
++    if (!s_bisect_parsed) {
++        const char* e = getenv("PS3RECOMP_BISECT");
++        s_bisect_parsed = 1;
++        s_bisect_mask = (e && e[0]) ? rsx_bisect_parse(e) : 0;
++    }
++    return s_bisect_mask;
++}
++
++int rsx_bisect_on(const char* flag)
++{
++    unsigned mask;
++    int i;
++    if (!flag) return 0;
++    mask = rsx_bisect_mask_get();
++    if (!mask) return 0;             /* env unset: one cached int test */
++    for (i = 0; i < RSX_BISECT_NFLAGS; i++)
++        if (strcmp(flag, s_bisect_flags[i].name) == 0)
++            return (mask & s_bisect_flags[i].bit) ? 1 : 0;
++    return 0;                        /* unknown flag: never on */
++}
++
++void rsx_bisect_test_reset(void)
++{
++    s_bisect_parsed = 0;
++    s_bisect_mask = 0;
++}
+\ No newline at end of file
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 4270e7a..c110a76 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2533,6 +2533,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     const int perf = eng_perf_on();
+     double pipe_t0 = 0.0, bind_t0 = 0.0;
+     (void)user; (void)r;
++    /* PS3RECOMP_BISECT=skipengine: the earliest cut. The draw group is still
++     * consumed (dc state is reset by the next sink_begin, so nothing
++     * accumulates), but no vertex fetch, no pipeline work and no backend
++     * submit happen -- the frame reaches the backend only as clears and
++     * surface management. */
++    if (rsx_bisect_on("skipengine")) return;
+     if (!g.ready || !dc.n_packets || !dc.fetch_ok) return;
+     /* Mixed geometry sources have no defined concatenation here. Reject the
+      * whole group instead of drawing partial/misordered geometry. */
+@@ -2788,19 +2794,20 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ 
+ static void sink_end(void* user, const rsx_dispatch* r)
+ {
+-    double t0;
++    double t0, dt;
+     if (!eng_perf_on()) { sink_end_impl(user, r); return; }
+     t0 = eng_now_ms();
+     s_eperf.sink_calls++;
+     sink_end_impl(user, r);
+-    s_eperf.sink_end_ms += eng_now_ms() - t0;
++    dt = eng_now_ms() - t0;
++    s_eperf.sink_end_ms += dt;
++    s_eperf.eng_total_ms += dt;
+ }
+ 
+-static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
++static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
+ {
+     (void)user; (void)r;
+     if (!g.ready) return;
+-    if (eng_perf_on()) s_eperf.clear_calls++;
+     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
+     const u32 n_targets = eng_current_target_set(targets);
+     if (!n_targets) return;
+@@ -2861,6 +2868,16 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+     }
+ }
+ 
++static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
++{
++    double t0;
++    if (!eng_perf_on()) { sink_clear_impl(user, r, mask); return; }
++    t0 = eng_now_ms();
++    s_eperf.clear_calls++;
++    sink_clear_impl(user, r, mask);
++    s_eperf.eng_total_ms += eng_now_ms() - t0;
++}
++
+ /* Resolve a flip's buffer id to a REGISTERED surface rather than whatever is
+  * currently bound: the live target at that instant is often an offscreen
+  * shadow or post-process surface, and copying it presents black despite the
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 28a03c4..32f7825 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -308,6 +308,14 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+ 
++/* ---- opt-in bisect diagnostics (PS3RECOMP_BISECT) ------------------------ *
++ * Comma-separated flags (skipdraw / skiptex / skipengine, see rsx_bisect.c)
++ * that cut the RSX pipeline at one stage at a time to bisect frame-time
++ * bottlenecks. Parsed exactly once per process; with the var unset every
++ * check is one cached int test and behaviour is identical to a build without
++ * the diagnostics. Unknown flags are ignored. */
++int rsx_bisect_on(const char* flag);
++
+ /* ---- diagnostic performance counters (PS3RECOMP_VK_STATS) -------------- *
+  * Enabled only for the opt-in per-second Vulkan STATS line. Counters and
+  * timers are cheap; timing calls are made only while PS3RECOMP_VK_STATS is
+@@ -316,6 +324,8 @@ typedef struct rsx_engine_perf {
+     u64 sink_calls, clear_calls;
+     u64 draws_issued, draws_dropped_pipeline;
+     double sink_end_ms, pipeline_get_ms, bind_tex_ms, fetch_ms;
++    double eng_total_ms;   /* STATS eng=: draw+clear engine handling ms/window
++                            * on the ticker thread (sink_end_ms + clears) */
+     u64 pipeline_get_calls;
+     u64 tex_slot_calls, tex_slot_iters;
+     u64 tex_hash_calls, tex_hash_bytes;
+@@ -338,6 +348,10 @@ void rsx_draw_engine_perf_take(rsx_engine_perf* out);
+ 
+ /* --- test hooks ---------------------------------------------------------- */
+ 
++/* Force the next rsx_bisect_on() call to re-read PS3RECOMP_BISECT (unit
++ * tests only; production code must rely on the once-per-process parse). */
++void rsx_bisect_test_reset(void);
++
+ /* Draws that ran the guest's OWN programs in the last presented frame. A draw
+  * through the built-in pair is not one of them. */
+ u32  rsx_draw_engine_guest_draws(void);
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 57ea606..780062d 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -308,6 +308,11 @@ static int vk_stats_on(void)
+     return s_stats_env;
+ }
+ 
++/* Provided by cellGcmSys.c: the whole-FIFO-drain ms accumulated in the
++ * window (STATS drain=), snapshot-and-reset like rsx_draw_engine_perf_take.
++ * Always 0 while PS3RECOMP_VK_STATS is off (the drain side gates too). */
++extern void cellGcm_rsx_drain_perf_take(double* ms, u64* calls);
++
+ typedef struct {
+     u64 frames;
+     double frame_max_ms;
+@@ -333,6 +338,7 @@ typedef struct {
+     double window_present_ms;
+     u64 bt_batches, bt_draws;          /* PS3RECOMP_VK_BATCH: submitted batches, draws in them */
+     u64 bt_fl[10];                     /* flush count by reason (VK_FL_* below) */
++    double vrec_ms;                    /* STATS v3: vk_eng_draw* recording ms/window */
+ } vk_stats_win;
+ 
+ /* Flush reasons for the batched draw path (PS3RECOMP_VK_BATCH). */
+@@ -389,8 +395,11 @@ static void vk_stats_maybe_print(double now)
+         rsx_spirv_perf sp;
+         double frames, fps, frame_avg;
+         u64 nf, draws_total, reads_mb;
++        double drain_ms = 0.0;
++        u64 drain_calls = 0;
+         rsx_draw_engine_perf_take(&ep);
+         rsx_hlsl_to_spirv_perf_take(&sp);
++        cellGcm_rsx_drain_perf_take(&drain_ms, &drain_calls);
+         frames = (double)(s_win.frames ? s_win.frames : 1);
+         nf = s_win.frames ? s_win.frames : 1;
+         draws_total = ep.draws_issued ? ep.draws_issued : s_win.draws;
+@@ -412,7 +421,8 @@ static void vk_stats_maybe_print(double now)
+             "sn=%llu/%llu rb=%.1fMB hb=%llu bt=%llu/%llu "
+             "fl=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu|"
+             "s=%.0f,p=%.0f,b=%.0f,f=%.0f,h=%.0f,r=%.0f,w=%.0f,z=%.0f,g=%.0f"
+-            " pres=%.1f rbms=%.1f fp50=%.1f fp90=%.1f fp99=%.1f\n",
++            " pres=%.1f rbms=%.1f fp50=%.1f fp90=%.1f fp99=%.1f "
++            "eng=%.1f vrec=%.1f drain=%.1f\n",
+             (now - s_stats_t0) / 1000.0, fps, frame_avg, s_win.frame_max_ms,
+             (unsigned long long)(draws_total / nf),
+             (unsigned long long)(s_win.submits / nf),
+@@ -435,10 +445,16 @@ static void vk_stats_maybe_print(double now)
+             /* STATS v2 (appended at END; existing field order unchanged):
+              * pres = mean vk_cb_present wall ms/frame, rbms = mean gated
+              * readback ms/frame (0 when no consumer), fp50/90/99 = frame
+-             * interval percentiles over the window. */
++             * interval percentiles over the window.
++             * STATS v3 (also appended at END): eng = draw-engine draw+clear
++             * handling ms/s on the ticker thread, vrec = ms/s recorded in the
++             * backend draw entry, drain = ms/s spent in whole FIFO drains.
++             * drain >= eng >= vrec by construction; eng - vrec is the
++             * engine's own CPU (fetch/pipeline/state), vrec the backend's. */
+             (double)s_win.present_sum_ms / frames,
+             (double)s_win.present_rb_sum_ms / frames,
+-            fp50, fp90, fp99);
++            fp50, fp90, fp99,
++            ep.eng_total_ms, s_win.vrec_ms, drain_ms);
+         memset(&s_win, 0, sizeof s_win);
+         s_gap_n = 0;
+         s_stats_last_print = now;
+@@ -2970,6 +2986,18 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+ {
+     size_t bytes_per_row;
+     int rc;
++    /* PS3RECOMP_BISECT=skiptex: no host upload (the image keeps whatever it
++     * held); the tx= bookkeeping still counts the work that would have run,
++     * so STATS shows what the cut removed. Returns success: callers treat
++     * the upload as done and rendering continues on garbage textures. */
++    if (rsx_bisect_on("skiptex")) {
++        if (vk_stats_on()) {
++            bytes_per_row = tight > row_bytes ? row_bytes : tight;
++            s_win.tex_uploads++;
++            s_win.tex_upload_bytes += (u64)bytes_per_row * (u64)rows;
++        }
++        return 0;
++    }
+     if (!vk_stats_on())
+         return vk_eng_upload_region_impl(img, layer, mip, x, y, w, h,
+                                          tight, rows, src, row_bytes);
+@@ -5008,9 +5036,14 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_bat.vring.buf, &vb_off);
+     if (indexed) {
+         pvkCmdBindIndexBuffer(s_vk.cmd, s_bat.iring.buf, ioff, VK_INDEX_TYPE_UINT32);
+-        pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
++        /* PS3RECOMP_BISECT=skipdraw: everything below the counters still
++         * happens (state tracking, batch bookkeeping, dr=), only the draw
++         * command itself is not recorded. */
++        if (!rsx_bisect_on("skipdraw"))
++            pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
+     } else {
+-        pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
++        if (!rsx_bisect_on("skipdraw"))
++            pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
+     pvkCmdEndRenderPass(s_vk.cmd);
+     s_bat.ndraw++;
+@@ -5106,9 +5139,14 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_vk.vertices.buf, &off);
+     if (indices && index_count) {
+         pvkCmdBindIndexBuffer(s_vk.cmd, s_e2.indices.buf, 0, VK_INDEX_TYPE_UINT32);
+-        pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
++        /* PS3RECOMP_BISECT=skipdraw: as in the batched path, only the draw
++         * command is not recorded; the (empty) render pass is still submitted
++         * and waited on, and the counters below still run. */
++        if (!rsx_bisect_on("skipdraw"))
++            pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
+     } else {
+-        pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
++        if (!rsx_bisect_on("skipdraw"))
++            pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
+     pvkCmdEndRenderPass(s_vk.cmd);
+     if (!vk_submit_and_wait()) {
+@@ -5117,6 +5155,23 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     }
+ }
+ 
++/* PS3RECOMP_VK_STATS: vrec= -- wall ms/s spent inside the backend draw entry
++ * (batch attempt + command recording; on the unbatched fallback path its
++ * submit-and-wait too). Passes straight through, with no timing calls, when
++ * stats are off. The engine calls this through the vtable's .draw slot. */
++static void vk_eng_draw_stats(void* user, rsx_topology topology, const void* vertices,
++                              u32 vertex_count, u32 stride, const u32* indices, u32 index_count)
++{
++    double t0;
++    if (!vk_stats_on()) {
++        vk_eng_draw(user, topology, vertices, vertex_count, stride, indices, index_count);
++        return;
++    }
++    t0 = vk_now_ms();
++    vk_eng_draw(user, topology, vertices, vertex_count, stride, indices, index_count);
++    s_win.vrec_ms += vk_now_ms() - t0;
++}
++
+ static const rsx_draw_backend s_vk_engine_backend = {
+     .user                 = NULL,
+     .init                 = vk_eng_init,
+@@ -5145,7 +5200,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .set_scissor          = vk_eng_set_scissor,
+     .set_stencil_ref      = vk_eng_set_stencil_ref,
+     .set_depth_bounds     = vk_eng_set_depth_bounds,
+-    .draw                 = vk_eng_draw,
++    .draw                 = vk_eng_draw_stats,
+     .clear_color          = vk_eng_clear_color,
+     .clear_depth_stencil  = vk_eng_clear_depth_stencil,
+     .present              = vk_eng_present,
+diff --git a/libs/video/tests/test_rsx_bisect.c b/libs/video/tests/test_rsx_bisect.c
+new file mode 100644
+index 0000000..34a4482
+--- /dev/null
++++ b/libs/video/tests/test_rsx_bisect.c
+@@ -0,0 +1,88 @@
++/*
++ * PS3RECOMP_BISECT parser unit test (ctest name: rsx_bisect). Covers the
++ * once-per-process cached env parse, flag matching and the empty/unknown/
++ * whitespace/case handling. No GPU, no backend: built against
++ * libs/video/rsx_bisect.c only.
++ */
++#include "rsx_draw_engine.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int s_fail;
++
++#define CHECK(cond) do { if (!(cond)) { \
++    printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); s_fail = 1; } } while (0)
++
++#ifdef _WIN32
++static void bisect_env(const char* v)
++{
++    _putenv_s("PS3RECOMP_BISECT", v ? v : "");
++    rsx_bisect_test_reset();
++}
++#else
++static void bisect_env(const char* v)
++{
++    if (v) setenv("PS3RECOMP_BISECT", v, 1);
++    else   unsetenv("PS3RECOMP_BISECT");
++    rsx_bisect_test_reset();
++}
++#endif
++
++int main(void)
++{
++    /* Unset: every flag off (the default-behaviour path). */
++    bisect_env(NULL);
++    CHECK(!rsx_bisect_on("skipdraw"));
++    CHECK(!rsx_bisect_on("skiptex"));
++    CHECK(!rsx_bisect_on("skipengine"));
++    CHECK(!rsx_bisect_on("bogus"));
++    CHECK(!rsx_bisect_on(NULL));
++
++    /* Empty string: same as unset. */
++    bisect_env("");
++    CHECK(!rsx_bisect_on("skipdraw"));
++
++    /* One flag. */
++    bisect_env("skipdraw");
++    CHECK(rsx_bisect_on("skipdraw"));
++    CHECK(!rsx_bisect_on("skiptex"));
++    CHECK(!rsx_bisect_on("skipengine"));
++
++    /* All three, comma-separated. */
++    bisect_env("skipdraw,skiptex,skipengine");
++    CHECK(rsx_bisect_on("skipdraw"));
++    CHECK(rsx_bisect_on("skiptex"));
++    CHECK(rsx_bisect_on("skipengine"));
++
++    /* Whitespace around tokens is ignored. */
++    bisect_env(" skipdraw ,\tskiptex ");
++    CHECK(rsx_bisect_on("skipdraw"));
++    CHECK(rsx_bisect_on("skiptex"));
++    CHECK(!rsx_bisect_on("skipengine"));
++
++    /* Case-sensitive; unknown tokens never turn a flag on. */
++    bisect_env("SKIPDRAW");
++    CHECK(!rsx_bisect_on("skipdraw"));
++    bisect_env("skipdraw,bogus,skipengine");
++    CHECK(rsx_bisect_on("skipdraw"));
++    CHECK(!rsx_bisect_on("skiptex"));
++    CHECK(rsx_bisect_on("skipengine"));
++
++    /* Parsed exactly once: an env change without a reset does not alter the
++     * answers (the production caching guarantee -- one getenv per process). */
++    bisect_env("skipdraw");
++    CHECK(rsx_bisect_on("skipdraw"));
++#ifdef _WIN32
++    _putenv_s("PS3RECOMP_BISECT", "skiptex");
++#else
++    setenv("PS3RECOMP_BISECT", "skiptex", 1);
++#endif
++    CHECK(rsx_bisect_on("skipdraw"));    /* still cached */
++    CHECK(!rsx_bisect_on("skiptex"));
++
++    if (s_fail) { printf("test_rsx_bisect: FAIL\n"); return 1; }
++    printf("test_rsx_bisect: PASS\n");
++    return 0;
++}
+\ No newline at end of file
