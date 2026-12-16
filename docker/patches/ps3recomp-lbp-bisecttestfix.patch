@@ -1,0 +1,17 @@
+diff --git a/tools/test_rsx_immediate_vertices.py b/tools/test_rsx_immediate_vertices.py
+index faded91..135ee75 100644
+--- a/tools/test_rsx_immediate_vertices.py
++++ b/tools/test_rsx_immediate_vertices.py
+@@ -10,8 +10,11 @@ def main():
+         print("SKIP: neutral C fixture requires the POSIX toolchain; run on macOS/Linux")
+         return
+     root = Path(__file__).resolve().parents[1]
++    # rsx_bisect.c must be in this list: rsx_draw_engine.c calls rsx_bisect_on()
++    # since ps3recomp-lbp-bisect.patch, so compiling the engine alone links with an
++    # undefined reference without the bisect flag parser.
+     sources = ["tests/test_rsx_draw_engine.c", "rsx_draw_engine.c",
+-               "rsx_shader_key.c",
++               "rsx_shader_key.c", "rsx_bisect.c",
+                "rsx_dispatch.c", "rsx_vertex_compact.c", "rsx_texture_layout.c",
+                "rsx_vp_decompiler.c", "rsx_fp_decompiler.c"]
+     with tempfile.TemporaryDirectory(prefix="rsx-immediate-") as directory:
