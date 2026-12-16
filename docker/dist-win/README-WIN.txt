@@ -141,6 +141,50 @@ logging, then run LittleBigRecomp.bat again. Crash minidumps, when written,
 go to crash\crash-<pid>-<tick>.dmp next to the exe (PS3RECOMP_MINIDUMP=0
 disables them; PS3RECOMP_MINIDUMP=<dir> redirects them).
 
+DIAGNOSTIC LOGS (on by default; what to send us)
+------------------------------------------------
+The launcher turns on a few cheap diagnostics by default. All of them write
+to stderr, so they land in logs\errors-*.log in the quiet mode (LBP_LOG=0).
+
+  PS3_GUEST_PROF=1       [gprof] lines every 5 s: the guest code addresses
+                         where the game spends its time (top 10, with % of
+                         samples and thread name). Sampled every 5 ms; negligible
+                         CPU (estimate, no locks).
+  PS3_SCBLOCK_PROF=1     [BLOCK] lines (a system call blocked for >= 150 ms,
+                         at most 40 per run) and [BLOCKSUM] every 2 s (system
+                         calls with >= 300 ms total). Shows where a thread
+                         waits. A few tens of nanoseconds per system call (estimate).
+  PS3RECOMP_VK_STATS=1   [RSX vulkan][STATS] every second (see below).
+  PS3RECOMP_LOG_ASYNC=1  stderr is written in batches, not one write per line,
+                         so logging does not stall the game. Lines reach the
+                         file within 250 ms, and everything is flushed at exit
+                         and before a [CRASH] report. Set it to 0 to go back
+                         to unbuffered stderr (only useful to compare).
+
+Volume (Wine soak, 300 s, all of the above plus YDKJ_PACETRACE): about 2.7 MB
+per hour of stderr: [BLOCKSUM] ~1.1 MB, [gprof] ~0.5 MB, the rest STATS and boot
+lines. A typical quiet run is smaller (no PACETRACE). Old files are safe to delete.
+
+To turn one of them off, set it to 0 before launching (for example
+"set PS3_GUEST_PROF=0") or edit its "if not defined" line in the .bat.
+
+OFF by default (ask before turning on; each one changes behaviour):
+  set "YDKJ_PACETRACE=1"  presents every frame on a fixed clock instead of on
+                          guest flips. Partial frames may flash; it changes the
+                          picture, so do not use it for a visual comparison.
+  set "PS3_SAMPLE=50"     sampling profiler: suspends every game thread and
+                          takes a process snapshot every 50 ms. Several percent
+                          CPU (estimate) and it distorts the timing it measures.
+  set "PS3_SCENTER=1"     writes and flushes a line for every system call. Very
+                          slow; only for a hang inside a system call.
+
+WHAT TO SEND WITH A PERFORMANCE OR CRASH REPORT
+  1. the newest logs\errors-*.log file (complete; do not trim it)
+  2. your GPU name (dxdiag) and a one-line description of what you were doing
+  3. the time you started the game and the time of the problem
+A file with only [RSX vulkan][STATS], [gprof] and [BLOCK]/[BLOCKSUM] lines is a
+normal performance log; the launcher says so. Crash minidumps are in crash\.
+
 VULKAN SHADER CACHE AND STATS (on by default)
 ---------------------------------------------
 The launcher sets two Vulkan knobs by default (both overridable - set them
@@ -179,6 +223,9 @@ ENVIRONMENT THE LAUNCHER SETS (and how guest paths map)
                            over loopback sockets)
   PS3RECOMP_VK_SHADER_CACHE=1  (Vulkan disk shader cache, on by default; set
                            =0 to disable - see "VULKAN SHADER CACHE AND STATS")
+  PS3_GUEST_PROF=1             (guest hot-spot sampler, [gprof] lines)
+  PS3_SCBLOCK_PROF=1           (system-call blocking report, [BLOCK]/[BLOCKSUM])
+  PS3RECOMP_LOG_ASYNC=1        (batched stderr; =0 for the old unbuffered stderr)
   PS3RECOMP_VK_STATS=1         (per-second Vulkan performance lines on stderr,
                            on by default; set =0 to disable)
   PS3_DEV_FLASH=<game root>\dev_flash if that folder exists, else

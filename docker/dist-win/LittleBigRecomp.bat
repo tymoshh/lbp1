@@ -6,10 +6,11 @@ setlocal EnableExtensions DisableDelayedExpansion
 
 rem --- 0. Logging switch (edit the LBP_LOG line below) ---------------------
 rem LBP_LOG=0 (default): quiet. The game's stdout is discarded to NUL;
-rem   stderr (crash/hang/fatal diagnostics, plus the per-second STATS lines
+rem   stderr (crash/hang/fatal diagnostics, the per-second STATS lines, and
+rem   the always-on [gprof]/[BLOCK]/[BLOCKSUM] diagnostics, see section 5c
 rem   from PS3RECOMP_VK_STATS=1, enabled by default) is saved to a FRESH
 rem   logs\errors-HHMMSScc-random.log per run. It is never appended across
-rem   runs (~3.6k lines/hour at 1 STATS line/s; old files safe to delete),
+rem   runs (~3.6k STATS lines/hour; plus [gprof]/[BLOCKSUM], see 5c; old files safe to delete),
 rem   is deleted again if it is empty, and a stats-only log is reported as
 rem   stats, not as an error.
 rem LBP_LOG=1: full logging. stdout and stderr are echoed to this console and
@@ -114,6 +115,24 @@ rem lines/hour; old files safe to delete - see docs\VK_STATS.md). The quiet
 rem path below keeps stats-only logs but does not report them as errors.
 if not defined PS3RECOMP_VK_STATS set "PS3RECOMP_VK_STATS=1"
 
+rem --- 5c. Always-on diagnostics (cheap; README-WIN.txt "DIAGNOSTIC LOGS") --
+rem Each line is "if not defined", so set X=0 (or any value starting with 0)
+rem before launching to turn one off. The guest code reads these as on unless
+rem the value starts with 0.
+
+rem PS3_GUEST_PROF: samples the guest PC every 5 ms (no thread suspension),
+rem   prints the top 10 guest sites every 5 s as [gprof] lines. Cost: ~0.01%
+rem   CPU (estimate), no locks, no thread suspension.
+if not defined PS3_GUEST_PROF set "PS3_GUEST_PROF=1"
+rem PS3_SCBLOCK_PROF: times every lv2 syscall (two tick reads each), prints
+rem   [BLOCK] for syscalls blocked >=150 ms (max 40) and [BLOCKSUM] every 2 s
+rem   for syscalls with >=300 ms total. Cost: a few tens of ns per syscall (estimate).
+if not defined PS3_SCBLOCK_PROF set "PS3_SCBLOCK_PROF=1"
+rem PS3RECOMP_LOG_ASYNC: stderr is batched (1 MiB buffer, flushed every
+rem   250 ms, at exit, and before a [CRASH] report) instead of one write per
+rem   line. Set to 0 for the old unbuffered stderr (debugging the sink only).
+if not defined PS3RECOMP_LOG_ASYNC set "PS3RECOMP_LOG_ASYNC=1"
+
 rem --- 6. Optional diagnostics (remove "rem " to enable) --------------------
 rem set "FN_TRACE_EXIT=1"
 rem set "FN_TRACE_AT=30"
@@ -130,6 +149,15 @@ rem set "PS3RECOMP_D3D12_FRAME_DUMP_EVERY=30"
 rem set "PS3_FSLOG=1"
 rem set "SPURS_KTRACE=1"
 rem set "PS3_DEBUG=logs\debug.cmd"
+
+rem OFF by default - enable only when asked (each one changes behaviour or costs
+rem real time; see README-WIN.txt "DIAGNOSTIC LOGS"):
+rem set "YDKJ_PACETRACE=1"   presents every frame on a fixed clock instead of on
+rem                          guest flips (changes what you see; partial frames)
+rem set "PS3_SAMPLE=50"      sampling profiler: suspends every thread and takes a
+rem                          process snapshot every 50 ms (~2-5%% CPU, timing
+rem                          perturbation; module-level attribution only)
+rem set "PS3_SCENTER=1"      flushes stderr at every syscall (very slow)
 
 rem --- 6b. Frame-dump folder: created only when the dump knob is set ---
 if not defined PS3RECOMP_D3D12_FRAME_DUMP goto :dumps_ready
@@ -186,11 +214,11 @@ if exist "%ERRLOG%" for %%F in ("%ERRLOG%") do if "%%~zF"=="0" del "%ERRLOG%" >n
 
 rem With PS3RECOMP_VK_STATS=1 (default) stderr holds per-second
 rem "[RSX vulkan][STATS]" lines. If the log contains ONLY those lines,
-rem report it as stats instead of an error log. findstr /v prints lines NOT
+rem report it as stats/diagnostics instead of an error log. findstr /v prints lines NOT
 rem containing the literal prefix; errorlevel 1 = none = stats-only.
 set "STATS_ONLY="
 if exist "%ERRLOG%" (
-  findstr /v /c:"[RSX vulkan][STATS]" "%ERRLOG%" >nul 2>&1
+  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" "%ERRLOG%" >nul 2>&1
   if errorlevel 1 set "STATS_ONLY=1"
 )
 

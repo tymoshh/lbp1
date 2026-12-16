@@ -225,6 +225,7 @@ if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-shadercache.patch"
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vkbatch.patch"
 fi
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-asynclog.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \

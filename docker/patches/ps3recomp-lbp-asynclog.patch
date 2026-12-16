@@ -1,0 +1,211 @@
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 4c110d4..7cca71d 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -37,6 +37,7 @@
+ #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
+ #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
+ #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
++#include "../ps3_log.h"   /* ps3_env_flag_on (presence-or-=0 knob gate) */
+ #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
+ #ifndef _WIN32
+ #include <sys/mman.h>   /* the guest-pointer trap reserves the low 4 GB */
+@@ -3303,7 +3304,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+                     (unsigned long long)ctx->gpr[3], (unsigned long long)ctx->gpr[4],
+                     (unsigned)ctx->lr);
+             fflush(stderr); } }
+-        static int s_sbp = -1; if (s_sbp < 0) s_sbp = getenv("PS3_SCBLOCK_PROF") ? 1 : 0;
++        static int s_sbp = -1; if (s_sbp < 0) s_sbp = ps3_env_flag_on("PS3_SCBLOCK_PROF") ? 1 : 0;
+         if (s_sbp) {
+             static ULONGLONG s_acc[1024]={0}; static uint32_t s_cnt[1024]={0}; static ULONGLONG s_win=0;
+             uint32_t _a3=(uint32_t)ctx->gpr[3], _a4=(uint32_t)ctx->gpr[4], _a5=(uint32_t)ctx->gpr[5];
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 9fe7b7b..64c5eb0 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -428,16 +428,18 @@ static void ps3_crash_report(EXCEPTION_POINTERS* ep, const char* reason,
+         if (n) { guest_name = n; if (!guest_tid) guest_tid = gt; }
+     }
+ 
++    /* Drain the buffered stdout/stderr (PS3RECOMP_LOG_ASYNC batches stderr)
++     * BEFORE the report header: the header is a raw WriteFile that bypasses
++     * the CRT buffer, so flushing afterwards would put the pre-crash log lines
++     * after [CRASH]. The bounded helper thread cannot hang the report: after
++     * at most 200 ms the raw report is written regardless. */
++    ps3_crash_flush_bounded();
++
+     ps3_crash_printf("\n[CRASH] reason=%s code=0x%08lX host_tid=%lu guest_tid=%u guest_name=\"%s\"\n",
+                      reason ? reason : "?",
+                      code, (unsigned long)host_tid, guest_tid,
+                      guest_name ? guest_name : "?");
+ 
+-    /* Header is on stderr via raw WriteFile first. Now drain the buffered
+-     * stdout with a bounded helper thread so pre-crash log lines precede the
+-     * rest of the report without any risk of hanging the report itself. */
+-    ps3_crash_flush_bounded();
+-
+     if (er) {
+         HMODULE mod = NULL;
+         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+@@ -1576,6 +1578,7 @@ int main(int argc, char** argv)
+      * the usage text below) and before runtime threads start. The level env is
+      * read once here and cached in ps3_log_level(). */
+     ps3_log_configure_stdio(s_log_stdout_buf, sizeof s_log_stdout_buf);
++    ps3_log_async_start();   /* PS3RECOMP_LOG_ASYNC (default on): batched stderr */
+     (void)ps3_log_level();
+ 
+     /* <PPU ELF> [--username NAME] [--psnr host[:port]], flags in any order. */
+@@ -1707,7 +1710,7 @@ int main(int argc, char** argv)
+      * frame clock now runs everywhere. Without it a POSIX host never ticks
+      * vblank or drains the FIFO, and the guest waits on fences forever. */
+     CreateThread(NULL, 4u * 1024 * 1024, vblank_ticker, NULL, 0, NULL);
+-    if (getenv("PS3_GUEST_PROF"))
++    if (ps3_env_flag_on("PS3_GUEST_PROF"))   /* on by default in the launcher; =0 off */
+         CreateThread(NULL, 0, guest_prof_thread, NULL, 0, NULL);
+ #ifdef _WIN32
+     CreateThread(NULL, 0, hang_watchdog, NULL, 0, NULL);
+diff --git a/runtime/ps3_log.c b/runtime/ps3_log.c
+index 865b251..13615ce 100644
+--- a/runtime/ps3_log.c
++++ b/runtime/ps3_log.c
+@@ -61,3 +61,74 @@ int ps3_log_level(void)
+         ps3_log_errf("[ps3_log] unknown PS3RECOMP_LOG=\"%s\"; using info\n", bad_env);
+     return l;
+ }
++
++/* ---- async (batched) stderr sink -------------------------------------------
++ *
++ * Why a stdio buffer and not a hand-written ring + writer thread: every
++ * fprintf/fwrite on the unbuffered stderr is a syscall (UCRT: one WriteFile
++ * per call, per character for formatted output) under the CRT stream lock.
++ * Full buffering removes the per-line syscall and the per-line lock round
++ * trip with no new queue code, no allocation and no extra copy; the 250 ms
++ * flusher bounds how stale a line can be; the crash reporter already flushes
++ * before it writes. Lines stay in call order (one stream, one lock), so
++ * per-thread and STATS ordering are preserved.
++ *
++ * Cost on the game thread: a fprintf is a memcpy into the buffer. A syscall
++ * happens only when the 1 MiB buffer fills (rare at quiet/STATS rate, ~0.2
++ * KB/s) or when the flusher runs (once per 250 ms, off the game thread, under
++ * the same stream lock the game thread already takes).
++ */
++#define PS3_LOG_ASYNC_BUF_SIZE (1u << 20)
++#define PS3_LOG_ASYNC_PERIOD_MS 250
++
++static char g_ps3_log_async_buf[PS3_LOG_ASYNC_BUF_SIZE];
++
++#ifdef _WIN32
++#include <windows.h>
++static DWORD WINAPI ps3_log_flusher(LPVOID unused)
++{
++    (void)unused;
++    for (;;) {
++        Sleep(PS3_LOG_ASYNC_PERIOD_MS);
++        fflush(stdout);
++        fflush(stderr);
++    }
++    return 0;
++}
++#else
++#include <pthread.h>
++#include <unistd.h>
++static void* ps3_log_flusher(void* unused)
++{
++    (void)unused;
++    for (;;) {
++        usleep(PS3_LOG_ASYNC_PERIOD_MS * 1000);
++        fflush(stdout);
++        fflush(stderr);
++    }
++    return NULL;
++}
++#endif
++
++void ps3_log_async_start(void)
++{
++    const char* e = getenv("PS3RECOMP_LOG_ASYNC");
++    if (e && *e == '0') return;                    /* explicit off: old behaviour */
++    if (setvbuf(stderr, g_ps3_log_async_buf, _IOFBF, sizeof g_ps3_log_async_buf) != 0)
++        return;                                    /* keep stderr unbuffered */
++#ifdef _WIN32
++    {
++        HANDLE h = CreateThread(NULL, 64 * 1024, ps3_log_flusher, NULL, 0, NULL);
++        if (h) CloseHandle(h);                     /* detached; process exit ends it */
++    }
++#else
++    {
++        pthread_t t;
++        pthread_attr_t a;
++        pthread_attr_init(&a);
++        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
++        if (pthread_create(&t, &a, ps3_log_flusher, NULL) != 0) { /* still batched; flushed at exit/crash */ }
++        pthread_attr_destroy(&a);
++    }
++#endif
++}
+diff --git a/runtime/ps3_log.h b/runtime/ps3_log.h
+index 4a2c25d..34e1be0 100644
+--- a/runtime/ps3_log.h
++++ b/runtime/ps3_log.h
+@@ -25,10 +25,12 @@
+  * Hot-path sites check the cached level BEFORE evaluating/formatting any
+  * arguments: one predictable branch (~0.4 ns) when the level is below them.
+  *
+- * stderr stays unbuffered so [CRASH]/[HANG] text reaches a redirected file
+- * even if the process dies mid-run; ps3_log_errf() formats into a stack buffer
+- * and issues one fwrite, avoiding UCRT's one-WriteFile-per-output-character
+- * path for formatted fprintf on an unbuffered stream.
++ * stderr is batched by default (PS3RECOMP_LOG_ASYNC, see ps3_log_async_start):
++ * an unbuffered stderr costs one WriteFile per fprintf on the UCRT, and the
++ * runtime has ~1300 fprintf(stderr) sites. Batched output is flushed every
++ * 250 ms, before every [CRASH]/[HANG] report, and at exit, so a crash loses
++ * nothing that was logged before it. ps3_log_errf() formats into a stack
++ * buffer and issues one fwrite.
+  */
+ #ifndef PS3_LOG_H
+ #define PS3_LOG_H
+@@ -101,6 +103,32 @@ static __inline int ps3_log_info_on(void)
+     return ps3_log_level() >= PS3_LOG_INFO;
+ }
+ 
++/* Environment flag that is ON when set to anything except an empty value or
++ * a value starting with '0' (so "PS3_X=0" really turns a knob off). */
++#ifdef __cplusplus
++static inline int ps3_env_flag_on(const char* name)
++#else
++static __inline int ps3_env_flag_on(const char* name)
++#endif
++{
++    const char* e = getenv(name);
++    return e && *e && *e != '0';
++}
++
++/* Async (batched) stderr sink, PS3RECOMP_LOG_ASYNC (default ON; "0" = off).
++ * Defined in runtime/ps3_log.c. ps3_log_async_start() must run once, from
++ * main(), before any stderr output and before runtime threads start: it makes
++ * stderr fully buffered (1 MiB) and starts a low-rate flusher thread that
++ * fflush()es stdout+stderr every 250 ms. With it off, stderr stays unbuffered
++ * (old behaviour: one WriteFile per fprintf/fwrite on the UCRT). */
++#ifdef __cplusplus
++extern "C" {
++#endif
++void ps3_log_async_start(void);
++#ifdef __cplusplus
++}
++#endif
++
+ /* Configure stdio buffering once, at the top of main() before any printf or
+  * thread starts. The caller supplies the stdout buffer (single storage in
+  * boot_main.cpp; no per-TU 256 KiB array in this header).
+@@ -108,8 +136,9 @@ static __inline int ps3_log_info_on(void)
+  * stdout is fully buffered with the caller's buffer when redirected to a
+  * file or pipe (one write per buffer fill instead of per-character UCRT
+  * writes); stdout on a console stays unbuffered so interactive output appears
+- * at once. stderr stays unbuffered so crash/hang diagnostics are never sitting
+- * in a userspace buffer when the process dies. */
++ * at once. stderr is set unbuffered here; ps3_log_async_start() (called right
++ * after this) turns stderr into the batched sink unless PS3RECOMP_LOG_ASYNC=0.
++ * Crash/hang reporters flush both streams first (ps3_crash_flush_bounded). */
+ #define PS3_LOG_STDOUT_BUF_SIZE (256 * 1024)
+ #ifdef __cplusplus
+ static inline void ps3_log_configure_stdio(char* buf, size_t len)
