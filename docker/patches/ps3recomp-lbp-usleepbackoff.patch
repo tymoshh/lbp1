@@ -1,0 +1,621 @@
+diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
+index 4a772e0..eeb24f1 100644
+--- a/runtime/syscalls/sys_timer.c
++++ b/runtime/syscalls/sys_timer.c
+@@ -92,6 +92,12 @@ static void sleep_spin_qpc(int64_t until)
+ {
+     LARGE_INTEGER now;
+     for (;;) {
++        /* Re-read the clock EVERY iteration so the spin always reaches `until`.
++         * (A first cut hoisted this read out of the loop; with a stale `now`
++         * the wait wedged forever under Wine: one usleep(30) never returned.)
++         * No kernel yield here: the spin is bounded by SLEEP_SPIN_BUDGET_US
++         * and a yield per iteration would park a 20-50 us poll for a whole
++         * scheduler quantum whenever a sibling is ready (review U3). */
+         QueryPerformanceCounter(&now);
+         if (now.QuadPart >= until) return;
+         YieldProcessor();
+@@ -209,6 +215,127 @@ static void sleep_long_fallback(int64_t deadline)
+ }
+ #endif
+ 
++/* --- Adaptive backoff for tight usleep polling (PS3_USLEEP_BACKOFF_US) -----
++ *
++ * Engine poll threads call sys_timer_usleep(10) tens of thousands of times a
++ * second while waiting for a flag (BCES00611 main-PPU measurement: 76% of one
++ * core, worst frame 265 ms). The guest only needs to OBSERVE the flag near its
++ * own deadline; it does not need a host wake-up every 10 us. After
++ * UB_STREAK_N consecutive short (<= UB_SHORT_US) sleeps whose inter-call gap
++ * stayed under UB_GAP_US, the real sleep doubles toward a cap. Runtime default
++ * is OFF (PS3_USLEEP_BACKOFF_US unset or empty = 0 = exact old behaviour). The
++ * launcher enables it with PS3_USLEEP_BACKOFF_US=20 (UB_DEFAULT_CAP_US).
++ *
++ * GUEST TIMEOUT STRETCH (review U1): a lifted poll loop such as
++ *   while (flag unchanged) { usleep(10); elapsed += 10; if (elapsed >= t) return 0; }
++ * counts NOMINAL microseconds, so when the real sleep is longer than the
++ * request, its timeout fires later in wall time. The per-call ceiling is
++ * min(cap, 5 * requested), so the stretch is <= 5x for every request and every
++ * env value. Measured on Linux nanosleep, the WALL cost is larger than the
++ * target: a 10 us request with target 50 us took ~102 us wall (review v5-2 F3),
++ * so the launcher cap is 20 (a 10 us poll then waits ~72 us wall). Guest deadlines are wall-clock based, so a
++ * longer real sleep also delays the NEXT poll by <= cap - requested; an
++ * escalated sleep is routed to the blocking waitable-timer / nanosleep path,
++ * so a backed-off poll burns no core. Windows wake latency of that path is
++ * NOT measured (NOTES.md, U2).
++ *
++ * State is per host thread (TLS) and resets on: a gap > UB_GAP_US, a request
++ * > UB_SHORT_US (includes any >= 1 ms sleep), usec == 0, or any other
++ * sys_timer_* call on that thread.
++ * -------------------------------------------------------------------------*/
++#define UB_SHORT_US      100ULL    /* a request this short counts as a poll   */
++#define UB_GAP_US        300ULL    /* inter-call gap above this breaks streak */
++#define UB_STREAK_N      16u       /* consecutive tight polls before escalate */
++#define UB_DEFAULT_CAP_US 20ULL    /* the launcher's value (F3); the RUNTIME default is OFF (F4) */
++#define UB_MAX_CAP_US    1000000ULL /* sanity clamp on the env value (1 s)    */
++#define UB_STRETCH_MAX   5ULL       /* per-call bound: real <= 5 x requested    */
++
++typedef struct {
++    uint64_t last_end_us;  /* ub_now_us() after the previous usleep; 0 = none */
++    uint32_t streak;       /* consecutive short tight polls                    */
++    uint64_t target_us;    /* escalated real-sleep target; 0 = not escalated  */
++} usleep_backoff_t;
++
++static PPU_THREAD_LOCAL usleep_backoff_t s_ub = { 0, 0, 0 };
++
++static int      s_ub_cap_read = 0;
++static uint64_t s_ub_cap      = 0;      /* F4: unset/empty = off */
++
++static uint64_t ub_cap_us(void)
++{
++    if (!s_ub_cap_read) {
++        const char* e = getenv("PS3_USLEEP_BACKOFF_US");
++        /* F4: unset or empty = 0 = off (exact old behaviour). The owner's
++         * launcher sets PS3_USLEEP_BACKOFF_US=20 explicitly. */
++        uint64_t c = (e && *e) ? strtoull(e, NULL, 10) : 0;
++        if (c > UB_MAX_CAP_US) c = UB_MAX_CAP_US;
++        s_ub_cap = c;
++        /* Benign race, same pattern as the other env caches in this file:
++         * every thread parses the same environment to the same value. */
++        s_ub_cap_read = 1;
++    }
++    return s_ub_cap;
++}
++
++static void ub_reset(void)
++{
++    s_ub.streak = 0;
++    s_ub.target_us = 0;
++    s_ub.last_end_us = 0;
++}
++
++/* Monotonic microseconds, platform-neutral (no libs/video dependency). */
++static uint64_t ub_now_us(void)
++{
++#ifdef _WIN32
++    ensure_qpc_init();
++    LARGE_INTEGER now;
++    QueryPerformanceCounter(&now);
++    const uint64_t qpf = (uint64_t)s_qpc_freq.QuadPart;
++    const uint64_t sec = (uint64_t)(now.QuadPart / (int64_t)qpf);
++    const uint64_t rem = (uint64_t)(now.QuadPart % (int64_t)qpf);
++    return sec * 1000000ULL + (rem * 1000000ULL) / qpf;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000);
++#endif
++}
++
++/* Returns the real sleep length for this call: `usec` unchanged when backoff
++ * is off or the call is not a tight poll, escalated (doubled toward the cap)
++ * once UB_STREAK_N consecutive tight polls are detected. */
++static uint64_t ub_next_actual_us(uint64_t usec)
++{
++    uint64_t actual = usec;
++    if (usec == 0) { ub_reset(); return actual; }
++    if (usec > UB_SHORT_US) { ub_reset(); return actual; }
++
++    uint64_t now = ub_now_us();
++    if (s_ub.last_end_us != 0 && now - s_ub.last_end_us > UB_GAP_US) {
++        s_ub.streak = 0;            /* rhythm broken: start over */
++        s_ub.target_us = 0;
++    }
++    if (++s_ub.streak >= UB_STREAK_N) {
++        /* The guest's own timeouts count NOMINAL microseconds (a lifted
++         * `elapsed += usec` loop), so the real sleep must stay within a fixed
++         * multiple of the request. The per-call ceiling is therefore
++         * min(PS3_USLEEP_BACKOFF_US, UB_STRETCH_MAX * usec): real <= 5x
++         * requested for ANY env value, and never shorter than requested. */
++        uint64_t cap = ub_cap_us();
++        const uint64_t lim = usec * UB_STRETCH_MAX;
++        if (cap > lim) cap = lim;
++        if (s_ub.target_us == 0) {
++            s_ub.target_us = usec * 2;
++        } else if (s_ub.target_us < cap) {
++            s_ub.target_us *= 2;
++        }
++        if (s_ub.target_us > cap) s_ub.target_us = cap;
++    }
++    if (s_ub.target_us > actual) actual = s_ub.target_us;
++    return actual;
++}
++
+ 
+ /* ---------------------------------------------------------------------------
+  * PPU timebase (mftb/mftbu) -- THE guest clock.
+@@ -495,30 +622,42 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+         extern void ppu_log_host_chain(const char*);
+         ppu_log_host_chain("usleep1ms"); } }
+ 
++    /* Adaptive backoff (PS3_USLEEP_BACKOFF_US, 0 = off = exact old behaviour):
++     * escalate the real sleep of a tight short-poll streak toward the cap.
++     * Off, or a non-poll request, sleeps exactly `usec` as before -- and off
++     * also means NO state is touched at all, so re-enabling later starts clean. */
++    uint64_t actual_us = usec;
++    const int ub_on = ub_cap_us() > 0;
++    if (ub_on) actual_us = ub_next_actual_us(usec);
++
+ #ifdef _WIN32
+     if (usec > 0) {
+         ensure_qpc_init();
+-        int64_t deadline = sleep_deadline_usec(usec);
+-        if (usec < 1000ULL) {
++        int64_t deadline = sleep_deadline_usec(actual_us);
++        if (actual_us < 1000ULL && actual_us == usec) {
+             /* Sub-millisecond sleep: Sleep()/waitable timers round up to the
+              * ~0.5-1 ms scheduler quantum, far too coarse for a guest that
+              * relies on microsecond pacing. Spin a bounded tail on QPC, then
+              * yield-and-recheck so a sibling host thread still gets the core.
+              * Mirrors RPCS3's "Usleep Only" TSC busy-tail without a kernel
+-             * transition per iteration of a short 10 us poll. */
++             * transition per iteration of a short 10 us poll.
++             * An ESCALATED sleep (actual_us > usec) is deliberately routed to
++             * the blocking path below so a backed-off poll burns no core. */
+             sleep_short(deadline);
+         } else {
+             HANDLE timer = sleep_timer_get();
+             if (timer) sleep_long_timer(timer, deadline);
+             else        sleep_long_fallback(deadline);
+         }
++        if (ub_on) s_ub.last_end_us = ub_now_us();
+     }
+ #else
+     if (usec > 0) {
+         struct timespec ts;
+-        ts.tv_sec  = (time_t)(usec / 1000000);
+-        ts.tv_nsec = (long)((usec % 1000000) * 1000);
++        ts.tv_sec  = (time_t)(actual_us / 1000000);
++        ts.tv_nsec = (long)((actual_us % 1000000) * 1000);
+         nanosleep(&ts, NULL);
++        if (ub_on) s_ub.last_end_us = ub_now_us();
+     }
+ #endif
+ 
+@@ -532,6 +671,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+  * -----------------------------------------------------------------------*/
+ int64_t sys_timer_sleep(ppu_context* ctx)
+ {
++    ub_reset(); /* any non-usleep timer activity breaks a poll streak */
+     uint32_t sec = LV2_ARG_U32(ctx, 0);
+ 
+ #ifdef _WIN32
+@@ -736,6 +876,7 @@ static void timer_send_event(sys_timer_info* t)
+  * -----------------------------------------------------------------------*/
+ int64_t sys_timer_create(ppu_context* ctx)
+ {
++    ub_reset();
+     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);
+ 
+     int slot = -1;
+@@ -776,6 +917,7 @@ int64_t sys_timer_create(ppu_context* ctx)
+  * -----------------------------------------------------------------------*/
+ int64_t sys_timer_destroy(ppu_context* ctx)
+ {
++    ub_reset();
+     uint32_t timer_id = LV2_ARG_U32(ctx, 0);
+ 
+     if (timer_id == 0 || timer_id > SYS_TIMER_MAX)
+@@ -820,6 +962,7 @@ int64_t sys_timer_destroy(ppu_context* ctx)
+  * -----------------------------------------------------------------------*/
+ int64_t sys_timer_connect_event_queue(ppu_context* ctx)
+ {
++    ub_reset();
+     uint32_t timer_id = LV2_ARG_U32(ctx, 0);
+     uint32_t queue_id = LV2_ARG_U32(ctx, 1);
+     uint64_t source   = LV2_ARG_U64(ctx, 2);
+@@ -849,6 +992,7 @@ int64_t sys_timer_connect_event_queue(ppu_context* ctx)
+  * -----------------------------------------------------------------------*/
+ int64_t sys_timer_disconnect_event_queue(ppu_context* ctx)
+ {
++    ub_reset();
+     uint32_t timer_id = LV2_ARG_U32(ctx, 0);
+ 
+     if (timer_id == 0 || timer_id > SYS_TIMER_MAX)
+@@ -871,6 +1015,7 @@ int64_t sys_timer_disconnect_event_queue(ppu_context* ctx)
+  * -----------------------------------------------------------------------*/
+ int64_t sys_timer_start(ppu_context* ctx)
+ {
++    ub_reset();
+     uint32_t timer_id    = LV2_ARG_U32(ctx, 0);
+     /* uint64_t base_time = LV2_ARG_U64(ctx, 1); -- ignored for now */
+     uint64_t period      = LV2_ARG_U64(ctx, 2);
+@@ -909,6 +1054,7 @@ int64_t sys_timer_start(ppu_context* ctx)
+  * -----------------------------------------------------------------------*/
+ int64_t sys_timer_stop(ppu_context* ctx)
+ {
++    ub_reset();
+     uint32_t timer_id = LV2_ARG_U32(ctx, 0);
+ 
+     if (timer_id == 0 || timer_id > SYS_TIMER_MAX)
+diff --git a/tests/test_usleep_backoff.c b/tests/test_usleep_backoff.c
+new file mode 100644
+index 0000000..a2c16ab
+--- /dev/null
++++ b/tests/test_usleep_backoff.c
+@@ -0,0 +1,317 @@
++/* Adaptive usleep backoff (PS3_USLEEP_BACKOFF_US) -- state machine, latency
++ * and per-thread isolation tests. Compiles runtime/syscalls/sys_timer.c
++ * directly (same pattern as test_time_timezone.c) so the statics are visible.
++ * No game data, no GPU. Run via tools/test_usleep_backoff.py. */
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <pthread.h>
++
++/* Link stubs for the symbols sys_timer.c references at runtime-guarded sites. */
++uint8_t* vm_base;
++unsigned long long ps3_qpc_us(void) { return 0; }
++void ppu_log_host_chain(const char* s) { (void)s; }
++int ps3_log_level(void) { return 0; } /* verbose logging off in tests */
++#include "../runtime/syscalls/sys_event.h"
++/* sys_timer.c's event-queue code (timer_thread_proc) references this table. */
++sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
++
++#include "../runtime/syscalls/sys_timer.c"
++
++/* --- helpers ------------------------------------------------------------- */
++static void ub_set_cap(const char* v)
++{
++    if (v) setenv("PS3_USLEEP_BACKOFF_US", v, 1);
++    else   unsetenv("PS3_USLEEP_BACKOFF_US");
++    s_ub_cap_read = 0; /* force re-parse */
++}
++
++static void ub_clean(const char* cap) { ub_set_cap(cap); ub_reset(); }
++
++static uint64_t now_us(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000;
++}
++
++static double cpu_seconds(void)
++{
++#ifdef _WIN32
++    FILETIME creation, exit, kern, user;
++    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kern, &user))
++        return 0.0;
++    ULARGE_INTEGER k, u;
++    k.LowPart = kern.dwLowDateTime;  k.HighPart = kern.dwHighDateTime;
++    u.LowPart = user.dwLowDateTime;  u.HighPart = user.dwHighDateTime;
++    return (double)(k.QuadPart + u.QuadPart) / 1e7;
++#else
++    return (double)clock() / (double)CLOCKS_PER_SEC;
++#endif
++}
++
++static ppu_context make_ctx(uint64_t usec)
++{
++    ppu_context c = { 0 };
++    c.gpr[3] = usec; /* LV2_ARG_U64(ctx, 0) */
++    return c;
++}
++
++/* --- T1: env parsing / clamp --------------------------------------------- */
++static void test_env(void)
++{
++    ub_set_cap(NULL);  assert(ub_cap_us() == 0);            /* F4: unset = off */
++    ub_set_cap("");    assert(ub_cap_us() == 0);            /* F4: empty = off */
++    ub_set_cap("20");  assert(ub_cap_us() == UB_DEFAULT_CAP_US);
++    ub_set_cap("0");   assert(ub_cap_us() == 0);
++    ub_set_cap("50");  assert(ub_cap_us() == 50);
++    ub_set_cap("99999999"); assert(ub_cap_us() == UB_MAX_CAP_US);
++    ub_set_cap(NULL);
++    puts("T1 ok: env parse, 0=off, clamp at 1s");
++}
++
++/* --- T2: escalation sequence 10 x15, then 20,40,50,50 (5x cap for 10us) -- */
++static void test_escalation(void)
++{
++    ub_clean("100");   /* per-call ceiling is min(100, 5*10) = 50 */
++    uint64_t expect[] = { 10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,
++                          20,40,50,50,50 };
++    for (unsigned i = 0; i < sizeof expect / sizeof expect[0]; i++) {
++        uint64_t got = ub_next_actual_us(10);
++        assert(got == expect[i]);
++    }
++    assert(s_ub.streak >= UB_STREAK_N);
++    assert(s_ub.target_us == 50);
++    /* a 50 us poll with env cap 100: ceiling min(100, 250) = 100 -> one step */
++    ub_clean("100");
++    for (unsigned i = 0; i < UB_STREAK_N - 1; i++) assert(ub_next_actual_us(50) == 50);
++    assert(ub_next_actual_us(50) == 100);
++    assert(ub_next_actual_us(50) == 100);
++    puts("T2 ok: doubling 10->20->40->50 (5x ceiling), 50us poll hits env cap in one step");
++}
++
++/* --- T3: gap > UB_GAP_US breaks the streak ------------------------------- */
++static void test_gap_reset(void)
++{
++    ub_clean("100");
++    for (unsigned i = 0; i < 30; i++) ub_next_actual_us(10); /* escalated */
++    assert(s_ub.target_us == 50);  /* 5x ceiling for a 10 us poll */
++    s_ub.last_end_us = ub_now_us() - (UB_GAP_US + 1); /* simulate a slow caller */
++    assert(ub_next_actual_us(10) == 10);
++    assert(s_ub.streak == 1 && s_ub.target_us == 0);
++    puts("T3 ok: gap > 300us resets streak and target");
++}
++
++/* --- T4: long / zero requests reset -------------------------------------- */
++static void test_long_reset(void)
++{
++    ub_clean("100");
++    for (unsigned i = 0; i < 30; i++) ub_next_actual_us(10);
++    assert(s_ub.target_us == 50);
++    assert(ub_next_actual_us(1000) == 1000); /* >= 1ms: not a poll */
++    assert(s_ub.streak == 0 && s_ub.target_us == 0);
++    for (unsigned i = 0; i < 20; i++) ub_next_actual_us(10);
++    assert(ub_next_actual_us(0) == 0);
++    assert(s_ub.streak == 0 && s_ub.target_us == 0);
++    puts("T4 ok: request > 100us and usec==0 reset the state");
++}
++
++/* --- T5: cap 0 disables without touching state --------------------------- */
++static void test_disabled(void)
++{
++    ub_clean("0");
++    ppu_context c = make_ctx(10);
++    for (int i = 0; i < 50; i++) sys_timer_usleep(&c);
++    assert(s_ub.streak == 0 && s_ub.target_us == 0 && s_ub.last_end_us == 0);
++    puts("T5 ok: PS3_USLEEP_BACKOFF_US=0 leaves state untouched (exact old behaviour)");
++}
++
++/* --- T6: 2 s tight loop, off vs on: call count + CPU --------------------- */
++typedef struct { ppu_context c; uint64_t end_us; long calls; } loop_arg;
++
++static void* loop_thread(void* p)
++{
++    loop_arg* a = (loop_arg*)p;
++    while (ub_now_us() < a->end_us) { sys_timer_usleep(&a->c); a->calls++; }
++    return NULL;
++}
++
++static void test_loop_2s(void)
++{
++    const uint64_t dur_us = 2000000;
++    long calls_off = 0, calls_on = 0;
++    double cpu_off = 0.0, cpu_on = 0.0;
++
++    /* Both loops run on the MAIN thread: the backoff state is TLS, so the
++     * post-loop asserts must observe the same thread that polled. */
++    ub_clean("0");
++    {
++        loop_arg a = { make_ctx(10), 0, 0 };
++        uint64_t t0 = now_us(); a.end_us = t0 + dur_us;
++        double c0 = cpu_seconds();
++        loop_thread(&a);
++        cpu_off = cpu_seconds() - c0;
++        double wall = (now_us() - t0) / 1e6;
++        calls_off = a.calls;
++        printf("  off: %ld calls in %.2fs wall, CPU %.1f%%\n",
++               calls_off, wall, 100.0 * cpu_off / wall);
++    }
++    ub_clean("20"); /* launcher value (F3) */
++    {
++        loop_arg a = { make_ctx(10), 0, 0 };
++        uint64_t t0 = now_us(); a.end_us = t0 + dur_us;
++        double c0 = cpu_seconds();
++        loop_thread(&a);
++        cpu_on = cpu_seconds() - c0;
++        double wall = (now_us() - t0) / 1e6;
++        calls_on = a.calls;
++        printf("  on : %ld calls in %.2fs wall, CPU %.1f%%\n",
++               calls_on, wall, 100.0 * cpu_on / wall);
++    }
++    assert(s_ub.target_us == UB_DEFAULT_CAP_US); /* escalated to cap in-loop */
++    assert(calls_on < calls_off);                /* fewer, longer sleeps */
++    assert(100.0 * cpu_on <= 40.0);             /* backed-off poll is not hot */
++#ifdef _WIN32
++    /* off = QPC spin tail: burns the core; on = blocking waitable timer */
++    assert(100.0 * cpu_off >= 70.0);
++#endif
++    printf("T6 ok: off %ld calls vs on %ld calls (%.1fx fewer), CPU off %.1f%% on %.1f%%\n",
++           calls_off, calls_on, (double)calls_off / (double)(calls_on ? calls_on : 1),
++           100.0 * cpu_off / 2.0, 100.0 * cpu_on / 2.0);
++}
++
++/* --- T7: a flag set 500us out is observed within cap+100us (+margin) ----- */
++static volatile int g_flag;
++static volatile uint64_t g_set_us;
++
++static void* setter_thread(void* p)
++{
++    (void)p;
++    struct timespec ts = { 0, 500000 };
++    nanosleep(&ts, NULL);
++    g_set_us = now_us();
++    g_flag = 1;
++    return NULL;
++}
++
++static void test_latency(void)
++{
++    ub_clean("20"); /* launcher value; the runtime default is off (F4) */
++    ppu_context c = make_ctx(10);
++    for (int i = 0; i < 40; i++) sys_timer_usleep(&c); /* escalate first */
++    assert(s_ub.target_us == UB_DEFAULT_CAP_US);
++
++    g_flag = 0; g_set_us = 0;
++    pthread_t th; pthread_create(&th, NULL, setter_thread, NULL);
++    uint64_t t0 = now_us();
++    while (!g_flag) sys_timer_usleep(&c);
++    uint64_t t1 = now_us();
++    pthread_join(th, NULL);
++    uint64_t late = t1 - g_set_us;
++    printf("  flag observed %lluus after set (cap %lluus + 100us budget)\n",
++           (unsigned long long)late, (unsigned long long)UB_DEFAULT_CAP_US);
++    /* cap + 100us design bound, plus 1.5ms scheduler/CI margin */
++    assert(late <= UB_DEFAULT_CAP_US + 100 + 1500);
++    (void)t0;
++    puts("T7 ok: escalated poll still observes the flag within cap+100us (+margin)");
++}
++
++/* --- T8: backoff state is per host thread -------------------------------- */
++static int g_child_fresh;
++static void* tls_thread(void* p)
++{
++    (void)p;
++    g_child_fresh = (s_ub.streak == 0 && s_ub.target_us == 0 && s_ub.last_end_us == 0);
++    /* the child's first poll is NOT escalated by the parent's streak */
++    g_child_fresh = g_child_fresh && (ub_next_actual_us(10) == 10);
++    return NULL;
++}
++
++static void test_tls(void)
++{
++    ub_clean("20"); /* launcher value; the runtime default is off (F4) */
++    for (unsigned i = 0; i < 30; i++) ub_next_actual_us(10);
++    assert(s_ub.target_us == UB_DEFAULT_CAP_US);
++    g_child_fresh = 0;
++    pthread_t th; pthread_create(&th, NULL, tls_thread, NULL);
++    pthread_join(th, NULL);
++    assert(g_child_fresh);
++    assert(s_ub.target_us == UB_DEFAULT_CAP_US); /* parent unaffected */
++    puts("T8 ok: TLS state -- child starts clean, parent keeps its escalation");
++}
++
++/* --- T9: other sys_timer calls reset the streak -------------------------- */
++static void test_other_calls_reset(void)
++{
++    ub_clean("20"); /* launcher value; the runtime default is off (F4) */
++    ppu_context c0 = make_ctx(0);
++    for (unsigned i = 0; i < 30; i++) ub_next_actual_us(10);
++    assert(sys_timer_destroy(&c0) != CELL_OK);   /* id 0 -> ESRCH, but resets */
++    assert(s_ub.streak == 0 && s_ub.target_us == 0);
++
++    for (unsigned i = 0; i < 30; i++) ub_next_actual_us(10);
++    assert(sys_timer_stop(&c0) != CELL_OK);
++    assert(s_ub.streak == 0 && s_ub.target_us == 0);
++
++    for (unsigned i = 0; i < 30; i++) ub_next_actual_us(10);
++    sys_timer_sleep(&c0);                         /* 0 s sleep, resets first */
++    assert(s_ub.streak == 0 && s_ub.target_us == 0);
++    puts("T9 ok: destroy/stop/sleep reset the backoff state");
++}
++
++/* --- T10: guest timeout stretch <= 5x for ANY request and ANY env cap ---- */
++static void test_stretch_bound(void)
++{
++    static const char* caps[] = { NULL, "50", "100", "1000", "1000000" };
++    static const uint64_t reqs[] = { 1, 2, 5, 9, 10, 20, 30, 49, 50, 99 };
++    for (unsigned c = 0; c < sizeof caps / sizeof caps[0]; c++)
++        for (unsigned r = 0; r < sizeof reqs / sizeof reqs[0]; r++) {
++            ub_clean(caps[c]);
++            for (int i = 0; i < 200; i++) {
++                uint64_t got = ub_next_actual_us(reqs[r]);
++                assert(got >= reqs[r]);            /* never shorter */
++                assert(got <= UB_STRETCH_MAX * reqs[r]);
++            }
++        }
++    /* launcher cap 20: 10 us polls reach 20 us (2x), never more than the cap */
++    ub_clean("20"); /* launcher value; the runtime default is off (F4) */
++    uint64_t last = 0;
++    for (int i = 0; i < 100; i++) last = ub_next_actual_us(10);
++    assert(last == 20 && last <= UB_STRETCH_MAX * 10);
++    ub_set_cap(NULL);
++    puts("T10 ok: real sleep in [requested, 5x requested] for all requests and caps");
++}
++
++/* --- T11: default is 50 us, and 0 disables (exact old behaviour) --------- */
++static void test_default(void)
++{
++    ub_set_cap(NULL);
++    assert(ub_cap_us() == 0);            /* F4: runtime default off */
++    assert(UB_DEFAULT_CAP_US == 20);     /* F3: the launcher value */
++    ub_set_cap("20");
++    assert(ub_cap_us() == 20);
++    ub_set_cap("0");
++    assert(ub_cap_us() == 0);
++    ub_set_cap(NULL);
++    puts("T11 ok: runtime default OFF (unset/empty), launcher value 20, 0 = off");
++}
++
++int main(void)
++{
++    test_env();
++    test_stretch_bound();
++    test_default();
++    test_escalation();
++    test_gap_reset();
++    test_long_reset();
++    test_disabled();
++    test_loop_2s();
++    test_latency();
++    test_tls();
++    test_other_calls_reset();
++    puts("PASS: adaptive usleep backoff escalates to the 5x-bounded cap, resets on gap/long call/other sys_timer, is per-thread, and keeps flag latency within cap+100us");
++    return 0;
++}
+\ No newline at end of file
+diff --git a/tools/test_usleep_backoff.py b/tools/test_usleep_backoff.py
+new file mode 100644
+index 0000000..108788a
+--- /dev/null
++++ b/tools/test_usleep_backoff.py
+@@ -0,0 +1,41 @@
++#!/usr/bin/env python3
++"""Adaptive usleep backoff tests (state machine, latency, TLS) without a game
++or GPU. The Windows spin-path CPU behaviour is additionally covered by the
++dist build + Wine run; the C test itself is portable."""
++import os
++import platform
++import shutil
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: backoff unit test needs a POSIX-style toolchain here '
++          '(Windows spin-path CPU is validated by the Wine run)')
++    raise SystemExit(0)
++
++root = Path(__file__).resolve().parents[1]
++cc = os.environ.get('CC') or ('cc' if shutil.which('cc') else None)
++if cc is None:
++    print('SKIP: no C compiler reachable')
++    raise SystemExit(0)
++
++with tempfile.TemporaryDirectory(prefix='ps3-usleep-') as tmp:
++    binary = Path(tmp) / 'test'
++    linker = '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections'
++    subprocess.run([cc, '-std=gnu17', '-O1', '-UNDEBUG',
++                    '-ffunction-sections', '-fdata-sections', linker, '-pthread',
++                    '-I' + str(root / 'include'),
++                    str(root / 'tests/test_usleep_backoff.c'),
++                    '-o', str(binary)], check=True)
++    # 2 x 2 s poll loops + latency + unit tests: generous for slow CI hosts.
++    subprocess.run([str(binary)], check=True, timeout=60)
++
++# Review U3 guard: the Windows spin tail must never yield unconditionally.
++# SwitchToThread() may appear in sleep_yield_until (beyond the spin budget,
++# pre-existing) but not in sleep_spin_qpc.
++src = (root / 'runtime/syscalls/sys_timer.c').read_text(encoding='utf-8')
++start = src.index('static void sleep_spin_qpc(int64_t until)')
++end = src.index('static void sleep_yield_until(int64_t deadline)')
++assert 'SwitchToThread' not in src[start:end], 'sleep_spin_qpc must not call SwitchToThread (U3)'
++print('PASS: sleep_spin_qpc has no SwitchToThread')
+\ No newline at end of file

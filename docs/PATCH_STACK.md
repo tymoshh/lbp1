@@ -29,6 +29,10 @@ so it is part of the base for the runtime patches below.
 | 13 | `ps3recomp-lbp-wposfix.patch` | Vulkan only | PS3 WPOS window-coordinate conversion and derivative scaling for AA targets (`RSX_FP_DECOMPILE_FLAG_WPOS`, `fp_wpos` slot). Fixes deferred-lighting UVs on 2x1 AA targets. |
 | 14 | `ps3recomp-lbp-vksnap.patch` | Vulkan only | GPU depth/colour snapshots (`depth_argb`, `depth_r32f`, `color_copy`) with embedded SPIR-V, plus `PS3RECOMP_VK_SNAPSHOT_VERIFY`. Bypasses the shader cache. |
 | 15 | `ps3recomp-lbp-shadercache.patch` | Vulkan only | Shader variant key/descriptor (schema 2, `decomp_flags`), SPIR-V memo + disk cache + persisted `VkPipelineCache`, offline `shaders.pack`, automatic source digest in the ABI hash (`PS3RECOMP_VK_SHADER_CACHE_VERIFY`); the Windows launcher now enables the disk cache by default (`PS3RECOMP_VK_SHADER_CACHE=1`). |
+| 16 | `ps3recomp-lbp-vkbatch.patch` | Vulkan only | Vulkan submit batching: draws/clears/uploads/snapshot copies recorded into one open command buffer, submitted only at required flush points; per-batch vertex/index/UBO rings and pooled descriptor sets; kill switch `PS3RECOMP_VK_BATCH=0` (runtime-only, not lift-hashed). |
+| 17 | `ps3recomp-lbp-asynclog.patch` | both | Buffered stderr (1 MiB, flushed every 250 ms, at exit and before a crash report), `PS3RECOMP_LOG_ASYNC=0` restores the old behaviour (runtime-only). |
+| 18 | `ps3recomp-lbp-statsv2.patch` | both | STATS v2 (`pres=`/`rbms=`/`fp50/90/99=`), 1 Hz `[GUEST]` line, per-thread syscall/poll counters, present readback gate (`PS3RECOMP_VK_PRESENT_READBACK`), sampler fix (runtime-only). |
+| 19 | `ps3recomp-lbp-usleepbackoff.patch` | both | Adaptive backoff for tight sub-100 us `sys_timer_usleep` polls (`PS3_USLEEP_BACKOFF_US`, runtime default OFF, launcher sets 20); spin-tail QPC liveness fix (runtime-only, depends on statsv2 context). |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -95,3 +99,48 @@ Patches 13-15 in `out/` are the merge-ready versions:
   (with nits N5a/N5b number fixes) is delivered separately.
 * `ps3recomp-lbp-shadercache.patch` — the rebase-1 version applies cleanly
   (`git apply --check` RC=0) on the regenerated W+N; unchanged.
+
+
+## Patch details (v5 additions)
+
+## ps3recomp-lbp-statsv2 (runtime, diagnostics; STATS v2 + [GUEST] fields)
+
+- **File:** `docker/patches/ps3recomp-lbp-statsv2.patch` (9 files: `libs/video/rsx_vulkan_backend.c`, `runtime/host/host_posix.c`, `runtime/host/vk_win_smoke.c`, `runtime/ppu/ppu_loader.cpp`, `runtime/ppu/tests/boot_main.cpp`, `runtime/syscalls/sys_ppu_thread.c|.h`, `runtime/syscalls/sys_timer.c|.h`).
+- **Order:** after `asynclog`, before `usleepbackoff` (see `docs/PATCH_STACK.md` apply order).
+- **Applies to:** all backends (generic runtime; the Vulkan parts sit in `rsx_vulkan_backend.c`, which is compiled only in Vulkan builds). Not in the lift hash (no lifted code touched).
+- **Purpose:**
+  - `[STATS]` line (`PS3RECOMP_VK_STATS=1`): appended fields `pres=` (mean present-call ms/frame), `rbms=` (mean gated readback ms/frame), `fp50/fp90/fp99=` (frame-interval percentiles over the window, 512-entry ring; gaps from the existing `vk_now_ms()` clock).
+  - `[GUEST]` line (`PS3_GUEST_PROF=1`): `poll=` (usleep calls/s), `pt=` (top-3 poll sites, needs `PS3_POLLTOP`), `sc92/102/130=` (blocked ms per second, QPC clock).
+  - Per-thread counter rows (`sys_timer.c`): one plain add per counted event; a row is claimed once per host thread; the 1 Hz reader sums rows. No shared atomic on the hot path. Measured on Linux x86-64 (not Windows): 0.49 ns/call (syscall blocked-time add), 0.49 ns/call (usleep counter).
+  - Review fixes: B1 `vk_begin()` moved into the readback branch of `vk_cb_present` (queued snapshot copies were recorded into a CB that `vk_present_window` reset); B2 per-syscall timing limited to lv2 92/102/130/141 with early-out, usleep counter no longer pays the per-site scan (scan needs `PS3_POLLTOP>0`); B3 QPC clock instead of `GetTickCount64`.
+  - F1 (review v5-2): each per-thread counter row is one 64-byte cache line (`ps3_trow_t`, `__declspec(align(64))` on MSVC, `__attribute__((aligned(64)))` otherwise). Removes false sharing between poll threads. Verified: sizeof = alignof = 64.
+  - F2 (review v5-2): one-time `ps3_log_errf` line when the 256-row table is exhausted (later threads use the shared atomic fallback, still exact). `[GUEST]` prints the claimed-row count as `rows=`. Verified with 300 threads: exact sum, rows=256, one log line.
+  - Harness: `host_posix.c` and `vk_win_smoke.c` set `PS3RECOMP_VK_PRESENT_READBACK=1` with overwrite=0, so an explicit `=0` is honoured (gate-off test path).
+- **Env knobs:**
+  - `PS3_GUEST_PROF=1` (launcher default): enables the [GUEST] sampler; also enables the per-syscall totals for 92/102/130/141 and the usleep counter.
+  - `PS3_POLLSTATS=1`: usleep counter only, without the sampler.
+  - `PS3_POLLTOP=<s>`: per-site histogram (linear scan of up to 128 entries per usleep call; diagnostic only, NOT default).
+  - `PS3_SCBLOCK_PROF=1` (launcher default, pre-existing): windowed [BLOCK]/[BLOCKSUM] prints; now uses QPC (ms-scaled).
+  - `PS3RECOMP_VK_STATS=1`, `PS3RECOMP_VK_PRESENT_READBACK=0|1` (readback gate; unset = off in game, harness sets 1 unless set explicitly).
+- **Lift hash / Vulkan-only:** runtime only. Not in `PATCH_HASH`. Not in `VK_PATCH_HASH` (applied to all backends).
+- **How to disable / roll back:** remove the `apply_patch .../ps3recomp-lbp-statsv2.patch` line AND the `usleepbackoff` line (usleepbackoff's `sys_timer.c` context depends on this patch). Without removing the lines: `PS3_GUEST_PROF` unset and `PS3_SCBLOCK_PROF` unset disables all timing; `PS3RECOMP_VK_STATS` unset disables STATS.
+- **Measured cost:** Linux microbench only (see NOTES.md). Windows cost not measured. Owner to measure before enabling by default in new builds (4-core rule).
+- **Review state:** conditional pass. Blockers B1-B3 (v5-1) fixed; F1-F2 (v5-2) applied. Unverified on Windows and RTX. Open (owner): measured Windows per-thread CPU before default-on `PS3_GUEST_PROF` (4-core rule). Lavapipe build, ctest 10/10, 14 host modes, CI loop 71/71: see NOTES.md.
+
+
+## ps3recomp-lbp-usleepbackoff (runtime, shared sys_timer; adaptive usleep backoff)
+
+- **File:** `docker/patches/ps3recomp-lbp-usleepbackoff.patch` (3 files: `runtime/syscalls/sys_timer.c`, `tests/test_usleep_backoff.c` (new), `tools/test_usleep_backoff.py` (new)).
+- **Order:** after `statsv2` (its `sys_timer.c` hunks depend on statsv2's context). `dist-win.sh` line after the statsv2 line.
+- **Applies to:** all backends (`sys_timer.c` is generic). Not in the lift hash.
+- **Purpose:** a tight `sys_timer_usleep` poll (request <= 100 us, gap <= 300 us, 16 consecutive calls) escalates its real sleep from the request toward a cap. The aim is to cut host CPU burned by engine poll threads (poll report: 1e5 to 6e6 usleep calls/s). Per-thread TLS state machine; any non-poll sys_timer call or a gap resets it.
+- **Default: OFF in the runtime.** `PS3_USLEEP_BACKOFF_US` unset or empty = 0 = exact old behaviour. The owner's launcher sets `PS3_USLEEP_BACKOFF_US=20` (see `launcher-snippet.bat`).
+- **Env knobs:**
+  - `PS3_USLEEP_BACKOFF_US=<cap us>`: unset/empty = 0 (off). Recommended on-value **20** (`UB_DEFAULT_CAP_US`, the launcher value). Clamped to 1 s.
+  - Test/owner A/B: `PS3_USLEEP_BACKOFF_US=0` vs `20` vs `50` (see NOTES.md, protocol).
+- **Guest timeout stretch (bound):** guest timeout loops count NOMINAL microseconds. The per-call real sleep is bounded by `min(cap, 5 * requested)`, so the REQUESTED real sleep is <= 5x and never shorter. Wall-clock is different: OS timer slack adds ~50 us to every nanosleep on Linux (measured, NOTES.md), so a 10 us request takes ~63 us wall even without the patch. With cap 20 an escalated 10 us poll sleeps 20 us requested, ~72 us wall (measured on this host). The wall-clock stretch is therefore a host-timer property, not 5x. Unit test T10 checks the requested bound only.
+- **Windows spin tail (review U3):** `sleep_spin_qpc` has no `SwitchToThread()`; re-reads QPC every iteration. `sleep_yield_until` (beyond the 50 us spin budget) is unchanged from BASE17 (pre-existing, separate owner item).
+- **Windows latency (review U2):** escalated sleeps take the waitable-timer / `Sleep` path. Wake latency at 20 and 50 us on Windows is NOT measured. The owner's A/B protocol (NOTES.md) must run before the 20 launcher default is trusted.
+- **How to disable / roll back:** `PS3_USLEEP_BACKOFF_US=0` (or unset in the launcher; no rebuild). To remove the patch: delete its `apply_patch` line (statsv2 stays valid alone).
+- **Review state:** conditional pass. F1-F4 of review v5-2 applied (F3: cap 20; F4: runtime default off). Unverified on Windows and RTX.
+

@@ -111,6 +111,9 @@ BUILD="$STAGE/build-win"
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch; do
+  [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
+done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   [ -f "$PATCHES/ps3recomp-lbp-vkwin.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin.patch (required for LBP_RSX_BACKEND=vulkan)"
   [ -f "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin-m3.patch (required for LBP_RSX_BACKEND=vulkan)"
@@ -226,6 +229,8 @@ if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vkbatch.patch"
 fi
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-asynclog.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-statsv2.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-usleepbackoff.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \

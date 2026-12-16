@@ -1,0 +1,696 @@
+diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
+index 25b722c..4a772e0 100644
+--- a/runtime/syscalls/sys_timer.c
++++ b/runtime/syscalls/sys_timer.c
+@@ -271,6 +271,122 @@ static void write_be64(uint32_t addr, uint64_t val)
+  *
+  * r3 = microseconds
+  * -----------------------------------------------------------------------*/
++/* STATS v2 per-thread counters (PS3_GUEST_PROF / PS3_POLLSTATS).
++ *
++ * Cost model (4-core target): the hot path is ONE plain add into a row that
++ * only the calling host thread writes. A row is claimed once per host thread
++ * (one atomic fetch_add at first use, never again). The [GUEST] reader sums
++ * the claimed rows at 1 Hz with plain loads: a diagnostic read, benign race,
++ * same as the other [GUEST] fields. Rows are static storage, so a thread that
++ * exits leaves no dangling pointer. Threads beyond PS3_TROW_MAX fall back to
++ * a shared atomic (rare; never reached by LBP's ~dozens of guest threads).
++ * Slots 0..3 = blocked us of lv2 syscalls 92/102/130/141 (ps3_sc_account,
++ * called from lv2_syscall), slot 4 = sys_timer_usleep calls. */
++#define PS3_TROW_MAX   256
++#define PS3_TROW_SLOTS 5
++#define PS3_TROW_USLEEP 4
++/* F1 (review v5-2): one row = one 64-byte cache line. Rows of 40 bytes shared
++ * lines between neighbouring poll threads, so every usleep store bounced a line
++ * between cores. The padding is 8 x uint64 (5 used slots, 3 pad). */
++#ifdef _MSC_VER
++typedef __declspec(align(64)) struct { uint64_t v[8]; } ps3_trow_t;
++#else
++typedef struct { uint64_t v[8]; } __attribute__((aligned(64))) ps3_trow_t;
++#endif
++static ps3_trow_t s_trow[PS3_TROW_MAX];
++static unsigned s_trow_claimed = 0;                 /* atomic: rows handed out */
++static uint64_t s_trow_shared[PS3_TROW_SLOTS];      /* overflow fallback, atomic */
++static PPU_THREAD_LOCAL uint64_t* s_my_row = 0;     /* this thread's row */
++static unsigned s_trow_logged = 0;                  /* F2: one-time overflow log */
++static PPU_THREAD_LOCAL int s_my_state = 0;         /* 0 unclaimed, 1 row, 2 shared */
++
++static void trow_claim(void)
++{
++    const unsigned i = __atomic_fetch_add(&s_trow_claimed, 1u, __ATOMIC_RELAXED);
++    if (i < PS3_TROW_MAX) { s_my_row = s_trow[i].v; s_my_state = 1; return; }
++    s_my_state = 2;
++    /* F2: the first thread past the table says so once; later ones are silent
++     * (they still count exactly, through the shared atomic). */
++    if (!__atomic_exchange_n(&s_trow_logged, 1u, __ATOMIC_RELAXED))
++        ps3_log_errf("[GUEST] per-thread counter rows exhausted (%d rows): further host threads use the shared atomic fallback (exact, slower)\n",
++                     (int)PS3_TROW_MAX);
++}
++
++static inline void trow_add(int slot, uint64_t v)
++{
++    if (s_my_state != 1) {
++        if (s_my_state == 0) trow_claim();
++        if (s_my_state == 2) { __atomic_fetch_add(&s_trow_shared[slot], v, __ATOMIC_RELAXED); return; }
++    }
++    s_my_row[slot] += v;
++}
++
++static uint64_t trow_sum(int slot)
++{
++    unsigned n = __atomic_load_n(&s_trow_claimed, __ATOMIC_RELAXED);
++    uint64_t t = __atomic_load_n(&s_trow_shared[slot], __ATOMIC_RELAXED);
++    if (n > PS3_TROW_MAX) n = PS3_TROW_MAX;
++    for (unsigned i = 0; i < n; i++) t += s_trow[i].v[slot];  /* racy diagnostic read */
++    return t;
++}
++
++/* lv2 syscall blocked-time accumulator (ppu_loader.cpp lv2_syscall). */
++void ps3_sc_account(int slot, uint64_t us)
++{
++    if ((unsigned)slot < 4u) trow_add(slot, us);
++}
++
++uint64_t ps3_sc_cum_total(int slot)
++{
++    return ((unsigned)slot < 4u) ? trow_sum(slot) : 0u;
++}
++
++/* PS3_POLLTOP usleep poll-site histogram -- FILE scope so the [GUEST] line's
++ * accessor (ps3_polltop_top3) can reach it. Only PS3_POLLTOP>0 fills it: its
++ * per-call linear scan (<=PT_MAX entries) is a diagnostic cost that is NOT
++ * paid by PS3_GUEST_PROF. The windowed print/reset behaviour is unchanged. */
++enum { PT_MAX = 128 };
++static uint32_t pt_lr[PT_MAX];
++static uint32_t pt_n[PT_MAX];
++static uint64_t pt_us[PT_MAX];
++static int      pt_used = 0;
++static uint32_t pt_tid[PT_MAX];
++static unsigned long long pt_win = 0;
++
++/* STATS v2 accessors (read by the [GUEST] line in boot_main.cpp):
++ * ps3_poll_calls -- cumulative sys_timer_usleep calls since boot, counted only
++ * while PS3_GUEST_PROF or PS3_POLLSTATS is set.
++ * ps3_polltop_top3 -- top-3 usleep poll sites by calls in the current window
++ * (non-consuming; zero-filled unless PS3_POLLTOP>0). */
++unsigned long long ps3_poll_calls(void)
++{ return (unsigned long long)trow_sum(PS3_TROW_USLEEP); }
++
++/* F2: claimed counter rows (capped at the table size); [GUEST] prints it as rows=. */
++unsigned ps3_trow_rows(void)
++{
++    const unsigned n = __atomic_load_n(&s_trow_claimed, __ATOMIC_RELAXED);
++    return n > PS3_TROW_MAX ? PS3_TROW_MAX : n;
++}
++
++void ps3_polltop_top3(uint32_t out_lr[3], uint32_t out_tid[3])
++{
++    int best[3] = { -1, -1, -1 };
++    for (int j = 0; j < pt_used; j++) {
++        if (!pt_n[j]) continue;
++        for (int k = 0; k < 3; k++) {
++            if (best[k] < 0 || pt_n[j] > pt_n[best[k]]) {
++                for (int m = 2; m > k; m--) best[m] = best[m - 1];
++                best[k] = j;
++                break;
++            }
++        }
++    }
++    for (int k = 0; k < 3; k++) {
++        out_lr[k]  = best[k] >= 0 ? pt_lr[best[k]] : 0u;
++        out_tid[k] = best[k] >= 0 ? pt_tid[best[k]] : 0u;
++    }
++}
++
+ int64_t sys_timer_usleep(ppu_context* ctx)
+ {
+     uint64_t usec = LV2_ARG_U64(ctx, 0);
+@@ -290,17 +406,16 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+      *
+      * Deliberately unlocked: the counts are a diagnostic, and a lost increment
+      * under a race cannot change which site is at the top of a 30k-per-second
+-     * poll. */
+-    { static long s_pt = -1;
++     * poll. Only this knob pays the per-call site scan; the cheap cumulative
++     * counter (PS3_POLLSTATS=1 or PS3_GUEST_PROF=1) is a per-thread add. */
++    { static long s_pt = -1; static int s_cnt = -1;
+       if (s_pt < 0) { const char* e = getenv("PS3_POLLTOP");
+                       s_pt = e ? (long)strtoul(e, 0, 10) : 0;
+                       if (s_pt < 0) s_pt = 0; }
++      if (s_cnt < 0) s_cnt = (ps3_env_flag_on("PS3_GUEST_PROF") || ps3_env_flag_on("PS3_POLLSTATS")
++                              || s_pt > 0) ? 1 : 0;
++      if (s_cnt) trow_add(PS3_TROW_USLEEP, 1u);
+       if (s_pt > 0) {
+-        enum { PT_MAX = 128 };
+-        static uint32_t pt_lr[PT_MAX]; static uint32_t pt_n[PT_MAX];
+-        static uint64_t pt_us[PT_MAX]; static int pt_used = 0;
+-        static uint32_t pt_tid[PT_MAX];
+-        static unsigned long long pt_win = 0;
+         uint32_t lr = (uint32_t)ctx->lr;
+         int i = 0;
+         for (; i < pt_used; i++) if (pt_lr[i] == lr) break;
+@@ -313,7 +428,8 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+             pt_used++;
+         }
+         if (i < PT_MAX) { pt_n[i]++; pt_us[i] += usec; }
+-        { extern unsigned long long ps3_qpc_us(void);
++        {
++          extern unsigned long long ps3_qpc_us(void);
+           unsigned long long now = ps3_qpc_us();
+           if (!pt_win) pt_win = now;
+           else if (now - pt_win >= (unsigned long long)s_pt * 1000000ull) {
+diff --git a/runtime/syscalls/sys_timer.h b/runtime/syscalls/sys_timer.h
+index e11380c..084ddef 100644
+--- a/runtime/syscalls/sys_timer.h
++++ b/runtime/syscalls/sys_timer.h
+@@ -32,6 +32,13 @@ extern "C" {
+  * to the PS3 timebase. Called from every lifted mftb site (ppu_lifter.py). */
+ uint64_t ppu_timebase_now(void);
+ 
++/* STATS v2: cumulative usleep counter + top poll sites for the [GUEST] line
++ * (sys_timer.c; accumulated only while PS3_POLLTOP>0 or PS3_GUEST_PROF is
++ * set -- see ps3_polltop_top3 for the window semantics). */
++unsigned long long ps3_poll_calls(void);
++void ps3_polltop_top3(uint32_t out_lr[3], uint32_t out_tid[3]);
++unsigned ps3_trow_rows(void);
++
+ #ifdef _WIN32
+ /* Sub-millisecond timed-wait support for the lv2 sync primitives.
+  * SleepConditionVariableCS / WaitForSingleObject floor a timed wait to 1 ms,
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 12ca252..389088f 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -3054,6 +3054,43 @@ extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+ #define PS3_SC_INFLIGHT_MAX 64
+ extern "C" uint32_t g_sc_inflight[PS3_SC_INFLIGHT_MAX] = { 0 };
+ 
++/* PS3_SCBLOCK_PROF / PS3_GUEST_PROF syscall block-time accounting -- FILE
++ * scope so ps3_scblock_cumulative() (read by the [GUEST] line) can reach it.
++ * s_sc_acc/s_sc_cnt/s_sc_win are the windowed [BLOCK]/[BLOCKSUM] path (SCBLOCK
++ * only, unlocked as before). The monotonic per-syscall totals used by
++ * PS3_GUEST_PROF live in per-thread rows inside sys_timer.c (ps3_sc_account);
++ * this file only includes the local extern "C" declarations below, NOT the
++ * scheduler header (that include breaks the lifted-header test). The clock is
++ * ps3_qpc_us() (QPC; monotonic, sub-ms), never GetTickCount64 (15.6 ms steps). */
++#define PS3_SC_NMAX 1024
++static ULONGLONG s_sc_acc[PS3_SC_NMAX] = { 0 };
++static uint32_t  s_sc_cnt[PS3_SC_NMAX] = { 0 };
++static ULONGLONG s_sc_win = 0;
++extern "C" void ps3_sc_account(int slot, uint64_t us);
++extern "C" uint64_t ps3_sc_cum_total(int slot);
++extern "C" unsigned long long ps3_qpc_us(void);
++
++/* Guest-profiled syscalls (the only ones the GUEST_PROF path touches):
++ * 92 -> slot 0, 102 -> slot 1, 130 -> slot 2, 141 -> slot 3; -1 otherwise. */
++static inline int ps3_sc_guest_slot(uint64_t n)
++{
++    switch (n) {
++    case 92:  return 0;
++    case 102: return 1;
++    case 130: return 2;
++    case 141: return 3;
++    default:  return -1;
++    }
++}
++
++/* Cumulative us blocked inside lv2 syscall `num` since boot (0 when the
++ * accumulator is off or num is not a profiled syscall). Diagnostic read. */
++extern "C" uint64_t ps3_scblock_cumulative(int num)
++{
++    const int slot = (num < 0) ? -1 : ps3_sc_guest_slot((uint64_t)num);
++    return slot < 0 ? 0 : ps3_sc_cum_total(slot);
++}
++
+ extern "C" void lv2_syscall(ppu_context* ctx)
+ {
+     /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
+@@ -3304,32 +3341,46 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+                     (unsigned long long)ctx->gpr[3], (unsigned long long)ctx->gpr[4],
+                     (unsigned)ctx->lr);
+             fflush(stderr); } }
+-        static int s_sbp = -1; if (s_sbp < 0) s_sbp = ps3_env_flag_on("PS3_SCBLOCK_PROF") ? 1 : 0;
+-        if (s_sbp) {
+-            static ULONGLONG s_acc[1024]={0}; static uint32_t s_cnt[1024]={0}; static ULONGLONG s_win=0;
++        static int s_sbp = -1, s_sgp = -1;
++        if (s_sbp < 0) {
++            s_sbp = ps3_env_flag_on("PS3_SCBLOCK_PROF") ? 1 : 0;
++            /* STATS v2: PS3_GUEST_PROF also accumulates the monotonic per-
++             * syscall totals for [GUEST], but ONLY for the four profiled
++             * syscalls (early-out below); the [BLOCK]/[BLOCKSUM] prints stay
++             * SCBLOCK-only. */
++            s_sgp = ps3_env_flag_on("PS3_GUEST_PROF") ? 1 : 0;
++        }
++        const int _gslot = s_sgp ? ps3_sc_guest_slot(num) : -1;
++        if (s_sbp || _gslot >= 0) {
+             uint32_t _a3=(uint32_t)ctx->gpr[3], _a4=(uint32_t)ctx->gpr[4], _a5=(uint32_t)ctx->gpr[5];
+-            ULONGLONG _t0 = GetTickCount64();
++            uint64_t _a6=ctx->gpr[6];
++            unsigned long long _t0 = ps3_qpc_us();
+             int _ok = lv2_try_syscall(ctx);
+-            ULONGLONG _dt = GetTickCount64() - _t0;
++            unsigned long long _dt_us = ps3_qpc_us() - _t0;
+             uint32_t _rv=(uint32_t)ctx->gpr[3];
+-            if (num < 1024) { s_acc[num]+=_dt; s_cnt[num]++; }
+-            if (_dt >= 150 || (num==130 && _dt >= 8)) {
+-                static int _bn=0; if (_bn++ < 40) {
+-                void* ra=__builtin_return_address(0);
+-                uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
+-                for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
+-                fprintf(stderr,"[BLOCK] syscall %llu blocked %llums  caller=func_%08X+0x%llX  queue=%08X evbuf=%08X timeout=%08X -> ret=%08X tid=%u\n",
+-                    (unsigned long long)num,(unsigned long long)_dt,bg,(unsigned long long)(tgt-bh),
+-                    _a3,_a4,_a5,_rv,(unsigned)ctx->thread_id);
++            if (_gslot >= 0) ps3_sc_account(_gslot, (uint64_t)_dt_us);
++            if (s_sbp) {
++                const ULONGLONG _dt = (ULONGLONG)(_dt_us / 1000ull);
++                const ULONGLONG _t0ms = (ULONGLONG)(_t0 / 1000ull);
++                if (num < PS3_SC_NMAX) { s_sc_acc[num]+=_dt; s_sc_cnt[num]++; }
++                if (_dt >= 150 || (num==130 && _dt >= 8)) {
++                    static int _bn=0; if (_bn++ < 40) {
++                    void* ra=__builtin_return_address(0);
++                    uintptr_t tgt=(uintptr_t)ra; uint32_t bg=0; uintptr_t bh=0;
++                    for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
++                    fprintf(stderr,"[BLOCK] syscall %llu blocked %llums  caller=func_%08X+0x%llX  queue=%08X evbuf=%08X timeout=%08X -> ret=%08X tid=%u\n",
++                        (unsigned long long)num,(unsigned long long)_dt,bg,(unsigned long long)(tgt-bh),
++                        _a3,_a4,_a5,_rv,(unsigned)ctx->thread_id);
++                    }
++                }
++                if (s_sc_win==0) s_sc_win=_t0ms;
++                if (_t0ms - s_sc_win >= 2000) {
++                    for (int n=0;n<PS3_SC_NMAX;n++) if (s_sc_acc[n]>=300)
++                        fprintf(stderr,"[BLOCKSUM] syscall %d: %llums total over %u calls (last 2s)\n",n,(unsigned long long)s_sc_acc[n],s_sc_cnt[n]);
++                    for (int n=0;n<PS3_SC_NMAX;n++){s_sc_acc[n]=0;s_sc_cnt[n]=0;} s_sc_win=_t0ms;
+                 }
+             }
+-            if (s_win==0) s_win=_t0;
+-            if (_t0 - s_win >= 2000) {
+-                for (int n=0;n<1024;n++) if (s_acc[n]>=300)
+-                    fprintf(stderr,"[BLOCKSUM] syscall %d: %llums total over %u calls (last 2s)\n",n,(unsigned long long)s_acc[n],s_cnt[n]);
+-                for (int n=0;n<1024;n++){s_acc[n]=0;s_cnt[n]=0;} s_win=_t0;
+-            }
+-            if (_ok) { sc_trace(num, ctx, _a3, _a4, _a5, 0); return; }
++            if (_ok) { sc_trace(num, ctx, _a3, _a4, _a5, _a6); return; }
+         } else {
+             /* Snapshot r3 BEFORE dispatch. lv2_try_syscall writes the result into
+              * r3, so passing ctx->gpr[3] afterwards printed the RETURN VALUE in the
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 6739f82..9f85cdb 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -760,12 +760,26 @@ static void present_guest_frame(void)
+ }
+ 
+ /* ---- Guest-PC sampling profiler (PS3_GUEST_PROF=1) -----------------------
+- * Samples every guest thread's ctx.cia every ~5ms and dumps the top sites
+- * every 5s. cia is refreshed at every syscall, and guest spin loops issue a
+- * syscall per iteration (yield/usleep), so a thread stuck in a wait loop
+- * shows its loop's PC dominating the histogram. This is the tool that
+- * answers "where does thread X spend its wall time" without a debugger. */
++ * Samples every guest thread's PC breadcrumb every ~5ms and dumps the top
++ * sites every 5s. The breadcrumb is refreshed at every syscall, and guest
++ * spin loops issue a syscall per iteration (yield/usleep), so a thread stuck
++ * in a wait loop shows its loop's PC dominating the histogram. This is the
++ * tool that answers "where does thread X spend its wall time" without a
++ * debugger.
++ *
++ * STATS v2: the same thread also prints one [GUEST] line per second -- guest
++ * busy ms/frame, the usleep poll rate with its top sites, and the per-second
++ * blocked-ms of the syscalls that dominate LBP's frame time. The old sampler
++ * read t->ctx.cia directly, which is the thread's ENTRY oped rather than its
++ * current PC -- and slot 0's ctx is a zeroed placeholder -- so the hot poll
++ * thread (tid 1) was invisible. ppu_prof_snapshot() serves the stamped
++ * breadcrumb instead (incl. slot 0's out-of-table main breadcrumb). */
+ #include "../../syscalls/sys_ppu_thread.h"
++#include "../../syscalls/sys_timer.h"
++/* ppu_loader.cpp accessor: value = cumulative us blocked (QPC clock; per-thread
++ * rows in sys_timer.c), accumulated only while PS3_GUEST_PROF=1, which gates
++ * this thread too. Rate sc=: us delta / wall ms == blocked ms per second. */
++extern "C" uint64_t ps3_scblock_cumulative(int num);
+ static DWORD WINAPI guest_prof_thread(LPVOID)
+ {
+     struct Site { uint32_t tid, cia; uint32_t hits; };
+@@ -773,14 +787,23 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+     int nsites = 0;
+     ULONGLONG t0 = GetTickCount64();
+     unsigned total = 0;
++    /* [GUEST] line state: 1 s cadence, independent of the 5 s histogram. */
++    ULONGLONG g_t0 = t0;
++    unsigned g_frames = ppu_boot_frames_presented();
++    unsigned long long g_poll = ps3_poll_calls();
++    uint64_t g_sc[3] = { ps3_scblock_cumulative(92), ps3_scblock_cumulative(102),
++                         ps3_scblock_cumulative(130) };
++    unsigned run_samples = 0, all_samples = 0;
+     for (;;) {
+         Sleep(5);
+         for (int i = 0; i < PPU_THREAD_MAX; i++) {
+             ppu_thread_info* t = &g_ppu_threads[i];
+             if (t->state != 1 /*RUNNING-ish; harmless if enum differs*/ && t->state != 2) continue;
+-            uint32_t cia = (uint32_t)t->ctx.cia;
++            unsigned tid = 0; unsigned cia = 0; const char* nm = NULL;
++            if (!ppu_prof_snapshot(i, &tid, &cia, &nm)) continue;
++            all_samples++;
++            if (t->state == 1) run_samples++;
+             if (!cia) continue;
+-            uint32_t tid = (uint32_t)(i + 1);
+             total++;
+             int f = -1;
+             for (int k = 0; k < nsites; k++)
+@@ -789,6 +812,39 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+             if (f >= 0) sites[f].hits++;
+         }
+         ULONGLONG now = GetTickCount64();
++        if (now - g_t0 >= 1000) {
++            /* [GUEST] t=<s> fr=<frames this window> gms=<busy ms/frame>
++             * poll=<usleep calls/s> pt=<top-3 lr:tid> sc92/102/130=<blocked ms per s, QPC>.
++             * gms is a sampling estimate: RUNNING-slot samples times the
++             * actual sample period, divided by the frames finished in the
++             * window. Threads parked in a syscall wait still count as
++             * RUNNING, so read gms together with poll= and the sc= rates. */
++            const double win_ms = (double)(now - g_t0);
++            const double per = all_samples ? win_ms / (double)all_samples : 0.0;
++            const unsigned df = ppu_boot_frames_presented() - g_frames;
++            const unsigned long long dp = ps3_poll_calls() - g_poll;
++            const uint64_t cur[3] = { ps3_scblock_cumulative(92),
++                                      ps3_scblock_cumulative(102),
++                                      ps3_scblock_cumulative(130) };
++            uint32_t pt_lr[3] = { 0, 0, 0 }, pt_tid[3] = { 0, 0, 0 };
++            ps3_polltop_top3(pt_lr, pt_tid);
++            fprintf(stderr, "[GUEST] t=%.0fs fr=%u gms=%.1f poll=%.2e/s"
++                            " pt=%08X:%u,%08X:%u,%08X:%u"
++                            " sc92=%.1f sc102=%.1f sc130=%.1f rows=%u\n",
++                    (double)(now - t0) / 1000.0, df,
++                    df ? (double)run_samples * per / (double)df : 0.0,
++                    win_ms > 0.0 ? (double)dp * 1000.0 / win_ms : 0.0,
++                    pt_lr[0], pt_tid[0], pt_lr[1], pt_tid[1], pt_lr[2], pt_tid[2],
++                    win_ms > 0.0 ? (double)(cur[0] - g_sc[0]) / win_ms : 0.0,
++                    win_ms > 0.0 ? (double)(cur[1] - g_sc[1]) / win_ms : 0.0,
++                    win_ms > 0.0 ? (double)(cur[2] - g_sc[2]) / win_ms : 0.0,
++                    ps3_trow_rows());
++            g_frames += df; g_poll += dp;
++            g_sc[0] = cur[0]; g_sc[1] = cur[1]; g_sc[2] = cur[2];
++            run_samples = all_samples = 0;
++            g_t0 = now;
++            fflush(stderr);
++        }
+         if (now - t0 >= 5000) {
+             /* top 10 by hits */
+             fprintf(stderr, "[gprof] %u samples/5s; top sites:\n", total);
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index d671da2..0830837 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -265,6 +265,9 @@ typedef struct vk_state {
+     u32              frame_draws, last_draws;   /* draws since/at last present */
+     const char*      dump_path;
+     u32              dump_every;       /* write every nth presented frame */
++    int              present_rb;       /* F1: per-present full-frame readback
++                                        * opt-in (PS3RECOMP_VK_PRESENT_READBACK);
++                                        * PS3RECOMP_VK_DUMP consumes too */
+ } vk_state;
+ 
+ static vk_state s_vk;
+@@ -325,6 +328,7 @@ typedef struct {
+     u64 readback_bytes, depth_rb_bytes;
+     double readback_ms, depth_rb_ms, depth_snap_ms;
+     u64 present_readbacks, present_rb_bytes;
++    double present_rb_sum_ms;          /* STATS v2: gated readback ms/window */
+     u64 window_presents;
+     double window_present_ms;
+     u64 bt_batches, bt_draws;          /* PS3RECOMP_VK_BATCH: submitted batches, draws in them */
+@@ -341,6 +345,28 @@ static vk_stats_win s_win;
+ static double s_stats_t0, s_stats_last_print, s_stats_last_frame, s_stats_last_worst;
+ static u64 s_stats_frames_total;
+ 
++/* STATS v2: frame-interval ring for the fp50/90/99 percentiles. Written only
++ * by the present callback, qsort'ed and reset only in vk_stats_maybe_print --
++ * same thread, so no lock. Keeps the most recent VK_GAP_RING gaps; cleared
++ * with the window. (The frametime report suggested an 8-bucket histogram; an
++ * exact ring + qsort is equally cheap at these frame counts and avoids the
++ * bucket-edge error.) */
++#define VK_GAP_RING 512
++static double s_gap_ring[VK_GAP_RING];
++static u64 s_gap_n = 0;
++
++static int vk_cmp_double(const void* a, const void* b)
++{
++    double x = *(const double*)a, y = *(const double*)b;
++    return (x > y) - (x < y);
++}
++static double vk_pct(const double* v, u64 n, double p)
++{
++    if (!n) return 0.0;
++    u64 i = (u64)(p * (double)(n - 1) + 0.5);
++    return v[i >= n ? n - 1 : i];
++}
++
+ typedef struct {
+     double ms;
+     u64 frame, draws, submits, waits, pipes;
+@@ -371,12 +397,22 @@ static void vk_stats_maybe_print(double now)
+         fps = (double)s_win.frames * 1000.0 / dt;
+         frame_avg = s_win.frames ? dt / frames : 0.0;
+         reads_mb = s_win.readback_bytes + s_win.depth_rb_bytes;
++        /* STATS v2: frame-interval percentiles from the gap ring (exact sort;
++         * see the VK_GAP_RING comment). 0.0 when the window had no gaps. */
++        double fp50 = 0.0, fp90 = 0.0, fp99 = 0.0;
++        if (s_gap_n) {
++            qsort(s_gap_ring, (size_t)s_gap_n, sizeof(double), vk_cmp_double);
++            fp50 = vk_pct(s_gap_ring, s_gap_n, 0.50);
++            fp90 = vk_pct(s_gap_ring, s_gap_n, 0.90);
++            fp99 = vk_pct(s_gap_ring, s_gap_n, 0.99);
++        }
+         ps3_log_errf(
+             "[RSX vulkan][STATS] t=%.0fs fps=%.2f fr=%.0f/%.0f dr=%llu "
+             "sw=%llu/%llu wm=%.0f pl=%llu glxl=%.0f/%.0f tx=%.1fMB "
+             "sn=%llu/%llu rb=%.1fMB hb=%llu bt=%llu/%llu "
+             "fl=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu|"
+-            "s=%.0f,p=%.0f,b=%.0f,f=%.0f,h=%.0f,r=%.0f,w=%.0f,z=%.0f,g=%.0f\n",
++            "s=%.0f,p=%.0f,b=%.0f,f=%.0f,h=%.0f,r=%.0f,w=%.0f,z=%.0f,g=%.0f"
++            " pres=%.1f rbms=%.1f fp50=%.1f fp90=%.1f fp99=%.1f\n",
+             (now - s_stats_t0) / 1000.0, fps, frame_avg, s_win.frame_max_ms,
+             (unsigned long long)(draws_total / nf),
+             (unsigned long long)(s_win.submits / nf),
+@@ -395,8 +431,16 @@ static void vk_stats_maybe_print(double now)
+             (unsigned long long)s_win.bt_fl[8], (unsigned long long)s_win.bt_fl[9],
+             ep.sink_end_ms, ep.pipeline_get_ms, ep.bind_tex_ms, ep.fetch_ms,
+             ep.tex_hash_ms, ep.guest_read_ms, ep.guest_wrote_ms,
+-            ep.zdepth_to_guest_ms, ep.surface_to_guest_ms);
++            ep.zdepth_to_guest_ms, ep.surface_to_guest_ms,
++            /* STATS v2 (appended at END; existing field order unchanged):
++             * pres = mean vk_cb_present wall ms/frame, rbms = mean gated
++             * readback ms/frame (0 when no consumer), fp50/90/99 = frame
++             * interval percentiles over the window. */
++            (double)s_win.present_sum_ms / frames,
++            (double)s_win.present_rb_sum_ms / frames,
++            fp50, fp90, fp99);
+         memset(&s_win, 0, sizeof s_win);
++        s_gap_n = 0;
+         s_stats_last_print = now;
+     }
+     if (now - s_stats_last_worst >= 10000.0) {
+@@ -2633,6 +2677,14 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+     vk_stats_frame_base base = { 0 };
+     (void)ud; (void)buffer_id;
+     if (!s_vk.device) return;
++    /* F1: the full-frame GPU->CPU readback below is a copy plus a blocking
++     * submit on EVERY present -- a large fixed cost per frame. It only runs
++     * when something consumes the pixels: a frame dump (PS3RECOMP_VK_DUMP)
++     * or an explicit opt-in (PS3RECOMP_VK_PRESENT_READBACK=1, set by the
++     * host-test harnesses whose verdicts read the centre pixel). The batch
++     * flush, the present bookkeeping, the window blit and the stats run
++     * either way; the readback counters only count actual readbacks. */
++    const int consumer = s_vk.present_rb || s_vk.dump_path;
+     if (stats) {
+         t_present = vk_now_ms();
+         if (!s_stats_t0) {
+@@ -2646,38 +2698,52 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+         base.wait_ms = s_win.wait_ms;
+         base.pipes = s_win.pipe_creates;
+         base.translate_ms = s_win.translate_ms;
+-        s_win.present_readbacks++;
+-        s_win.present_rb_bytes += (u64)s_vk.width * s_vk.height * 4u;
++        if (consumer) {
++            s_win.present_readbacks++;
++            s_win.present_rb_bytes += (u64)s_vk.width * s_vk.height * 4u;
++        }
+     }
+ 
+-    if (vk_begin()) return;
+-    vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+-    VkBufferImageCopy region = {
+-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-        .imageExtent = { s_vk.width, s_vk.height, 1 },
+-    };
+-    pvkCmdCopyImageToBuffer(s_vk.cmd, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
+-                            s_vk.readback.buf, 1, &region);
+-    VkBufferMemoryBarrier host = {
+-        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-        .buffer = s_vk.readback.buf, .offset = 0, .size = VK_WHOLE_SIZE,
+-    };
+-    pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+-                          0, 0, NULL, 1, &host, 0, NULL);
+-    if (vk_submit_and_wait()) return;
+-
+-    vk_invalidate(&s_vk.readback);
+-    const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
+-    size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
+-    s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
++    const unsigned char* px = NULL;
++    if (consumer) {
++        /* STATS v2 rbms=: split the gated readback (copy + invalidate +
++         * blocking submit) out of the rest of the present callback. The CB
++         * is begun HERE and only here: vk_begin() also records the queued
++         * snapshot copies, and with the gate off nothing below submits this
++         * CB, so vk_present_window() (which resets and re-begins it) would
++         * silently discard them. With the gate off the window path (or the
++         * next draw) records them instead. */
++        if (vk_begin()) return;
++        const double rb_t0 = stats ? vk_now_ms() : 0.0;
++        vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++        VkBufferImageCopy region = {
++            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .imageExtent = { s_vk.width, s_vk.height, 1 },
++        };
++        pvkCmdCopyImageToBuffer(s_vk.cmd, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
++                                s_vk.readback.buf, 1, &region);
++        VkBufferMemoryBarrier host = {
++            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .buffer = s_vk.readback.buf, .offset = 0, .size = VK_WHOLE_SIZE,
++        };
++        pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                              0, 0, NULL, 1, &host, 0, NULL);
++        if (vk_submit_and_wait()) return;
++
++        vk_invalidate(&s_vk.readback);
++        px = (const unsigned char*)s_vk.readback.ptr;
++        size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
++        s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
++        if (stats) s_win.present_rb_sum_ms += vk_now_ms() - rb_t0;
++    }
+     s_vk.presented++;
+     s_vk.last_draws = s_vk.frame_draws;
+     s_vk.frame_draws = 0;
+     s_g.last_draws = s_g.draws;
+     s_g.draws = 0;
+-    if (s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
++    if (px && s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
+     vk_present_window();
+     if (stats) {
+         const double t_end = vk_now_ms();
+@@ -2685,6 +2751,8 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+         s_stats_frames_total++;
+         if (s_stats_last_frame > 0.0) {
+             const double gap = t_end - s_stats_last_frame;
++            s_gap_ring[s_gap_n % VK_GAP_RING] = gap;
++            if (s_gap_n < VK_GAP_RING) s_gap_n++;
+             if (gap > s_win.frame_max_ms) s_win.frame_max_ms = gap;
+             if (s_worst.ms <= 0.0 || gap > s_worst.ms) {
+                 s_worst.ms = gap;
+@@ -5112,6 +5180,12 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+      * live title wants one now and then, not all of them. */
+     { const char* e = getenv("PS3RECOMP_VK_DUMP_EVERY");
+       s_vk.dump_every = (e && atoi(e) > 0) ? (u32)atoi(e) : 1; }
++    /* F1: the per-present GPU->CPU readback + blocking submit (vk_cb_present)
++     * only runs when a consumer asked for it: the host-test harnesses set
++     * PS3RECOMP_VK_PRESENT_READBACK=1, and PS3RECOMP_VK_DUMP consumes the
++     * pixels itself. A title that wants neither pays nothing per frame. */
++    { const char* e = getenv("PS3RECOMP_VK_PRESENT_READBACK");
++      s_vk.present_rb = (e && e[0] && e[0] != '0') ? 1 : 0; }
+ 
+     vk_window_open(title);           /* no-op unless PS3RECOMP_VK_WINDOW is set */
+     if (vk_load_library()) return -1;
+diff --git a/runtime/host/host_posix.c b/runtime/host/host_posix.c
+index 136d70b..23fb692 100644
+--- a/runtime/host/host_posix.c
++++ b/runtime/host/host_posix.c
+@@ -1481,6 +1481,12 @@ int main(int argc, char** argv)
+     if (!vm_base) { fprintf(stderr, "[host] guest VM alloc failed\n"); return 1; }
+ 
+     printf("[host] backend: %s\n", HOST_BACKEND_NAME);
++    /* The host-test verdicts read the centre pixel back from the GPU, so this
++     * harness is an explicit consumer of the per-present readback (F1 gating
++     * in the Vulkan backend; the other backends ignore the variable). */
++    /* overwrite=0: an explicit PS3RECOMP_VK_PRESENT_READBACK=0 from the caller
++     * is honoured (gate-off test path); the default for this harness is on. */
++    setenv("PS3RECOMP_VK_PRESENT_READBACK", "1", 0);
+     if (host_backend_init(1280, 720, "ps3recomp") != 0) {
+         fprintf(stderr, "[host] backend init failed\n");
+         free(vm_base);
+diff --git a/runtime/host/vk_win_smoke.c b/runtime/host/vk_win_smoke.c
+index cf5683c..8bc27b9 100644
+--- a/runtime/host/vk_win_smoke.c
++++ b/runtime/host/vk_win_smoke.c
+@@ -178,6 +178,17 @@ int main(int argc, char** argv)
+     if (!vm_base) { fprintf(stderr, "[vk-smoke] guest VM alloc failed\n"); return 1; }
+     ppu_vm_size = VM_SIZE;
+ 
++    /* The centre-pixel verdict below reads the readback centre, so this smoke
++     * test is an explicit consumer of the per-present readback (F1 gating in
++     * the Vulkan backend). */
++#ifdef _WIN32
++    /* Default on, but an explicit caller value (e.g. =0) wins (no overwrite). */
++    if (!getenv("PS3RECOMP_VK_PRESENT_READBACK"))
++        _putenv_s("PS3RECOMP_VK_PRESENT_READBACK", "1");
++#else
++    setenv("PS3RECOMP_VK_PRESENT_READBACK", "1", 0);
++#endif
++
+     if (rsx_vulkan_backend_init(1280, 720, "ps3recomp vk_win_smoke") != 0) {
+         fprintf(stderr, "[vk-smoke] Vulkan backend init failed\n");
+         free(vm_base);
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+index 722e2f8..dfdf688 100644
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -325,13 +325,24 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
+ {
+     if (idx < 0 || idx >= PPU_THREAD_MAX) return 0;
+     ppu_thread_info* t = &g_ppu_threads[idx];
+-    if (idx == 0 && t->state == PPU_THREAD_STATE_FREE) {
+-        /* slot 0 stays FREE (the main thread never registers) -- serve its
+-         * dispatcher breadcrumb here so the profiler sees tid 1. */
+-        *tid = 1; *cia = s_prof_main_pc; *name = "main";
+-        return s_prof_main_pc != 0;
++    if (idx == 0) {
++        /* Slot 0 is the main guest thread. ppu_thread_register_main claims it
++         * as a bookkeeping placeholder with a ZEROED dummy ctx, while the main
++         * thread's real ctx lives outside the table -- so its dispatcher
++         * breadcrumb lands in s_prof_main_pc, not in the slot. Serve that
++         * first regardless of the slot's state; only fall back to the
++         * in-table fields when it was never stamped. The old code served
++         * s_prof_main_pc only while slot 0 was FREE, so once main registered
++         * the sampling profiler saw cia=0 for tid 1 and the hot poll thread
++         * went missing from [gprof]/[GUEST]. */
++        if (s_prof_main_pc) {
++            *tid = 1; *cia = s_prof_main_pc; *name = "main";
++            return 1;
++        }
++        if (t->state == PPU_THREAD_STATE_FREE) return 0;
++    } else if (t->state == PPU_THREAD_STATE_FREE) {
++        return 0;
+     }
+-    if (t->state == PPU_THREAD_STATE_FREE) return 0;
+     *tid  = (unsigned)(idx + 1);
+     *cia  = t->prof_pc ? t->prof_pc : (unsigned)t->ctx.cia;
+     *name = t->name;
+diff --git a/runtime/syscalls/sys_ppu_thread.h b/runtime/syscalls/sys_ppu_thread.h
+index b1f98f6..626eab0 100644
+--- a/runtime/syscalls/sys_ppu_thread.h
++++ b/runtime/syscalls/sys_ppu_thread.h
+@@ -97,6 +97,12 @@ int64_t sys_ppu_thread_create(ppu_context* ctx);
+  * Call before the first sys_ppu_thread_create so no created thread aliases
+  * main (thread_id 0 broke every owner-tracking sync primitive). */
+ uint64_t ppu_thread_register_main(void);
++
++/* Sampling-profiler accessor (sys_ppu_thread.c): snapshot slot idx (0-based),
++ * filling guest tid, the PC breadcrumb (the stamped syscall callsite, else
++ * ctx.cia) and the thread name. Returns 1 when the slot holds a live thread.
++ * Slot 0 serves the main thread's out-of-table breadcrumb (s_prof_main_pc). */
++int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name);
+ int64_t sys_ppu_thread_exit(ppu_context* ctx);
+ int64_t sys_ppu_thread_join(ppu_context* ctx);
+ int64_t sys_ppu_thread_detach(ppu_context* ctx);

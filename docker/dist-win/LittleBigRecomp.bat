@@ -133,6 +133,13 @@ rem   250 ms, at exit, and before a [CRASH] report) instead of one write per
 rem   line. Set to 0 for the old unbuffered stderr (debugging the sink only).
 if not defined PS3RECOMP_LOG_ASYNC set "PS3RECOMP_LOG_ASYNC=1"
 
+rem PS3_USLEEP_BACKOFF_US: adaptive backoff for the game's tight 10 us poll loop
+rem   (ps3recomp-lbp-usleepbackoff). The runtime default is OFF; this launcher turns it
+rem   on at 20 us. UNMEASURED on Windows: to A/B, run once with 0 (off), once with 20 and
+rem   once with 50, and compare poll= in the [GUEST] lines and fr= in the STATS lines of
+rem   logs\errors-*.log. Set it to 0 before launching to turn it off.
+if not defined PS3_USLEEP_BACKOFF_US set "PS3_USLEEP_BACKOFF_US=20"
+
 rem --- 6. Optional diagnostics (remove "rem " to enable) --------------------
 rem set "FN_TRACE_EXIT=1"
 rem set "FN_TRACE_AT=30"

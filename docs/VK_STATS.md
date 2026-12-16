@@ -209,3 +209,51 @@ Environment knobs (read once, at the first engine draw or the first join op):
 Threading note: the batch is owned by the backend's one driving thread (the
 vblank/present ticker); no lock. See the comment above `s_bat` in
 `libs/video/rsx_vulkan_backend.c` (once the patch is applied).
+
+# VK_STATS.md additions: STATS v2 (`ps3recomp-lbp-statsv2.patch`)
+
+> Paste-ready section for `docs/VK_STATS.md`.
+
+## STATS v2: appended per-second fields
+
+The STATS line gains five fields at the END (existing order unchanged):
+
+```
+... z g pres=<ms> rbms=<ms> fp50=<ms> fp90=<ms> fp99=<ms>
+```
+
+| field | meaning |
+|---|---|
+| `pres=` | mean `vk_cb_present` wall ms per frame |
+| `rbms=` | mean gated readback ms per frame (copy + invalidate + submit of the full-frame readback). 0 when no consumer is active (`PS3RECOMP_VK_PRESENT_READBACK` unset, no `PS3RECOMP_VK_DUMP`) |
+| `fp50/90/99=` | frame-interval percentiles over the window (exact nearest-rank on a 512-entry ring) |
+
+## STATS v2: `[GUEST]` line (`PS3_GUEST_PROF=1`)
+
+```
+[GUEST] t=<s>s fr=<frames> gms=<ms> poll=<n>/s pt=<lr>:<tid>,<lr>:<tid>,<lr>:<tid> sc92=<ms/s> sc102=<ms/s> sc130=<ms/s> rows=<n>
+```
+
+| field | meaning | source knob |
+|---|---|---|
+| `fr=` | frames presented in the window | always |
+| `gms=` | guest busy ms per frame (sampling estimate) | `PS3_GUEST_PROF` |
+| `poll=` | `sys_timer_usleep` calls per second | `PS3_GUEST_PROF` or `PS3_POLLSTATS=1` |
+| `pt=` | top-3 usleep poll sites (lr:tid) | `PS3_POLLTOP=<s>` (zeros otherwise) |
+| `sc92/102/130=` | blocked ms per second in those lv2 syscalls (QPC clock) | `PS3_GUEST_PROF` (or `PS3_SCBLOCK_PROF`) |
+| `rows=` | claimed per-thread counter rows (max 256). At 256 the first overflowing thread logs once and later threads use a shared atomic (exact) | always |
+
+Notes:
+- `sc=` values are QPC-based (sub-ms). Earlier builds used `GetTickCount64`
+  (about 15.6 ms steps) and are not comparable.
+- `poll=` is a cheap per-thread counter. `pt=` costs a linear scan per usleep
+  call and is therefore NOT enabled by the launcher.
+- Cost: measured on Linux x86-64 only: 0.49 ns per counted syscall, 0.49 ns per
+  usleep. Windows cost not measured.
+
+## USLEEP backoff (`ps3recomp-lbp-usleepbackoff.patch`)
+
+Tight `sys_timer_usleep` polls escalate their real sleep up to a cap.
+`PS3_USLEEP_BACKOFF_US`: runtime default OFF (unset/empty = 0). The launcher
+sets 20. The requested real sleep is at most 5x the request; wall-clock adds
+OS timer slack (~50 us on Linux). See `NOTES.md`.
