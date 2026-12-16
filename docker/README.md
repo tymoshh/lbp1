@@ -105,7 +105,12 @@ If not, it aborts with a message telling you to lower `BUILD_JOBS`, lower
 On hosts without `/proc/meminfo` (macOS/Windows Docker Desktop) the guard is
 skipped with a notice; size the tmpfs and jobs yourself there. The same
 formula sets the container's `--memory` limit, because tmpfs pages are charged
-to the container cgroup.
+to the container cgroup. The guard is per service/workload: the Wine test
+runner (`lbp1:wine-runner`) compiles nothing, so it is charged a fixed 3 GB
+instead of a per-job term and its default tmpfs is `4g` (compile services keep
+10g + `BUILD_JOBS` x 2.2 GB); an explicit `LBP_TMPFS_SIZE` overrides either
+default. `LBP_DRY_RUN=1` still evaluates the guard, so a dry run reports what a
+real run would do.
 
 On a 30 GB shared host the default 10g tmpfs + 8 jobs needs ~27.6 GB, so the
 guard will usually ask you to pick e.g. `BUILD_JOBS=4 LBP_TMPFS_SIZE=6g` (or
