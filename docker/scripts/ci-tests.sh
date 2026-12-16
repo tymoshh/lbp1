@@ -27,11 +27,13 @@ if [ "${LBP_DRY_RUN:-0}" = "1" ]; then
 fi
 
 rc=0
-echo "==> Ensuring the patched tree is up to date"
-tree_out="$(patchstack_build_tree)" || rc=1
+echo "==> Ensuring the patched tree is up to date (patches applied AND verified: reverse-check, target files, sentinels)"
+br=0
+tree_out="$(patchstack_build_tree 2>&1)" || br=$?
+printf '%s\n' "$tree_out"
 tree="$(printf '%s\n' "$tree_out" | sed -n 's/^TREE=//p' | tail -1)"
-if [ -z "$tree" ]; then
-  echo "ci-tests: FAIL (patched tree unavailable)" >&2
+if [ "$br" -ne 0 ] || [ -z "$tree" ]; then
+  echo "ci-tests: FAIL: the patched tree could not be built/verified (a patch or a sentinel check failed); refusing to run tests." >&2
   exit 1
 fi
 PS3_TREE="$tree/ps3recomp"
@@ -40,6 +42,7 @@ TESTS_DIR="$PS3_TREE/tools"
 shopt -s nullglob
 tests=("$TESTS_DIR"/test_*.py)
 shopt -u nullglob
+echo "ci-tests: found ${#tests[@]} test files in ${TESTS_DIR#$ROOT_DIR/} (pristine origin/lbp has 63; the patch stack adds more)"
 if [ ${#tests[@]} -eq 0 ]; then
   echo "ci-tests: FAIL: no tests found in $TESTS_DIR: the patched tree is wrong." >&2
   echo "        (expected ps3recomp tools/test_*.py; check LBP_PS3RECOMP_SRC and the patch stack)" >&2
