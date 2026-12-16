@@ -35,6 +35,7 @@ so it is part of the base for the runtime patches below.
 | 19 | `ps3recomp-lbp-usleepbackoff.patch` | both | Adaptive backoff for tight sub-100 us `sys_timer_usleep` polls (`PS3_USLEEP_BACKOFF_US`, runtime default OFF, launcher sets 20); spin-tail QPC liveness fix (runtime-only, depends on statsv2 context). |
 | 20 | `ps3recomp-lbp-usleepyield.patch` | both | `sys_timer_usleep(0)` becomes a real host scheduler yield (`PS3_USLEEP0_YIELD`) with a bounded streak nap, plus a per-second usleep request histogram `[USLEEP]` (`PS3_USLEEP_HIST`) (runtime-only, not lift-hashed). |
 | 21 | `ps3recomp-lbp-bisect.patch` | vulkan | Pipeline-bisect cuts (`PS3RECOMP_BISECT=skipdraw,skiptex,skipengine`) + STATS `eng=`/`vrec=`/`drain=` fields behind `PS3RECOMP_VK_STATS` (runtime-only, Vulkan-only). |
+| 22 | `ps3recomp-lbp-bisecttestfix.patch` | vulkan | CI fix for 21: `tools/test_rsx_immediate_vertices.py` compiles `rsx_draw_engine.c` on its own, so it must also compile `libs/video/rsx_bisect.c` (was: undefined reference `rsx_bisect_on`, 67 pass / 1 fail). Tooling only, no runtime effect. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -63,7 +64,9 @@ Roll back by removing the corresponding `apply_patch "$LBC" ...` lines from
   They are runtime-only and do not change lifted output.
 * `VK_PATCH_HASH` (`build-info.txt`): the Vulkan-only patches 4, 5, 8, 9, 10,
   plus 13, 14 and 15. Patch 11 is in `PATCH_HASH`, not here, because it changes
-  the lifted HLE table.
+  the lifted HLE table. Patches 16-22 (Vulkan-only) are also hashed here,
+  including 21 (`bisect`) and 22 (`bisecttestfix`); changing 22 changes the
+  hash even though it only touches a test script, so a rebuild reports it.
 
 Changing 13-15 therefore rebuilds the exe without relifting; changing 12
 relifts.
@@ -192,3 +195,18 @@ Patches 13-15 in `out/` are the merge-ready versions:
 - **CMake note:** `libs/video/rsx_bisect.c` is picked up by the existing `file(GLOB_RECURSE HLE_SOURCES)`; the new `test_rsx_bisect` target (ctest name `rsx_bisect`) needs a FRESH cmake configure after applying the patch (old configure will not glob the new file). The unit test exercises the parser with no GPU, so it runs under `make linux-vk-test` ctest even though the container does not forward arbitrary env.
 - **How to disable / roll back:** `PS3RECOMP_BISECT` unset = off (no behaviour change); `PS3RECOMP_VK_STATS` unset = new STATS fields print 0 and drain timing is not armed. To remove the patch: delete its `apply_patch` line and its entry in the Vulkan preflight loop and from `VK_PATCH_HASH` (nothing depends on it).
 - **Review state:** unreviewed. Native checks: parser unit test compiled and PASSing (`cc -std=gnu17 -Wall -Wextra`), `rsx_draw_engine.c`/`cellGcmSys.c` compile clean, patch applies in full stack order. Container linux-vk build + ctest pending (see MR.md); unverified on Windows and RTX.
+- **Test-compile dependency:** `tools/test_rsx_immediate_vertices.py` compiles `rsx_draw_engine.c` by itself, so it needs `libs/video/rsx_bisect.c` in its source list (patch 22). Rolling back 21 alone makes that CI test fail to compile (`rsx_bisect.c` no longer in the tree): remove patch 22 with it, or keep both.
+
+
+## ps3recomp-lbp-bisecttestfix (tooling only; CI link fix for patch 21)
+
+- **File:** `docker/patches/ps3recomp-lbp-bisecttestfix.patch` (1 file: `tools/test_rsx_immediate_vertices.py`, 1 hunk).
+- **Order:** right after `bisect`, inside the same `RSX_BACKEND=vulkan` guard in `dist-win.sh`. The hunk is written against the state the earlier patches produce (`logfix` adds `runtime/ps3_log.c` to the compile line, `shadercache` adds `rsx_shader_key.c` to the source list), so it must stay after both.
+- **Applies to:** Vulkan-only, because it depends on patch 21 being applied (the `rsx_bisect_on()` call in `rsx_draw_engine.c`). Tooling only: no runtime code, no lifted output; not in `PATCH_HASH`, recorded in `VK_PATCH_HASH`.
+- **Problem it fixes:** `make ci-tests` was 68 pass / 0 fail / 3 skip before patch 21, then 67 pass / 1 fail / 3 skip: `tools/test_rsx_immediate_vertices.py` links `test_rsx_draw_engine.c + rsx_draw_engine.c + ...` as a standalone binary, and the engine now calls `rsx_bisect_on()`, which is defined only in `libs/video/rsx_bisect.c`. The runtime itself was never affected (`libs/video/*.c` is globbed into `ps3recomp_runtime`, so the exe links). Symptom: `undefined reference to 'rsx_bisect_on'` at link time.
+- **Fix:** add `rsx_bisect.c` to the script's `sources` list plus a comment saying why. Behaviour of the test is unchanged: with `PS3RECOMP_BISECT` unset the parser resolves to mask 0, so every `rsx_bisect_on()` check in the engine returns 0 during the test.
+- **Scope check (other tests):** `grep -rn "rsx_draw_engine.c"` in the patched tree finds `tools/test_rsx_immediate_vertices.py` as the only script that compiles the engine standalone. The `libs/video/tests/*.c` harnesses that `#include "rsx_draw_engine.c"` (`test_color_feedback_engine.c`, `test_snapshot_engine.c`, `test_shadow_engine.c`, `test_depth24_rounding.c`, `test_fp_export_cache.c`, `test_rsx_framebuffer_srgb.c`, `test_rsx_texture_gamma.c`, `test_color_feedback_metal.m`) are excluded from the CMake build (`file(GLOB_RECURSE)` + `list(FILTER ... EXCLUDE "/tests/")`) and are not run by `make ci-tests`, so they need no change; if they are ever built standalone they need the same source added.
+- **Sentinel:** added to `docker/scripts/patchstack-lib.sh` as `rsx_bisect.c:tools/test_rsx_immediate_vertices.py` (the marker exists only when this patch landed).
+- **How to disable / roll back:** delete the `apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch"` line, its entry in `VK_PATCH_HASH`, the sentinel line, and this entry — i.e. roll back patch 21 and 22 together. No env knob: the fix is not a behaviour switch.
+- **Review state:** reviewed mechanically (patch applies in stack order through `make patch-check`, `bash -n` clean, sentinel PASS). Single test run verified on Linux: `tools/test_rsx_immediate_vertices.py` PASS after the patch (was FAIL before). NOT run on Windows (`os.name == "nt"` => the test skips there by design), no full `make ci-tests` rerun by this agent.
+
