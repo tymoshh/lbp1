@@ -218,6 +218,7 @@ diagnostic output needs LBP_LOG=1:
   AUDIO_WAV=<file>           write raw f32le stereo 48 kHz mix
   AUDIO_UNDERRUN=1           log audio queue underruns
   PAD_FILE=<file>            drive the pad from a file (0x4000 = CROSS, 0x0008 = START)
+  PS3RECOMP_VK_SHADER_CACHE=1  enable the disk shader cache (off by default)
   RSX_TEX_LOG=1 / RSX_TEX_DUMP=1 / RSX_ZSAMPLE_LOG=1
   PS3_FSLOG=1                log cellFs open/mkdir failures
   SPURS_KTRACE=1             SPURS kernel trace

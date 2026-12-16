@@ -110,10 +110,14 @@ BUILD="$STAGE/build-win"
 [ -f "$DISC/PS3_GAME/USRDIR/data.sdat" ] || echo "WARNING: $DISC/PS3_GAME/USRDIR/data.sdat missing; WWS job modules cannot be lifted" >&2
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
+[ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   [ -f "$PATCHES/ps3recomp-lbp-vkwin.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin.patch (required for LBP_RSX_BACKEND=vulkan)"
   [ -f "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin-m3.patch (required for LBP_RSX_BACKEND=vulkan)"
   [ -f "$PATCHES/littlebigrecomp-win-vkcond.patch" ] || die "missing $PATCHES/littlebigrecomp-win-vkcond.patch (required for LBP_RSX_BACKEND=vulkan)"
+  for _p in ps3recomp-lbp-wposfix.patch ps3recomp-lbp-vksnap.patch ps3recomp-lbp-shadercache.patch; do
+    [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p (required for LBP_RSX_BACKEND=vulkan)"
+  done
 fi
 [ -f "$DIST_SRC/LittleBigRecomp.bat" ] || die "missing $DIST_SRC/LittleBigRecomp.bat"
 [ -f "$DIST_SRC/README-WIN.txt" ] || die "missing $DIST_SRC/README-WIN.txt"
@@ -121,12 +125,14 @@ fi
 EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # Lift cache key: the base patch list, identical for both RSX backends, so
 # `make dist-win` marker semantics are unchanged and a Vulkan build reuses the
-# same lifted tree as D3D12. The RSX-backend-only patches (vkwin, vkwin-m3,
-# littlebigrecomp-win-vkcond) do not touch the lifter or lifted-output tooling;
-# they are recorded in VK_PATCH_HASH / build-info.txt instead.
-PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
+# same lifted tree as D3D12. storefast changes tools/ppu_lifter.py, so it IS in
+# this list (lift-hashed). The RSX-backend-only patches (vkwin, vkwin-m3,
+# littlebigrecomp-win-vkcond, wposfix, vksnap, shadercache) do not touch the
+# lifter or lifted-output tooling; they are recorded in VK_PATCH_HASH /
+# build-info.txt instead.
+PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
 if [ "$RSX_BACKEND" = "vulkan" ]; then
-  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" | sha256sum | awk '{print $1}')
+  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" | sha256sum | awk '{print $1}')
 else
   VK_PATCH_HASH=none
 fi
@@ -210,6 +216,14 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufix.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-logfix.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vkstats.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-micstub.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-storefast.patch"
+# Vulkan-only runtime patches (WPOS window conversion, GPU snapshots, shader
+# variant cache/pack). Runtime only: they must NOT enter the lift PATCH_HASH.
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-wposfix.patch"
+  apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vksnap.patch"
+  apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-shadercache.patch"
+fi
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
