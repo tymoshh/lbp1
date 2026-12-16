@@ -55,8 +55,10 @@ Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
                             dist-win.sh apply_patch list) to a fresh
                             origin/lbp snapshot; per-patch OK/FAIL + checks
                             docs/PATCH_STACK.md completeness. No docker.
-  make ci-tests             Run tools/test_*.py with CI=1 against the
-                            patched tree; pass/fail/skip counts. No docker.
+  make ci-tests             Run the ps3recomp tools/test_*.py suite from the
+                            patched tree (built by `make patch-check`) with
+                            CI=1; prints `N pass, M fail, K skip` (0 tests =
+                            FAIL). No docker.
 
 Build knobs (see docker/README.md):
   LBP_TMPFS=1               (default) build in a tmpfs work tree at /tmp

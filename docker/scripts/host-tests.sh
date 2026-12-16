@@ -23,6 +23,10 @@ if [ "${LBP_DRY_RUN:-0}" = "1" ]; then
 fi
 
 TABLE="$ROOT_DIR/out/host-tests/modes.txt"
+if [ "$rc" -eq 0 ] && [ ! -f "$TABLE" ]; then
+  echo "host-tests: FAIL: the container finished but produced no results table (out/host-tests/modes.txt): nothing verifiably ran." >&2
+  rc=1
+fi
 if [ -f "$TABLE" ]; then
   echo "==> Host-mode results (${TABLE#$ROOT_DIR/}):"
   cat "$TABLE"

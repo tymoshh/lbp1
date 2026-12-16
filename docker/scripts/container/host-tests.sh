@@ -70,6 +70,12 @@ if [ -z "$HOST_BIN" ] || [ ! -x "$HOST_BIN" ]; then
 fi
 
 MODES="${LBP_HOST_MODES:---draw --tex --shader --mip --rtt --depthtex --mrt --mrt-a --cube --depthsnap --colorsnap --depthbounds --depth --quads}"
+# shellcheck disable=SC2086
+set -- $MODES
+if [ "$#" -eq 0 ]; then
+  echo "host-tests: FAIL: no modes to run (LBP_HOST_MODES is empty): the mode list is wrong." >&2
+  exit 1
+fi
 TABLE="$OUT/modes.txt"
 printf '%-14s %4s  %s\n' "MODE" "RC" "SUMMARY" > "$TABLE"
 fail=0
