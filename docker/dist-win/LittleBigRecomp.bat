@@ -140,6 +140,18 @@ rem   once with 50, and compare poll= in the [GUEST] lines and fr= in the STATS 
 rem   logs\errors-*.log. Set it to 0 before launching to turn it off.
 if not defined PS3_USLEEP_BACKOFF_US set "PS3_USLEEP_BACKOFF_US=20"
 
+rem PS3RECOMP_BISECT: pipeline-bisect cuts (ps3recomp-lbp-bisect, Vulkan builds
+rem   only). Comma list, OFF when unset/empty. Tokens: skipdraw (backend counts
+rem   draws but records no vkCmdDraw*), skiptex (texture uploads skipped -- expect
+rem   visual corruption), skipengine (draw engine consumes RSX draws but does no
+rem   translate/submit -- earliest cut; clears still run). Each cut removes one
+rem   pipeline stage while the game keeps running: if fps jumps after a cut, that
+rem   stage holds the time. With PS3RECOMP_VK_STATS=1 (already on above) the STATS
+rem   lines also end with eng=/vrec=/drain= ms/s (engine draw+clear handling,
+rem   Vulkan draw recording, whole FIFO drain; drain >= eng >= vrec). Example:
+rem   set "PS3RECOMP_BISECT=skipdraw"
+rem set "PS3RECOMP_BISECT="
+
 rem --- 6. Optional diagnostics (remove "rem " to enable) --------------------
 rem set "FN_TRACE_EXIT=1"
 rem set "FN_TRACE_AT=30"

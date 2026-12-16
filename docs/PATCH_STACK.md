@@ -33,6 +33,7 @@ so it is part of the base for the runtime patches below.
 | 17 | `ps3recomp-lbp-asynclog.patch` | both | Buffered stderr (1 MiB, flushed every 250 ms, at exit and before a crash report), `PS3RECOMP_LOG_ASYNC=0` restores the old behaviour (runtime-only). |
 | 18 | `ps3recomp-lbp-statsv2.patch` | both | STATS v2 (`pres=`/`rbms=`/`fp50/90/99=`), 1 Hz `[GUEST]` line, per-thread syscall/poll counters, present readback gate (`PS3RECOMP_VK_PRESENT_READBACK`), sampler fix (runtime-only). |
 | 19 | `ps3recomp-lbp-usleepbackoff.patch` | both | Adaptive backoff for tight sub-100 us `sys_timer_usleep` polls (`PS3_USLEEP_BACKOFF_US`, runtime default OFF, launcher sets 20); spin-tail QPC liveness fix (runtime-only, depends on statsv2 context). |
+| 20 | `ps3recomp-lbp-bisect.patch` | vulkan | Pipeline-bisect cuts (`PS3RECOMP_BISECT=skipdraw,skiptex,skipengine`) + STATS `eng=`/`vrec=`/`drain=` fields behind `PS3RECOMP_VK_STATS` (runtime-only, Vulkan-only). |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -144,3 +145,17 @@ Patches 13-15 in `out/` are the merge-ready versions:
 - **How to disable / roll back:** `PS3_USLEEP_BACKOFF_US=0` (or unset in the launcher; no rebuild). To remove the patch: delete its `apply_patch` line (statsv2 stays valid alone).
 - **Review state:** conditional pass. F1-F4 of review v5-2 applied (F3: cap 20; F4: runtime default off). Unverified on Windows and RTX.
 
+
+## ps3recomp-lbp-bisect (runtime, vulkan diagnostics; pipeline-bisect cuts + STATS fields)
+
+- **File:** `docker/patches/ps3recomp-lbp-bisect.patch` (7 files: `libs/video/rsx_bisect.c` (new), `libs/video/tests/test_rsx_bisect.c` (new), `libs/video/rsx_draw_engine.c|.h`, `libs/video/rsx_vulkan_backend.c`, `libs/video/cellGcmSys.c`, `CMakeLists.txt`).
+- **Order:** after `usleepbackoff`, applied inside the `RSX_BACKEND=vulkan` guard in `dist-win.sh` (last in the Vulkan list; counted in `VK_PATCH_HASH`, NOT in the lift `PATCH_HASH` — runtime-only).
+- **Applies to:** Vulkan backend only (the cut sites and the STATS line it extends are Vulkan-path code). Not in the lift hash; no relift needed.
+- **Purpose:** bisect the ~65–75 ms/frame bottleneck on the owner's RTX 4070 SUPER by cutting the RSX pipeline at one stage at a time while the game keeps running, and measure where the time goes with new per-window STATS fields.
+- **Env knobs:**
+  - `PS3RECOMP_BISECT=<comma list>`: parsed once per process (unset/empty => one cached int test per check, behaviour byte-identical to pre-patch). Tokens: `skipdraw` (backend counts draws but records no `vkCmdDraw*`; state tracking, counters and render-pass structure kept), `skiptex` (host texture uploads skipped in `vk_eng_upload_region`, bookkeeping kept), `skipengine` (shared draw engine consumes RSX draw commands but does no translate/submit — the earliest cut; clears still run, so the frame reaches the backend as clears + surface management). Unknown tokens ignored, whitespace tolerated, case-sensitive.
+  - `PS3RECOMP_VK_STATS=1` (existing knob) additionally prints `eng=`/`vrec=`/`drain=` ms/window at the END of the `[RSX vulkan][STATS]` line (after `fp99=`): `eng=` = draw-engine draw/clear handling on the ticker thread (includes `vrec=`), `vrec=` = Vulkan draw recording inside the backend, `drain=` = whole FIFO drain. By construction drain >= eng >= vrec; eng−vrec = the engine's own CPU. See `docs/VK_STATS.md`.
+- **Timing cost:** per-draw clock pairs measured at ~22.5 ns (Linux, 200k iters); ~140 draws/frame ⇒ ~3.5 µs/frame vs a 65 ms frame. No sampling needed; timing is gated by `PS3RECOMP_VK_STATS` and is zero-cost when unset (cached env check).
+- **CMake note:** `libs/video/rsx_bisect.c` is picked up by the existing `file(GLOB_RECURSE HLE_SOURCES)`; the new `test_rsx_bisect` target (ctest name `rsx_bisect`) needs a FRESH cmake configure after applying the patch (old configure will not glob the new file). The unit test exercises the parser with no GPU, so it runs under `make linux-vk-test` ctest even though the container does not forward arbitrary env.
+- **How to disable / roll back:** `PS3RECOMP_BISECT` unset = off (no behaviour change); `PS3RECOMP_VK_STATS` unset = new STATS fields print 0 and drain timing is not armed. To remove the patch: delete its `apply_patch` line and its entry in the Vulkan preflight loop and from `VK_PATCH_HASH` (nothing depends on it).
+- **Review state:** unreviewed. Native checks: parser unit test compiled and PASSing (`cc -std=gnu17 -Wall -Wextra`), `rsx_draw_engine.c`/`cellGcmSys.c` compile clean, patch applies in full stack order. Container linux-vk build + ctest pending (see MR.md); unverified on Windows and RTX.
