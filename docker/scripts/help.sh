@@ -33,6 +33,31 @@ lbp1 Docker orchestration -- make targets
                             trees, build dirs). CLEAN_VOLUMES=1 / CLEAN_IMAGES=1
                             also remove named volumes / lbp1:* images.
 
+Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
+  make doctor               Environment checklist: docker reachable, images,
+                            free disk, RAM, disc present. Run this first.
+  make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=8]
+                            Build the Windows Vulkan package into
+                            OUT/pkg (4 files) + OUT/logs in the RAM work
+                            tree; prints exe sha256/size, checks CRLF and
+                            marker strings. Never touches dist/.
+  make wine-test [PKG=<dir>] [MINUTES=5] [ENV='A=1 B=2']
+                            Wine/lavapipe smoke run of the package (lbp1:
+                            wine-runner, 4 cpus): fresh hdd, CROSS held via
+                            PAD_FILE, timeout MINUTES*60, prints a VERDICT
+                            block + PASS/FAIL (out/wine-test/<stamp>/).
+                            Default PKG: out/pkg-build/pkg if present, else
+                            dist/win.
+  make host-tests           ps3recomp Vulkan build + ctest + the 14 host
+                            Vulkan modes (lavapipe, lbp1:linux-vk) in the
+                            RAM build tree; compact pass/fail table.
+  make patch-check          Apply the docker/patches stack (parsed from the
+                            dist-win.sh apply_patch list) to a fresh
+                            origin/lbp snapshot; per-patch OK/FAIL + checks
+                            docs/PATCH_STACK.md completeness. No docker.
+  make ci-tests             Run tools/test_*.py with CI=1 against the
+                            patched tree; pass/fail/skip counts. No docker.
+
 Build knobs (see docker/README.md):
   LBP_TMPFS=1               (default) build in a tmpfs work tree at /tmp
                             inside the container; only outputs go to out/.
@@ -61,6 +86,9 @@ Examples:
   docker compose -f docker/compose.yml --profile static build --no-cache tools
   BUILD_JOBS=4 LBP_TMPFS_SIZE=6g make dist-win
   LBP_RPCS3_TARGET=/disc make rpcs3-run
+  make doctor && make pkg && make wine-test
+  make patch-check && make ci-tests
+  LBP_DRY_RUN=1 make pkg wine-test host-tests
 
 See docker/README.md for mounts, UID mapping, SELinux notes and conventions.
 EOF

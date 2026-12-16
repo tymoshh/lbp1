@@ -27,6 +27,7 @@ WIN_BUILDER_BUILD_ARGS ?= --build-arg ACCEPT_MSVC_LICENSE=yes --build-arg TOOLCH
 
 .PHONY: help images lift win-build dist-win dist-win-vulkan dist-win-d3d12 linux-vk-test wine-smoke \
         rpcs3-firmware rpcs3-run static-audit clean \
+        pkg wine-test host-tests patch-check ci-tests doctor \
         $(addprefix image-,$(IMAGES)) $(addprefix shell-,$(IMAGES))
 
 help:
@@ -80,6 +81,27 @@ static-audit:
 
 clean:
 	@bash docker/scripts/clean.sh
+
+# Developer workflow targets (see docker/README.md "Make target cheat sheet").
+# All work with zero arguments; optional vars: OUT= PKG= MINUTES= ENV= REUSE=
+# BUILD_JOBS=. LBP_DRY_RUN=1 prints the planned docker command and runs nothing.
+pkg:
+	@bash docker/scripts/pkg.sh
+
+wine-test:
+	@bash docker/scripts/wine-test.sh
+
+host-tests:
+	@bash docker/scripts/host-tests.sh
+
+patch-check:
+	@bash docker/scripts/patch-check.sh
+
+ci-tests:
+	@bash docker/scripts/ci-tests.sh
+
+doctor:
+	@bash docker/scripts/doctor.sh
 
 # `make -n` cannot see inside the thin wrapper scripts, so print the command
 # shape here (the exact line is printed by `LBP_DRY_RUN=1 make <target>`).

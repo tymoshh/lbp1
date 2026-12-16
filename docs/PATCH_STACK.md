@@ -38,6 +38,21 @@ Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
 
+## LittleBigRecomp patches (applied to the LittleBigRecomp copy)
+
+These are applied to the staged `LittleBigRecomp/` copy (not the ps3recomp
+snapshot), in this order, after all ps3recomp patches:
+
+| Patch | Purpose |
+|---|---|
+| `littlebigrecomp-win.patch` | Windows build glue: CMakeLists.txt, `src/port/fn_trace.c`, `tools/relift.sh` adjustments for the cross-build. |
+| `littlebigrecomp-win-paths.patch` | Windows packaging glue: CMakeLists.txt changes + adds `src/port/LittleBigRecomp.manifest`. |
+| `littlebigrecomp-win-vkcond.patch` | (Vulkan only) CMakeLists.txt conditionals for the Vulkan-only package. |
+
+Roll back by removing the corresponding `apply_patch "$LBC" ...` lines from
+`docker/scripts/container/dist-win.sh`.
+
+
 ## Lift hash vs runtime hash
 
 * `PATCH_HASH` (lift marker, `patch_set_sha256`): patches 1, 2, 3, 6, 7, 11, 12
