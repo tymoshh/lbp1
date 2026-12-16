@@ -139,6 +139,19 @@ rem   on at 20 us. UNMEASURED on Windows: to A/B, run once with 0 (off), once wi
 rem   once with 50, and compare poll= in the [GUEST] lines and fr= in the STATS lines of
 rem   logs\errors-*.log. Set it to 0 before launching to turn it off.
 if not defined PS3_USLEEP_BACKOFF_US set "PS3_USLEEP_BACKOFF_US=20"
+rem PS3_USLEEP0_YIELD: usleep(0) is a scheduler yield in real LV2 (ps3recomp-lbp-usleepyield).
+rem   The runtime default is OFF (immediate return = old behaviour); this launcher turns it on:
+rem   a zero-argument call hands the core to a ready sibling instead of spinning on it, and after
+rem   2000 consecutive zero-argument calls on one thread it takes one 50 us nap so a loaded
+rem   4-core host is not burned by a poller that has no sibling to yield to. Set to 0 for the
+rem   old behaviour.
+if not defined PS3_USLEEP0_YIELD set "PS3_USLEEP0_YIELD=1"
+
+rem PS3_USLEEP_HIST: per-second usleep request histogram (same patch). One [USLEEP] line per
+rem   second, per-second deltas: b0 = zero-argument calls, b1_9, b10, b11_99, b100_999, b1000p,
+rem   yield0 = the calls that took the yield path. Cost is a few ns per call when on, zero when
+rem   off. Set to 0 to stop the lines.
+if not defined PS3_USLEEP_HIST set "PS3_USLEEP_HIST=1"
 
 rem PS3RECOMP_BISECT: pipeline-bisect cuts (ps3recomp-lbp-bisect, Vulkan builds
 rem   only). Comma list, OFF when unset/empty. Tokens: skipdraw (backend counts

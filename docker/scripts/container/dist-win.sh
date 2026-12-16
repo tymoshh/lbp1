@@ -175,7 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -295,6 +295,10 @@ fi
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-asynclog.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-statsv2.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-usleepbackoff.patch"
+# usleep(0) as a scheduler yield + usleep request histogram
+# (PS3_USLEEP0_YIELD / PS3_USLEEP_HIST). Runtime-only, all backends: it must
+# NOT enter the lift PATCH_HASH (it changes no lifter or lift-output tooling).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-usleepyield.patch"
 # PS3RECOMP_BISECT diagnostics (skipdraw/skiptex/skipengine cuts + eng=/vrec=/
 # drain= STATS fields). Runtime-only, Vulkan-only: the cuts and the STATS line
 # it extends live in the Vulkan path, so it must NOT enter the lift PATCH_HASH.
