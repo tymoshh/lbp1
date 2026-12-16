@@ -219,8 +219,11 @@ vblank/present ticker); no lock. See the comment above `s_bat` in
 The STATS line gains five fields at the END (existing order unchanged):
 
 ```
-... z g pres=<ms> rbms=<ms> fp50=<ms> fp90=<ms> fp99=<ms>
+... z g pres=<ms> rbms=<ms> fp50=<ms> fp90=<ms> fp99=<ms> [eng=<ms/s> vrec=<ms/s> drain=<ms/s>]
 ```
+
+The bracketed tail appears only in builds with `ps3recomp-lbp-bisect.patch`
+applied (Vulkan); it is always last, so older parsers keep working.
 
 | field | meaning |
 |---|---|
@@ -257,3 +260,43 @@ Tight `sys_timer_usleep` polls escalate their real sleep up to a cap.
 `PS3_USLEEP_BACKOFF_US`: runtime default OFF (unset/empty = 0). The launcher
 sets 20. The requested real sleep is at most 5x the request; wall-clock adds
 OS timer slack (~50 us on Linux). See `NOTES.md`.
+
+## Bisect cuts + eng/vrec/drain (`ps3recomp-lbp-bisect.patch`)
+
+The STATS line gains three fields at the very END (after `fp99=`), only when
+`PS3RECOMP_VK_STATS=1` and the bisect patch is applied:
+
+| field | meaning |
+|---|---|
+| `eng=` | draw-engine draw/clear handling ms per second of window, on the ticker thread (includes everything below) |
+| `vrec=` | Vulkan draw-recording ms per second inside the backend (`vk_eng_draw*` wrapper around the `.draw` vtable slot) |
+| `drain=` | whole RSX FIFO drain ms per second (`cellGcm_rsx_process_fifo`, covers all callers incl. the vblank ticker) |
+
+By construction `drain >= eng >= vrec`; `eng - vrec` is the engine's own CPU
+(state tracking, vertex fetch decisions, pipeline bookkeeping), `drain - eng`
+is the ticker's non-draw work. All three are gated by `PS3RECOMP_VK_STATS`;
+when unset the accumulators are never armed (one cached env test per drain).
+Clock-pair cost measured at ~22.5 ns (Linux), so per-draw timing needs no
+sampling: ~140 draws/frame ~ 3.5 us/frame vs a 65 ms frame.
+
+Reading it for the ~65 ms/frame problem: if `drain=` (or the STATS `s=` field)
+is small while fps stays low, the time is NOT in the draw path — look at guest
+(`[GUEST] gms=`) or elsewhere. If `eng=` is large and `vrec=` is most of it,
+the bottleneck is Vulkan command recording; if `eng=` is large and `vrec=`
+small, it is the shared engine's own CPU.
+
+### `PS3RECOMP_BISECT` pipeline cuts
+
+Comma list, parsed once per process; unset/empty = off (byte-identical
+behaviour). Tokens:
+
+| token | cut |
+|---|---|
+| `skipdraw` | Vulkan backend counts draws (STATS `dr=` still counts) but records no `vkCmdDraw*`; all state tracking and render-pass structure kept |
+| `skiptex` | host texture uploads skipped in `vk_eng_upload_region` (returns success); `tx=` bookkeeping kept — expect visual corruption, this is a bisect tool |
+| `skipengine` | shared draw engine consumes RSX draw commands but does no translate/submit (earliest cut; clears still run, frame reaches backend as clears + surface management; STATS `dr=` falls to 0) |
+
+Cuts are cumulative when combined (e.g. `skipengine,skiptex`). Unknown tokens
+are ignored. The parser has a GPU-free unit test (`ctest -R rsx_bisect`); the
+container does not forward arbitrary env, so the flags are exercised via that
+test plus owner runs on Windows with the launcher env.
