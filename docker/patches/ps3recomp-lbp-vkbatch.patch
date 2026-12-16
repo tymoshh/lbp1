@@ -1,0 +1,728 @@
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 88eb166..8bf7ce6 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -116,7 +116,7 @@
+     X(vkCreateShaderModule) X(vkDestroyShaderModule) \
+     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
+     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) \
+-    X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) \
++    X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkResetDescriptorPool) \
+     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+     X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
+     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) \
+@@ -327,8 +327,16 @@ typedef struct {
+     u64 present_readbacks, present_rb_bytes;
+     u64 window_presents;
+     double window_present_ms;
++    u64 bt_batches, bt_draws;          /* PS3RECOMP_VK_BATCH: submitted batches, draws in them */
++    u64 bt_fl[10];                     /* flush count by reason (VK_FL_* below) */
+ } vk_stats_win;
+ 
++/* Flush reasons for the batched draw path (PS3RECOMP_VK_BATCH). */
++enum {
++    VK_FL_OTHER, VK_FL_READBACK, VK_FL_SNAP, VK_FL_PRESENT, VK_FL_HOOK,
++    VK_FL_DESTROY, VK_FL_RING, VK_FL_CAP, VK_FL_RETIRE, VK_FL_POOL, VK_FL_N
++};
++
+ static vk_stats_win s_win;
+ static double s_stats_t0, s_stats_last_print, s_stats_last_frame, s_stats_last_worst;
+ static u64 s_stats_frames_total;
+@@ -366,7 +374,8 @@ static void vk_stats_maybe_print(double now)
+         ps3_log_errf(
+             "[RSX vulkan][STATS] t=%.0fs fps=%.2f fr=%.0f/%.0f dr=%llu "
+             "sw=%llu/%llu wm=%.0f pl=%llu glxl=%.0f/%.0f tx=%.1fMB "
+-            "sn=%llu/%llu rb=%.1fMB hb=%llu|"
++            "sn=%llu/%llu rb=%.1fMB hb=%llu bt=%llu/%llu "
++            "fl=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu|"
+             "s=%.0f,p=%.0f,b=%.0f,f=%.0f,h=%.0f,r=%.0f,w=%.0f,z=%.0f,g=%.0f\n",
+             (now - s_stats_t0) / 1000.0, fps, frame_avg, s_win.frame_max_ms,
+             (unsigned long long)(draws_total / nf),
+@@ -378,6 +387,12 @@ static void vk_stats_maybe_print(double now)
+             (unsigned long long)s_win.depth_snaps,
+             (unsigned long long)ep.color_snapshots, vk_mb(reads_mb),
+             (unsigned long long)s_win.hostbufs,
++            (unsigned long long)s_win.bt_batches, (unsigned long long)s_win.bt_draws,
++            (unsigned long long)s_win.bt_fl[0], (unsigned long long)s_win.bt_fl[1],
++            (unsigned long long)s_win.bt_fl[2], (unsigned long long)s_win.bt_fl[3],
++            (unsigned long long)s_win.bt_fl[4], (unsigned long long)s_win.bt_fl[5],
++            (unsigned long long)s_win.bt_fl[6], (unsigned long long)s_win.bt_fl[7],
++            (unsigned long long)s_win.bt_fl[8], (unsigned long long)s_win.bt_fl[9],
+             ep.sink_end_ms, ep.pipeline_get_ms, ep.bind_tex_ms, ep.fetch_ms,
+             ep.tex_hash_ms, ep.guest_read_ms, ep.guest_wrote_ms,
+             ep.zdepth_to_guest_ms, ep.surface_to_guest_ms);
+@@ -620,8 +635,11 @@ static int vk_create_image(vk_image* im, VkFormat fmt, u32 w, u32 h,
+     return vk_create_image_levels(im, fmt, w, h, 1, usage, aspect);
+ }
+ 
++static void vk_bat_quiesce(void);
++
+ static void vk_destroy_image(vk_image* im)
+ {
++    vk_bat_quiesce();
+     if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
+     if (im->img)  pvkDestroyImage(s_vk.device, im->img, NULL);
+     if (im->mem)  pvkFreeMemory(s_vk.device, im->mem, NULL);
+@@ -666,6 +684,7 @@ static int vk_create_host_buffer(vk_buffer* b, VkDeviceSize size, VkBufferUsageF
+ 
+ static void vk_destroy_buffer(vk_buffer* b)
+ {
++    vk_bat_quiesce();
+     if (b->ptr) pvkUnmapMemory(s_vk.device, b->mem);
+     if (b->buf) pvkDestroyBuffer(s_vk.device, b->buf, NULL);
+     if (b->mem) pvkFreeMemory(s_vk.device, b->mem, NULL);
+@@ -692,8 +711,48 @@ static void vk_invalidate(vk_buffer* b)
+ static void vk_snap_record_pending(void);
+ static void vk_snap_before_destroy(VkImage img);
+ 
++/* PS3RECOMP_VK_BATCH (default on): consecutive engine draws (and clears and
++ * region uploads) are recorded into the one open command buffer and only
++ * submitted at a flush point; see vk_bat_* below. Off = one submit per op.
++ *
++ * Threading: the batch is owned by the one thread that drives the RSX backend
++ * (the vblank/present ticker in runtime/ppu/tests/boot_main.cpp, which runs the
++ * FIFO walker under s_gcm_fifo_lock and then the present). Guest threads only
++ * touch CPU-side display-buffer bookkeeping, never the Vulkan calls. There is
++ * no lock: the same holds for the old global s_vk.cmd. Do not call the
++ * backend from a second thread without adding a lock around vk_bat_*. */
++#define VK_BAT_MIN_RING     (16u << 10)
++#define VK_BAT_RETIRE_MAX   256u
++static struct {
++    int              on_probed;
++    int              on;          /* PS3RECOMP_VK_BATCH (default 1) */
++    int              open;        /* the CB holds batched work, not yet submitted */
++    u32              ndraw;       /* draws recorded in the open batch */
++    int              state;       /* 0 = rings not made, 1 = ready, -1 = failed */
++    int              dead;        /* a wait failed (device lost): no batching any more */
++    vk_buffer        vring, iring, uring;   /* per-batch linear vertex/index/UBO data */
++    VkDeviceSize     vcur, icur, ucur;
++    VkDeviceSize     ring_v, ring_i, ring_u;   /* sizes (bytes), PS3RECOMP_VK_BATCH_RING_KB */
++    VkDeviceSize     retire_cap;               /* PS3RECOMP_VK_BATCH_RETIRE_KB */
++    u32              max_draws;                /* PS3RECOMP_VK_BATCH_MAX_DRAWS (<= 4096) */
++    u32              pool_sets;                /* PS3RECOMP_VK_BATCH_POOL_SETS */
++    VkDescriptorPool pool;        /* one set per batched draw, reset at each flush */
++    vk_buffer        retire[VK_BAT_RETIRE_MAX]; /* staging buffers freed after the wait */
++    u32              nretire;
++    VkDeviceSize     retire_bytes;
++    u64              tot_batches, tot_draws, tot_fl[VK_FL_N], tot_fallback, tot_setfail;
++} s_bat;
++static void vk_bat_quiesce(void);
++static void vk_bat_after_wait(void);
++
++static int vk_bat_flush(int reason);
++
+ static int vk_begin(void)
+ {
++    if (s_bat.dead) return -1;       /* device lost: nothing more may be recorded */
++    /* A non-batched op needs a fresh CB: the open batch is submitted first.
++     * A failed flush means that work is gone; the op must not run on top. */
++    if (s_bat.open && vk_bat_flush(VK_FL_OTHER)) return -1;
+     VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
+     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+@@ -702,26 +761,198 @@ static int vk_begin(void)
+     return 0;
+ }
+ 
++/* Submit the CB and wait for it. Every exit path leaves the batch state
++ * consistent: nothing submitted -> the per-batch state is reset as if the
++ * batch had completed; a failed wait -> the GPU may still read the rings, so
++ * they are never reused and batching stops (s_bat.dead). */
+ static int vk_submit_and_wait(void)
+ {
+     const int stats = vk_stats_on();
+     double t0 = 0.0;
+-    VK_CHECK(pvkEndCommandBuffer(s_vk.cmd), "vkEndCommandBuffer");
++    if (pvkEndCommandBuffer(s_vk.cmd) != VK_SUCCESS) {
++        VK_LOG("vkEndCommandBuffer failed: the batched work of this frame is dropped\n");
++        vk_bat_after_wait();                 /* never submitted: safe to reset */
++        return -1;
++    }
+     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
+-    VK_CHECK(pvkResetFences(s_vk.device, 1, &s_vk.fence), "vkResetFences");
++    if (pvkResetFences(s_vk.device, 1, &s_vk.fence) != VK_SUCCESS) {
++        VK_LOG("vkResetFences failed: the batched work is dropped\n");
++        vk_bat_after_wait();
++        return -1;
++    }
+     if (stats) t0 = vk_now_ms();
+-    VK_CHECK(pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence), "vkQueueSubmit");
++    if (pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence) != VK_SUCCESS) {
++        VK_LOG("vkQueueSubmit failed: the batched work is dropped\n");
++        vk_bat_after_wait();                 /* not executed: safe to reset */
++        return -1;
++    }
+     if (stats) {
+         s_win.submits++;
+         s_win.submit_ms += vk_now_ms() - t0;
+         t0 = vk_now_ms();
+     }
+-    VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
++    if (pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
++        VK_LOG("vkWaitForFences failed (device lost?): batching disabled, rings not reused\n");
++        s_bat.dead = 1;
++        s_bat.open = 0;
++        s_bat.ndraw = 0;
++        return -1;
++    }
+     if (stats) {
+         s_win.waits++;
+         s_win.wait_ms += vk_now_ms() - t0;
+     }
++    vk_bat_after_wait();
++    return 0;
++}
++
++/* ---- batch bookkeeping (PS3RECOMP_VK_BATCH) ----
++ * Invariant: after a successful vkWaitForFences nothing submitted is in
++ * flight, so the rings, the descriptor pool and the staging retire list are
++ * free again (vk_bat_after_wait). */
++static u32 vk_bat_env_u(const char* name, u32 def, u32 min, u32 max)
++{
++    const char* v = getenv(name);
++    if (!v || !*v) return def;
++    unsigned long x = strtoul(v, NULL, 0);
++    if (x < min) x = min;
++    if (x > max) x = max;
++    return (u32)x;
++}
++
++static int vk_bat_enabled(void)
++{
++    if (!s_bat.on_probed) {
++        const char* v = getenv("PS3RECOMP_VK_BATCH");
++        s_bat.on = !(v && v[0] == '0');
++        s_bat.max_draws = vk_bat_env_u("PS3RECOMP_VK_BATCH_MAX_DRAWS", 4096u, 1u, 4096u);
++        s_bat.pool_sets = vk_bat_env_u("PS3RECOMP_VK_BATCH_POOL_SETS", s_bat.max_draws, 1u, 1u << 20);
++        {
++            const VkDeviceSize kb = vk_bat_env_u("PS3RECOMP_VK_BATCH_RING_KB", 0u, 0u, 1u << 22);
++            const VkDeviceSize b = kb ? kb * 1024u : 0u;
++            s_bat.ring_v = b ? (b < VK_BAT_MIN_RING ? VK_BAT_MIN_RING : b) : (8u << 20);
++            s_bat.ring_i = b ? s_bat.ring_v : (2u << 20);
++            s_bat.ring_u = b ? s_bat.ring_v : (8u << 20);
++        }
++        s_bat.retire_cap = (VkDeviceSize)vk_bat_env_u("PS3RECOMP_VK_BATCH_RETIRE_KB", 262144u,
++                                                      1u, 1u << 30) * 1024u;
++        s_bat.on_probed = 1;
++    }
++    return s_bat.on;
++}
++
++static int vk_bat_flush(int reason)
++{
++    if (!s_bat.open) return 0;
++    s_win.bt_fl[reason]++;
++    s_bat.tot_fl[reason]++;
++    return vk_submit_and_wait();
++}
++
++static void vk_bat_quiesce(void) { (void)vk_bat_flush(VK_FL_DESTROY); }
++
++static void vk_bat_retire_drain(void)
++{
++    for (u32 i = 0; i < s_bat.nretire; i++) vk_destroy_buffer(&s_bat.retire[i]);
++    s_bat.nretire = 0;
++    s_bat.retire_bytes = 0;
++}
++
++/* Hand a staging buffer to the open batch: freed once that batch has waited. */
++static void vk_bat_retire(vk_buffer* b)
++{
++    s_bat.retire[s_bat.nretire++] = *b;
++    s_bat.retire_bytes += b->size;
++    memset(b, 0, sizeof *b);
++}
++
++/* Room for another staging buffer of this size, or flush (which drains). */
++static void vk_bat_retire_room(VkDeviceSize bytes)
++{
++    if (s_bat.nretire >= VK_BAT_RETIRE_MAX || s_bat.retire_bytes + bytes > s_bat.retire_cap)
++        (void)vk_bat_flush(VK_FL_RETIRE);
++}
++
++static void vk_bat_after_wait(void)
++{
++    if (s_bat.open && s_bat.ndraw) {
++        s_win.bt_batches++;
++        s_win.bt_draws += s_bat.ndraw;
++        s_bat.tot_batches++;
++        s_bat.tot_draws += s_bat.ndraw;
++    }
++    s_bat.open = 0;
++    s_bat.ndraw = 0;
++    s_bat.vcur = 0;
++    s_bat.icur = 0;
++    s_bat.ucur = 0;
++    if (s_bat.pool) pvkResetDescriptorPool(s_vk.device, s_bat.pool, 0);
++    vk_bat_retire_drain();
++}
++
++/* Join the open batch, or start one. Only for ops that may be recorded
++ * behind other batched work; everything else keeps using vk_begin(). */
++static int vk_bat_begin(void)
++{
++    if (s_bat.open) return 0;
++    if (vk_begin()) return -1;
++    s_bat.open = vk_bat_enabled();
++    return 0;
++}
++
++/* Joined ops do not submit while batching; with batching off this is the
++ * old submit-and-wait. */
++static void vk_bat_end(void)
++{
++    if (!vk_bat_enabled()) (void)vk_submit_and_wait();
++}
++
++static void vk_bat_shutdown(void)
++{
++    (void)vk_bat_flush(VK_FL_DESTROY);
++    if (vk_stats_on() && s_bat.tot_batches)
++        ps3_log_errf("[RSX vulkan][BATCH] batches=%llu draws=%llu fallback=%llu setfail=%llu fl=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
++                     (unsigned long long)s_bat.tot_batches, (unsigned long long)s_bat.tot_draws,
++                     (unsigned long long)s_bat.tot_fallback, (unsigned long long)s_bat.tot_setfail,
++                     (unsigned long long)s_bat.tot_fl[0], (unsigned long long)s_bat.tot_fl[1],
++                     (unsigned long long)s_bat.tot_fl[2], (unsigned long long)s_bat.tot_fl[3],
++                     (unsigned long long)s_bat.tot_fl[4], (unsigned long long)s_bat.tot_fl[5],
++                     (unsigned long long)s_bat.tot_fl[6], (unsigned long long)s_bat.tot_fl[7],
++                     (unsigned long long)s_bat.tot_fl[8], (unsigned long long)s_bat.tot_fl[9]);
++    if (s_bat.pool) pvkDestroyDescriptorPool(s_vk.device, s_bat.pool, NULL);
++    vk_destroy_buffer(&s_bat.vring);
++    vk_destroy_buffer(&s_bat.iring);
++    vk_destroy_buffer(&s_bat.uring);
++    vk_bat_retire_drain();
++    const int on = s_bat.on, probed = s_bat.on_probed;
++    const u32 maxd = s_bat.max_draws, poolsets = s_bat.pool_sets;
++    const VkDeviceSize rv = s_bat.ring_v, ri = s_bat.ring_i, ru = s_bat.ring_u, rc = s_bat.retire_cap;
++    memset(&s_bat, 0, sizeof s_bat);
++    s_bat.on = on; s_bat.on_probed = probed;
++    s_bat.max_draws = maxd; s_bat.pool_sets = poolsets;
++    s_bat.ring_v = rv; s_bat.ring_i = ri; s_bat.ring_u = ru; s_bat.retire_cap = rc;
++}
++
++static int vk_bat_fits(const vk_buffer* b, VkDeviceSize cur, VkDeviceSize bytes, VkDeviceSize align)
++{
++    return ((cur + align - 1u) / align * align) + bytes <= b->size;
++}
++
++static VkDeviceSize vk_bat_take(VkDeviceSize* cur, VkDeviceSize bytes, VkDeviceSize align)
++{
++    const VkDeviceSize off = (*cur + align - 1u) / align * align;
++    *cur = off + bytes;
++    return off;
++}
++
++/* Only called while idle (after a flush), so the old buffer is unused. */
++static int vk_bat_grow(vk_buffer* b, VkDeviceSize need, VkBufferUsageFlags usage)
++{
++    VkDeviceSize sz = b->size ? b->size : (VkDeviceSize)VK_BAT_MIN_RING;
++    while (sz < need) sz *= 2;
++    vk_destroy_buffer(b);
++    if (vk_create_host_buffer(b, sz, usage) || !b->coherent) return -1;
+     return 0;
+ }
+ 
+@@ -1402,6 +1633,7 @@ static struct {
+     VkDescriptorSet       set;
+     vk_buffer             ubo;              /* VPConst at 0, PSConstants at ps_off */
+     VkDeviceSize          ps_off;
++    VkDeviceSize          ubo_align;        /* minUniformBufferOffsetAlignment (>= 1) */
+     VkDeviceSize          max_ubo_range;
+     vk_buffer             vertices;
+     float*                cpu;
+@@ -1664,6 +1896,7 @@ static int vk_guest_init(void)
+     s_g.max_ubo_range = p.limits.maxUniformBufferRange;
+     VkDeviceSize align = p.limits.minUniformBufferOffsetAlignment;
+     if (align == 0) align = 256;
++    s_g.ubo_align = align;
+     s_g.ps_off = (VK_VPCONST_BYTES + align - 1u) / align * align;
+     if (VK_VPCONST_BYTES > s_g.max_ubo_range) {
+         VK_LOG("guest programs: maxUniformBufferRange %llu < VPConst\n",
+@@ -1717,6 +1950,7 @@ static int vk_guest_init(void)
+ 
+ static void vk_guest_shutdown(void)
+ {
++    vk_bat_quiesce();
+     if (s_vk.device) {
+         for (u32 i = 0; i < s_g.pipe_count; i++)
+             if (s_g.pipes[i].pipe) pvkDestroyPipeline(s_vk.device, s_g.pipes[i].pipe, NULL);
+@@ -2393,6 +2627,7 @@ static void vk_dump_ppm(const unsigned char* rgba)
+ 
+ static void vk_cb_present(void* ud, u32 buffer_id)
+ {
++    vk_bat_flush(VK_FL_PRESENT);
+     const int stats = vk_stats_on();
+     double t_present = 0.0;
+     vk_stats_frame_base base = { 0 };
+@@ -2632,6 +2867,20 @@ static int vk_eng_upload_region_impl(VkImage img, u32 layer, u32 mip, u32 x, u32
+         !st.coherent) { vk_destroy_buffer(&st); return -1; }
+     for (u32 y = 0; y < rows; y++)
+         memcpy((u8*)st.ptr + (size_t)y * tight, (const u8*)src + (size_t)y * row_bytes, tight);
++    if (vk_bat_enabled()) {
++        /* Joins the open batch; the staging buffer goes on the retire list. */
++        vk_bat_retire_room(st.size);
++        if (vk_bat_begin()) { vk_destroy_buffer(&st); return -1; }
++        vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++        VkBufferImageCopy region = {
++            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 },
++            .imageOffset = { (int32_t)x, (int32_t)y, 0 },
++            .imageExtent = { w, h, 1 },
++        };
++        pvkCmdCopyBufferToImage(s_vk.cmd, st.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++        vk_bat_retire(&st);
++        return 0;
++    }
+     int rc = vk_begin();
+     if (!rc) {
+         vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+@@ -2722,6 +2971,7 @@ static int vk_eng_init(void* user, u32 width, u32 height)
+ 
+ static void vk_eng_release(void* user, u32 handle)
+ {
++    vk_bat_quiesce();
+     (void)user;
+     if (!handle || handle >= VK_ENG_MAX_OBJ || s_eobj[handle].kind == VK_ENG_FREE) return;
+     if (s_eobj[handle].im.img) vk_snap_before_destroy(s_eobj[handle].im.img);
+@@ -2767,6 +3017,7 @@ static void vk_eng_shutdown(void* user)
+ static void vk_eng_submit_and_wait(void* user, u32 reason)
+ {
+     (void)user; (void)reason;
++    vk_bat_flush(VK_FL_HOOK);
+     /* Every ordinary operation has already waited; this only has work to do
+      * when a snapshot was queued and no following draw ever consumed it. */
+     if (s_snap.npend && vk_begin() == 0) vk_submit_and_wait();
+@@ -2850,13 +3101,13 @@ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
+                       ((u32)(rgba[1] * 255.0f + 0.5f) <<  8) |
+                        (u32)(rgba[2] * 255.0f + 0.5f);
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (!o || vk_begin()) return;
++    if (!o || vk_bat_begin()) return;
+     VkClearColorValue v;
+     memcpy(v.float32, rgba, sizeof v.float32);
+     VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     pvkCmdClearColorImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+-    vk_submit_and_wait();
++    vk_bat_end();
+ }
+ 
+ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+@@ -2867,18 +3118,19 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+     VkImageAspectFlags aspect = 0;
+     if (flags & RSX_BE_CLEAR_DEPTH) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
+     if (flags & RSX_BE_CLEAR_STENCIL) aspect |= s_vk.depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT;
+-    if (!o || !aspect || vk_begin()) return;
++    if (!o || !aspect || vk_bat_begin()) return;
+     VkClearDepthStencilValue d = { depth_value, stencil };
+     VkImageSubresourceRange r = { aspect, 0, 1, 0, 1 };
+     vk_barrier_image(o->im.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_GENERAL);
+     pvkCmdClearDepthStencilImage(s_vk.cmd, o->im.img, VK_IMAGE_LAYOUT_GENERAL, &d, 1, &r);
+-    vk_submit_and_wait();
++    vk_bat_end();
+ }
+ 
+ /* The named surface becomes the frame: blit it onto the display image, then
+  * the existing present does the readback, the PPM dump and the window. */
+ static void vk_eng_present(void* user, u32 surface)
+ {
++    vk_bat_flush(VK_FL_PRESENT);
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (o && !vk_begin()) {
+@@ -2914,6 +3166,7 @@ static void vk_eng_color_target_write(void* user, u32 surface, u32 x, u32 y,
+ static void vk_eng_readback_impl(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+                                  void* out, u32 out_pitch)
+ {
++    vk_bat_flush(VK_FL_READBACK);
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o || !out || !out_pitch || !w || !h || x + w > o->w || y + h > o->h) return;
+@@ -3135,6 +3388,7 @@ static int vk_snap_make_pipeline(VkRenderPass rp, VkShaderModule fs, VkPipeline*
+ 
+ static void vk_snap_shutdown(void)
+ {
++    vk_bat_quiesce();
+     if (s_snap.verify_env > 0) {
+         static const char* names[3] = { "depth_argb", "depth_r32f", "color_copy" };
+         for (int i = 0; i < 3; i++)
+@@ -3351,6 +3605,12 @@ static int vk_snap_add(const vk_snap_pending* p)
+     if (s_snap.npend >= VK_SNAP_PENDING_MAX) vk_snap_flush_now();
+     if (s_snap.npend >= VK_SNAP_PENDING_MAX) return -1;
+     s_snap.pend[s_snap.npend++] = *p;
++    /* Outside a batch the copy waits for the next begin, as before. Inside an
++     * open batch it is recorded now, at its place in the stream: the draws
++     * recorded before it run before it, the ones after it after it. Its
++     * barriers are ALL_COMMANDS image barriers, the same ones several queued
++     * snapshots already share in one command buffer (raw_buf included). */
++    if (s_bat.open) vk_snap_record_pending();
+     return 0;
+ }
+ 
+@@ -3757,6 +4017,7 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+ static int vk_eng_depth_readback_impl(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
+                                       float* out, u32 out_pitch)
+ {
++    vk_bat_flush(VK_FL_READBACK);
+     (void)user;
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+     if (!z || !out || !w || !h || x + w > z->w || y + h > z->h || out_pitch < w * 4u)
+@@ -3890,6 +4151,7 @@ static u32 s_esamp_count;
+ 
+ static void vk_eng_drop_framebuffers(void)
+ {
++    vk_bat_quiesce();
+     for (u32 i = 0; i < s_e2.fb_count; i++)
+         if (s_e2.fb[i].fb) pvkDestroyFramebuffer(s_vk.device, s_e2.fb[i].fb, NULL);
+     s_e2.fb_count = 0;
+@@ -4150,6 +4412,7 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+ 
+ static void vk_eng_pipeline_release(void* user, u32 pipeline)
+ {
++    vk_bat_quiesce();
+     (void)user;
+     if (!pipeline || pipeline > VK_ENG_MAX_PIPE || !s_epipe[pipeline - 1].used) return;
+     vk_eng_pipe* P = &s_epipe[pipeline - 1];
+@@ -4275,6 +4538,7 @@ static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pi
+ 
+ static void vk_eng2_shutdown(void* user)
+ {
++    vk_bat_quiesce();
+     for (u32 i = 1; i <= VK_ENG_MAX_PIPE; i++) vk_eng_pipeline_release(user, i);
+     vk_eng_drop_framebuffers();
+     for (u32 f = 0; f < VK_ENG_RT_FORMATS; f++)
+@@ -4469,16 +4733,16 @@ static VkImageView vk_eng_dummy_cube_view(void)
+ /* Fill the set the bound pipeline uses: the shared one (sixteen textures in
+  * one binding), or for a pipeline with cube units the split one (one binding
+  * per unit). Returns the set, or VK_NULL_HANDLE. */
+-static VkDescriptorSet vk_eng_write_descriptors(const vk_eng_pipe* P)
++/* Write set's bindings: the UBO ranges at vs_off / ps_off in buffer ubo. */
++static void vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescriptorSet set, VkBuffer ubo,
++                                        VkDeviceSize vs_off, VkDeviceSize ps_off)
+ {
+     const int split = P->cube_mask != 0;
+-    const VkDescriptorSet set = split ? s_e2.split_set : s_g.set;
+-    if (!set) return VK_NULL_HANDLE;
+     const VkImageView dummy_cube = split ? vk_eng_dummy_cube_view() : VK_NULL_HANDLE;
+-    if (split && !dummy_cube) return VK_NULL_HANDLE;
++    if (split && !dummy_cube) return;
+     VkDescriptorBufferInfo bi[2] = {
+-        { s_g.ubo.buf, 0, s_e2.vs_bytes ? s_e2.vs_bytes : 16u },
+-        { s_g.ubo.buf, s_g.ps_off, s_e2.ps_bytes ? s_e2.ps_bytes : 16u },
++        { ubo, vs_off, s_e2.vs_bytes ? s_e2.vs_bytes : 16u },
++        { ubo, ps_off, s_e2.ps_bytes ? s_e2.ps_bytes : 16u },
+     };
+     VkDescriptorImageInfo ii[RSX_MAX_TEXTURES], si[RSX_MAX_TEXTURES];
+     for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
+@@ -4513,9 +4777,180 @@ static VkDescriptorSet vk_eng_write_descriptors(const vk_eng_pipe* P)
+               .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = ii };
+     }
+     pvkUpdateDescriptorSets(s_vk.device, n, w, 0, NULL);
++}
++
++static VkDescriptorSet vk_eng_write_descriptors(const vk_eng_pipe* P)
++{
++    const int split = P->cube_mask != 0;
++    const VkDescriptorSet set = split ? s_e2.split_set : s_g.set;
++    if (!set) return VK_NULL_HANDLE;
++    if (split && !vk_eng_dummy_cube_view()) return VK_NULL_HANDLE;
++    vk_eng_write_descriptors_to(P, set, s_g.ubo.buf, 0, s_g.ps_off);
+     return set;
+ }
+ 
++/* Rings and pool, made on the first engine draw (guest programs on: the
++ * per-draw UBO block copies the shared UBO layout). 0 = ready. */
++static int vk_bat_init(void)
++{
++    if (s_bat.state) return s_bat.state > 0 ? 0 : -1;
++    s_bat.state = -1;
++    if (s_bat.dead || !s_g.on || !s_g.ubo.buf || !s_g.ubo_align) return -1;
++    if (vk_create_host_buffer(&s_bat.vring, s_bat.ring_v, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
++        !s_bat.vring.coherent) return -1;
++    if (vk_create_host_buffer(&s_bat.iring, s_bat.ring_i, VK_BUFFER_USAGE_INDEX_BUFFER_BIT) ||
++        !s_bat.iring.coherent) return -1;
++    if (vk_create_host_buffer(&s_bat.uring, s_bat.ring_u, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
++        !s_bat.uring.coherent) return -1;
++    const u32 n = s_bat.pool_sets;
++    VkDescriptorPoolSize ps[3] = {
++        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * n },
++        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, RSX_MAX_TEXTURES * n },
++        { VK_DESCRIPTOR_TYPE_SAMPLER, RSX_MAX_TEXTURES * n },
++    };
++    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++                                       .maxSets = n, .poolSizeCount = 3, .pPoolSizes = ps };
++    if (pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_bat.pool) != VK_SUCCESS) return -1;
++    s_bat.state = 1;
++    return 0;
++}
++
++/* Reserve space for one draw: flushes when the batch is full (CAP) or a ring
++ * is full (RING), grows an idle ring when one draw is bigger than the whole
++ * ring. Takes nothing: the caller takes the space right after, with no flush
++ * in between. */
++static int vk_bat_reserve(VkDeviceSize vbytes, VkDeviceSize ibytes, VkDeviceSize ubytes)
++{
++    if (s_bat.dead) return -1;
++    if (s_bat.ndraw >= s_bat.max_draws) (void)vk_bat_flush(VK_FL_CAP);
++    if (!vk_bat_fits(&s_bat.vring, s_bat.vcur, vbytes, 16) ||
++        (ibytes && !vk_bat_fits(&s_bat.iring, s_bat.icur, ibytes, 16)) ||
++        !vk_bat_fits(&s_bat.uring, s_bat.ucur, ubytes, s_g.ubo_align))
++        (void)vk_bat_flush(VK_FL_RING);
++    /* Idle now (a flush waited, or nothing is recorded): growing is safe. */
++    if (!vk_bat_fits(&s_bat.vring, s_bat.vcur, vbytes, 16) &&
++        vk_bat_grow(&s_bat.vring, vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) return -1;
++    if (ibytes && !vk_bat_fits(&s_bat.iring, s_bat.icur, ibytes, 16) &&
++        vk_bat_grow(&s_bat.iring, ibytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return -1;
++    if (!vk_bat_fits(&s_bat.uring, s_bat.ucur, ubytes, s_g.ubo_align) &&
++        vk_bat_grow(&s_bat.uring, ubytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) return -1;
++    return 0;
++}
++
++/* One descriptor set for one batched draw; NULL when the pool refuses. */
++static VkDescriptorSet vk_bat_alloc_set(int split)
++{
++    VkDescriptorSetLayout layout = s_g.set_layout;
++    if (split) {
++        if (!vk_eng_split_layout()) return VK_NULL_HANDLE;
++        layout = s_e2.split_layout;
++    }
++    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++                                        .descriptorPool = s_bat.pool, .descriptorSetCount = 1,
++                                        .pSetLayouts = &layout };
++    VkDescriptorSet set = VK_NULL_HANDLE;
++    if (pvkAllocateDescriptorSets(s_vk.device, &dai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
++    return set;
++}
++
++/* One draw of the batched path: its vertex/index data, UBO block and
++ * descriptor set go to per-batch storage (nothing overwritten, so nothing
++ * here needs the GPU to be done), then the draw is recorded into the open CB
++ * with no submit. Same commands as the unbatched path, plus one full memory
++ * barrier so every earlier batched upload, clear and draw is ordered first.
++ * Returns 0 when recorded; -1 when it was NOT recorded and nothing was
++ * changed in the batch, so the caller must run the unbatched path. */
++static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPass rp,
++                               VkFramebuffer fb, u32 n, u32 w, u32 h,
++                               const void* vertices, u32 vertex_count, u32 stride,
++                               const u32* indices, u32 index_count)
++{
++    const VkDeviceSize vbytes = (VkDeviceSize)vertex_count * stride;
++    const int indexed = indices && index_count;
++    const VkDeviceSize ibytes = indexed ? (VkDeviceSize)index_count * 4u : 0;
++    const int split = P->cube_mask != 0;
++    /* The bound constants, copied into this draw's UBO block with the ranges
++     * the unbatched path reads. The PS block starts at ps_rel, a multiple of
++     * the device's minUniformBufferOffsetAlignment, after the VS block. */
++    const VkDeviceSize vs_rng = s_e2.vs_bytes ? s_e2.vs_bytes : 16u;
++    const VkDeviceSize ps_rng = s_e2.ps_bytes ? s_e2.ps_bytes : 16u;
++    const VkDeviceSize ps_rel = (vs_rng + s_g.ubo_align - 1u) / s_g.ubo_align * s_g.ubo_align;
++    const VkDeviceSize ublk = ps_rel + ps_rng;
++    /* May create a texture (and flush): before any ring space is taken. */
++    if (split && !vk_eng_dummy_cube_view()) return -1;
++    if (vk_bat_reserve(vbytes, ibytes, ublk)) return -1;
++    /* Descriptor set first, before any ring write. On pool exhaustion the
++     * batch is flushed (the pool resets) and the set is taken once more. */
++    VkDescriptorSet set = vk_bat_alloc_set(split);
++    if (!set) {
++        s_bat.tot_setfail++;
++        (void)vk_bat_flush(VK_FL_POOL);
++        if (vk_bat_reserve(vbytes, ibytes, ublk)) return -1;
++        set = vk_bat_alloc_set(split);
++        if (!set) return -1;
++    }
++    if (vk_bat_begin()) return -1;
++    /* Nothing below flushes: the space taken here stays valid until recorded. */
++    const VkDeviceSize voff = vk_bat_take(&s_bat.vcur, vbytes, 16);
++    memcpy((u8*)s_bat.vring.ptr + voff, vertices, (size_t)vbytes);
++    VkDeviceSize ioff = 0;
++    if (indexed) {
++        ioff = vk_bat_take(&s_bat.icur, ibytes, 16);
++        memcpy((u8*)s_bat.iring.ptr + ioff, indices, (size_t)ibytes);
++    }
++    const VkDeviceSize ubase = vk_bat_take(&s_bat.ucur, ublk, s_g.ubo_align);
++    memcpy((u8*)s_bat.uring.ptr + ubase, s_g.ubo.ptr, (size_t)vs_rng);
++    memcpy((u8*)s_bat.uring.ptr + ubase + ps_rel, (u8*)s_g.ubo.ptr + s_g.ps_off, (size_t)ps_rng);
++    vk_eng_write_descriptors_to(P, set, s_bat.uring.buf, ubase, ubase + ps_rel);
++
++    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                           .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                           .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
++    pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
++    for (u32 i = 0; i < n; i++)
++        vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
++                                  .renderPass = rp, .framebuffer = fb,
++                                  .renderArea = { { 0, 0 }, { w, h } } };
++    pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
++    pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
++    VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
++    if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
++        vp.x = s_e2.vp[0]; vp.y = s_e2.vp[1]; vp.width = s_e2.vp[2]; vp.height = s_e2.vp[3];
++    }
++    VkRect2D sc = { { 0, 0 }, { w, h } };
++    if (s_e2.have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
++        u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
++        u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
++        if (x1 > w) x1 = w;
++        if (y1 > h) y1 = h;
++        sc.offset.x = (int32_t)x0; sc.offset.y = (int32_t)y0;
++        sc.extent.width = x1 > x0 ? x1 - x0 : 0; sc.extent.height = y1 > y0 ? y1 - y0 : 0;
++    }
++    pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
++    pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
++    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
++    if (s_vk.depth_bounds_ok)
++        pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
++    pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                             split ? s_e2.split_pipe_layout : s_g.pipe_layout,
++                             0, 1, &set, 0, NULL);
++    VkDeviceSize vb_off = voff;
++    pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &s_bat.vring.buf, &vb_off);
++    if (indexed) {
++        pvkCmdBindIndexBuffer(s_vk.cmd, s_bat.iring.buf, ioff, VK_INDEX_TYPE_UINT32);
++        pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
++    } else {
++        pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
++    }
++    pvkCmdEndRenderPass(s_vk.cmd);
++    s_bat.ndraw++;
++    s_vk.frame_draws++;
++    if (vk_stats_on()) s_win.draws++;
++    return 0;
++}
++
+ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
+                         u32 stride, const u32* indices, u32 index_count)
+ {
+@@ -4550,6 +4985,14 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     VkFramebuffer fb = vk_eng_framebuffer(rp, s_eng_bound.rt, n, dview, dkey, w, h);
+     if (!pipe || !rp || !fb) return;
+ 
++    if (vk_bat_enabled() && s_g.on && !vk_bat_init() && !s_bat.dead) {
++        if (!vk_eng_draw_batched(P, pipe, rp, fb, n, w, h, vertices, vertex_count, stride, indices, index_count))
++            return;
++        /* Not recorded and nothing batched changed: the unbatched path below
++         * draws it (its vk_begin submits the open batch first). */
++        if (!s_bat.tot_fallback++)
++            VK_LOG("batch: draw not batched (pool/ring/begin failure); unbatched path used\n");
++    }
+     const VkDeviceSize vbytes = (VkDeviceSize)vertex_count * stride;
+     if (vk_ensure_vertex_buffer(vbytes)) return;
+     memcpy(s_vk.vertices.ptr, vertices, (size_t)vbytes);
+@@ -4843,6 +5286,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+ 
+ void rsx_vulkan_backend_shutdown(void)
+ {
++    vk_bat_shutdown();
+     if (rsx_get_backend() == &s_vulkan_backend) rsx_set_backend(NULL);
+     if (s_vk.eng_active) { rsx_draw_engine_shutdown(); s_vk.eng_active = 0; }
+     rsx_draw_engine_set_backend(NULL);
+@@ -4950,6 +5394,7 @@ int rsx_vulkan_backend_pump_messages(void)
+ 
+ void rsx_vulkan_backend_present(void)
+ {
++    vk_bat_flush(VK_FL_PRESENT);
+     if (s_vk.eng_active) rsx_draw_engine_present();
+     else                 vk_cb_present(&s_vk, 0);
+ }

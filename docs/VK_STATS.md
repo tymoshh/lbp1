@@ -172,3 +172,40 @@ Introduction-level run with `PS3RECOMP_VK_STATS=1`, plus a note of whether
 `PS3RECOMP_VK_GUEST_PROGRAMS` was set (it is on by default in the Vulkan
 package) and the resolution. Even the first few per-second and `[WORST]` lines
 usually distinguish the four main causes above.
+
+# Additions for docs/VK_STATS.md (proposed; not applied to the tracked file)
+
+Add to the field list, between `hb=` and the `|` separator:
+
+| field | meaning |
+|---|---|
+| `bt=B/D` | batched submits (`B`) and draws recorded into them (`D`) in the window. Only batches with at least one draw count. Present only with `PS3RECOMP_VK_BATCH` on (default). |
+| `fl=o,r,s,p,h,d,g,c,t,q` | flushes of an open batch in the window, by reason, in this fixed order: `o` other (a non-batched op needed a fresh command buffer), `r` readback, `s` snapshot (unused since the snapshot copy joins the batch; kept at 0), `p` present, `h` engine submit-and-wait hook (guest reference points), `d` destroy (a resource or framebuffer/pipeline was released), `g` ring full (vertex, index or UBO ring), `c` batch cap (`PS3RECOMP_VK_BATCH_MAX_DRAWS` draws), `t` retire list full (staging retire cap), `q` descriptor pool exhausted (flush and retry). |
+
+Shutdown (with stats on, if any batch ran) prints one extra line:
+
+```
+[RSX vulkan][BATCH] batches=N draws=D fallback=F setfail=S fl=o,r,s,p,h,d,g,c,t,q
+```
+
+`fallback` counts draws that could not be batched (ring/pool/begin failure) and
+went through the unbatched path; `setfail` counts descriptor-set allocations
+that failed once and were retried after a pool flush. Both are normally 0.
+
+Reading the line: a healthy heavy scene shows `sw` (submits per frame) close to
+the number of required sync points (`p` + `h` + `r` + `d` per frame), not to the
+draw count. Large `g` or `c` means the ring or cap knobs are small for the scene.
+
+Environment knobs (read once, at the first engine draw or the first join op):
+
+| variable | default | meaning |
+|---|---|---|
+| `PS3RECOMP_VK_BATCH` | `1` | `0` = old per-op submit path (kill switch) |
+| `PS3RECOMP_VK_BATCH_RING_KB` | 8192 (vertex and UBO), 2048 (index) | ring size in KiB, all three rings; minimum 16. Rings grow only while idle. |
+| `PS3RECOMP_VK_BATCH_MAX_DRAWS` | 4096 | draws per batch (1..4096) |
+| `PS3RECOMP_VK_BATCH_POOL_SETS` | `MAX_DRAWS` | descriptor sets in the batch pool |
+| `PS3RECOMP_VK_BATCH_RETIRE_KB` | 262144 | staging memory kept for the retire list before a flush |
+
+Threading note: the batch is owned by the backend's one driving thread (the
+vblank/present ticker); no lock. See the comment above `s_bat` in
+`libs/video/rsx_vulkan_backend.c` (once the patch is applied).
