@@ -1,0 +1,557 @@
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index 65fddeb..8a00204 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -109,8 +109,10 @@ extern "C" uint8_t* vm_base;
+ extern "C" void ppu_guest_caller(char* out, size_t n);
+ extern "C" uint32_t ppu_vm_size;
+ extern "C" void     ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
+-extern "C" void     vm_write32(uint64_t a, uint32_t v);
+-extern "C" void     vm_write64(uint64_t a, uint64_t v);
++/* Parenthesised so the vm_writeN macros in a generated ppu_recomp.h cannot
++ * rewrite these prototypes into redeclarations of the static inline fast path. */
++extern "C" void     (vm_write32)(uint64_t a, uint32_t v);
++extern "C" void     (vm_write64)(uint64_t a, uint64_t v);
+ #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
+ 
+ /* Host root that the PS3 mount points map into (dir containing PS3_GAME). */
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 2a937d8..4c110d4 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -1562,7 +1562,13 @@ static struct VmInlineInit {
+     VmInlineInit() {
+         static const char* const vars[] = {
+             "PPU_RWATCH", "PPU_FORCE_READ_ADDR", "YDKJ_RWATCH", "PPU_RVAL", "PPU_RVAL64",
+-            "PPU_HOTMAP", "PPU_HOTREAD", "PPU_SPINBT", 0 };
++            "PPU_HOTMAP", "PPU_HOTREAD", "PPU_SPINBT",
++            /* store side (vm_write*): barrier_watch_hit's value and address
++             * watches and the PT detector. PPU_WWATCH is read lazily by the
++             * out-of-line store, so the inline store cannot see it armed unless
++             * it is named here. */
++            "PPU_WVAL", "PPU_WVAL_LO", "PPU_WVAL_HI", "PPU_WVAL_GATE",
++            "PPU_WWATCH", "PPU_WWATCH_LEN", "PT", 0 };
+         int d = 0;
+         for (int i = 0; vars[i]; i++) if (getenv(vars[i])) d = 1;
+         vm_inline_ok = !d;
+diff --git a/runtime/ppu/tests/test_fs_imports.cpp b/runtime/ppu/tests/test_fs_imports.cpp
+index 02a13b2..1212d72 100644
+--- a/runtime/ppu/tests/test_fs_imports.cpp
++++ b/runtime/ppu/tests/test_fs_imports.cpp
+@@ -1,3 +1,4 @@
++#define PPU_NO_INLINE_STORES   /* this file defines out-of-line vm_writeN itself */
+ /*
+  * ps3recomp - cellFs imports registered by ppu_fs_register().
+  *
+diff --git a/runtime/ppu/tests/test_fs_large_file.cpp b/runtime/ppu/tests/test_fs_large_file.cpp
+index 2fe7a46..293d244 100644
+--- a/runtime/ppu/tests/test_fs_large_file.cpp
++++ b/runtime/ppu/tests/test_fs_large_file.cpp
+@@ -1,3 +1,4 @@
++#define PPU_NO_INLINE_STORES   /* this file defines out-of-line vm_writeN itself */
+ /*
+  * ps3recomp - cellFs on a file larger than 4 GiB (ppu_fs.cpp).
+  *
+diff --git a/runtime/ppu/tests/test_ppu_directory.cpp b/runtime/ppu/tests/test_ppu_directory.cpp
+index 42ed073..11130a0 100644
+--- a/runtime/ppu/tests/test_ppu_directory.cpp
++++ b/runtime/ppu/tests/test_ppu_directory.cpp
+@@ -1,3 +1,4 @@
++#define PPU_NO_INLINE_STORES   /* this file defines out-of-line vm_writeN itself */
+ // Real directory stream and guest-memory ABI, without game data or a GPU.
+ #include "../ppu_fs.cpp"
+ #include <cassert>
+diff --git a/runtime/ppu/tests/test_ppu_entry_arguments.cpp b/runtime/ppu/tests/test_ppu_entry_arguments.cpp
+index 2cd75e0..496a96d 100644
+--- a/runtime/ppu/tests/test_ppu_entry_arguments.cpp
++++ b/runtime/ppu/tests/test_ppu_entry_arguments.cpp
+@@ -1,3 +1,4 @@
++#define PPU_NO_INLINE_STORES   /* this file defines out-of-line vm_writeN itself */
+ #include "ppu_recomp.h"
+ #include <cstdio>
+ #include <cstdlib>
+diff --git a/runtime/ppu/tests/test_ppu_store_fastpath.cpp b/runtime/ppu/tests/test_ppu_store_fastpath.cpp
+new file mode 100644
+index 0000000..dcc1048
+--- /dev/null
++++ b/runtime/ppu/tests/test_ppu_store_fastpath.cpp
+@@ -0,0 +1,240 @@
++/*
++ * Guest-store fast path (ppu_recomp.h: vm_writeN -> vm_writeN_inl) must be
++ * observably identical to the out-of-line vm_writeN in ppu_loader.cpp.
++ *
++ * Built against the REAL ppu_loader.cpp (its vm_write* bodies are the reference)
++ * and the lifter's real header preamble. In this TU vm_writeN is a macro for
++ * the inline path; `(vm_writeN)(...)` names the out-of-line function. Each
++ * scenario runs the same store sequence through both into two arenas and
++ * compares memory bytes plus the SPU lock-line counters (notify and lock).
++ * The gate itself (vm_wr_inl_ok) is also checked directly for every address
++ * class that must stay on the slow path.
++ *
++ * Exit 0 = all scenarios equal. Prints "vm_inline_ok=<n>" for the env check.
++ */
++#include "ppu_recomp.h"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cstdint>
++#include <initializer_list>
++
++extern "C" {
++/* spu_coherency.c stand-ins, same semantics as the real ones for what the
++ * store path observes: a line is reserved iff its bit is set and the table is
++ * armed (spu_coh_reserve is the only writer of the bitmap). */
++static int s_coh_armed_t;
++int  spu_coh_is_reserved(uint32_t addr)
++{
++    if (!s_coh_armed_t) return 0;
++    uint32_t line = addr >> 7;
++    return (spu_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
++}
++static unsigned long long s_notify, s_lock;
++void spu_coh_notify_write(uint32_t) { s_notify++; }
++void spu_lockline_lock(void) { s_lock++; }
++void spu_lockline_unlock(void) {}
++void spu_raw_reg_store(uint32_t, uint32_t, int) { std::abort(); }
++/* Symbols the runtime owns elsewhere. */
++unsigned char spu_coh_bitmap[1u << 22];
++uint32_t ppu_hle_inject_base = 0xFFFFFFF0u;
++uint8_t* vm_base = nullptr;                       /* the host owns the arena */
++const func_entry function_table[] = { {0, nullptr, nullptr} };   /* generated in a real build */
++const uint64_t function_table_count = 0;
++uint32_t GetFileAttributesA(const char*) { return 0xFFFFFFFFu; }   /* only the PPU_WWATCH path */
++}
++
++static uint8_t arenaA[0x200000], arenaB[0x200000];
++static int failures;
++
++static void reserve_line(uint32_t ea)
++{
++    uint32_t line = ea >> 7;
++    s_coh_armed_t = 1;
++    spu_coh_bitmap[line >> 3] |= (unsigned char)(1u << (line & 7));
++}
++static void clear_reservations(void)
++{
++    memset(spu_coh_bitmap, 0, sizeof spu_coh_bitmap);
++    s_coh_armed_t = 0;
++}
++
++struct Op { int kind; uint64_t addr; uint64_t val; };   /* kind: 1,2,4,8 bytes */
++
++static void run_fast(const Op* ops, size_t n)
++{
++    for (size_t i = 0; i < n; i++) {
++        switch (ops[i].kind) {
++        case 1: vm_write8(ops[i].addr, (uint8_t)ops[i].val); break;
++        case 2: vm_write16(ops[i].addr, (uint16_t)ops[i].val); break;
++        case 4: vm_write32(ops[i].addr, (uint32_t)ops[i].val); break;
++        default: vm_write64(ops[i].addr, ops[i].val); break;
++        }
++    }
++}
++static void run_ref(const Op* ops, size_t n)
++{
++    for (size_t i = 0; i < n; i++) {
++        switch (ops[i].kind) {
++        case 1: (vm_write8)(ops[i].addr, (uint8_t)ops[i].val); break;
++        case 2: (vm_write16)(ops[i].addr, (uint16_t)ops[i].val); break;
++        case 4: (vm_write32)(ops[i].addr, (uint32_t)ops[i].val); break;
++        default: (vm_write64)(ops[i].addr, ops[i].val); break;
++        }
++    }
++}
++
++/* Runs ops through both paths on identical starting memory and compares. */
++static void check_equal(const char* name, const Op* ops, size_t n)
++{
++    memset(arenaA, 0x5A, sizeof arenaA);
++    memset(arenaB, 0x5A, sizeof arenaB);
++    vm_base = arenaA;  s_notify = s_lock = 0;  run_fast(ops, n);
++    unsigned long long fn = s_notify, fl = s_lock;
++    vm_base = arenaB;  s_notify = s_lock = 0;  run_ref(ops, n);
++    unsigned long long rn = s_notify, rl = s_lock;
++    if (memcmp(arenaA, arenaB, sizeof arenaA) != 0 || fn != rn || fl != rl) {
++        size_t d = 0;
++        while (d < sizeof arenaA && arenaA[d] == arenaB[d]) d++;
++        fprintf(stderr, "FAIL %s: mem_diff_at=0x%zx notify %llu/%llu lock %llu/%llu\n",
++                name, d, fn, rn, fl, rl);
++        failures++;
++    }
++}
++
++/* Gate expectations: `open` means the inline store may run for [ea, ea+n). */
++static void expect_gate(const char* name, uint32_t ea, uint32_t n, int open)
++{
++    int g = vm_wr_inl_ok(ea, n) != 0;
++    /* vm_inline_ok is the runtime's init-time verdict (0 when a diagnostic env
++     * var is set); a closed runtime gate closes every case. */
++    if (g != (open && vm_inline_ok)) {
++        fprintf(stderr, "FAIL gate %s ea=0x%08X n=%u got=%d want=%d\n", name, ea, n, g, open);
++        failures++;
++    }
++}
++
++/* Deterministic PRNG (xorshift64) so failures reproduce. */
++static uint64_t rng = 0x9E3779B97F4A7C15ull;
++static uint64_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
++
++static void random_ops(Op* ops, size_t n, uint32_t lo, uint32_t hi)
++{
++    static const int kinds[4] = {1, 2, 4, 8};
++    for (size_t i = 0; i < n; i++) {
++        int k = kinds[rnd() & 3];
++        uint64_t a = lo + (rnd() % (hi - lo));
++        if (rnd() & 1) a &= ~(uint64_t)(k - 1);     /* half aligned */
++        ops[i] = Op{k, a, rnd()};
++    }
++}
++
++static Op s_ops[200000];
++
++int main(void)
++{
++    vm_base = arenaA;
++    ppu_vm_size = 0x200000u;     /* arena bounds: OOB stores are dropped by the slow path */
++    clear_reservations();
++    g_barrier_sync_watch = 0;
++    g_null_sweep_hi = 0;
++
++    /* --- 1. gate: open for ordinary guest RAM, closed for every special class --- */
++    expect_gate("ram-start", 0x10000u, 1, 1);
++    expect_gate("ram-start8", 0x10000u, 8, 1);
++    expect_gate("ram-mid-unaligned", 0x1234Bu, 4, 1);
++    expect_gate("null-page", 0x0FFFu, 1, 0);
++    expect_gate("null-page-0", 0u, 4, 0);
++    expect_gate("past-arena", 0x200000u, 1, 0);
++    expect_gate("straddles-arena-end", 0x1FFFFCu, 8, 0);
++    expect_gate("last-byte-in-arena", 0x1FFFFFu, 1, 1);
++    expect_gate("raw-spu-window", 0xE0000000u, 4, 0);
++    expect_gate("raw-spu-window-hi", 0xFFFFFFF8u, 8, 0);
++    expect_gate("hle-inject-slot", ppu_hle_inject_base + 0x2008u, 4, 0);
++    reserve_line(0x20000u);
++    expect_gate("reserved-line", 0x20010u, 4, 0);
++    expect_gate("reserved-line-last-byte", 0x2007Fu, 1, 0);
++    expect_gate("line-after-reserved", 0x20080u, 4, 1);
++    expect_gate("straddle-into-reserved", 0x1FFFEu, 4, 0);   /* first line clear, last byte in reserved 0x20000 line */
++    clear_reservations();
++    g_barrier_sync_watch = 0x30000u; expect_gate("barrier-sync-armed", 0x20000u, 4, 0);
++    g_barrier_sync_watch = 0;
++    g_null_sweep_hi = 1;             expect_gate("null-sweep", 0x20000u, 4, 0);
++    g_null_sweep_hi = 0;
++    { int saved = vm_inline_ok; vm_inline_ok = 0; expect_gate("diagnostic-armed", 0x20000u, 4, 0);
++      vm_inline_ok = saved; }
++
++    /* --- 2. equality, edge addresses, every width, aligned and unaligned --- */
++    {
++        static const uint32_t edges[] = {
++            0x0FFCu, 0x0FFFu, 0x1000u, 0x10000u, 0x10001u, 0x10002u, 0x10003u, 0x10004u,
++            0x10007u, 0x1007Fu, 0x10080u, 0x1FFFF8u, 0x1FFFFBu, 0x1FFFFCu, 0x1FFFFEu,
++            0x1FFFFFu, 0x200000u, 0x200001u };
++        size_t n = 0;
++        for (uint32_t e : edges)
++            for (int k : {1, 2, 4, 8})
++                s_ops[n++] = Op{k, e, 0x0123456789ABCDEFull ^ e};
++        check_equal("edges-unreserved", s_ops, n);
++    }
++
++    /* --- 3. equality with ppu_vm_size == 0 (no bounds check) --- */
++    {
++        ppu_vm_size = 0;
++        Op t[] = { {4, 0x1FFFFCu, 0x11223344u}, {8, 0x10001u, 0x5566778899AABBCCull},
++                   {2, 0x1FFFFEu, 0x7788u}, {1, 0x20000u, 0x99u} };
++        check_equal("unbounded", t, 4);
++        ppu_vm_size = 0x200000u;
++    }
++
++    /* --- 4. equality with random unreserved traffic --- */
++    {
++        random_ops(s_ops, 200000, 0x10000u, 0x1FF000u);
++        check_equal("random-unreserved", s_ops, 200000);
++    }
++
++    /* --- 5. reservation hits: reserved lines force the slow path, straddles included --- */
++    {
++        for (uint32_t ea = 0x30000u; ea < 0x30400u; ea += 0x80u)
++            if (ea & 0x100u) reserve_line(ea);
++        Op t[] = { {4, 0x30080u, 0xCAFEBABEu}, {1, 0x30100u, 1}, {8, 0x3007Cu, 0x0102030405060708ull},
++                   {4, 0x30180u, 0xDEADBEEFu}, {2, 0x3017Fu, 0x1234}, {8, 0x30200u, 9} };
++        check_equal("reserved-lines", t, 6);
++        random_ops(s_ops, 200000, 0x30000u, 0x30400u);
++        check_equal("random-reserved", s_ops, 200000);
++        clear_reservations();
++    }
++
++    /* --- 6. barrier-sync logger and null-sweep armed: still equal (slow path) --- */
++    {
++        random_ops(s_ops, 20000, 0x10000u, 0x1FF000u);
++        g_barrier_sync_watch = 0x30000u;
++        check_equal("barrier-armed", s_ops, 20000);
++        g_barrier_sync_watch = 0;
++        g_null_sweep_hi = 1;
++        check_equal("null-sweep-armed", s_ops, 20000);
++        g_null_sweep_hi = 0;
++    }
++
++    /* --- 7. null page: stores below 0x10000 stay on the reporting path --- */
++    {
++        Op t[] = { {4, 0x0FF0u, 0xAAu}, {1, 0x0u, 0x1u}, {8, 0x0FFCu, 0x77ull} };
++        check_equal("null-page", t, 3);
++    }
++
++    /* --- 8. random mixed traffic with reservations toggled between bursts --- */
++    for (int burst = 0; burst < 8; burst++) {
++        clear_reservations();
++        for (int i = 0; i < 16; i++) reserve_line(0x10000u + (uint32_t)(rnd() % 0x1F000u));
++        random_ops(s_ops, 25000, 0x10000u, 0x1FF000u);
++        check_equal("mixed-burst", s_ops, 25000);
++    }
++    clear_reservations();
++
++    printf("vm_inline_ok=%d\n", vm_inline_ok);
++    if (failures) {
++        fprintf(stderr, "store fast path: %d failure(s)\n", failures);
++        return 1;
++    }
++    printf("PASS: inline guest stores match the out-of-line path\n");
++    return 0;
++}
+diff --git a/runtime/prx/tests/test_prx_loader.cpp b/runtime/prx/tests/test_prx_loader.cpp
+index d683c24..6635dba 100644
+--- a/runtime/prx/tests/test_prx_loader.cpp
++++ b/runtime/prx/tests/test_prx_loader.cpp
+@@ -1,3 +1,4 @@
++#define PPU_NO_INLINE_STORES   /* this file defines out-of-line vm_writeN itself */
+ /*
+  * test_prx_loader.cpp — exercises prx_load_module against the REAL relocated
+  * libsre artifact (962 lifted functions @ base 0x30000000), not a mock image.
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 7c88b07..630310d 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -72,7 +72,7 @@ void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_
+ #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
+ #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
+ 
+-static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
++unsigned char spu_coh_bitmap[SPU_COH_BITMAP_SZ];   /* exported: ppu_recomp.h reads it inline (store fast path) */
+ 
+ /* Zero until the first GETLLAR anywhere. Keeps the PPU fast path off the
+  * bitmap entirely for a title that runs no SPU code, and keeps every existing
+@@ -95,7 +95,7 @@ unsigned long g_spu_lr_raise = 0;
+ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+ {
+     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+-    s_coh_bitmap[line >> 3] |= (unsigned char)(1u << (line & 7));
++    spu_coh_bitmap[line >> 3] |= (unsigned char)(1u << (line & 7));
+     s_coh_armed = 1;
+ 
+     if (!ctx) return;
+@@ -171,7 +171,7 @@ int spu_coh_is_reserved(uint32_t addr)
+ {
+     if (!s_coh_armed) return 0;
+     uint32_t line = addr >> SPU_COH_LINE_SHIFT;
+-    return (s_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
++    return (spu_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
+ }
+ 
+ /* A DMA PUT is issued BY an SPU, and hardware does not take that SPU's own
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index ce66c43..23553e2 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -2375,7 +2375,9 @@ static int64_t sys_spu_thread_get_spu_cfg_handler(ppu_context* ctx)
+  * There is nothing to configure on our side -- the lifted SPU code does not
+  * consult it -- so this is storage, per thread, which is all the ABI promises
+  * the caller. */
+-extern void vm_write64(uint64_t a, uint64_t v);
++/* Parenthesised: immune to vm_writeN macro expansion should this TU ever see a
++ * generated ppu_recomp.h (it does not today). */
++extern void (vm_write64)(uint64_t a, uint64_t v);
+ 
+ 
+ 
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 6e28f3b..8d5bfb4 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -215,6 +215,106 @@ static inline uint64_t vm_read64_inl(uint64_t a)
+ #define vm_read64(a) vm_read64_inl(a)
+ #endif
+ 
++/* Inline guest-store fast path, the mirror of the load path above. A translation
++ * unit that defines its own out-of-line vm_writeN (the ppu_fs tests, ...) sets
++ * PPU_NO_INLINE_STORES first. runtime/ppu/ppu_loader.cpp, ppu_hle.cpp and
++ * ppu_sysprx.cpp set PPU_NO_INLINE_LOADS (they own or declare the out-of-line
++ * accessors), and the guard below deliberately honours that for stores too:
++ * the load and store fast paths share one switch. Every
++ * guest store used to be an out-of-line call that ran barrier_watch_hit,
++ * vm_oob, vm_null_store and the SPU lock-line check (spu_coh_is_reserved)
++ * before its memcpy, and that opaque call forced the generated code to
++ * reload live ctx->gpr[] afterwards. The fast path below performs the same
++ * store and nothing else, and only when each of those checks would have been
++ * a no-op (see vm_wr_inl_ok). Everything else calls the out-of-line
++ * vm_writeN, which is unchanged. Aligned stores are relaxed atomics, as the
++ * loads are (a plain mov on x86). Each fast-path store is followed by
++ * __atomic_signal_fence(__ATOMIC_SEQ_CST): a compiler-only barrier that emits
++ * no instruction and restores the compiler-level ordering the old opaque
++ * out-of-line call provided, so later plain host memory accesses (ctx->gpr[]
++ * reloads, adjacent stores) cannot be reordered above the guest store.
++ * stwcx/stdcx (ppu_stwcx32/64), dcbz, the raw
++ * vector stores (vm_raw_st16) and the raw SPU register window do not use these. */
++#if !defined(PPU_NO_INLINE_LOADS) && !defined(PPU_NO_INLINE_STORES)
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* spu_coherency.c: one bit per 128-byte line, set by spu_coh_reserve and never
++ * cleared, so a clear bit means spu_coh_is_reserved() == 0. */
++extern unsigned char spu_coh_bitmap[];
++extern uint32_t      g_barrier_sync_watch;   /* ppu_loader.cpp: sync-area write logger */
++extern uint32_t      g_null_sweep_hi;        /* ppu_loader.cpp: null-store sweep active */
++#ifdef __cplusplus
++}
++#endif
++/* Gate for an inline store of n bytes at ea. Each term is the condition under
++ * which the out-of-line vm_writeN would take its plain path:
++ *   vm_inl_ok        vm_oob passes; 0x10000 <= ea < 0xE0000000 (so not the null
++ *                    page, which vm_null_store reports, and not the raw SPU
++ *                    register window, which spu_raw_is_reg claims); no
++ *                    diagnostic armed (vm_inline_ok, set by the runtime).
++ *   barrier sync     g_barrier_sync_watch == 0: barrier_watch_hit prints nothing.
++ *   null sweep       g_null_sweep_hi == 0: vm_null_store returns 0.
++ *   SPU lines        no reservation bit for the first or the last byte's
++ *                    128-byte line: VM_WRITE_COH takes the plain memcpy.
++ * Checking both ends is stricter than the out-of-line path, which looks only at
++ * the first byte; a straddling store that falls back simply runs the old code. */
++static inline int vm_wr_inl_ok(uint32_t ea, uint32_t n)
++{
++    if (!vm_inl_ok(ea, n) || g_barrier_sync_watch != 0 || g_null_sweep_hi != 0) return 0;
++    {   const uint32_t l0 = ea >> 7, l1 = (ea + n - 1u) >> 7;
++        const uint32_t b0 = (__atomic_load_n(&spu_coh_bitmap[l0 >> 3], __ATOMIC_RELAXED) >> (l0 & 7u)) & 1u;
++        const uint32_t b1 = (__atomic_load_n(&spu_coh_bitmap[l1 >> 3], __ATOMIC_RELAXED) >> (l1 & 7u)) & 1u;
++        return !(b0 | b1); }
++}
++static inline void vm_write8_inl(uint64_t a, uint8_t v)
++{
++    const uint32_t ea = (uint32_t)a;
++    if (vm_wr_inl_ok(ea, 1)) {
++        __atomic_store_n(vm_base + ea, v, __ATOMIC_RELAXED);
++        __atomic_signal_fence(__ATOMIC_SEQ_CST);  /* compiler barrier, as the old opaque call was */
++        return; }
++    vm_write8(a, v);
++}
++static inline void vm_write16_inl(uint64_t a, uint16_t v)
++{
++    const uint32_t ea = (uint32_t)a;
++    if (vm_wr_inl_ok(ea, 2)) {   /* aligned: single-copy atomic, as on Cell */
++        v = __builtin_bswap16(v);
++        if (!(ea & 1u)) __atomic_store_n((uint16_t*)(vm_base + ea), v, __ATOMIC_RELAXED);
++        else memcpy(vm_base + ea, &v, 2);
++        __atomic_signal_fence(__ATOMIC_SEQ_CST);  /* compiler barrier, as the old opaque call was */
++        return; }
++    vm_write16(a, v);
++}
++static inline void vm_write32_inl(uint64_t a, uint32_t v)
++{
++    const uint32_t ea = (uint32_t)a;
++    if (vm_wr_inl_ok(ea, 4)) {   /* aligned: single-copy atomic, as on Cell */
++        v = __builtin_bswap32(v);
++        if (!(ea & 3u)) __atomic_store_n((uint32_t*)(vm_base + ea), v, __ATOMIC_RELAXED);
++        else memcpy(vm_base + ea, &v, 4);
++        __atomic_signal_fence(__ATOMIC_SEQ_CST);  /* compiler barrier, as the old opaque call was */
++        return; }
++    vm_write32(a, v);
++}
++static inline void vm_write64_inl(uint64_t a, uint64_t v)
++{
++    const uint32_t ea = (uint32_t)a;
++    if (vm_wr_inl_ok(ea, 8)) {   /* aligned: single-copy atomic, as on Cell */
++        v = __builtin_bswap64(v);
++        if (!(ea & 7u)) __atomic_store_n((uint64_t*)(vm_base + ea), v, __ATOMIC_RELAXED);
++        else memcpy(vm_base + ea, &v, 8);
++        __atomic_signal_fence(__ATOMIC_SEQ_CST);  /* compiler barrier, as the old opaque call was */
++        return; }
++    vm_write64(a, v);
++}
++#define vm_write8(a, v)  vm_write8_inl(a, v)
++#define vm_write16(a, v) vm_write16_inl(a, v)
++#define vm_write32(a, v) vm_write32_inl(a, v)
++#define vm_write64(a, v) vm_write64_inl(a, v)
++#endif
++
+ /* Syscall handler */
+ #ifdef __cplusplus
+ extern "C"
+diff --git a/tools/test_ppu_store_fastpath.py b/tools/test_ppu_store_fastpath.py
+new file mode 100644
+index 0000000..d7ed6c6
+--- /dev/null
++++ b/tools/test_ppu_store_fastpath.py
+@@ -0,0 +1,67 @@
++#!/usr/bin/env python3
++"""Inline guest-store fast path (ppu_recomp.h vm_writeN_inl) == out-of-line vm_writeN.
++
++Builds the real runtime/ppu/ppu_loader.cpp with
++runtime/ppu/tests/test_ppu_store_fastpath.cpp and the lifter's real header
++preamble. The test runs identical store sequences through the inline and the
++out-of-line paths (edges, random, reservation hits, barrier/null-sweep armed,
++null page, unbounded arena) and compares memory and SPU lock-line counters.
++
++The same binary is then run with each diagnostic env var that must close the
++inline gate (vm_inline_ok must read 0 and results must still match).
++"""
++import os
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from check_ppu_scaffold import stub_header  # noqa: E402
++
++ROOT = Path(__file__).resolve().parents[1]
++DIAG_ENVS = ['PPU_WWATCH', 'PPU_WVAL', 'PT']
++
++
++def run(binary, extra_env=None):
++    env = {k: v for k, v in os.environ.items() if not k.startswith(('PPU_', 'PS3_', 'PS3RECOMP_', 'SPU_'))}
++    env.pop('PT', None)
++    if extra_env:
++        env.update(extra_env)
++    return subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=120)
++
++
++def main():
++    if os.name == 'nt':
++        print('SKIP: fixture uses POSIX host process model')
++        return
++    with tempfile.TemporaryDirectory(prefix='ppu-store-fastpath-') as tmp:
++        tmp = Path(tmp)
++        (tmp / 'ppu_recomp.h').write_text(stub_header())
++        binary = tmp / 'test'
++        flags = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-ldl']
++        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-w',
++                        '-ffunction-sections', '-fdata-sections', '-fno-strict-aliasing', '-fwrapv',
++                        '-I' + str(tmp), '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime/platform'),
++                        str(ROOT / 'runtime/ppu/ppu_loader.cpp'),
++                        str(ROOT / 'runtime/ppu/tests/test_ppu_store_fastpath.cpp'),
++                        *flags, '-o', str(binary)], check=True)
++
++        r = run(binary)
++        print(r.stdout, end='')
++        if r.returncode:
++            sys.stderr.write(r.stderr[-2000:])
++            raise SystemExit('FAIL: inline store fast path differs from the out-of-line path')
++        if 'vm_inline_ok=1' not in r.stdout:
++            raise SystemExit('FAIL: no diagnostic armed but vm_inline_ok is not 1')
++
++        for name in DIAG_ENVS:
++            r = run(binary, {name: '1'})
++            if r.returncode or 'vm_inline_ok=0' not in r.stdout:
++                sys.stderr.write(r.stderr[-2000:])
++                raise SystemExit(f'FAIL: {name} set but the inline store gate stayed open')
++        print('PASS: inline gate closes under ' + ', '.join(DIAG_ENVS))
++
++
++if __name__ == '__main__':
++    main()
