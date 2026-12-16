@@ -170,10 +170,10 @@ index 8856fce..99a015d 100644
          find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
 diff --git a/docs/SHADER_CACHE.md b/docs/SHADER_CACHE.md
 new file mode 100644
-index 0000000..6df0d36
+index 0000000..1d5952c
 --- /dev/null
 +++ b/docs/SHADER_CACHE.md
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,400 @@
 +# Vulkan shader cache and ahead-of-time SPIR-V pack
 +
 +The Vulkan RSX backend used to run glslang synchronously on the render/FIFO
@@ -183,14 +183,18 @@ index 0000000..6df0d36
 +with a single 93-pipeline hitch costing 6.7 s, and every launch repeated it.
 +
 +This document describes the cache/AOT implementation. It is split into four
-+independently useful stages; all four are implemented:
++independently useful stages; all four are implemented. **Stages S2-S4 are
++opt-in**: the disk cache, `shaders.pack` auto-load and the persisted
++`VkPipelineCache` file are only active when `PS3RECOMP_VK_SHADER_CACHE=1`
++(B3, default-off). The in-memory translate-once memo (S1) is always on; it
++never touches the filesystem.
 +
 +| Stage | What | Where |
 +|---|---|---|
-+| **S1** | In-memory SPIR-V memoisation keyed by the exact shader-variant key (plus HLSL-keyed cache for built-ins/vtable path). Each distinct variant is translated once; state-only pipeline variants reuse the cached SPIR-V bytes. | `libs/video/rsx_shader_key.c`, `rsx_shader_cache.c`, `rsx_shader_resolve.cpp`, `rsx_draw_engine.c`, `rsx_vulkan_backend.c` |
-+| **S2** | Persistent on-disk SPIR-V cache under `<PS3_VFS_ROOT>/cache/shaders/`, versioned (`ABI hash + glslang/SPIRV-Tools tool hash + key schema`), atomic temp+rename writes, thread-safe, bounded, corrupt/stale tolerant, loaded lazily. | `libs/video/rsx_shader_cache.c` |
-+| **S3** | Persisted `VkPipelineCache` in the same cache directory, validated with `VkPipelineCacheHeaderVersionOne` (vendorID/deviceID/pipelineCacheUUID), passed to every `vkCreateGraphicsPipelines`, saved atomically at shutdown and every 60 s on present (never in the draw hot path). | `libs/video/rsx_vulkan_backend.c` |
-+| **S4** | Harvest manifest (`PS3RECOMP_VK_SHADER_HARVEST=<file>` JSONL: key + canonical descriptor/state + raw microcode + HLSL, base64) and offline pack tool: `tools/vk_shader_pack.cpp` (same decompilers + `rsx_shader_spirv.cpp` as runtime) driven by `tools/vk_shader_pack.py`, producing a memory-mappable `shaders.pack` sorted by variant key. Runtime consults the pack before translating. | `rsx_vulkan_backend.c`, `rsx_shader_cache.c`, `tools/vk_shader_pack.cpp`, `tools/vk_shader_pack.py` |
++| **S1** | In-memory SPIR-V memoisation keyed by the exact shader-variant key (plus HLSL-keyed cache for built-ins/vtable path). Each distinct variant is translated once; state-only pipeline variants reuse the cached SPIR-V bytes. Always on, no file I/O. | `libs/video/rsx_shader_key.c`, `rsx_shader_cache.c`, `rsx_shader_resolve.cpp`, `rsx_draw_engine.c`, `rsx_vulkan_backend.c` |
++| **S2** | Persistent on-disk SPIR-V cache under `<PS3_VFS_ROOT>/cache/shaders/`, versioned (`ABI hash + glslang/SPIRV-Tools tool hash + key schema`), atomic temp+rename writes, thread-safe, bounded, corrupt/stale tolerant, loaded lazily. **Opt-in** (`PS3RECOMP_VK_SHADER_CACHE=1`). | `libs/video/rsx_shader_cache.c` |
++| **S3** | Persisted `VkPipelineCache` in the same cache directory, validated with `VkPipelineCacheHeaderVersionOne` (vendorID/deviceID/pipelineCacheUUID), passed to every `vkCreateGraphicsPipelines`, saved atomically **only at shutdown** (B2: no periodic inline saves; never in the draw hot path). **Opt-in** (`PS3RECOMP_VK_SHADER_CACHE=1`). | `libs/video/rsx_vulkan_backend.c` |
++| **S4** | Harvest manifest (`PS3RECOMP_VK_SHADER_HARVEST=<file>` JSONL: key + canonical descriptor/state + raw microcode + HLSL + HLSL SHA-256, base64) and offline pack tool: `tools/vk_shader_pack.cpp` (same decompilers + `rsx_shader_spirv.cpp` as runtime) driven by `tools/vk_shader_pack.py`, producing a memory-mappable `shaders.pack` sorted by variant key (format v2, 80-byte records carrying the HLSL SHA-256). Runtime consults the pack before translating (auto-load **opt-in**; an explicit `PS3RECOMP_VK_SHADER_PACK` path is honored unconditionally). | `rsx_vulkan_backend.c`, `rsx_shader_cache.c`, `tools/vk_shader_pack.cpp`, `tools/vk_shader_pack.py` |
 +| **S5** | Async compile for misses. **Not implemented** (deferred; see below for the safe opt-in design). `PS3RECOMP_VK_ASYNC_COMPILE` is not consumed yet. | — |
 +
 +## 1. Shader variant key
@@ -274,14 +278,26 @@ index 0000000..6df0d36
 +
 +## 2. Runtime lookup and verification
 +
-+Order in `rsx_shader_resolve()`:
++Order in `rsx_shader_resolve()` (steps 2-4 require `PS3RECOMP_VK_SHADER_CACHE=1`;
++step 1 is always on):
 +
 +1. in-memory map (bounded 4096 entries / 64 MiB, LRU eviction);
 +2. memory-mapped `shaders.pack` (binary search on `(stage, key)`, exact
 +   descriptor compare, CRC32 + SPIR-V whitelist check);
 +3. on-disk cache entry `<stage>_<keyhex>.spvc` (exact descriptor + canonical
 +   microcode + HLSL + SPIR-V CRC + whitelist);
-+4. glslang translation, then store into memory and disk.
++4. glslang translation, then store into memory (always) and disk (opt-in).
++
++**HLSL SHA-256 backstop (B1).** Every memo entry and every pack index record
++carries the SHA-256 of the generated HLSL that produced its SPIR-V. On lookup
++the runtime recomputes the digest from the current HLSL and compares: a
++mismatch means the cached bytes came from different generated code, so the
++entry is dropped, the miss counted (`hlsl_mismatches` stat), logged once per
++variant key via `ps3_log_errf`, and the shader is regenerated. Pack format
++bumped to v2 (record size 48 -> 80 bytes) to carry the digest; v1 packs are
++rejected wholesale at map time. The disk cache entry format is unchanged
++(its exact-HLSL byte comparison already covers this). `RSX_AOT_KEY_SCHEMA`
++is NOT bumped: the key inputs did not change, only the stored digest.
 +
 +`VkShaderModule` objects are still created per pipeline handle (`vkCreateShaderModule`
 +is cheap); only the HLSL->SPIR-V translation is shared.
@@ -333,10 +349,14 @@ index 0000000..6df0d36
 +The `VkPipelineCache` handle is passed to all three `vkCreateGraphicsPipelines`
 +sites (vtable fixed, vtable guest, engine variants).
 +
-+`vkGetPipelineCacheData` is queried and written atomically at shutdown and at
-+most once every 60 s at the end of a presented frame when a new pipeline was
-+created (`vk_pipe_cache_dirty`). There is no work on the per-draw/per-pipeline
-+compile hot path beyond setting a flag.
++`vkGetPipelineCacheData` is queried and written atomically **only at
++shutdown** (B2: the former once-every-60 s present-time save was removed;
++there is no inline I/O anywhere on the render path, and no background save
++thread). `vk_pipe_cache_path()` resolves through
++`rsx_shader_cache_directory()`, which returns failure while the cache is
++disabled (B3), so no pipeline-cache file is read or written unless
++`PS3RECOMP_VK_SHADER_CACHE=1`. There is no work on the per-draw/per-pipeline
++compile hot path beyond setting a dirty flag.
 +
 +## 5. Harvest and pack (S4)
 +
@@ -381,26 +401,37 @@ index 0000000..6df0d36
 +point of the expected stage. The runtime also runs this check when loading
 +pack/disk blobs.
 +
-+Pack layout (`shaders.pack`; all little-endian):
++Pack layout (`shaders.pack`; all little-endian; format **v2** since the B1
++HLSL-digest backstop):
 +
 +```
 +64-byte header:
-+  u32 magic = 0x504B5352 ("RSKP"), u32 format_version = 1,
++  u32 magic = 0x504B5352 ("RSKP"), u32 format_version = 2,
 +  u32 key_schema, u32 abi_hash, u32 compile_tool_hash (informational),
-+  u32 entry_count, u32 index_offset (=64), u32 index_record_size (=48),
++  u32 entry_count, u32 index_offset (=64), u32 index_record_size (=80),
 +  u32 flags, u32 reserved[7]
-+entry_count x 48-byte index records, sorted by (stage, key):
++entry_count x 80-byte index records, sorted by (stage, key):
 +  u8 stage, u8 schema, u8 kind, u8 reserved, u8 key[16],
 +  u32 desc_off, u32 desc_len, u32 blob_off, u32 blob_words,
-+  u32 crc32 (LE SPIR-V bytes), u32 flags, u32 reserved
++  u32 crc32 (LE SPIR-V bytes), u32 flags, u32 reserved,
++  u8 hlsl_sha256[32]   (SHA-256 of the generated HLSL; all-zero when the
++                        record has no HLSL, e.g. guest-microcode entries)
 +canonical descriptors (4-byte aligned)
 +SPIR-V blobs (4-byte aligned, deduplicated)
 +```
 +
-+At startup the runtime tries `PS3RECOMP_VK_SHADER_PACK` (if set), then
-+`<exe dir>/shaders.pack`, then `<cache dir>/shaders.pack`; it memory-maps the
-+file (`MapViewOfFile`/`mmap`), validates the header, sorted index and bounds,
-+and looks up entries with O(log n) binary search before touching the disk
++The packer (`tools/vk_shader_pack.py`) requires `hlsl_sha256` on every
++harvest manifest record and rejects a record whose digest does not match the
++record's HLSL bytes; the runtime verifies the digest on every pack lookup
++(mismatch = miss, log once, regenerate). v1 packs (format_version 1, 48-byte
++records) are rejected at map time.
++
++At startup the runtime tries `PS3RECOMP_VK_SHADER_PACK` (if set; honored
++unconditionally), then — only when `PS3RECOMP_VK_SHADER_CACHE=1` (B3 opt-in)
++— `<exe dir>/shaders.pack` and `<cache dir>/shaders.pack`; it memory-maps the
++file (`MapViewOfFile`/`mmap`, read-only sharing on Windows — no
++`FILE_SHARE_WRITE`), validates the header, sorted index and bounds, and
++looks up entries with O(log n) binary search before touching the disk
 +cache or glslang. A corrupt/foreign pack is ignored without failing startup.
 +The fixed built-in pair and legacy vtable shaders are `kind=hlsl` entries; the
 +game's engine path uses `kind=guest` entries.
@@ -433,10 +464,11 @@ index 0000000..6df0d36
 +
 +| Variable | Meaning |
 +|---|---|
-+| `PS3RECOMP_VK_SHADER_CACHE_DIR`, `RSX_SHADER_CACHE_DIR` | override cache directory |
++| `PS3RECOMP_VK_SHADER_CACHE=1` | **opt-in master switch (B3, default off).** Enables the disk SPIR-V cache (S2), `shaders.pack` auto-load from exe/cache dir (S4) and the persisted `VkPipelineCache` file (S3). The in-memory translate-once memo (S1) is always on and unaffected. |
++| `PS3RECOMP_VK_SHADER_CACHE_DIR`, `RSX_SHADER_CACHE_DIR` | override cache directory (used only when the cache is enabled) |
 +| `PS3RECOMP_VK_SHADER_CACHE_MAX_MB` | disk cache bound in MiB (default 64) |
-+| `RSX_NO_SHADER_DISK_CACHE`, `PS3RECOMP_VK_NO_SHADER_CACHE` | disable disk SPIR-V cache/pack dir persistence |
-+| `PS3RECOMP_VK_SHADER_PACK` | explicit `shaders.pack` path |
++| `RSX_NO_SHADER_DISK_CACHE`, `PS3RECOMP_VK_NO_SHADER_CACHE` | kill switches: force the disk cache off even if `PS3RECOMP_VK_SHADER_CACHE=1` |
++| `PS3RECOMP_VK_SHADER_PACK` | explicit `shaders.pack` path; honored unconditionally (even with the cache off) |
 +| `PS3RECOMP_VK_SHADER_HARVEST` | append JSONL harvest manifest to this file |
 +| `PS3RECOMP_VK_SHADER_CACHE_VERIFY=1` | re-translate cached hits and compare SPIR-V byte-for-byte, log mismatches once |
 +| `PS3RECOMP_VK_STATS=1` | existing per-second stats (`glslang` ms/calls show the remaining translation work) |
@@ -448,8 +480,18 @@ index 0000000..6df0d36
 +  field sensitivity of both keys, inline-constant payload invariance, SPIR-V
 +  whitelist accept/reject, disk cache hit/corruption/tool-hash rejection/
 +  atomic replace/pruning, pack reader hit/descriptor mismatch/CRC/header
-+  rejection; plus `--emit-manifest <file>` / `--check-pack <pack>` modes for
-+  the host end-to-end test.
++  rejection; plus C1 coverage: default-off (no env -> memo-only, zero disk
++  files, restart still misses), HLSL SHA-256 mismatch on memo and pack =
++  miss + `hlsl_mismatches` count + entry drop + re-store restores hit,
++  foreign disk format version and v1 (48-byte record) packs rejected at map
++  time, prune cadence (no prune before the 64th store, exactly one at it),
++  orphan `*.tmp.*` older than 1 h removed at init while fresh temps survive;
++  and `--emit-manifest <file>` / `--check-pack <pack>` modes for
++  the host end-to-end test. Hand build/run (from a repo root with the patch
++  applied):
++  `cmake -S . -B build -DPS3RECOMP_BUILD_TESTS=ON && cmake --build build
++  --target test_shader_cache && ctest --test-dir build -R shader_cache
++  --output-on-failure`.
 +* `tools/test_vk_shader_pack.py` (ctest `vk_shader_pack_roundtrip` when the
 +  helper is built): manifest -> helper/pack -> Python independent pack
 +  validation -> runtime pack reader, plus corrupt-HLSL/microcode/schema
@@ -533,7 +575,7 @@ index 0000000..6df0d36
 +  depends on cache contents, so a stale or discarded pipeline cache cannot
 +  change snapshot results.
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index e8f2b46..61f74ee 100644
+index e81baf3..4270e7a 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -176,6 +176,11 @@ typedef struct {
@@ -735,16 +777,17 @@ index ce54f83..67fdf15 100644
   * PSO identity should use rsx_fp_structural_hash in buffered mode. */
 diff --git a/libs/video/rsx_shader_cache.c b/libs/video/rsx_shader_cache.c
 new file mode 100644
-index 0000000..b918ecc
+index 0000000..e93cebb
 --- /dev/null
 +++ b/libs/video/rsx_shader_cache.c
-@@ -0,0 +1,1254 @@
+@@ -0,0 +1,1485 @@
 +/*
 + * ps3recomp - persistent SPIR-V cache, AOT pack reader and harvest manifest
 + * (see rsx_shader_cache.h)
 + */
 +#include "rsx_shader_cache.h"
 +#include "ps3emu/host_path.h"
++#include "../../runtime/ps3_log.h"
 +
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -769,6 +812,7 @@ index 0000000..b918ecc
 +#  include <sys/stat.h>
 +#  include <sys/types.h>
 +#  include <dirent.h>
++#  include <time.h>
 +#  include <pthread.h>
 +#  include <sys/mman.h>
 +#  if defined(__linux__)
@@ -788,6 +832,30 @@ index 0000000..b918ecc
 +static void lock_acquire(void) { pthread_mutex_lock(&s_lock); }
 +static void lock_release(void) { pthread_mutex_unlock(&s_lock); }
 +#endif
++
++/* B1: log-once table for HLSL SHA-256 backstop mismatches (same pattern as
++ * rsx_shader_resolve.cpp): at most one stderr warning per (stage, key).
++ * Touched only under s_lock. */
++struct hlsl_mismatch_key {
++    u8 stage;
++    u8 key[RSX_AOT_KEY_SIZE];
++};
++static struct hlsl_mismatch_key s_hlsl_mismatch[64];
++static int s_hlsl_mismatch_count;
++
++static int hlsl_mismatch_seen_once(const rsx_shader_variant* v)
++{
++    for (int i = 0; i < s_hlsl_mismatch_count; ++i)
++        if (s_hlsl_mismatch[i].stage == v->stage &&
++            memcmp(s_hlsl_mismatch[i].key, v->key, RSX_AOT_KEY_SIZE) == 0)
++            return 0;
++    if (s_hlsl_mismatch_count < (int)(sizeof s_hlsl_mismatch / sizeof s_hlsl_mismatch[0])) {
++        s_hlsl_mismatch[s_hlsl_mismatch_count].stage = v->stage;
++        memcpy(s_hlsl_mismatch[s_hlsl_mismatch_count].key, v->key, RSX_AOT_KEY_SIZE);
++        s_hlsl_mismatch_count++;
++    }
++    return 1;
++}
 +
 +/* ---------------------------------------------------------------------------
 + * Little-endian scalar helpers
@@ -843,6 +911,10 @@ index 0000000..b918ecc
 +    u32* words;
 +    u32 word_count;
 +    u64 last_use;
++    /* B1 backstop: SHA-256 of the HLSL this entry's SPIR-V was generated
++     * from. Verified on lookup; mismatch = miss + regenerate. */
++    u8  hlsl_sha[32];
++    u8  hlsl_sha_valid;
 +} mem_entry;
 +
 +static mem_entry* s_mem;
@@ -1095,7 +1167,11 @@ index 0000000..b918ecc
 +    s_dir[0] = '\0';
 +    s_pack_path[0] = '\0';
 +    s_harvest_path[0] = '\0';
-+    s_disk_enabled = 1;
++    /* B3: disk cache, shaders.pack auto-load and the persisted
++     * VkPipelineCache file are OPT-IN: PS3RECOMP_VK_SHADER_CACHE=1.
++     * Kill-switches still force off regardless. The in-memory
++     * translate-once memo stays always-on. */
++    s_disk_enabled = env_truthy("PS3RECOMP_VK_SHADER_CACHE");
 +    if (env_truthy("RSX_NO_SHADER_DISK_CACHE") ||
 +        env_truthy("PS3RECOMP_VK_NO_SHADER_CACHE"))
 +        s_disk_enabled = 0;
@@ -1161,7 +1237,20 @@ index 0000000..b918ecc
 +    return NULL;
 +}
 +
-+static void mem_put(const rsx_shader_variant* v, const u32* words, u32 count)
++/* B1: drop a memo entry whose HLSL backstop hash no longer matches. */
++static void mem_drop_at(u32 idx)
++{
++    if (idx >= s_mem_count) return;
++    s_mem_bytes -= (u64)s_mem[idx].desc_len +
++                   (u64)s_mem[idx].word_count * 4u;
++    free(s_mem[idx].desc);
++    free(s_mem[idx].words);
++    s_mem[idx] = s_mem[s_mem_count - 1];
++    s_mem_count--;
++}
++
++static void mem_put(const rsx_shader_variant* v, const u32* words, u32 count,
++                    const u8* hlsl_sha)
 +{
 +    if (!v || !words || !count) return;
 +    const u64 need = (u64)v->desc_len + (u64)count * 4u;
@@ -1176,6 +1265,10 @@ index 0000000..b918ecc
 +        existing->words = copy;
 +        existing->word_count = count;
 +        s_mem_bytes += (u64)count * 4u;
++        if (hlsl_sha) {
++            memcpy(existing->hlsl_sha, hlsl_sha, 32);
++            existing->hlsl_sha_valid = 1;
++        }
 +        return;
 +    }
 +    while ((s_mem_count >= MEM_MAX_ENTRIES || s_mem_bytes + need > MEM_MAX_BYTES) &&
@@ -1203,6 +1296,10 @@ index 0000000..b918ecc
 +    e->desc_len = v->desc_len;
 +    e->word_count = count;
 +    e->last_use = ++s_mem_clock;
++    if (hlsl_sha) {
++        memcpy(e->hlsl_sha, hlsl_sha, 32);
++        e->hlsl_sha_valid = 1;
++    }
 +    s_mem_count++;
 +    s_mem_bytes += need;
 +}
@@ -1260,22 +1357,24 @@ index 0000000..b918ecc
 +}
 +
 +/* Returns 1 on valid hit, 0 if file missing/invalid/stale. */
-+static int read_cache_entry_locked(const rsx_shader_variant* v, const char* hlsl,
-+                                   u32 hlsl_len, u32** words, u32* word_count)
++static int cache_path_locked(const rsx_shader_variant* v, char* out, size_t cap)
 +{
-+    *words = NULL; *word_count = 0;
-+    if (!s_disk_enabled || !s_dir[0]) return 0;
 +    char keyhex[RSX_AOT_KEY_SIZE * 2u + 1u];
 +    rsx_aot_hex_encode(v->key, RSX_AOT_KEY_SIZE, keyhex, sizeof keyhex);
-+    char path[PS3_HOST_PATH_TMP_MAX];
-+    int n = snprintf(path, sizeof path, "%s/%s_%s.spvc", s_dir,
++    int n = snprintf(out, cap, "%s/%s_%s.spvc", s_dir,
 +                     v->stage == RSX_AOT_STAGE_VERTEX ? "vp" : "fp", keyhex);
-+    if (n < 0 || (size_t)n >= sizeof path) return 0;
-+    path_normalize(path);
-+    void* raw = NULL;
-+    size_t size = 0;
-+    if (read_whole_file(path, &raw, &size) != 0) return 0;
-+    const u8* b = (const u8*)raw;
++    if (n < 0 || (size_t)n >= cap) return -1;
++    path_normalize(out);
++    return 0;
++}
++
++/* Parses one cached-entry buffer. Pure validation + extraction; no file I/O.
++ * Caller owns nothing; *words is malloc'd on hit. Runs without s_lock. */
++static int parse_cache_entry(const rsx_shader_variant* v, const u8* b, size_t size,
++                             const char* hlsl, u32 hlsl_len,
++                             u32** words, u32* word_count)
++{
++    *words = NULL; *word_count = 0;
 +    int hit = 0;
 +    if (size < CACHE_HEADER_SIZE ||
 +        rd32(b + 0) != RSX_SHADER_CACHE_MAGIC ||
@@ -1337,7 +1436,7 @@ index 0000000..b918ecc
 +        }
 +    }
 +    u32* w = (u32*)malloc((size_t)count * 4u);
-+    if (!w) goto done;
++    if (!w) return 0;
 +    for (u32 i = 0; i < count; ++i) w[i] = rd32(b + words_off + (size_t)i * 4u);
 +    char vlog[128];
 +    if (crc32_words(w, count) != crc ||
@@ -1349,8 +1448,36 @@ index 0000000..b918ecc
 +    *words = w; *word_count = count;
 +    hit = 1;
 +done:
-+    free(raw);
 +    return hit;
++}
++
++/* Disk lookup with the file read OUTSIDE s_lock (B2): the gate and path are
++ * computed under the lock, the I/O and parsing run lock-free.
++ * cache_path_locked returns 0 on success / -1 on overflow. */
++static int read_cache_entry(const rsx_shader_variant* v, const char* hlsl,
++                            u32 hlsl_len, u32** words, u32* word_count)
++{
++    *words = NULL; *word_count = 0;
++    char path[PS3_HOST_PATH_TMP_MAX];
++    lock_acquire();
++    const int gate_ok = s_disk_enabled && s_dir[0] != '\0';
++    const int rc_path = gate_ok ? cache_path_locked(v, path, sizeof path) : -1;
++    lock_release();
++    if (!gate_ok) return 0;
++    if (rc_path != 0) return 0;
++    void* raw = NULL;
++    size_t size = 0;
++    if (read_whole_file(path, &raw, &size) != 0) return 0;
++    int rc = parse_cache_entry(v, (const u8*)raw, size, hlsl, hlsl_len,
++                               words, word_count);
++    free(raw);
++    if (rc < 0) {
++        lock_acquire();
++        s_stats.corrupt++;
++        lock_release();
++        return 0;
++    }
++    return rc;
 +}
 +
 +/* ---------------------------------------------------------------------------
@@ -1378,20 +1505,75 @@ index 0000000..b918ecc
 +    return (strncmp(name, "vp_", 3) == 0 || strncmp(name, "fp_", 3) == 0);
 +}
 +
-+static void cache_prune_locked(void)
++static int is_tmp_orphan_name(const char* name)
 +{
-+    if (!s_disk_enabled || !s_dir[0]) return;
++    /* Matches the atomic-write temp pattern `<name>.tmp.<pid>.<tid>.<seq>`
++     * produced by atomic_write_impl. Cache entries (vp_/fp_ prefixed .spvc)
++     * never contain ".tmp.". */
++    return strstr(name, ".tmp.") != NULL;
++}
++
++#ifdef _WIN32
++static u64 prune_now_100ns(void)
++{
++    FILETIME ft;
++    GetSystemTimeAsFileTime(&ft);
++    return ((u64)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
++}
++#else
++static u64 prune_now_100ns(void)
++{
++    return (u64)time(NULL) * 10000000ull;
++}
++#endif
++#define PRUNE_TMP_AGE_100NS (3600ull * 10000000ull) /* 1 hour, N3 */
++
++/* B2/N3: bounded cache directory + orphan temp cleanup. Takes the dir
++ * snapshot under s_lock but performs ALL filesystem work lock-free. Called
++ * once at init and every PRUNE_EVERY_STORE stores (never per store). */
++static void init_locked(void); /* forward: defined below, used by prune/lookup */
++
++static void cache_prune(void)
++{
++    char dir[PS3_HOST_PATH_TMP_MAX];
++    u64 max_bytes;
++    lock_acquire();
++    init_locked();
++    const int enabled = s_disk_enabled && s_dir[0] != '\0';
++    snprintf(dir, sizeof dir, "%s", s_dir);
++    max_bytes = s_max_cache_bytes;
++    lock_release();
++    if (!enabled) return;
++
 +    cache_file* files = NULL;
 +    u32 count = 0, cap = 0;
 +    u64 total = 0;
++    const u64 tmp_cutoff = prune_now_100ns() - PRUNE_TMP_AGE_100NS;
 +#ifdef _WIN32
 +    char pattern[PS3_HOST_PATH_TMP_MAX];
-+    int pn = snprintf(pattern, sizeof pattern, "%s\\*.spvc", s_dir);
++    int pn = snprintf(pattern, sizeof pattern, "%s\\*", dir);
 +    if (pn < 0 || (size_t)pn >= sizeof pattern) return;
 +    WIN32_FIND_DATAA fd;
 +    HANDLE h = FindFirstFileA(pattern, &fd);
 +    if (h == INVALID_HANDLE_VALUE) return;
 +    do {
++        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
++            continue;
++        const u64 size = ((u64)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
++        const u64 mt = ((u64)fd.ftLastWriteTime.dwHighDateTime << 32) |
++                       fd.ftLastWriteTime.dwLowDateTime;
++        /* N3: delete orphan atomic-write temps older than one hour. */
++        if (is_tmp_orphan_name(fd.cFileName)) {
++            if (mt < tmp_cutoff) {
++                char tpath[PS3_HOST_PATH_TMP_MAX];
++                int tn = snprintf(tpath, sizeof tpath, "%s\\%s", dir, fd.cFileName);
++                if (tn > 0 && (size_t)tn < sizeof tpath) {
++                    path_normalize(tpath);
++                    remove(tpath);
++                }
++            }
++            continue;
++        }
 +        if (!is_cache_entry_name(fd.cFileName)) continue;
 +        if (count == cap) {
 +            u32 nc = cap ? cap * 2u : 64u;
@@ -1399,9 +1581,6 @@ index 0000000..b918ecc
 +            if (!nf) break;
 +            files = nf; cap = nc;
 +        }
-+        const u64 size = ((u64)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-+        const u64 mt = ((u64)fd.ftLastWriteTime.dwHighDateTime << 32) |
-+                       fd.ftLastWriteTime.dwLowDateTime;
 +        snprintf(files[count].name, sizeof files[count].name, "%s", fd.cFileName);
 +        files[count].size = (u32)size;
 +        files[count].mtime = mt;
@@ -1410,16 +1589,21 @@ index 0000000..b918ecc
 +    } while (FindNextFileA(h, &fd));
 +    FindClose(h);
 +#else
-+    DIR* d = opendir(s_dir);
++    DIR* d = opendir(dir);
 +    if (!d) return;
 +    struct dirent* de;
 +    while ((de = readdir(d)) != NULL) {
-+        if (!is_cache_entry_name(de->d_name)) continue;
 +        char path[PS3_HOST_PATH_TMP_MAX];
-+        int pn = snprintf(path, sizeof path, "%s/%s", s_dir, de->d_name);
++        int pn = snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
 +        if (pn < 0 || (size_t)pn >= sizeof path) continue;
 +        struct stat st;
 +        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
++        /* N3: delete orphan atomic-write temps older than one hour. */
++        if (is_tmp_orphan_name(de->d_name)) {
++            if ((u64)st.st_mtime < tmp_cutoff / 10000000ull) remove(path);
++            continue;
++        }
++        if (!is_cache_entry_name(de->d_name)) continue;
 +        if (count == cap) {
 +            u32 nc = cap ? cap * 2u : 64u;
 +            cache_file* nf = (cache_file*)realloc(files, (size_t)nc * sizeof *nf);
@@ -1428,52 +1612,47 @@ index 0000000..b918ecc
 +        }
 +        snprintf(files[count].name, sizeof files[count].name, "%s", de->d_name);
 +        files[count].size = (u32)st.st_size;
-+        files[count].mtime = (u64)st.st_mtime;
++        files[count].mtime = (u64)st.st_mtime * 10000000ull;
 +        total += (u64)st.st_size;
 +        count++;
 +    }
 +    closedir(d);
 +#endif
-+    if (files && count > 1 && total > s_max_cache_bytes) {
++    if (files && count > 1 && total > max_bytes) {
 +        qsort(files, count, sizeof *files, cache_file_cmp);
-+        for (u32 i = 0; i < count && total > s_max_cache_bytes; ++i) {
++        for (u32 i = 0; i < count && total > max_bytes; ++i) {
 +            char path[PS3_HOST_PATH_TMP_MAX];
-+            int pn = snprintf(path, sizeof path, "%s/%s", s_dir, files[i].name);
++            int pn = snprintf(path, sizeof path, "%s/%s", dir, files[i].name);
 +            if (pn < 0 || (size_t)pn >= sizeof path) continue;
 +            path_normalize(path);
 +            if (remove(path) == 0) total -= files[i].size;
 +        }
 +    }
 +    free(files);
++    lock_acquire();
++    s_stats.prunes++;
++    lock_release();
 +}
 +
-+static int write_cache_entry_locked(const rsx_shader_variant* v, const char* hlsl,
-+                                    u32 hlsl_len, const u32* words, u32 count)
++/* B2: serialize an entry and compute its target path under s_lock; the
++ * caller runs ensure_dir + atomic write OUTSIDE the lock. On success *out
++ * is a malloc'd buffer the caller must free. */
++static int build_cache_file_locked(const rsx_shader_variant* v, const char* hlsl,
++                                   u32 hlsl_len, const u32* words, u32 count,
++                                   u8** out, size_t* out_size,
++                                   char* path, size_t path_cap)
 +{
-+    if (!s_disk_enabled || !s_dir[0]) return -1;
-+    if (ensure_dir_recursive(s_dir) != 0) { s_stats.disk_errors++; return -1; }
-+    u8* entry = NULL;
-+    size_t entry_size = 0;
-+    if (build_cache_entry(v, hlsl, hlsl_len, words, count, &entry, &entry_size) != 0)
++    if (build_cache_entry(v, hlsl, hlsl_len, words, count, out, out_size) != 0)
 +        return -1;
 +    char keyhex[RSX_AOT_KEY_SIZE * 2u + 1u];
 +    rsx_aot_hex_encode(v->key, RSX_AOT_KEY_SIZE, keyhex, sizeof keyhex);
-+    char path[PS3_HOST_PATH_TMP_MAX];
-+    int n = snprintf(path, sizeof path, "%s/%s_%s.spvc", s_dir,
++    int n = snprintf(path, path_cap, "%s/%s_%s.spvc", s_dir,
 +                     v->stage == RSX_AOT_STAGE_VERTEX ? "vp" : "fp", keyhex);
-+    if (n < 0 || (size_t)n >= sizeof path || entry_size > s_max_cache_bytes) {
-+        free(entry);
++    if (n < 0 || (size_t)n >= path_cap || *out_size > s_max_cache_bytes) {
++        free(*out); *out = NULL;
 +        return -1;
 +    }
 +    path_normalize(path);
-+    if (atomic_write_impl(path, entry, entry_size) != 0) {
-+        free(entry);
-+        s_stats.disk_errors++;
-+        return -1;
-+    }
-+    free(entry);
-+    s_stats.disk_writes++;
-+    cache_prune_locked();
 +    return 0;
 +}
 +
@@ -1516,7 +1695,9 @@ index 0000000..b918ecc
 +    strcpy(norm, path);
 +    path_normalize(norm);
 +#ifdef _WIN32
-+    HANDLE file = CreateFileA(norm, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
++    /* N4: read-only mapping; FILE_SHARE_WRITE would let a writer mutate the
++     * file under our mapped view mid-lookup. */
++    HANDLE file = CreateFileA(norm, GENERIC_READ, FILE_SHARE_READ,
 +                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 +    if (file == INVALID_HANDLE_VALUE) return -1;
 +    LARGE_INTEGER li;
@@ -1590,8 +1771,8 @@ index 0000000..b918ecc
 +    return 0;
 +}
 +
-+static int pack_lookup_locked(const rsx_shader_variant* v, const u32** words,
-+                              u32* word_count)
++static int pack_lookup_locked(const rsx_shader_variant* v, const char* hlsl,
++                              u32 hlsl_len, const u32** words, u32* word_count)
 +{
 +    *words = NULL; *word_count = 0;
 +    if (!s_pack_data || !s_pack_entries) return 0;
@@ -1631,6 +1812,17 @@ index 0000000..b918ecc
 +                                          vlog, sizeof vlog) == 0;
 +    if (check != tmp) free(check);
 +    if (!ok) { s_stats.corrupt++; return 0; }
++    /* B1 backstop: pack records (format v2) carry the SHA-256 of the HLSL
++     * that produced the SPIR-V. When the caller supplies the current HLSL,
++     * a mismatch means the pack was built from different generated code;
++     * report it (-1) so the caller logs once and regenerates. */
++    if (hlsl && hlsl_len) {
++        u8 want[32];
++        rsx_aot_sha256(hlsl, hlsl_len, want);
++        if (memcmp(r + RSX_SHADER_PACK_RECORD_HLSL_SHA_OFF, want,
++                   RSX_SHADER_PACK_HLSL_SHA_SIZE) != 0)
++            return -1;
++    }
 +    *words = (const u32*)(const void*)(b + blob_off);
 +    *word_count = blob_words;
 +    return 1;
@@ -1735,11 +1927,15 @@ index 0000000..b918ecc
 +static int load_pack_candidates_locked(void)
 +{
 +    if (s_pack_data) return 0;
++    /* An explicit pack (env or rsx_shader_cache_load_pack_path) is
++     * unconditional so tests and tooling can load one regardless of the
++     * opt-in flag. Auto-load (exe dir / cache dir) is gated on B3. */
 +    const char* envp = getenv("PS3RECOMP_VK_SHADER_PACK");
 +    if (envp && *envp && map_pack_path_locked(envp) == 0) {
 +        snprintf(s_pack_path, sizeof s_pack_path, "%s", envp);
 +        return 0;
 +    }
++    if (!s_disk_enabled) return -1;
 +    char exedir[PS3_HOST_PATH_MAX];
 +    if (exe_dir(exedir, sizeof exedir) == 0) {
 +        char path[PS3_HOST_PATH_MAX];
@@ -1762,6 +1958,12 @@ index 0000000..b918ecc
 +    return -1;
 +}
 +
++/* B2: prune the cache directory once per PRUNE_EVERY_STORE stores instead of
++ * on every store, plus one run at first use. Directory scans are O(n) (a
++ * stat per entry) and must never sit on the render-thread hot path. */
++#define PRUNE_EVERY_STORE 64u
++static u32 s_store_counter;
++
 +static void init_locked(void)
 +{
 +    if (s_inited) return;
@@ -1777,9 +1979,10 @@ index 0000000..b918ecc
 +{
 +    lock_acquire();
 +    init_locked();
-+    const int rc = 0;
++    const int disk_on = s_disk_enabled && s_dir[0];
 +    lock_release();
-+    return rc;
++    if (disk_on) cache_prune();  /* B2: one prune at init, lock-free */
++    return 0;
 +}
 +
 +void rsx_shader_cache_shutdown(void)
@@ -1806,6 +2009,9 @@ index 0000000..b918ecc
 +    s_stats.mem_hits = s_stats.pack_hits = s_stats.disk_hits = 0;
 +    s_stats.misses = s_stats.stores = 0;
 +    s_stats.disk_writes = s_stats.disk_errors = s_stats.corrupt = 0;
++    s_stats.prunes = s_stats.hlsl_mismatches = 0;
++    s_store_counter = 0;
++    s_hlsl_mismatch_count = 0;
 +    lock_release();
 +}
 +
@@ -1827,52 +2033,86 @@ index 0000000..b918ecc
 +    if (!v || !words || !word_count) return -1;
 +    *words = NULL; *word_count = 0;
 +    if (source) *source = 0;
++    const char* hlsl = v->hlsl;
++    const u32 hlsl_len = v->hlsl_len ? v->hlsl_len
++                                     : (hlsl ? (u32)strlen(hlsl) : 0);
++    u8 want_sha[32];
++    const int have_sha = (hlsl != NULL && hlsl_len != 0);
++    if (have_sha) rsx_aot_sha256(hlsl, hlsl_len, want_sha);
 +    lock_acquire();
 +    init_locked();
-+    int hit = 0;
++    /* B1 backstop: memo entries carry the SHA-256 of the HLSL that produced
++     * them. A mismatch means the entry came from different generated code;
++     * drop it, log once, and fall through to regenerate. */
 +    mem_entry* e = mem_find(v);
 +    if (e) {
-+        u32* copy = (u32*)malloc((size_t)e->word_count * 4u);
-+        if (copy) {
-+            memcpy(copy, e->words, (size_t)e->word_count * 4u);
-+            *words = copy; *word_count = e->word_count;
-+            hit = 1;
-+            s_stats.mem_hits++;
-+            if (source) *source = RSX_SHADER_SRC_MEM;
++        int memo_ok = 1;
++        if (have_sha && e->hlsl_sha_valid &&
++            memcmp(e->hlsl_sha, want_sha, 32) != 0)
++            memo_ok = 0;
++        if (memo_ok) {
++            u32* copy = (u32*)malloc((size_t)e->word_count * 4u);
++            if (copy) {
++                memcpy(copy, e->words, (size_t)e->word_count * 4u);
++                *words = copy; *word_count = e->word_count;
++                s_stats.mem_hits++;
++                if (source) *source = RSX_SHADER_SRC_MEM;
++                lock_release();
++                return 1;
++            }
++        } else {
++            const u32 idx = (u32)(e - s_mem);
++            s_stats.hlsl_mismatches++;
++            if (hlsl_mismatch_seen_once(v))
++                ps3_log_errf("shader cache: HLSL SHA-256 mismatch on memo entry "
++                             "(stage %u); regenerating\n", (unsigned)v->stage);
++            mem_drop_at(idx);
 +        }
 +    }
-+    if (!hit) {
++    if (!*words) {
++        /* Pack lookup: the mapped pack is in memory, so this stays under the
++         * lock; the HLSL SHA-256 backstop is verified inside. */
 +        const u32* pw = NULL; u32 pc = 0;
-+        if (pack_lookup_locked(v, &pw, &pc)) {
++        const int prc = pack_lookup_locked(v, hlsl, hlsl_len, &pw, &pc);
++        if (prc < 0) {
++            s_stats.hlsl_mismatches++;
++            if (hlsl_mismatch_seen_once(v))
++                ps3_log_errf("shader cache: HLSL SHA-256 mismatch on pack record "
++                             "(stage %u); regenerating\n", (unsigned)v->stage);
++        } else if (prc > 0) {
 +            /* copy from little-endian mapped bytes into host words */
 +            u32* copy = (u32*)malloc((size_t)pc * 4u);
 +            if (copy) {
 +                const u8* bytes = (const u8*)(const void*)pw;
 +                for (u32 i = 0; i < pc; ++i) copy[i] = rd32(bytes + (size_t)i * 4u);
 +                *words = copy; *word_count = pc;
-+                hit = 1;
 +                s_stats.pack_hits++;
 +                if (source) *source = RSX_SHADER_SRC_PACK;
-+                mem_put(v, copy, pc);
++                mem_put(v, copy, pc, have_sha ? want_sha : NULL);
++                lock_release();
++                return 1;
 +            }
 +        }
 +    }
-+    if (!hit) {
-+        u32* dw = NULL; u32 dc = 0;
-+        const char* hlsl = v->hlsl;
-+        const u32 hlsl_len = v->hlsl_len ? v->hlsl_len
-+                                         : (hlsl ? (u32)strlen(hlsl) : 0);
-+        if (read_cache_entry_locked(v, hlsl, hlsl_len, &dw, &dc)) {
-+            *words = dw; *word_count = dc;
-+            hit = 1;
-+            s_stats.disk_hits++;
-+            if (source) *source = RSX_SHADER_SRC_DISK;
-+            mem_put(v, dw, dc);
-+        }
-+    }
-+    if (!hit) s_stats.misses++;
++    /* Either the pack lookup above returned, or we still hold s_lock and
++     * need the disk fallback. Drop the lock first: the disk path runs file
++     * I/O lock-free (B2), and the stats re-acquire below is balanced. */
 +    lock_release();
-+    return hit;
++    u32* dw = NULL; u32 dc = 0;
++    if (read_cache_entry(v, hlsl, hlsl_len, &dw, &dc)) {
++        *words = dw; *word_count = dc;
++        lock_acquire();
++        init_locked();
++        s_stats.disk_hits++;
++        if (source) *source = RSX_SHADER_SRC_DISK;
++        mem_put(v, dw, dc, have_sha ? want_sha : NULL);
++        lock_release();
++        return 1;
++    }
++    lock_acquire();
++    s_stats.misses++;
++    lock_release();
++    return 0;
 +}
 +
 +int rsx_shader_cache_store(const rsx_shader_variant* v, const char* hlsl,
@@ -1881,14 +2121,47 @@ index 0000000..b918ecc
 +    if (!v || !words || !word_count) return -1;
 +    if (!hlsl) { hlsl = v->hlsl; hlsl_len = v->hlsl_len; }
 +    else if (!hlsl_len) hlsl_len = (u32)strlen(hlsl);
++    u8 want_sha[32];
++    rsx_aot_sha256(hlsl, hlsl_len, want_sha);
++
++    /* Phase 1 (under s_lock): memo insert, serialize entry, compute path. */
++    u8* entry = NULL;
++    size_t entry_size = 0;
++    char path[PS3_HOST_PATH_TMP_MAX];
++    char dir[PS3_HOST_PATH_TMP_MAX];
++    int disk_pending = 0;
 +    lock_acquire();
 +    init_locked();
-+    mem_put(v, words, word_count);
-+    if (s_disk_enabled) {
-+        (void)write_cache_entry_locked(v, hlsl, hlsl_len, words, word_count);
++    mem_put(v, words, word_count, want_sha);
++    if (s_disk_enabled && s_dir[0]) {
++        snprintf(dir, sizeof dir, "%s", s_dir);
++        if (build_cache_file_locked(v, hlsl, hlsl_len, words, word_count,
++                                    &entry, &entry_size,
++                                    path, sizeof path) == 0)
++            disk_pending = 1;
 +    }
 +    s_stats.stores++;
++    const u32 store_n = ++s_store_counter;
 +    lock_release();
++
++    /* Phase 2 (lock-free): directory creation + atomic write (B2). */
++    if (disk_pending) {
++        if (ensure_dir_recursive(dir) != 0) {
++            free(entry);
++            lock_acquire(); s_stats.disk_errors++; lock_release();
++            return -1;
++        }
++        if (atomic_write_impl(path, entry, entry_size) != 0) {
++            free(entry);
++            lock_acquire(); s_stats.disk_errors++; lock_release();
++            return -1;
++        }
++        free(entry);
++        lock_acquire(); s_stats.disk_writes++; lock_release();
++        /* B2: prune every PRUNE_EVERY_STORE stores (plus one at init),
++         * never on the per-store critical path. */
++        if (store_n % PRUNE_EVERY_STORE == 0) cache_prune();
++    }
 +    return 0;
 +}
 +
@@ -1914,7 +2187,7 @@ index 0000000..b918ecc
 +    *words = NULL; *word_count = 0;
 +    lock_acquire();
 +    init_locked();
-+    const int hit = pack_lookup_locked(v, words, word_count);
++    const int hit = pack_lookup_locked(v, NULL, 0, words, word_count);
 +    lock_release();
 +    return hit;
 +}
@@ -1995,10 +2268,10 @@ index 0000000..b918ecc
 +}
 diff --git a/libs/video/rsx_shader_cache.h b/libs/video/rsx_shader_cache.h
 new file mode 100644
-index 0000000..297f782
+index 0000000..457594c
 --- /dev/null
 +++ b/libs/video/rsx_shader_cache.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,98 @@
 +/*
 + * ps3recomp - persistent SPIR-V cache, AOT pack reader and harvest manifest
 + *
@@ -2025,9 +2298,14 @@ index 0000000..297f782
 +#define RSX_SHADER_CACHE_FORMAT_VERSION 1u
 +
 +#define RSX_SHADER_PACK_MAGIC            0x504B5352u /* "RSKP" */
-+#define RSX_SHADER_PACK_FORMAT_VERSION   1u
++/* Format v2: index records are 80 B and carry the SHA-256 of the entry's
++ * generated HLSL (record offset 48) as a content backstop (review B1).
++ * v1 packs are rejected by the header checks in rsx_shader_cache.c. */
++#define RSX_SHADER_PACK_FORMAT_VERSION   2u
 +#define RSX_SHADER_PACK_HEADER_SIZE      64u
-+#define RSX_SHADER_PACK_INDEX_RECORD_SIZE 48u
++#define RSX_SHADER_PACK_INDEX_RECORD_SIZE 80u
++#define RSX_SHADER_PACK_RECORD_HLSL_SHA_OFF 48u
++#define RSX_SHADER_PACK_HLSL_SHA_SIZE    32u
 +
 +#define RSX_SHADER_SRC_MEM  1
 +#define RSX_SHADER_SRC_PACK 2
@@ -2037,10 +2315,13 @@ index 0000000..297f782
 +    u64 mem_hits, pack_hits, disk_hits, misses;
 +    u64 stores, disk_writes, disk_errors, corrupt;
 +    u64 pack_lookups, pack_misses;
++    u64 prunes, hlsl_mismatches;
 +} rsx_shader_cache_stats;
 +
 +/* Idempotent per process; reads the environment once and lazily maps
-+ * shaders.pack when present. Returns 0 even when caching is disabled. */
++ * shaders.pack when caching is enabled (PS3RECOMP_VK_SHADER_CACHE=1 or an
++ * explicit PS3RECOMP_VK_SHADER_PACK path). Returns 0 even when caching is
++ * disabled. */
 +int  rsx_shader_cache_init(void);
 +void rsx_shader_cache_shutdown(void);
 +
@@ -2091,10 +2372,10 @@ index 0000000..297f782
 +#endif /* PS3RECOMP_RSX_SHADER_CACHE_H */
 diff --git a/libs/video/rsx_shader_key.c b/libs/video/rsx_shader_key.c
 new file mode 100644
-index 0000000..e211fdd
+index 0000000..f586821
 --- /dev/null
 +++ b/libs/video/rsx_shader_key.c
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,671 @@
 +/*
 + * ps3recomp - portable shader-variant identity (see rsx_shader_key.h)
 + *
@@ -2104,10 +2385,12 @@ index 0000000..e211fdd
 + */
 +#include "rsx_shader_key.h"
 +#include "rsx_vp_decompiler.h"
++#include "../../runtime/ps3_log.h"
 +
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <stdatomic.h>
 +
 +/* Internal HLSL ABI version: bump when the emitted HLSL patches, binding
 + * layout, constant layout or translation options change in a way the
@@ -2119,10 +2402,31 @@ index 0000000..e211fdd
 + * taken at CMake configure time (CMakeLists.txt, RSX_AOT_SOURCE_HASH). Any
 + * edit to those sources changes the hash, so stale SPIR-V in a disk cache or
 + * pack is rejected even when a developer forgets to bump a manual version
-+ * constant. Builds that do not go through CMake get 0, which only means the
-+ * manual constants above are the sole guard for that build. */
++ * constant. Builds that do not go through CMake do not define it: instead of
++ * silently defaulting to 0 (N1 review fix: 0 could collide with a real CMake
++ * hash and hides the missing guard), substitute a nonzero sentinel and warn
++ * once via ps3_log_errf. For such builds the manual constants above are the
++ * sole stale-cache guard. */
 +#ifndef RSX_AOT_SOURCE_HASH
-+#define RSX_AOT_SOURCE_HASH 0u
++#  define RSX_AOT_SOURCE_HASH 0x5A4B0001u /* sentinel: not set by CMake */
++#  define RSX_AOT_SOURCE_HASH_MISSING 1
++#else
++#  define RSX_AOT_SOURCE_HASH_MISSING 0
++#endif
++
++#if RSX_AOT_SOURCE_HASH_MISSING
++static _Atomic int s_source_hash_warned;
++static void warn_source_hash_missing_once(void)
++{
++    int first = !atomic_exchange(&s_source_hash_warned, 1);
++    if (first)
++        ps3_log_errf("rsx_shader_key: RSX_AOT_SOURCE_HASH not defined "
++                     "(non-CMake build); using sentinel 0x%08x - the manual "
++                     "version constants are the only stale-cache guard\n",
++                     RSX_AOT_SOURCE_HASH);
++}
++#else
++static void warn_source_hash_missing_once(void) { }
 +#endif
 +
 +/* ---------------------------------------------------------------------------
@@ -2277,6 +2581,7 @@ index 0000000..e211fdd
 +
 +u32 rsx_aot_abi_hash(void)
 +{
++    warn_source_hash_missing_once();
 +    static const char tag[] = "rsx-aot-abi";
 +    static const char abi[] = "vp0/ps1/tex16/samp48/inverty/spv1.0/compact/unnorm-srgb-alpha";
 +    u32 h = fnv1a32(tag, (u32)(sizeof tag - 1), 2166136261u);
@@ -3200,7 +3505,7 @@ index ecc53fc..ef503e7 100644
  /* Bit N in vtex_mask declares NV40 2D vertex-texture unit N at t(16+N),
   * sampler sN, and turns TXL for that unit into SampleLevel(..., LOD 0).
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index 0141f93..bed7fcb 100644
+index 0141f93..88eb166 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -65,12 +65,14 @@
@@ -3234,17 +3539,16 @@ index 0141f93..bed7fcb 100644
  
      u32              width, height;
      vk_image         color;           /* R8G8B8A8_UNORM                 */
-@@ -221,6 +225,9 @@ typedef struct vk_state {
+@@ -221,6 +225,8 @@ typedef struct vk_state {
      VkCommandPool    pool;
      VkCommandBuffer  cmd;
      VkFence          fence;
 +    VkPipelineCache  pipe_cache;       /* persisted VkPipelineCache         */
 +    int              pipe_cache_dirty;
-+    double           pipe_cache_last_save;
  
      /* Optional window (PS3RECOMP_VK_WINDOW; on Windows by default unless set
       * to 0, opt-in with =1 on POSIX). Rendering stays offscreen either way --
-@@ -555,6 +562,7 @@ static int vk_pick_device(void)
+@@ -555,6 +561,7 @@ static int vk_pick_device(void)
      pvkGetPhysicalDeviceMemoryProperties(s_vk.phys, &s_vk.memprops);
      VkPhysicalDeviceProperties p;
      pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
@@ -3252,7 +3556,7 @@ index 0141f93..bed7fcb 100644
      /* Vulkan guarantees 4096; the engine's targets and textures may use what
       * the device really has (a title's 4608-wide target on RADV). */
      s_vk.max_dim = p.limits.maxImageDimension2D >= 4096u ? p.limits.maxImageDimension2D : 4096u;
-@@ -1034,6 +1042,117 @@ static int vk_create_shader(const uint32_t* code, size_t bytes, VkShaderModule*
+@@ -1034,6 +1041,115 @@ static int vk_create_shader(const uint32_t* code, size_t bytes, VkShaderModule*
      return 0;
  }
  
@@ -3263,7 +3567,7 @@ index 0141f93..bed7fcb 100644
 + * file is validated against VkPipelineCacheHeaderVersionOne's vendorID,
 + * deviceID and pipelineCacheUUID before it is handed to vkCreatePipelineCache;
 + * any mismatch/corruption is ignored and starts an empty cache. Writes are
-+ * temp+rename and only at shutdown or once every 60 s on present, never per
++ * temp+rename and only at shutdown (B2: no periodic/inline saves), never per
 + * draw/pipeline.
 + * -------------------------------------------------------------------------*/
 +static int vk_pipe_cache_path(char* out, size_t cap)
@@ -3297,7 +3601,6 @@ index 0141f93..bed7fcb 100644
 +{
 +    s_vk.pipe_cache = VK_NULL_HANDLE;
 +    s_vk.pipe_cache_dirty = 0;
-+    s_vk.pipe_cache_last_save = vk_now_ms();
 +    char path[PS3_HOST_PATH_TMP_MAX];
 +    const int have_path = vk_pipe_cache_path(path, sizeof path) == 0;
 +    void* blob = NULL;
@@ -3361,7 +3664,6 @@ index 0141f93..bed7fcb 100644
 +    }
 +    if (rsx_shader_cache_atomic_write(path, data, size) == 0) {
 +        s_vk.pipe_cache_dirty = 0;
-+        s_vk.pipe_cache_last_save = vk_now_ms();
 +        VK_LOG("pipeline cache: saved %zu bytes\n", size);
 +    }
 +    free(data);
@@ -3370,7 +3672,7 @@ index 0141f93..bed7fcb 100644
  static int vk_create_pipeline_objects(void)
  {
      if (vk_create_shader(rsx_vk_fallback_vert_spv, sizeof rsx_vk_fallback_vert_spv, &s_vk.vs) ||
-@@ -1148,8 +1267,9 @@ static VkPipeline vk_get_pipeline(int ztest, int zwrite, u32 cmp)
+@@ -1148,8 +1264,9 @@ static VkPipeline vk_get_pipeline(int ztest, int zwrite, u32 cmp)
          .pDynamicState = &dy, .layout = s_vk.pipe_layout, .renderPass = s_vk.render_pass,
          .subpass = 0 };
      VkPipeline p = VK_NULL_HANDLE;
@@ -3381,7 +3683,7 @@ index 0141f93..bed7fcb 100644
      s_vk.pipelines[slot] = p;
      return p;
  }
-@@ -1339,9 +1459,14 @@ static u32 vk_vtex_mask(const rsx_state* st)
+@@ -1339,9 +1456,14 @@ static u32 vk_vtex_mask(const rsx_state* st)
  
  static VkShaderModule vk_guest_module(const char* what, int stage)
  {
@@ -3398,7 +3700,7 @@ index 0141f93..bed7fcb 100644
          VK_LOG("%s: %s\n", what, s_g.log);
          return VK_NULL_HANDLE;
      }
-@@ -1497,11 +1622,12 @@ static VkPipeline vk_guest_pipeline(int vs, int fs, int ztest, int zwrite, u32 c
+@@ -1497,11 +1619,12 @@ static VkPipeline vk_guest_pipeline(int vs, int fs, int ztest, int zwrite, u32 c
          .pDynamicState = &dy, .layout = s_g.pipe_layout, .renderPass = s_vk.render_pass,
          .subpass = 0 };
      VkPipeline p = VK_NULL_HANDLE;
@@ -3412,19 +3714,19 @@ index 0141f93..bed7fcb 100644
      vk_gpipe_entry* e = &s_g.pipes[s_g.pipe_count++];
      e->vs = vs; e->fs = fs; e->depth_key = dkey; e->pipe = p;
      return p;
-@@ -2345,6 +2471,11 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+@@ -2345,6 +2468,11 @@ static void vk_cb_present(void* ud, u32 buffer_id)
          s_stats_last_frame = t_end;
          vk_stats_maybe_print(t_end);
      }
-+    /* Persist the driver pipeline cache periodically; never on the draw hot
-+     * path. A failed/absent save just leaves the in-memory cache in use. */
-+    if (s_vk.pipe_cache_dirty &&
-+        vk_now_ms() - s_vk.pipe_cache_last_save >= 60000.0)
-+        vk_pipe_cache_save(0);
++    /* B2: the driver pipeline cache is persisted ONLY at shutdown (forced
++     * save in the teardown path). The previous periodic 60 s save ran here on
++     * the present callback and could stall the render thread mid-frame; a
++     * crash/kill simply loses the on-disk pipeline cache, which is acceptable
++     * (the in-memory cache stays valid for the lifetime of the process). */
  }
  
  /* ---------------------------------------------------------------------------
-@@ -3859,10 +3990,27 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
+@@ -3859,10 +3987,27 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
      return s;
  }
  
@@ -3454,7 +3756,7 @@ index 0141f93..bed7fcb 100644
          VK_LOG("engine: %s translation failed: %s\n",
                 stage == RSX_SHADER_STAGE_VERTEX ? "vertex" : "fragment", s_g.log);
          return -1;
-@@ -3872,13 +4020,14 @@ static int vk_eng_translate_impl(const char* hlsl, int stage, VkShaderModule* ou
+@@ -3872,13 +4017,14 @@ static int vk_eng_translate_impl(const char* hlsl, int stage, VkShaderModule* ou
      return pvkCreateShaderModule(s_vk.device, &ci, NULL, out) == VK_SUCCESS ? 0 : -1;
  }
  
@@ -3472,7 +3774,7 @@ index 0141f93..bed7fcb 100644
      s_win.translates++;
      s_win.translate_ms += vk_now_ms() - t0;
      return rc;
-@@ -3945,6 +4094,8 @@ static u32 vk_eng_pipeline_create_impl(void* user, const char* vs_hlsl, const ch
+@@ -3945,6 +4091,8 @@ static u32 vk_eng_pipeline_create_impl(void* user, const char* vs_hlsl, const ch
                                         u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
  {
      (void)user;
@@ -3481,7 +3783,7 @@ index 0141f93..bed7fcb 100644
      /* Same gate as Metal: no guest programs, no engine pipelines. */
      if (!s_g.on || !vs_hlsl || !ps_hlsl || !rs || !layout || !vertex_stride) return 0;
      u32 rt_bpp;
-@@ -3960,8 +4111,20 @@ static u32 vk_eng_pipeline_create_impl(void* user, const char* vs_hlsl, const ch
+@@ -3960,8 +4108,20 @@ static u32 vk_eng_pipeline_create_impl(void* user, const char* vs_hlsl, const ch
      if (slot == VK_ENG_MAX_PIPE) return 0;
      vk_eng_pipe* P = &s_epipe[slot];
      memset(P, 0, sizeof *P);
@@ -3504,7 +3806,7 @@ index 0141f93..bed7fcb 100644
          pvkDestroyShaderModule(s_vk.device, P->vs, NULL); memset(P, 0, sizeof *P); return 0;
      }
      P->rs = *rs;
-@@ -4101,10 +4264,12 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+@@ -4101,10 +4261,12 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
          .pViewportState = &vps, .pRasterizationState = &ras, .pMultisampleState = &ms,
          .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
          .layout = layout, .renderPass = rp, .subpass = 0 };
@@ -3518,7 +3820,7 @@ index 0141f93..bed7fcb 100644
      }
      return P->variant[topo_idx];
  }
-@@ -4479,6 +4644,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -4479,6 +4641,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
      .readback             = vk_eng_readback,
      .depth_readback       = vk_eng_depth_readback,
      .color_target_write   = vk_eng_color_target_write,
@@ -3526,7 +3828,7 @@ index 0141f93..bed7fcb 100644
  };
  
  static rsx_backend s_vulkan_backend = {
-@@ -4588,6 +4754,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -4588,6 +4751,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      if (s_vk.windowed && vk_load_wsi_device_functions())
          vk_window_drop("the driver has no swapchain functions");
      pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
@@ -3534,7 +3836,7 @@ index 0141f93..bed7fcb 100644
  
      VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-@@ -4650,6 +4817,8 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+@@ -4650,6 +4814,8 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
      }
      memset(&s_vk, 0, sizeof s_vk);
      s_snap.verify_env = -1;
@@ -3543,7 +3845,7 @@ index 0141f93..bed7fcb 100644
      if (vk_init_all(width, height, title)) {
          rsx_vulkan_backend_shutdown();
          return -1;
-@@ -4722,6 +4891,11 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -4722,6 +4888,11 @@ void rsx_vulkan_backend_shutdown(void)
          vk_destroy_buffer(&s_vk.readback);
          if (s_vk.fence) pvkDestroyFence(s_vk.device, s_vk.fence, NULL);
          if (s_vk.pool)  pvkDestroyCommandPool(s_vk.device, s_vk.pool, NULL);
@@ -3555,7 +3857,7 @@ index 0141f93..bed7fcb 100644
          pvkDestroyDevice(s_vk.device, NULL);
      }
      if (s_vk.instance && pvkDestroyInstance) pvkDestroyInstance(s_vk.instance, NULL);
-@@ -4739,6 +4913,18 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -4739,6 +4910,18 @@ void rsx_vulkan_backend_shutdown(void)
      VK_WSI_INSTANCE_FNS(VK_NULL_FN)
      VK_WSI_DEVICE_FNS(VK_NULL_FN)
  #undef VK_NULL_FN
@@ -3576,10 +3878,10 @@ index 0141f93..bed7fcb 100644
  }
 diff --git a/libs/video/tests/test_shader_cache.c b/libs/video/tests/test_shader_cache.c
 new file mode 100644
-index 0000000..c1feb06
+index 0000000..80ef107
 --- /dev/null
 +++ b/libs/video/tests/test_shader_cache.c
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,1088 @@
 +/*
 + * ps3recomp - shader variant key / disk cache / pack format unit tests
 + *
@@ -3612,6 +3914,8 @@ index 0000000..c1feb06
 +#else
 +#  include <sys/stat.h>
 +#  include <sys/types.h>
++#  include <sys/time.h>
++#  include <time.h>
 +#  include <unistd.h>
 +#  include <dirent.h>
 +#  define TEST_GETPID() ((unsigned long)getpid())
@@ -3782,6 +4086,33 @@ index 0000000..c1feb06
 +    if (count) *count = n;
 +    if (bytes) *bytes = total;
 +    return tmp;
++}
++
++/* Backdate a file's mtime by `seconds_ago` so the orphan-temp prune (N3,
++ * one-hour threshold) treats it as stale. */
++static void set_mtime_old(const char* path, u64 seconds_ago)
++{
++#ifdef _WIN32
++    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
++                           FILE_ATTRIBUTE_NORMAL, NULL);
++    if (h != INVALID_HANDLE_VALUE) {
++        FILETIME ft;
++        GetSystemTimeAsFileTime(&ft);
++        ULARGE_INTEGER now;
++        now.LowPart = ft.dwLowDateTime;
++        now.HighPart = ft.dwHighDateTime;
++        now.QuadPart -= seconds_ago * 10000000ull;
++        ft.dwLowDateTime = now.LowPart;
++        ft.dwHighDateTime = now.HighPart;
++        SetFileTime(h, NULL, NULL, &ft);
++        CloseHandle(h);
++    }
++#else
++    struct timeval tv[2];
++    tv[0].tv_sec = tv[1].tv_sec = (time_t)(time(NULL) - (time_t)seconds_ago);
++    tv[0].tv_usec = tv[1].tv_usec = 0;
++    utimes(path, tv);
++#endif
 +}
 +
 +static void cache_path_for(const rsx_shader_variant* v, char* out, size_t cap)
@@ -4054,6 +4385,7 @@ index 0000000..c1feb06
 +static void test_disk_cache(const rsx_shader_variant* v, const u32* words, u32 count)
 +{
 +    /* clean environment */
++    set_env("PS3RECOMP_VK_SHADER_CACHE", "1"); /* B3: opt-in disk cache */
 +    set_env("PS3RECOMP_VK_SHADER_CACHE_DIR", g_dir);
 +    set_env("PS3RECOMP_VK_SHADER_PACK", NULL);
 +    set_env("PS3RECOMP_VK_SHADER_HARVEST", NULL);
@@ -4121,7 +4453,9 @@ index 0000000..c1feb06
 +    free(rd);
 +    CHECK(dir_has_tmp_or_count(g_dir, &files, &bytes) == 0, "no temp files after atomic writes");
 +
-+    /* prune: 5 x 300 KiB entries with a 1 MiB bound stays bounded */
++    /* B2: prune runs only every PRUNE_EVERY_STORE (64) stores, so the 5 x
++     * 300 KiB entries alone stay over the 1 MiB bound; the 64th store
++     * triggers the prune that enforces it. */
 +    for (u32 i = 0; i < 5; ++i) {
 +        char text[64];
 +        snprintf(text, sizeof text, "shader number %u", i);
@@ -4134,17 +4468,39 @@ index 0000000..c1feb06
 +              "prune store");
 +        free(big);
 +    }
++    u32 tiny[16];
++    const u32 tn = make_minimal_spirv(tiny, RSX_AOT_STAGE_VERTEX);
++    for (u32 i = 5; i < 64; ++i) { /* stores 6..64 -> prune at 64 */
++        char text[64];
++        snprintf(text, sizeof text, "cadence filler %u", i);
++        rsx_shader_variant vi;
++        CHECK(rsx_aot_variant_hlsl(RSX_AOT_STAGE_VERTEX, text, (u32)strlen(text), &vi) == 0,
++              "cadence variant build");
++        CHECK(rsx_shader_cache_store(&vi, vi.hlsl, vi.hlsl_len, tiny, tn) == 0,
++              "cadence store");
++    }
 +    files = 0; bytes = 0;
 +    dir_has_tmp_or_count(g_dir, &files, &bytes);
-+    CHECK(bytes <= 1024u * 1024u + 4096u, "cache directory bounded (%llu bytes)",
++    CHECK(bytes <= 1024u * 1024u + 4096u, "cache directory bounded after 64th-store prune (%llu bytes)",
 +          (unsigned long long)bytes);
 +    rsx_shader_cache_shutdown();
 +}
 +
 +static void test_pack(const rsx_shader_variant* v, const u32* words, u32 count)
 +{
-+    /* build a single-entry pack by hand and check the runtime reader */
-+    const u32 header_size = 64, rec_size = 48;
++    /* B3: the pack auto-load path is gated on the opt-in; the explicit
++     * load below works either way, but keep the env consistent. */
++    set_env("PS3RECOMP_VK_SHADER_CACHE", "1");
++    set_env("PS3RECOMP_VK_SHADER_CACHE_DIR", g_dir);
++    set_env("PS3RECOMP_VK_SHADER_PACK", NULL);
++    set_env("PS3RECOMP_VK_SHADER_HARVEST", NULL);
++    set_env("PS3RECOMP_VK_SHADER_CACHE_VERIFY", NULL);
++    set_env("RSX_NO_SHADER_DISK_CACHE", NULL);
++    set_env("PS3RECOMP_VK_NO_SHADER_CACHE", NULL);
++
++    /* build a single-entry v2 pack by hand and check the runtime reader */
++    const u32 header_size = RSX_SHADER_PACK_HEADER_SIZE;
++    const u32 rec_size = RSX_SHADER_PACK_INDEX_RECORD_SIZE; /* 80, B1 */
 +    const u32 desc_len = v->desc_len;
 +    const u32 index_off = header_size;
 +    const u32 desc_off = index_off + rec_size;
@@ -4169,6 +4525,11 @@ index 0000000..c1feb06
 +    u8* wb = (u8*)malloc((size_t)count * 4u);
 +    for (u32 i = 0; i < count; ++i) put32(wb + (size_t)i * 4u, words[i]);
 +    put32(rec + 36, rsx_aot_crc32(wb, count * 4u));
++    /* B1: record offset 48 carries the SHA-256 of the generated HLSL. */
++    u8 hlsl_sha[32];
++    rsx_aot_sha256(v->hlsl, v->hlsl_len, hlsl_sha);
++    memcpy(rec + RSX_SHADER_PACK_RECORD_HLSL_SHA_OFF, hlsl_sha,
++           RSX_SHADER_PACK_HLSL_SHA_SIZE);
 +    memcpy(pack + desc_off, v->desc, desc_len);
 +    memcpy(pack + blob_off, wb, count * 4u);
 +    free(wb);
@@ -4214,12 +4575,252 @@ index 0000000..c1feb06
 +    CHECK(rsx_shader_cache_load_pack_path(ppath) == 0, "corrupt-blob pack still maps");
 +    CHECK(rsx_shader_cache_pack_lookup(v, &pw, &pn) == 0, "pack rejects bad CRC");
 +
++    /* B1 backstop: same key/desc but different HLSL text -> the record's
++     * SHA-256 no longer matches -> lookup() must miss (and count it). */
++    f = fopen(ppath, "wb");
++    if (f) { fwrite(pack, 1, total, f); fclose(f); }
++    CHECK(rsx_shader_cache_load_pack_path(ppath) == 0, "good pack remaps");
++    {
++        static char altered[4096];
++        snprintf(altered, sizeof altered, "%s", v->hlsl);
++        altered[0] = (altered[0] == 'x' ? 'y' : 'x');
++        rsx_shader_variant vb = *v;
++        vb.hlsl = altered;
++        vb.hlsl_len = (u32)strlen(altered);
++        u32* gw = NULL; u32 gwn = 0; int gsrc = 0;
++        CHECK(rsx_shader_cache_lookup(&vb, &gw, &gwn, &gsrc) == 0,
++              "HLSL SHA-256 mismatch on pack record is a miss");
++        free(gw);
++        rsx_shader_cache_stats st;
++        rsx_shader_cache_stats_get(&st);
++        CHECK(st.hlsl_mismatches >= 1, "pack HLSL mismatch counted");
++    }
++
 +    /* stale header rejected */
 +    pack[4] = 99;
 +    f = fopen(ppath, "wb");
 +    if (f) { fwrite(pack, 1, total, f); fclose(f); }
 +    CHECK(rsx_shader_cache_load_pack_path(ppath) != 0, "pack rejects bad header version");
 +    free(pack);
++    rsx_shader_cache_shutdown();
++}
++
++/* ---- B3: everything disk-side is opt-in via PS3RECOMP_VK_SHADER_CACHE=1 -- */
++static void test_default_off(const rsx_shader_variant* v, const u32* words, u32 count)
++{
++    set_env("PS3RECOMP_VK_SHADER_CACHE", NULL);
++    set_env("PS3RECOMP_VK_SHADER_CACHE_DIR", g_dir);
++    set_env("PS3RECOMP_VK_SHADER_PACK", NULL);
++    set_env("PS3RECOMP_VK_SHADER_HARVEST", NULL);
++    set_env("PS3RECOMP_VK_SHADER_CACHE_VERIFY", NULL);
++    set_env("RSX_NO_SHADER_DISK_CACHE", NULL);
++    set_env("PS3RECOMP_VK_NO_SHADER_CACHE", NULL);
++    remove_dir_contents(g_dir);
++    rsx_shader_cache_shutdown();
++    rsx_shader_cache_init();
++
++    u32* got = NULL; u32 gn = 0; int src = 0;
++    CHECK(rsx_shader_cache_lookup(v, &got, &gn, &src) == 0, "default-off: cold miss");
++    CHECK(rsx_shader_cache_store(v, v->hlsl, v->hlsl_len, words, count) == 0,
++          "default-off: store succeeds (memo only)");
++    CHECK(rsx_shader_cache_lookup(v, &got, &gn, &src) == 1 &&
++          src == RSX_SHADER_SRC_MEM, "default-off: in-memory memo still hits");
++    free(got); got = NULL;
++    int files = 0; u64 bytes = 0;
++    CHECK(dir_has_tmp_or_count(g_dir, &files, &bytes) == 0 && files == 0,
++          "default-off: nothing written to disk (%d files)", files);
++
++    /* a restart resurrects nothing: the memo died with the process */
++    rsx_shader_cache_shutdown();
++    rsx_shader_cache_init();
++    CHECK(rsx_shader_cache_lookup(v, &got, &gn, &src) == 0,
++          "default-off: restart still misses");
++    free(got);
++    rsx_shader_cache_shutdown();
++}
++
++/* ---- B1 backstop: a memo entry whose HLSL SHA-256 no longer matches ---- */
++static void test_hlsl_mismatch(const rsx_shader_variant* v, const u32* words, u32 count)
++{
++    set_env("PS3RECOMP_VK_SHADER_CACHE", "1");
++    set_env("PS3RECOMP_VK_SHADER_CACHE_DIR", g_dir);
++    set_env("PS3RECOMP_VK_SHADER_PACK", NULL);
++    set_env("PS3RECOMP_VK_SHADER_HARVEST", NULL);
++    set_env("PS3RECOMP_VK_SHADER_CACHE_VERIFY", NULL);
++    set_env("RSX_NO_SHADER_DISK_CACHE", NULL);
++    set_env("PS3RECOMP_VK_NO_SHADER_CACHE", NULL);
++    remove_dir_contents(g_dir);
++    rsx_shader_cache_shutdown();
++    rsx_shader_cache_init();
++    rsx_shader_cache_stats_reset();
++
++    u32* got = NULL; u32 gn = 0; int src = 0;
++    CHECK(rsx_shader_cache_store(v, v->hlsl, v->hlsl_len, words, count) == 0,
++          "mismatch test: store");
++    CHECK(rsx_shader_cache_lookup(v, &got, &gn, &src) == 1 &&
++          src == RSX_SHADER_SRC_MEM, "mismatch test: memo hit");
++    free(got); got = NULL;
++
++    /* same key/desc, different HLSL text -> SHA-256 backstop must fire */
++    static char altered[4096];
++    snprintf(altered, sizeof altered, "%s", v->hlsl);
++    altered[0] = (altered[0] == 'x' ? 'y' : 'x');
++    rsx_shader_variant vb = *v;
++    vb.hlsl = altered;
++    vb.hlsl_len = (u32)strlen(altered);
++    CHECK(rsx_shader_cache_lookup(&vb, &got, &gn, &src) == 0,
++          "memo HLSL SHA-256 mismatch is a miss");
++    free(got); got = NULL;
++    rsx_shader_cache_stats st;
++    rsx_shader_cache_stats_get(&st);
++    CHECK(st.hlsl_mismatches >= 1, "memo HLSL mismatch counted (%llu)",
++          (unsigned long long)st.hlsl_mismatches);
++
++    /* the dropped entry is gone: a second lookup misses again (regenerate
++     * path), and re-storing with the original HLSL restores a memo hit */
++    CHECK(rsx_shader_cache_lookup(&vb, &got, &gn, &src) == 0,
++          "memo stays dropped after mismatch");
++    free(got); got = NULL;
++    CHECK(rsx_shader_cache_store(v, v->hlsl, v->hlsl_len, words, count) == 0,
++          "mismatch test: re-store");
++    CHECK(rsx_shader_cache_lookup(v, &got, &gn, &src) == 1 &&
++          src == RSX_SHADER_SRC_MEM, "re-store restores memo hit");
++    free(got);
++    rsx_shader_cache_shutdown();
++}
++
++/* ---- version/schema bump rejects old entries --------------------------- */
++static void test_version_reject(const rsx_shader_variant* v, const u32* words, u32 count)
++{
++    set_env("PS3RECOMP_VK_SHADER_CACHE", "1");
++    set_env("PS3RECOMP_VK_SHADER_CACHE_DIR", g_dir);
++    set_env("PS3RECOMP_VK_SHADER_PACK", NULL);
++    set_env("PS3RECOMP_VK_SHADER_HARVEST", NULL);
++    set_env("RSX_NO_SHADER_DISK_CACHE", NULL);
++    set_env("PS3RECOMP_VK_NO_SHADER_CACHE", NULL);
++    remove_dir_contents(g_dir);
++    rsx_shader_cache_shutdown();
++    rsx_shader_cache_init();
++
++    /* disk entry stamped with a foreign format version is rejected */
++    u32* got = NULL; u32 gn = 0; int src = 0;
++    CHECK(rsx_shader_cache_store(v, v->hlsl, v->hlsl_len, words, count) == 0,
++          "version test: store");
++    char path[2048];
++    cache_path_for(v, path, sizeof path);
++    u8 fmtbuf[4];
++    put32(fmtbuf, 99u);
++    FILE* f = fopen(path, "r+b");
++    if (f) { fseek(f, 4, SEEK_SET); fwrite(fmtbuf, 1, 4, f); fclose(f); }
++    rsx_shader_cache_shutdown();
++    rsx_shader_cache_init();
++    CHECK(rsx_shader_cache_lookup(v, &got, &gn, &src) == 0,
++          "foreign disk format version rejects entry");
++    free(got); got = NULL;
++
++    /* v1 pack (format 1, 48-byte records) is rejected wholesale */
++    const u32 header_size = RSX_SHADER_PACK_HEADER_SIZE;
++    u8* pack = (u8*)calloc(1, header_size + 48u);
++    CHECK(pack != NULL, "v1 pack alloc");
++    if (pack) {
++        char ppath[2048];
++        snprintf(ppath, sizeof ppath, "%s/v1_pack.spk", g_dir);
++        put32(pack + 0, RSX_SHADER_PACK_MAGIC);
++        put32(pack + 4, 1u);                  /* v1 format */
++        put32(pack + 8, RSX_AOT_KEY_SCHEMA);
++        put32(pack + 12, rsx_aot_abi_hash());
++        put32(pack + 20, 0u);                /* zero entries */
++        put32(pack + 24, header_size);
++        put32(pack + 28, 48u);               /* v1 record size */
++        f = fopen(ppath, "wb");
++        if (f) { fwrite(pack, 1, header_size + 48u, f); fclose(f); }
++        CHECK(rsx_shader_cache_load_pack_path(ppath) != 0, "v1 pack rejected");
++        /* even with the version patched to 2, the 48-byte record size fails */
++        put32(pack + 4, RSX_SHADER_PACK_FORMAT_VERSION);
++        f = fopen(ppath, "wb");
++        if (f) { fwrite(pack, 1, header_size + 48u, f); fclose(f); }
++        CHECK(rsx_shader_cache_load_pack_path(ppath) != 0,
++              "v1 record size rejected under v2 header");
++        free(pack);
++    }
++    rsx_shader_cache_shutdown();
++}
++
++/* ---- B2: prune cadence (once at init, then every 64 stores) ------------ */
++static void test_prune_cadence(const rsx_shader_variant* v, const u32* words, u32 count)
++{
++    (void)v; (void)words; (void)count;
++    set_env("PS3RECOMP_VK_SHADER_CACHE", "1");
++    set_env("PS3RECOMP_VK_SHADER_CACHE_DIR", g_dir);
++    set_env("PS3RECOMP_VK_SHADER_PACK", NULL);
++    set_env("PS3RECOMP_VK_SHADER_HARVEST", NULL);
++    set_env("RSX_NO_SHADER_DISK_CACHE", NULL);
++    set_env("PS3RECOMP_VK_NO_SHADER_CACHE", NULL);
++    remove_dir_contents(g_dir);
++    rsx_shader_cache_shutdown();
++    rsx_shader_cache_init();
++    rsx_shader_cache_stats_reset(); /* zero the init prune count */
++
++    u32 tiny[16];
++    const u32 tn = make_minimal_spirv(tiny, RSX_AOT_STAGE_VERTEX);
++    rsx_shader_cache_stats st;
++    for (u32 i = 0; i < 63; ++i) {
++        char text[64];
++        snprintf(text, sizeof text, "cadence probe %u", i);
++        rsx_shader_variant vi;
++        if (rsx_aot_variant_hlsl(RSX_AOT_STAGE_VERTEX, text,
++                                 (u32)strlen(text), &vi) != 0) break;
++        if (rsx_shader_cache_store(&vi, vi.hlsl, vi.hlsl_len, tiny, tn) != 0) break;
++    }
++    rsx_shader_cache_stats_get(&st);
++    CHECK(st.prunes == 0, "no prune before the 64th store (%llu)",
++          (unsigned long long)st.prunes);
++    {
++        char text[64];
++        snprintf(text, sizeof text, "cadence probe 63");
++        rsx_shader_variant vi;
++        CHECK(rsx_aot_variant_hlsl(RSX_AOT_STAGE_VERTEX, text,
++                                   (u32)strlen(text), &vi) == 0,
++              "cadence 64th variant build");
++        CHECK(rsx_shader_cache_store(&vi, vi.hlsl, vi.hlsl_len, tiny, tn) == 0,
++              "cadence 64th store");
++    }
++    rsx_shader_cache_stats_get(&st);
++    CHECK(st.prunes == 1, "prune fires on the 64th store (%llu)",
++          (unsigned long long)st.prunes);
++    rsx_shader_cache_shutdown();
++}
++
++/* ---- N3: prune removes orphan *.tmp.* files older than one hour -------- */
++static void test_orphan_tmp(const rsx_shader_variant* v, const u32* words, u32 count)
++{
++    (void)v; (void)words; (void)count;
++    set_env("PS3RECOMP_VK_SHADER_CACHE", "1");
++    set_env("PS3RECOMP_VK_SHADER_CACHE_DIR", g_dir);
++    set_env("PS3RECOMP_VK_SHADER_PACK", NULL);
++    set_env("PS3RECOMP_VK_SHADER_HARVEST", NULL);
++    set_env("RSX_NO_SHADER_DISK_CACHE", NULL);
++    set_env("PS3RECOMP_VK_NO_SHADER_CACHE", NULL);
++    remove_dir_contents(g_dir);
++
++    char oldp[2048], newp[2048];
++    snprintf(oldp, sizeof oldp, "%s/vp_deadbeef.tmp.111.222.3", g_dir);
++    snprintf(newp, sizeof newp, "%s/fp_cafebabe.tmp.444.555.6", g_dir);
++    FILE* f = fopen(oldp, "wb");
++    if (f) { const char x[] = "stale"; fwrite(x, 1, sizeof x, f); fclose(f); }
++    set_mtime_old(oldp, 7200); /* two hours old */
++    f = fopen(newp, "wb");
++    if (f) { const char y[] = "fresh"; fwrite(y, 1, sizeof y, f); fclose(f); }
++
++    rsx_shader_cache_shutdown();
++    rsx_shader_cache_init(); /* runs the one init prune */
++
++    f = fopen(oldp, "rb");
++    CHECK(f == NULL, "orphan tmp older than 1h removed");
++    if (f) fclose(f);
++    f = fopen(newp, "rb");
++    CHECK(f != NULL, "fresh orphan tmp kept");
++    if (f) fclose(f);
 +    rsx_shader_cache_shutdown();
 +}
 +
@@ -4358,6 +4959,11 @@ index 0000000..c1feb06
 +    u32 n = make_minimal_spirv(words, RSX_AOT_STAGE_VERTEX);
 +    test_disk_cache(&s.vv, words, n);
 +    test_pack(&s.vv, words, n);
++    test_default_off(&s.vv, words, n);
++    test_hlsl_mismatch(&s.vv, words, n);
++    test_version_reject(&s.vv, words, n);
++    test_prune_cadence(&s.vv, words, n);
++    test_orphan_tmp(&s.vv, words, n);
 +
 +    remove_dir_contents(g_dir);
 +    TEST_RMDIR(g_dir);
@@ -4378,10 +4984,10 @@ index 9c85f4d..faded91 100644
      with tempfile.TemporaryDirectory(prefix="rsx-immediate-") as directory:
 diff --git a/tools/test_vk_shader_pack.py b/tools/test_vk_shader_pack.py
 new file mode 100644
-index 0000000..c1a8ef6
+index 0000000..5d82486
 --- /dev/null
 +++ b/tools/test_vk_shader_pack.py
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,173 @@
 +#!/usr/bin/env python3
 +"""End-to-end test for the harvest -> pack -> runtime pack-reader path.
 +
@@ -4403,7 +5009,10 @@ index 0000000..c1a8ef6
 +
 +MAGIC = 0x504B5352
 +HEADER_SIZE = 64
-+INDEX_RECORD_SIZE = 48
++PACK_VERSION = 2
++INDEX_RECORD_SIZE = 80  # v2: 48-byte v1 record + 32-byte HLSL SHA-256
++HLSL_SHA_OFF = 48
++HLSL_SHA_SIZE = 32
 +
 +
 +def pack_path():
@@ -4411,11 +5020,12 @@ index 0000000..c1a8ef6
 +    return os.path.join(here, "vk_shader_pack.py")
 +
 +
-+def validate_pack(path):
++def validate_pack(path, expected_sha=None):
 +    data = open(path, "rb").read()
 +    assert len(data) >= HEADER_SIZE
 +    h = struct.unpack_from("<16I", data, 0)
-+    assert h[0] == MAGIC and h[1] == 1 and h[2] == 2, "bad pack header (key schema 2)"
++    assert h[0] == MAGIC and h[1] == PACK_VERSION and h[2] == 2, \
++        "bad pack header (pack v2, key schema 2)"
 +    count, index_off, rec_size = h[5], h[6], h[7]
 +    assert rec_size == INDEX_RECORD_SIZE
 +    assert index_off == HEADER_SIZE
@@ -4428,6 +5038,15 @@ index 0000000..c1a8ef6
 +        desc_off, desc_len, blob_off, blob_words, crc, flags, res = struct.unpack_from(
 +            "<7I", r, 20)
 +        assert schema == 2 and stage in (0, 1) and kind in (0, 1)
++        # v2 records carry the 32-byte SHA-256 of the HLSL at offset 48;
++        # records without HLSL use the all-zero digest (runtime convention).
++        sha = r[HLSL_SHA_OFF:HLSL_SHA_OFF + HLSL_SHA_SIZE]
++        assert len(sha) == HLSL_SHA_SIZE
++        if expected_sha is not None:
++            want = expected_sha.get((stage, key))
++            assert want is not None, "pack record key missing from manifest"
++            assert sha.hex() == want, \
++                f"record SHA-256 mismatch for stage {stage} key {key.hex()}"
 +        assert desc_off + desc_len <= len(data) and desc_len <= 256
 +        assert blob_off % 4 == 0 and blob_words > 0
 +        assert blob_off + blob_words * 4 <= len(data)
@@ -4466,9 +5085,11 @@ index 0000000..c1a8ef6
 +        run([args.checker, "--emit-manifest", manifest])
 +        lines = [json.loads(l) for l in open(manifest) if l.strip()]
 +        assert len(lines) == 4, "expected 4 synthetic variants"
++        expected_sha = {(rec["stage"], bytes.fromhex(rec["key"])):
++                        rec["hlsl_sha256"].lower() for rec in lines}
 +        run([sys.executable, args.packer, "--manifest", manifest, "--out", pack,
 +             "--helper", args.helper])
-+        assert validate_pack(pack) == 4
++        assert validate_pack(pack, expected_sha) == 4
 +        run([args.checker, "--check-pack", pack])
 +
 +        # Corrupt harvested HLSL: the sha check rejects it before the helper.
@@ -4888,10 +5509,10 @@ index 0000000..53c2636
 +}
 diff --git a/tools/vk_shader_pack.py b/tools/vk_shader_pack.py
 new file mode 100644
-index 0000000..ee0135c
+index 0000000..1e9386b
 --- /dev/null
 +++ b/tools/vk_shader_pack.py
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,351 @@
 +#!/usr/bin/env python3
 +"""Build an ahead-of-time Vulkan shader pack from a harvest manifest.
 +
@@ -4903,8 +5524,10 @@ index 0000000..ee0135c
 +runs the helper, runs spirv-val when available, deduplicates SPIR-V blobs and
 +writes a memory-mappable shaders.pack:
 +
-+  64-byte little-endian header
-+  sorted index records (stage, key, descriptor blob offset, SPIR-V blob offset)
++  64-byte little-endian header (pack format version 2)
++  sorted index records: stage, key schema, kind, 16-byte key, descriptor
++  blob offset/length, SPIR-V blob offset/word count, CRC, then the 32-byte
++  SHA-256 of the HLSL that produced the SPIR-V (80 bytes per record)
 +  canonical variant descriptors (4-byte aligned)
 +  SPIR-V blobs (4-byte aligned, deduplicated)
 +
@@ -4925,9 +5548,9 @@ index 0000000..ee0135c
 +import zlib
 +
 +PACK_MAGIC = 0x504B5352  # "RSKP"
-+PACK_VERSION = 1
++PACK_VERSION = 2  # v2: index records carry the HLSL SHA-256 (B1 backstop)
 +HEADER_SIZE = 64
-+INDEX_RECORD_SIZE = 48
++INDEX_RECORD_SIZE = 80  # 48-byte v1 record + 32-byte HLSL SHA-256 at offset 48
 +KEY_SCHEMA = 2
 +KEY_SIZE = 16
 +DESC_MAX = 256
@@ -4980,10 +5603,15 @@ index 0000000..ee0135c
 +                raise ValueError(f"line {line_no}: ucode_len mismatch")
 +            if len(hlsl) != int(rec.get("hlsl_len", len(hlsl))):
 +                raise ValueError(f"line {line_no}: hlsl_len mismatch")
-+            if "hlsl_sha256" in rec and hlsl:
-+                want = rec["hlsl_sha256"].lower()
-+                if hashlib.sha256(hlsl).hexdigest() != want:
-+                    raise ValueError(f"line {line_no}: hlsl_sha256 mismatch")
++            if "hlsl_sha256" not in rec:
++                raise ValueError(
++                    f"line {line_no}: missing required hlsl_sha256 "
++                    "(pack v2 records carry the HLSL SHA-256)")
++            want = str(rec["hlsl_sha256"]).lower()
++            # Runtime convention: all-zero digest when no HLSL was harvested.
++            got = hashlib.sha256(hlsl).hexdigest() if hlsl else "0" * 64
++            if got != want:
++                raise ValueError(f"line {line_no}: hlsl_sha256 mismatch")
 +            abi = rec.get("abi_hash", "")
 +            cth = rec.get("compile_tool_hash", "")
 +            if kind == 0:
@@ -5000,6 +5628,8 @@ index 0000000..ee0135c
 +                "stage": stage, "kind": kind, "key": key, "desc": desc,
 +                "ucode": ucode, "hlsl": hlsl, "abi_hash": abi,
 +                "compile_tool_hash": cth, "line": line_no,
++                "hlsl_sha": hashlib.sha256(hlsl).digest() if hlsl
++                            else b"\x00" * 32,
 +            }
 +            seen[ident] = summary
 +    if not entries:
@@ -5162,9 +5792,10 @@ index 0000000..ee0135c
 +            blob_cache[blob_key] = (boff, bwords, bcrc)
 +            blobs.append(len(words_le))
 +        index_records.append(struct.pack(
-+            "<BBBB16sIIIIIII",
++            "<BBBB16sIIIIIII32s",
 +            e["stage"], KEY_SCHEMA, e["kind"], 0, e["key"],
-+            desc_offsets[i], len(e["desc"]), boff, bwords, bcrc, 0, 0))
++            desc_offsets[i], len(e["desc"]), boff, bwords, bcrc, 0, 0,
++            e["hlsl_sha"]))
 +
 +    header = struct.pack(
 +        "<16I",

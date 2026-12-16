@@ -7,14 +7,18 @@ only render state changed. A reduction to practice on LBP's boot/scene showed
 with a single 93-pipeline hitch costing 6.7 s, and every launch repeated it.
 
 This document describes the cache/AOT implementation. It is split into four
-independently useful stages; all four are implemented:
+independently useful stages; all four are implemented. **Stages S2-S4 are
+opt-in**: the disk cache, `shaders.pack` auto-load and the persisted
+`VkPipelineCache` file are only active when `PS3RECOMP_VK_SHADER_CACHE=1`
+(B3, default-off). The in-memory translate-once memo (S1) is always on; it
+never touches the filesystem.
 
 | Stage | What | Where |
 |---|---|---|
-| **S1** | In-memory SPIR-V memoisation keyed by the exact shader-variant key (plus HLSL-keyed cache for built-ins/vtable path). Each distinct variant is translated once; state-only pipeline variants reuse the cached SPIR-V bytes. | `libs/video/rsx_shader_key.c`, `rsx_shader_cache.c`, `rsx_shader_resolve.cpp`, `rsx_draw_engine.c`, `rsx_vulkan_backend.c` |
-| **S2** | Persistent on-disk SPIR-V cache under `<PS3_VFS_ROOT>/cache/shaders/`, versioned (`ABI hash + glslang/SPIRV-Tools tool hash + key schema`), atomic temp+rename writes, thread-safe, bounded, corrupt/stale tolerant, loaded lazily. | `libs/video/rsx_shader_cache.c` |
-| **S3** | Persisted `VkPipelineCache` in the same cache directory, validated with `VkPipelineCacheHeaderVersionOne` (vendorID/deviceID/pipelineCacheUUID), passed to every `vkCreateGraphicsPipelines`, saved atomically at shutdown and every 60 s on present (never in the draw hot path). | `libs/video/rsx_vulkan_backend.c` |
-| **S4** | Harvest manifest (`PS3RECOMP_VK_SHADER_HARVEST=<file>` JSONL: key + canonical descriptor/state + raw microcode + HLSL, base64) and offline pack tool: `tools/vk_shader_pack.cpp` (same decompilers + `rsx_shader_spirv.cpp` as runtime) driven by `tools/vk_shader_pack.py`, producing a memory-mappable `shaders.pack` sorted by variant key. Runtime consults the pack before translating. | `rsx_vulkan_backend.c`, `rsx_shader_cache.c`, `tools/vk_shader_pack.cpp`, `tools/vk_shader_pack.py` |
+| **S1** | In-memory SPIR-V memoisation keyed by the exact shader-variant key (plus HLSL-keyed cache for built-ins/vtable path). Each distinct variant is translated once; state-only pipeline variants reuse the cached SPIR-V bytes. Always on, no file I/O. | `libs/video/rsx_shader_key.c`, `rsx_shader_cache.c`, `rsx_shader_resolve.cpp`, `rsx_draw_engine.c`, `rsx_vulkan_backend.c` |
+| **S2** | Persistent on-disk SPIR-V cache under `<PS3_VFS_ROOT>/cache/shaders/`, versioned (`ABI hash + glslang/SPIRV-Tools tool hash + key schema`), atomic temp+rename writes, thread-safe, bounded, corrupt/stale tolerant, loaded lazily. **Opt-in** (`PS3RECOMP_VK_SHADER_CACHE=1`). | `libs/video/rsx_shader_cache.c` |
+| **S3** | Persisted `VkPipelineCache` in the same cache directory, validated with `VkPipelineCacheHeaderVersionOne` (vendorID/deviceID/pipelineCacheUUID), passed to every `vkCreateGraphicsPipelines`, saved atomically **only at shutdown** (B2: no periodic inline saves; never in the draw hot path). **Opt-in** (`PS3RECOMP_VK_SHADER_CACHE=1`). | `libs/video/rsx_vulkan_backend.c` |
+| **S4** | Harvest manifest (`PS3RECOMP_VK_SHADER_HARVEST=<file>` JSONL: key + canonical descriptor/state + raw microcode + HLSL + HLSL SHA-256, base64) and offline pack tool: `tools/vk_shader_pack.cpp` (same decompilers + `rsx_shader_spirv.cpp` as runtime) driven by `tools/vk_shader_pack.py`, producing a memory-mappable `shaders.pack` sorted by variant key (format v2, 80-byte records carrying the HLSL SHA-256). Runtime consults the pack before translating (auto-load **opt-in**; an explicit `PS3RECOMP_VK_SHADER_PACK` path is honored unconditionally). | `rsx_vulkan_backend.c`, `rsx_shader_cache.c`, `tools/vk_shader_pack.cpp`, `tools/vk_shader_pack.py` |
 | **S5** | Async compile for misses. **Not implemented** (deferred; see below for the safe opt-in design). `PS3RECOMP_VK_ASYNC_COMPILE` is not consumed yet. | — |
 
 ## 1. Shader variant key
@@ -98,14 +102,26 @@ HLSL-keyed variant if a caller provides none.
 
 ## 2. Runtime lookup and verification
 
-Order in `rsx_shader_resolve()`:
+Order in `rsx_shader_resolve()` (steps 2-4 require `PS3RECOMP_VK_SHADER_CACHE=1`;
+step 1 is always on):
 
 1. in-memory map (bounded 4096 entries / 64 MiB, LRU eviction);
 2. memory-mapped `shaders.pack` (binary search on `(stage, key)`, exact
    descriptor compare, CRC32 + SPIR-V whitelist check);
 3. on-disk cache entry `<stage>_<keyhex>.spvc` (exact descriptor + canonical
    microcode + HLSL + SPIR-V CRC + whitelist);
-4. glslang translation, then store into memory and disk.
+4. glslang translation, then store into memory (always) and disk (opt-in).
+
+**HLSL SHA-256 backstop (B1).** Every memo entry and every pack index record
+carries the SHA-256 of the generated HLSL that produced its SPIR-V. On lookup
+the runtime recomputes the digest from the current HLSL and compares: a
+mismatch means the cached bytes came from different generated code, so the
+entry is dropped, the miss counted (`hlsl_mismatches` stat), logged once per
+variant key via `ps3_log_errf`, and the shader is regenerated. Pack format
+bumped to v2 (record size 48 -> 80 bytes) to carry the digest; v1 packs are
+rejected wholesale at map time. The disk cache entry format is unchanged
+(its exact-HLSL byte comparison already covers this). `RSX_AOT_KEY_SCHEMA`
+is NOT bumped: the key inputs did not change, only the stored digest.
 
 `VkShaderModule` objects are still created per pipeline handle (`vkCreateShaderModule`
 is cheap); only the HLSL->SPIR-V translation is shared.
@@ -157,10 +173,14 @@ otherwise the stale/corrupt file is ignored and an empty cache is created.
 The `VkPipelineCache` handle is passed to all three `vkCreateGraphicsPipelines`
 sites (vtable fixed, vtable guest, engine variants).
 
-`vkGetPipelineCacheData` is queried and written atomically at shutdown and at
-most once every 60 s at the end of a presented frame when a new pipeline was
-created (`vk_pipe_cache_dirty`). There is no work on the per-draw/per-pipeline
-compile hot path beyond setting a flag.
+`vkGetPipelineCacheData` is queried and written atomically **only at
+shutdown** (B2: the former once-every-60 s present-time save was removed;
+there is no inline I/O anywhere on the render path, and no background save
+thread). `vk_pipe_cache_path()` resolves through
+`rsx_shader_cache_directory()`, which returns failure while the cache is
+disabled (B3), so no pipeline-cache file is read or written unless
+`PS3RECOMP_VK_SHADER_CACHE=1`. There is no work on the per-draw/per-pipeline
+compile hot path beyond setting a dirty flag.
 
 ## 5. Harvest and pack (S4)
 
@@ -205,26 +225,37 @@ import, no `OpExtension`, `OpMemoryModel Logical GLSL450`, and a `main` entry
 point of the expected stage. The runtime also runs this check when loading
 pack/disk blobs.
 
-Pack layout (`shaders.pack`; all little-endian):
+Pack layout (`shaders.pack`; all little-endian; format **v2** since the B1
+HLSL-digest backstop):
 
 ```
 64-byte header:
-  u32 magic = 0x504B5352 ("RSKP"), u32 format_version = 1,
+  u32 magic = 0x504B5352 ("RSKP"), u32 format_version = 2,
   u32 key_schema, u32 abi_hash, u32 compile_tool_hash (informational),
-  u32 entry_count, u32 index_offset (=64), u32 index_record_size (=48),
+  u32 entry_count, u32 index_offset (=64), u32 index_record_size (=80),
   u32 flags, u32 reserved[7]
-entry_count x 48-byte index records, sorted by (stage, key):
+entry_count x 80-byte index records, sorted by (stage, key):
   u8 stage, u8 schema, u8 kind, u8 reserved, u8 key[16],
   u32 desc_off, u32 desc_len, u32 blob_off, u32 blob_words,
-  u32 crc32 (LE SPIR-V bytes), u32 flags, u32 reserved
+  u32 crc32 (LE SPIR-V bytes), u32 flags, u32 reserved,
+  u8 hlsl_sha256[32]   (SHA-256 of the generated HLSL; all-zero when the
+                        record has no HLSL, e.g. guest-microcode entries)
 canonical descriptors (4-byte aligned)
 SPIR-V blobs (4-byte aligned, deduplicated)
 ```
 
-At startup the runtime tries `PS3RECOMP_VK_SHADER_PACK` (if set), then
-`<exe dir>/shaders.pack`, then `<cache dir>/shaders.pack`; it memory-maps the
-file (`MapViewOfFile`/`mmap`), validates the header, sorted index and bounds,
-and looks up entries with O(log n) binary search before touching the disk
+The packer (`tools/vk_shader_pack.py`) requires `hlsl_sha256` on every
+harvest manifest record and rejects a record whose digest does not match the
+record's HLSL bytes; the runtime verifies the digest on every pack lookup
+(mismatch = miss, log once, regenerate). v1 packs (format_version 1, 48-byte
+records) are rejected at map time.
+
+At startup the runtime tries `PS3RECOMP_VK_SHADER_PACK` (if set; honored
+unconditionally), then — only when `PS3RECOMP_VK_SHADER_CACHE=1` (B3 opt-in)
+— `<exe dir>/shaders.pack` and `<cache dir>/shaders.pack`; it memory-maps the
+file (`MapViewOfFile`/`mmap`, read-only sharing on Windows — no
+`FILE_SHARE_WRITE`), validates the header, sorted index and bounds, and
+looks up entries with O(log n) binary search before touching the disk
 cache or glslang. A corrupt/foreign pack is ignored without failing startup.
 The fixed built-in pair and legacy vtable shaders are `kind=hlsl` entries; the
 game's engine path uses `kind=guest` entries.
@@ -257,10 +288,11 @@ implemented in this patch.
 
 | Variable | Meaning |
 |---|---|
-| `PS3RECOMP_VK_SHADER_CACHE_DIR`, `RSX_SHADER_CACHE_DIR` | override cache directory |
+| `PS3RECOMP_VK_SHADER_CACHE=1` | **opt-in master switch (B3, default off).** Enables the disk SPIR-V cache (S2), `shaders.pack` auto-load from exe/cache dir (S4) and the persisted `VkPipelineCache` file (S3). The in-memory translate-once memo (S1) is always on and unaffected. |
+| `PS3RECOMP_VK_SHADER_CACHE_DIR`, `RSX_SHADER_CACHE_DIR` | override cache directory (used only when the cache is enabled) |
 | `PS3RECOMP_VK_SHADER_CACHE_MAX_MB` | disk cache bound in MiB (default 64) |
-| `RSX_NO_SHADER_DISK_CACHE`, `PS3RECOMP_VK_NO_SHADER_CACHE` | disable disk SPIR-V cache/pack dir persistence |
-| `PS3RECOMP_VK_SHADER_PACK` | explicit `shaders.pack` path |
+| `RSX_NO_SHADER_DISK_CACHE`, `PS3RECOMP_VK_NO_SHADER_CACHE` | kill switches: force the disk cache off even if `PS3RECOMP_VK_SHADER_CACHE=1` |
+| `PS3RECOMP_VK_SHADER_PACK` | explicit `shaders.pack` path; honored unconditionally (even with the cache off) |
 | `PS3RECOMP_VK_SHADER_HARVEST` | append JSONL harvest manifest to this file |
 | `PS3RECOMP_VK_SHADER_CACHE_VERIFY=1` | re-translate cached hits and compare SPIR-V byte-for-byte, log mismatches once |
 | `PS3RECOMP_VK_STATS=1` | existing per-second stats (`glslang` ms/calls show the remaining translation work) |
@@ -272,8 +304,18 @@ implemented in this patch.
   field sensitivity of both keys, inline-constant payload invariance, SPIR-V
   whitelist accept/reject, disk cache hit/corruption/tool-hash rejection/
   atomic replace/pruning, pack reader hit/descriptor mismatch/CRC/header
-  rejection; plus `--emit-manifest <file>` / `--check-pack <pack>` modes for
-  the host end-to-end test.
+  rejection; plus C1 coverage: default-off (no env -> memo-only, zero disk
+  files, restart still misses), HLSL SHA-256 mismatch on memo and pack =
+  miss + `hlsl_mismatches` count + entry drop + re-store restores hit,
+  foreign disk format version and v1 (48-byte record) packs rejected at map
+  time, prune cadence (no prune before the 64th store, exactly one at it),
+  orphan `*.tmp.*` older than 1 h removed at init while fresh temps survive;
+  and `--emit-manifest <file>` / `--check-pack <pack>` modes for
+  the host end-to-end test. Hand build/run (from a repo root with the patch
+  applied):
+  `cmake -S . -B build -DPS3RECOMP_BUILD_TESTS=ON && cmake --build build
+  --target test_shader_cache && ctest --test-dir build -R shader_cache
+  --output-on-failure`.
 * `tools/test_vk_shader_pack.py` (ctest `vk_shader_pack_roundtrip` when the
   helper is built): manifest -> helper/pack -> Python independent pack
   validation -> runtime pack reader, plus corrupt-HLSL/microcode/schema
