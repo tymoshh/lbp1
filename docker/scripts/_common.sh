@@ -20,16 +20,27 @@ export GID="$(id -g)"
 #   mounted at /tmp inside the container and copy only the package and logs
 #   back to /out. LBP_TMPFS=0 is the explicit opt-out (old on-disk behaviour);
 #   there is no silent fallback.
-# LBP_TMPFS_SIZE: size of that tmpfs (default 10g). Must hold the work tree;
-#   BUILD_JOBS compilers run inside it.
+# LBP_TMPFS_SIZE: size of that tmpfs. Default 10g for compile services, 4g for
+#   the Wine test runner (it stages only a per-run game cache); an explicit
+#   LBP_TMPFS_SIZE always wins over the per-service default. Must hold the work
+#   tree; BUILD_JOBS compilers run inside it.
 # BUILD_JOBS: parallel compile jobs (default 8, unchanged). The RAM guard
-#   below reserves 2.2 GB per job on top of the tmpfs size.
+#   reserves 2.2 GB per job on top of the tmpfs size for COMPILE services; the
+#   Wine test runner compiles nothing, so it is charged a fixed 3 GB instead.
 # LBP_DIST_REUSE=1: opt-in reuse of a previous lift (not reproducible; see
 #   docker/scripts/container/dist-win.sh). Off by default: every build lifts
 #   fresh in its own work tree.
+# LBP_TMPFS_SIZE_SET is the value the user actually passed (empty = not set),
+# so the per-service default in service_tmpfs_size() can tell the two apart.
+LBP_TMPFS_SIZE_SET="${LBP_TMPFS_SIZE:-}"
 export LBP_TMPFS="${LBP_TMPFS:-1}"
-export LBP_TMPFS_SIZE="${LBP_TMPFS_SIZE:-10g}"
+export LBP_TMPFS_SIZE="${LBP_TMPFS_SIZE_SET:-10g}"
+export LBP_TMPFS_SIZE_SET
 export BUILD_JOBS="${BUILD_JOBS:-8}"
+
+# Fixed RAM allowance for the Wine test runner: it compiles nothing, it only
+# runs the exe plus its Wine prefix and per-run game cache on the tmpfs.
+WINE_RUNNER_MEM_MB=3072
 
 known_services() {
   printf '%s\n' tools ghidra win-builder win-builder-vk win-builder-mingw linux-vk wine-runner rpcs3 switch-dev
@@ -119,42 +130,76 @@ mem_available_bytes() {
   printf '%s\n' "$avail"
 }
 
-# Bytes a tmpfs build needs: the RAM work tree plus a generous per-job
-# allowance for the compilers (lifted C++ is heavy: ~2.2 GB/job).
+# Default tmpfs size for a service: the compile services keep 10g, the Wine
+# test runner gets 4g; an explicit LBP_TMPFS_SIZE overrides both.
+service_tmpfs_size() {
+  if [ -n "${LBP_TMPFS_SIZE_SET:-}" ]; then
+    printf '%s\n' "$LBP_TMPFS_SIZE_SET"
+    return 0
+  fi
+  case "${1:-}" in
+    wine-runner) printf '4g\n' ;;
+    *) printf '10g\n' ;;
+  esac
+}
+
+# The workload term added on top of the tmpfs, as text for the guard message.
+workload_term() {
+  local service="${1:-build}" jobs
+  case "$service" in
+    wine-runner) printf '%s MB runner allowance (no compile jobs)\n' "$WINE_RUNNER_MEM_MB" ;;
+    *)
+      jobs="${BUILD_JOBS:-8}"
+      case "$jobs" in ''|*[!0-9]*) jobs=8 ;; esac
+      printf '%s job(s) x 2200 MB\n' "$jobs"
+      ;;
+  esac
+}
+
+# Bytes a tmpfs workload needs: the RAM work tree plus the workload term
+# (compile services: ~2.2 GB per job, lifted C++ is heavy; Wine test runner:
+# a fixed 3 GB, no per-job term). SERVICE is the compose service name.
 build_memory_limit_bytes() {
-  local tmpfs jobs
-  tmpfs="$(size_to_bytes "$LBP_TMPFS_SIZE")" || tmpfs=$((10 * 1024 * 1024 * 1024))
+  local service="${1:-build}" tmpfs jobs
+  tmpfs="$(size_to_bytes "$(service_tmpfs_size "$service")")" || tmpfs=$((10 * 1024 * 1024 * 1024))
+  case "$service" in
+    wine-runner) echo $((tmpfs + WINE_RUNNER_MEM_MB * 1024 * 1024)); return 0 ;;
+  esac
   jobs="${BUILD_JOBS:-8}"
   case "$jobs" in ''|*[!0-9]*) jobs=8 ;; esac
   echo $((tmpfs + jobs * 2200 * 1024 * 1024))
 }
 
-# check_build_memory SERVICE: refuse to start a RAM build that cannot fit in
-# the host's free RAM. Aborts with instructions; NEVER falls back to disk.
+# check_build_memory SERVICE: refuse to start a RAM workload that cannot fit in
+# the host's free RAM, using the per-service formula above. Aborts with
+# instructions; NEVER falls back to disk. Evaluated for dry runs too, so a dry
+# run reports what a real run would do.
 check_build_memory() {
-  local service="${1:-build}" avail need need_mb avail_mb jobs
-  if [ "${LBP_DRY_RUN:-0}" = "1" ]; then return 0; fi
+  local service="${1:-build}" avail need need_mb avail_mb term size f dry
+  dry=""
+  if [ "${LBP_DRY_RUN:-0}" = "1" ]; then dry=" (dry run)"; fi
   [ "$LBP_TMPFS" = "1" ] || return 0
-  jobs="${BUILD_JOBS:-8}"
-  case "$jobs" in ''|*[!0-9]*) jobs=8 ;; esac
+  size="$(service_tmpfs_size "$service")"
+  term="$(workload_term "$service")"
+  f="${LBP_MEMINFO_FILE:-/proc/meminfo}"
   if ! avail="$(mem_available_bytes)"; then
-    printf 'NOTE: %s not readable; skipping the RAM guard for the %s tmpfs build. Make sure this host has free RAM for a %s tmpfs plus %s compile job(s).\n' \
-      "${LBP_MEMINFO_FILE:-/proc/meminfo}" "$LBP_TMPFS_SIZE" "$LBP_TMPFS_SIZE" "$jobs" >&2
+    printf 'NOTE: %s not readable; skipping the RAM guard for the %s tmpfs %s. Make sure this host has free RAM for a %s tmpfs plus %s.\n' \
+      "$f" "$size" "$service" "$size" "$term" >&2
     return 0
   fi
-  need="$(build_memory_limit_bytes)"
+  need="$(build_memory_limit_bytes "$service")"
   case "$avail" in ''|*[!0-9]*) avail=0 ;; esac
   if [ "$avail" -lt "$need" ]; then
     avail_mb=$((avail / 1048576))
     need_mb=$((need / 1048576))
     cat >&2 <<EOF
 ERROR: not enough free RAM to start the $service RAM build (refusing to run;
-       there is no automatic fallback to disk).
+       there is no automatic fallback to disk)${dry}.
   host MemAvailable: ${avail_mb} MB
-  needed:            ${need_mb} MB = tmpfs ${LBP_TMPFS_SIZE} + ${jobs} job(s) x 2200 MB
-Lower the job count (e.g. BUILD_JOBS=4), lower the RAM work tree
-(e.g. LBP_TMPFS_SIZE=6g), or opt out explicitly with LBP_TMPFS=0 (build on
-disk, slower). See docker/README.md.
+  needed:            ${need_mb} MB = tmpfs ${size} + ${term}
+Lower the tmpfs size (e.g. LBP_TMPFS_SIZE=2g), lower the job count
+(e.g. BUILD_JOBS=4, compile services only), or opt out explicitly with
+LBP_TMPFS=0 (build on disk, slower). See docker/README.md.
 EOF
     exit 1
   fi
@@ -197,8 +242,9 @@ build_container_run() {
   prepare_out
   check_build_memory "$service"
 
-  local cpus mem
+  local cpus mem size
   read -r cpus mem <<< "$(service_limits "$service")"
+  size="$(service_tmpfs_size "$service")"
 
   # NOTE: no -T here: `docker run` has no --no-tty flag (that is `docker
   # compose run`); docker run simply does not allocate a TTY without -t.
@@ -207,12 +253,12 @@ build_container_run() {
   args+=(--security-opt label=disable --init)
   args+=(--cpus "$cpus")
   if [ "$LBP_TMPFS" = "1" ]; then
-    args+=(--tmpfs "/tmp:exec,mode=1777,size=$LBP_TMPFS_SIZE")
+    args+=(--tmpfs "/tmp:exec,mode=1777,size=$size")
     # tmpfs pages are charged to the container cgroup, so the memory limit
-    # must fit the whole RAM work tree plus the compilers (same formula as
-    # the host guard).
-    args+=(--memory "$(build_memory_limit_bytes)")
-    args+=(-e "LBP_TMPFS=1" -e "LBP_TMPFS_SIZE=$LBP_TMPFS_SIZE")
+    # must fit the whole RAM work tree plus the workload (same per-service
+    # formula as the host guard).
+    args+=(--memory "$(build_memory_limit_bytes "$service")")
+    args+=(-e "LBP_TMPFS=1" -e "LBP_TMPFS_SIZE=$size")
   else
     args+=(--memory "$mem")
     args+=(-e "LBP_TMPFS=0")
@@ -245,10 +291,12 @@ case "$LBP_TMPFS" in
   1|0) ;;
   *) echo "ERROR: LBP_TMPFS must be 1 or 0 (got '$LBP_TMPFS')" >&2; exit 1 ;;
 esac
-size_to_bytes "$LBP_TMPFS_SIZE" >/dev/null || {
-  echo "ERROR: LBP_TMPFS_SIZE '$LBP_TMPFS_SIZE' is not a size (use e.g. 6g, 5120m)" >&2
-  exit 1
-}
+if [ -n "${LBP_TMPFS_SIZE_SET:-}" ]; then
+  size_to_bytes "$LBP_TMPFS_SIZE_SET" >/dev/null || {
+    echo "ERROR: LBP_TMPFS_SIZE '$LBP_TMPFS_SIZE_SET' is not a size (use e.g. 6g, 5120m)" >&2
+    exit 1
+  }
+fi
 case "$BUILD_JOBS" in
   ''|*[!0-9]*|0) echo "ERROR: BUILD_JOBS must be a positive integer (got '$BUILD_JOBS')" >&2; exit 1 ;;
 esac
