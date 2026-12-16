@@ -11,3 +11,7 @@
 	path = rpcs3
 	url = https://github.com/RPCS3/rpcs3
 	shallow = true
+[submodule "lbp-port"]
+	path = lbp-port
+	url = https://github.com/samuelMadureira23/lbp-port
+	shallow = true
