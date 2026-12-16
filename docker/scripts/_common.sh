@@ -133,6 +133,7 @@ build_memory_limit_bytes() {
 # the host's free RAM. Aborts with instructions; NEVER falls back to disk.
 check_build_memory() {
   local service="${1:-build}" avail need need_mb avail_mb jobs
+  if [ "${LBP_DRY_RUN:-0}" = "1" ]; then return 0; fi
   [ "$LBP_TMPFS" = "1" ] || return 0
   jobs="${BUILD_JOBS:-8}"
   case "$jobs" in ''|*[!0-9]*) jobs=8 ;; esac
@@ -167,6 +168,7 @@ service_limits() {
     win-builder-vk)    printf '%s %s\n' "${WIN_BUILDER_VK_CPUS:-8}" "${WIN_BUILDER_VK_MEM:-16g}" ;;
     win-builder-mingw) printf '%s %s\n' "${WIN_BUILDER_MINGW_CPUS:-8}" "${WIN_BUILDER_MINGW_MEM:-16g}" ;;
     linux-vk)          printf '%s %s\n' "${LINUX_VK_CPUS:-4}" "${LINUX_VK_MEM:-8g}" ;;
+    wine-runner)       printf '%s %s\n' "${WINE_RUNNER_CPUS:-4}" "${WINE_RUNNER_MEM:-8g}" ;;
     *) return 1 ;;
   esac
 }

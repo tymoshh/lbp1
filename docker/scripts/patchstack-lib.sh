@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Shared helpers for `make patch-check` and `make ci-tests`.
+# Source this AFTER docker/scripts/_common.sh (needs ROOT_DIR).
+#
+# Single source of truth for the patch series: the `apply_patch` lines in
+# docker/scripts/container/dist-win.sh. This library parses that list, builds
+# a fresh ps3recomp snapshot (`git archive origin/lbp`) plus a
+# LittleBigRecomp copy under out/patch-check/, applies every patch in order
+# and VERIFIES each one really landed. No Docker needed.
+#
+# Correctness rules (NSBuild review 2026-12-16; defect: `git apply` silently
+# no-op'd inside a subdirectory of the outer repo while exiting 0, so
+# patch-check said PASS on a completely unpatched tree):
+#   * Every extracted tree gets its own `git init -q` so `git apply -p1`
+#     resolves paths against THAT tree; we also assert the repo root matches.
+#   * git apply stderr is captured and its first lines printed on failure
+#     (never hidden with 2>/dev/null).
+#   * Every applied patch is verified twice: a reverse `git apply -p1 -R
+#     --check` must succeed ("applied but not present" otherwise) and every
+#     `+++ b/<path>` target must exist in the tree (new files too).
+#   * Sentinel markers (files/knobs only the full patch stack introduces) are
+#     asserted after the whole stack -- a no-op apply can never pass.
+#   * The fingerprint cache includes the sha256 of THIS file, so any change
+#     to the patch-check code invalidates cached trees.
+#   * A failed build removes the tree entirely; the .tree-ok marker is only
+#     written after everything passed, so a half-built tree is never reused.
+#
+# Env overrides:
+#   LBP_PS3RECOMP_SRC     ps3recomp checkout to archive from
+#                         (default: <repo>/ps3recomp)
+#   LBP_LBR_SRC           LittleBigRecomp checkout to copy
+#                         (default: <repo>/LittleBigRecomp)
+#   LBP_PATCHES           patch directory (default: <repo>/docker/patches)
+#   LBP_DISTWIN_SH        script whose apply_patch list is parsed
+#                         (default: <repo>/docker/scripts/container/dist-win.sh)
+#   LBP_PATCH_CHECK_TREE  tree root (default: <repo>/out/patch-check)
+
+PATCHSTACK_LIB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patchstack-lib.sh"
+PATCHSTACK_TREE="${LBP_PATCH_CHECK_TREE:-$ROOT_DIR/out/patch-check}"
+PATCH_STACK="$ROOT_DIR/docs/PATCH_STACK.md"
+LBP_DISTWIN_SH="${LBP_DISTWIN_SH:-$ROOT_DIR/docker/scripts/container/dist-win.sh}"
+
+# patchstack_apply_list -> prints "<PS3|LBC> <patch-file>" lines in apply order.
+patchstack_apply_list() {
+  sed -nE 's/^[[:space:]]*apply_patch[[:space:]]+"\$(PS3|LBC)"[[:space:]]+"\$PATCHES\/([^"]+)".*/\1 \2/p' \
+    "$LBP_DISTWIN_SH"
+}
+
+# Patch files that exist in the repo's docker/patches but are never applied by
+# the pipeline (e.g. retired makefile-dist-win.patch). Reported, never applied.
+patchstack_unapplied() {
+  local applied p
+  applied="$(patchstack_apply_list | awk '{print $2}' | sort -u)"
+  for p in "$ROOT_DIR"/docker/patches/*.patch; do
+    [ -f "$p" ] || continue
+    echo "$applied" | grep -qxF -- "$(basename "$p")" || basename "$p"
+  done
+}
+
+# Fingerprint of everything the built tree depends on; the cached tree is
+# rebuilt when any of it changes. Includes THIS library's own hash (NSBuild
+# review: a patchstack code change must invalidate the cache) and hashes the
+# patches from LBP_PATCHES (not just the default dir).
+patchstack_fingerprint() {
+  local ps3ref lbrhead p patches="${LBP_PATCHES:-$ROOT_DIR/docker/patches}"
+  ps3ref="$(git -C "${LBP_PS3RECOMP_SRC:-$ROOT_DIR/ps3recomp}" rev-parse origin/lbp 2>/dev/null || echo NOREF)"
+  lbrhead="$(git -C "${LBP_LBR_SRC:-$ROOT_DIR/LittleBigRecomp}" rev-parse HEAD 2>/dev/null || echo NOHEAD)"
+  {
+    printf 'ps3ref=%s\nlbrhead=%s\ndistwin=%s\nlib=%s\n' \
+      "$ps3ref" "$lbrhead" \
+      "$(sha256sum "$LBP_DISTWIN_SH" | awk '{print $1}')" \
+      "$(sha256sum "$PATCHSTACK_LIB_SH" | awk '{print $1}')"
+    for p in "$patches"/*.patch; do
+      [ -f "$p" ] && printf '%s %s\n' "$(sha256sum "$p")"
+    done
+  } | sha256sum | awk '{print $1}'
+}
+
+# patchstack_patch_targets <patch-file>: print every "+++ b/<path>" target
+# (the files the patch touches/creates). Deletions ("+++ /dev/null") are
+# skipped; quoted names are unquoted. Always returns 0.
+patchstack_patch_targets() {
+  sed -nE 's|^\+\+\+ b/(.*)$|\1|p' "$1" 2>/dev/null \
+    | sed 's/^"\(.*\)"$/\1/' | grep -v '^/dev/null$' || true
+}
+
+# patchstack_verify_sentinels <ps3-tree-dir>: assert markers that only the
+# FULL patch stack can produce, so a silent no-op apply can never pass.
+# Prints one SENTINEL FAIL line per missing marker; returns non-zero if any.
+patchstack_verify_sentinels() {
+  local base="$1" fail=0 f fpath pat
+  for f in libs/video/rsx_shader_cache.c \
+           tools/test_ppu_store_fastpath.py \
+           tools/test_usleep_backoff.py; do
+    if [ ! -f "$base/$f" ]; then
+      echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
+      fail=$((fail + 1))
+    fi
+  done
+  for pat in "PS3RECOMP_VK_BATCH:libs/video/rsx_vulkan_backend.c" \
+             "fp_wpos:libs/video/rsx_fp_decompiler.c"; do
+    fpath="${pat#*:}"; pat="${pat%%:*}"
+    if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
+      echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
+      fail=$((fail + 1))
+    fi
+  done
+  [ "$fail" -eq 0 ]
+}
+
+# patchstack_build_tree: builds/refreshes the patched tree; prints per-patch
+# OK/FAIL lines and the sentinel results. Returns non-zero if any patch fails,
+# any verification fails or a source tree is missing -- in that case the whole
+# tree directory is removed so a half-built tree is never reused. Prints
+# "TREE=<path>" on success (consumed by `make ci-tests`).
+patchstack_build_tree() {
+  local ps3="${LBP_PS3RECOMP_SRC:-$ROOT_DIR/ps3recomp}"
+  local lbr="${LBP_LBR_SRC:-$ROOT_DIR/LittleBigRecomp}"
+  local patches="${LBP_PATCHES:-$ROOT_DIR/docker/patches}"
+  local tree="$PATCHSTACK_TREE"
+  local marker="$tree/.tree-ok"
+  local fp fail=0 rc=0 target patch base err t trc
+  local ps3_tree="$tree/ps3recomp"
+
+  # --- sources ---------------------------------------------------------------
+  if ! git -C "$ps3" rev-parse --git-dir >/dev/null 2>&1; then
+    echo "ERROR: '$ps3' is not a git checkout (ps3recomp submodule empty?)." >&2
+    echo "       Run: git submodule update --init ps3recomp" >&2
+    echo "       Or point LBP_PS3RECOMP_SRC at a checkout of ps3recomp." >&2
+    return 1
+  fi
+  if [ ! -f "$lbr/CMakeLists.txt" ]; then
+    echo "ERROR: '$lbr' does not look like a LittleBigRecomp checkout." >&2
+    echo "       Run: git submodule update --init LittleBigRecomp" >&2
+    echo "       Or point LBP_LBR_SRC at a LittleBigRecomp checkout." >&2
+    return 1
+  fi
+
+  fp="$(patchstack_fingerprint)"
+
+  # Reuse only a FULLY verified tree (marker written after everything passed)
+  # and re-verify the sentinels so a hand-edited cache cannot pass either.
+  if [ -f "$marker" ] && [ "$(cat "$marker" 2>/dev/null)" = "$fp" ] && \
+     [ -d "$ps3_tree" ] && patchstack_verify_sentinels "$ps3_tree" >/dev/null 2>&1; then
+    echo "Patched tree is up to date ($tree); skipping rebuild."
+    echo "TREE=$tree"
+    return 0
+  fi
+
+  rm -rf -- "$tree"
+  mkdir -p "$ps3_tree" "$tree/littlebigrecomp"
+
+  # ps3recomp: fresh archive of origin/lbp (read-only git command, never
+  # touches the submodule checkout -- same as the dist-win pipeline).
+  echo "==> Archiving $ps3 @ origin/lbp into ${ps3_tree#$ROOT_DIR/}"
+  git -C "$ps3" archive origin/lbp | tar -x -C "$ps3_tree" || rc=1
+
+  # LittleBigRecomp: working-tree copy without .git / nested ps3recomp /
+  # generated trees (mirrors the dist-win staging rules).
+  echo "==> Copying $lbr into ${tree#$ROOT_DIR/}/littlebigrecomp"
+  tar -C "$lbr" \
+      --exclude=.git --exclude=ps3recomp \
+      --exclude=src/recomp --exclude=src/gen --exclude=src/spu_gen \
+      --exclude=build --exclude=build-win \
+      -cf - . | tar -xf - -C "$tree/littlebigrecomp" || rc=1
+
+  if [ "$rc" -ne 0 ]; then
+    echo "patch-check: tree extraction failed; removing $tree" >&2
+    rm -rf -- "$tree"
+    return 1
+  fi
+
+  # Each tree becomes its OWN git repo so `git apply -p1` resolves paths
+  # against it (the defect this library was fixed for: inside a subdirectory
+  # of another repo, git apply silently misroutes and exits 0). Assert the
+  # repo root really is the tree before applying anything.
+  git -C "$ps3_tree" init -q
+  git -C "$tree/littlebigrecomp" init -q
+  local root
+  root="$(git -C "$ps3_tree" rev-parse --show-toplevel 2>/dev/null || echo NOPE)"
+  if [ "$root" != "$(cd "$ps3_tree" && pwd -P)" ]; then
+    echo "ERROR: git in $ps3_tree resolves to '$root', not the tree itself;" >&2
+    echo "       git apply would misroute patch paths. Refusing to continue." >&2
+    rm -rf -- "$tree"
+    return 1
+  fi
+
+  # --- apply the ordered list (single source of truth: dist-win.sh) ----------
+  while read -r target patch; do
+    [ -n "$target" ] || continue
+    base="$ps3_tree"
+    [ "$target" = "LBC" ] && base="$tree/littlebigrecomp"
+    if [ ! -f "$patches/$patch" ]; then
+      printf '%-6s %-45s MISSING (%s)\n' "FAIL" "$patch" "no such file in $patches"
+      fail=$((fail + 1)); continue
+    fi
+    err="$(mktemp)"
+    if ! (cd "$base" && git apply --whitespace=nowarn -p1 "$patches/$patch") 2>"$err"; then
+      printf '%-6s %-45s FAILED (git apply -p1 in %s)\n' "FAIL" "$patch" "${base#$ROOT_DIR/}"
+      head -5 "$err" | sed 's/^/       | /'
+      rm -f "$err"
+      fail=$((fail + 1)); continue
+    fi
+    rm -f "$err"
+    # Verify the patch really landed: the reverse check must apply cleanly.
+    # (A no-op apply exits 0 here too -- this is what catches it.)
+    if ! (cd "$base" && git apply --check -R -p1 "$patches/$patch") 2>/dev/null; then
+      printf '%-6s %-45s applied but NOT PRESENT (reverse check failed)\n' "FAIL" "$patch"
+      fail=$((fail + 1)); continue
+    fi
+    # Every file the patch touches/creates must exist in the tree.
+    trc=0
+    while read -r t; do
+      [ -n "$t" ] || continue
+      if [ ! -e "$base/$t" ]; then
+        printf '%-6s %-45s target missing after apply: %s\n' "FAIL" "$patch" "$t"
+        trc=1
+      fi
+    done < <(patchstack_patch_targets "$patches/$patch")
+    if [ "$trc" -ne 0 ]; then
+      fail=$((fail + 1)); continue
+    fi
+    printf '%-6s %-45s\n' "OK" "$patch"
+  done < <(patchstack_apply_list)
+
+  if [ "$fail" -eq 0 ]; then
+    if ! patchstack_verify_sentinels "$ps3_tree"; then
+      echo "patch-check: sentinel verification failed -- the tree is NOT patched." >&2
+      fail=$((fail + 1))
+    fi
+  fi
+
+  if [ "$fail" -gt 0 ]; then
+    echo "patch-check: $fail problem(s); removing the half-built tree $tree" >&2
+    rm -rf -- "$tree"
+    return 1
+  fi
+  echo "$fp" > "$marker"
+  echo "TREE=$tree"
+  return 0
+}
+
+# patchstack_doc_check: every docker/patches/*.patch must be mentioned in
+# docs/PATCH_STACK.md. Applied-but-undocumented patches FAIL; patches that
+# are neither applied nor documented only WARN (retire to docker/patches/parked/
+# or document them).
+patchstack_doc_check() {
+  local p name fail=0 warn=0
+  if [ ! -f "$PATCH_STACK" ]; then
+    echo "WARN: $PATCH_STACK missing; cannot check patch documentation." >&2
+    return 0
+  fi
+  local applied
+  applied="$(patchstack_apply_list | awk '{print $2}' | sort -u)"
+  for p in "$ROOT_DIR"/docker/patches/*.patch; do
+    [ -f "$p" ] || continue
+    name="$(basename "$p")"
+    if grep -qF -- "$name" "$PATCH_STACK"; then
+      continue
+    fi
+    if echo "$applied" | grep -qxF -- "$name"; then
+      echo "FAIL: $name is applied by the pipeline but has no entry in docs/PATCH_STACK.md" >&2
+      fail=$((fail + 1))
+    else
+      echo "WARN: $name is neither applied by dist-win.sh nor listed in docs/PATCH_STACK.md" >&2
+      echo "      (retired patch? move it to docker/patches/parked/ or document it)" >&2
+      warn=$((warn + 1))
+    fi
+  done
+  [ "$fail" -eq 0 ] || return 1
+  return 0
+}

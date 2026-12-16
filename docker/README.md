@@ -147,6 +147,31 @@ make dist-win             # fresh Vulkan Windows package -> ./dist/win (RAM buil
 Targets check that the required image exists and fail with the exact build
 command if not (`make image-<name>`).
 
+## Make target cheat sheet (developer workflow)
+
+Every container operation is a plain `make` target: zero arguments, good
+defaults, validated inputs, human error messages. `LBP_DRY_RUN=1 make <t>`
+prints the exact docker command instead of running it.
+
+| Target | What it does | Optional variables |
+|---|---|---|
+| `make doctor` | Checklist: docker reachable, images (`lbp1:win-builder-vk`, `wine-runner`, `linux-vk`, `tools`), free disk >= 10 GB, RAM, disc (`lbp1disc/PS3_GAME/USRDIR/EBOOT.elf`). Run first. | — |
+| `make pkg` | Windows Vulkan package into `OUT/pkg` (exe, .bat, README-WIN.txt, EBOOT.elf.sha256) + `OUT/logs`, in the RAM build tree with the memory guard. Prints exe sha256/size; verifies CRLF-only launcher/README and the patch marker strings. Never writes `dist/`. | `OUT=out/pkg-build`, `REUSE=1`, `BUILD_JOBS=8` |
+| `make wine-test` | Wine/lavapipe smoke run (`lbp1:wine-runner`, 4 cpus): fresh `hdd` per run, disc mounted read-only, CROSS held via `PAD_FILE`, timeout `MINUTES*60`; prints a VERDICT block (exit 124 = pass, `[CRASH]`/`[HANG]`/`FATAL` counts, crash-dir files, first/last STATS `t=`/`fr=`, `[GUEST]` lines, `pres=`/`fp50=`) and writes `out/wine-test/<stamp>/verdict.txt`. Heavy per-run cache is deleted afterwards. | `PKG=<dir>` (default `out/pkg-build/pkg` else `dist/win`), `MINUTES=5`, `ENV='A=1 B=2'` |
+| `make host-tests` | ps3recomp Vulkan build + ctest + the 14 `ps3recomp_host` Vulkan modes (`PS3RECOMP_VK_GUEST_PROGRAMS=1`) on lavapipe (`lbp1:linux-vk`); build tree on tmpfs; compact table. | `BUILD_JOBS=8` |
+| `make patch-check` | Fresh `git archive origin/lbp` of ps3recomp + LittleBigRecomp copy, applies the ordered patch list parsed from `docker/scripts/container/dist-win.sh` (single source of truth), per-patch OK/FAIL; checks every `docker/patches/*.patch` is listed in `docs/PATCH_STACK.md`. No docker. | `LBP_PS3RECOMP_SRC=`, `LBP_LBR_SRC=`, `LBP_PATCHES=` |
+| `make ci-tests` | The ps3recomp `tools/test_*.py` suite from the (re)patched tree of `make patch-check`, run with `CI=1` from the patched ps3recomp root; prints `ci-tests: N pass, M fail, K skip` (skip = exit 77 or a `SKIP:` line; ZERO tests found = FAIL). No docker. | `LBP_CI_TEST_TIMEOUT=300` |
+
+Typical loop:
+
+```sh
+make doctor            # environment ok?
+make patch-check       # patch stack sane? (no docker)
+make ci-tests          # tool tests (no docker)
+make pkg               # build the package (RAM tree, ~30 min fresh lift)
+make wine-test         # 5-minute lavapipe smoke run + verdict
+```
+
 ### `make lift`
 
 `LittleBigRecomp/tools/relift.sh` expects, relative to its working directory:
