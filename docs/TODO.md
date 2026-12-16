@@ -8,6 +8,7 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 3. Owner test protocol for the bisect build: 4 runs (baseline, skipdraw, skiptex, skipengine) of ~2 minutes in the heavy part of level 1; send `logs\errors-*.log`. Also one run with `set "PS3_POLLTOP=30"` (poll-site table is empty in the latest log) and one with `PS3_USLEEP_BACKOFF_US=0` vs 20 vs 50.
 4. Latest findings (win-v5 log): frame time 65-75 ms == guest flip-to-flip (gms ~66); present < 1 ms; fence waits ~20%; ~140 draws/frame; 5-6e6 usleep calls/s; JobManagerWorkers parked. Bottleneck is guest-side (PPU/SPU) or the draw-engine CPU on the ticker thread; the bisect build separates them.
 5a. FIXED (merge 71f3cf6): `make wine-test` RAM guard now per-service (Wine runner tmpfs 4g + 3 GB, no per-job term); verified with a real default `make wine-test PKG=out/pkg-bisect/pkg MINUTES=2` = PASS.
+5c. 2026-12-17 night: merged usleepyield (9de6753), built dist/win-v7. Owner run needed: win-v7 as is, then again with `set "PS3_USLEEP0_YIELD=0"`; compare fps/gms/[USLEEP]. Also add PS3_POLLTOP=30. KNOWN: tools/test_rsx_immediate_vertices.py fails to link (rsx_bisect_on undefined, caused by the bisect patch; needs rsx_bisect.c in that test's build); ci-tests = 67/1/3.
 5b. `make pkg` first real run (2026-12-16): PASS with BUILD_JOBS=5 LBP_TMPFS_SIZE=6g (fresh lift + cold compile in RAM, no cache), exe sha256 e352ce19... (bisect build).
 5. Remaining AGENTS.md leftovers: the rule line "Default to NSSub on strata" is superseded by the NSSubDual preference; fix wording.
 
