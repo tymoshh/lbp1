@@ -1,0 +1,1013 @@
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+index 62e9052..a769965 100644
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -54,6 +54,7 @@
+ #define M_RT_HORIZ              0x0200
+ #define M_RT_VERT               0x0204
+ #define M_RT_FORMAT             0x0208
++#define M_SHADER_WINDOW         0x1D88  /* height [0:11], origin [12:15], pixel centre [16:19] */
+ #define M_COLOR0_PITCH          0x020C
+ #define M_COLOR0_OFFSET         0x0210
+ #define M_ZETA_OFFSET           0x0214
+@@ -171,6 +172,14 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+      * clear consumers, mirroring COLOR_MASK/FRONT_FACE above. */
+     rsx->regs[0x1D8C >> 2] = 0xFFFFFF00u;
+ 
++    /* NV40 reset state for NV4097_SET_SHADER_WINDOW is 0x1000 (RPCS3
++     * rsx_methods.cpp reset image as numbering oracle): height 0, origin
++     * BOTTOM, pixel centre HALF. The zero default left this register at
++     * origin TOP, so a stream that never writes it would get a
++     * WPOS y-flip opposite to hardware/RPCS3. Seeded for the same
++     * trustworthiness as COLOR_MASK/FRONT_FACE above. */
++    rsx->regs[M_SHADER_WINDOW >> 2] = 0x1000u;
++
+     /* Execution methods */
+     mark_class(rsx, M_VERTEX_BEGIN_END,  1, RSX_DSP_CLASS_EXEC);
+     mark_class(rsx, M_VB_VERTEX_BATCH,   1, RSX_DSP_CLASS_EXEC);
+@@ -203,6 +212,7 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+     mark_class(rsx, M_VP_UPLOAD_CONST_ID, 1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_FP_ACTIVE_PROGRAM, 1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_FP_CONTROL,        1, RSX_DSP_CLASS_STATE);
++    mark_class(rsx, M_SHADER_WINDOW,     1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_VP_START_FROM_ID,  1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_VTX_ATTR_4F,      64, RSX_DSP_CLASS_STATE);
+ 
+@@ -497,6 +507,15 @@ void rsx_dsp_get_surface(const rsx_dispatch* rsx, rsx_dsp_surface* out)
+     out->zeta_location = dma_to_location(rsx_dsp_reg(rsx, M_DMA_ZETA));
+ }
+ 
++void rsx_dsp_get_shader_window(const rsx_dispatch* rsx,
++                               rsx_dsp_shader_window* out)
++{
++    const u32 w = rsx_dsp_reg(rsx, M_SHADER_WINDOW);
++    out->height = w & 0xFFFu;
++    out->origin_bottom = (((w >> 12) & 0xFu) == 1u) ? 1u : 0u;
++    out->pixel_center_integer = (((w >> 16) & 0xFu) == 1u) ? 1u : 0u;
++}
++
+ void rsx_dsp_get_viewport(const rsx_dispatch* rsx, rsx_dsp_viewport* out)
+ {
+     const u32 h = rsx_dsp_reg(rsx, M_VIEWPORT_HORIZ);
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+index b58a830..377f246 100644
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -192,6 +192,18 @@ typedef struct rsx_dsp_surface {
+ } rsx_dsp_surface;
+ void rsx_dsp_get_surface(const rsx_dispatch* rsx, rsx_dsp_surface* out);
+ 
++/* SET_SHADER_WINDOW (0x1D88): the fragment shader's logical window.
++ * height is in pixels [0:11]; origin is TOP (0) or BOTTOM (1) in [12:15];
++ * pixel centre is HALF (0) or INTEGER (1) in [16:19]. The WPOS conversion
++ * uses this with the surface's AA sample grid (see docs/WPOS_FIX.md). */
++typedef struct rsx_dsp_shader_window {
++    u32 height;
++    u32 origin_bottom;
++    u32 pixel_center_integer;
++} rsx_dsp_shader_window;
++void rsx_dsp_get_shader_window(const rsx_dispatch* rsx,
++                               rsx_dsp_shader_window* out);
++
+ /* Viewport: offset/size in window coords + scale/translate transform */
+ typedef struct rsx_dsp_viewport {
+     u32 x, y, w, h;
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 5931785..eb7c05e 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -168,10 +168,19 @@ typedef struct {
+     u64 last_use_serial;
+ } eng_texture;
+ 
++/* wpos_flags bits in eng_pipeline / eng_pipeline_get. The PS3 window
++ * conversion is carried entirely by the fp_wpos PSConstants slot, so no
++ * render-state or AA variant enters the pipeline key; only a program whose
++ * generated code actually gains the helper/derivative scaling gets a key tag. */
++#define ENG_WPOS_NEEDS_SLOT 0x1u
++#define ENG_WPOS_READS      0x2u
++#define ENG_WPOS_CONVERTED  0x4u
++
+ typedef struct {
+     u64 key;
+     u32 handle;
+     u8 fixed;
++    u8 wpos_flags;
+     u16 tex_used;           /* units the pixel program samples */
+ } eng_pipeline;
+ 
+@@ -1495,10 +1504,11 @@ static u32 eng_sampled_units(const char* ps)
+ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+                             const rsx_be_render_state* rs,
+                             rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
+-                            u32* out_tex_used)
++                            u32* out_tex_used, u32* out_wpos_flags)
+ {
+     *out_fixed = 1;
+     *out_tex_used = 0;
++    *out_wpos_flags = 0;
+     const u8* vp_uc = NULL;
+     const u8* fp_uc = NULL;
+     u32 vp_instrs = 0, fp_size = 0;
+@@ -1544,6 +1554,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+     if (!fixed && rsx_fp_collect_constants(fp_uc, fp_size, &g.fp_constants) < 0)
+         return 0;
+ 
++    const int fp_reads_wpos = !fixed && rsx_fp_uses_wpos(fp_uc, fp_size);
++    const int fp_uses_deriv = !fixed && rsx_fp_uses_derivatives(fp_uc, fp_size);
++
+     /* Identity: the vertex program's own bytes, the fragment program's
+      * STRUCTURE (its inline constants are hoisted into the buffered block, so
+      * a constant change must not be a new pipeline), the export-width bit of
+@@ -1569,6 +1582,13 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+         key = eng_fnv1a(&vtex_mask, sizeof vtex_mask, key);
+         key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
+         if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
++        /* The WPOS/derivative helper changes the generated HLSL only for
++         * programs that use one; all values (AA grid, origin, height, pixel
++         * centre) are per-draw constants, so no further variant is needed. */
++        if (fp_reads_wpos || fp_uses_deriv) {
++            static const u32 wpos_tag = 0x31535057u;   /* "WPS1" */
++            key = eng_fnv1a(&wpos_tag, sizeof wpos_tag, key);
++        }
+     }
+     key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
+     key = eng_fnv1a(&layout->stride, sizeof layout->stride, key);
+@@ -1582,6 +1602,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+         if (g.pipelines[i].key == key) {
+             *out_fixed = g.pipelines[i].fixed;
+             *out_tex_used = g.pipelines[i].tex_used;
++            *out_wpos_flags = g.pipelines[i].wpos_flags;
+             return g.pipelines[i].handle;
+         }
+     if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
+@@ -1596,8 +1617,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+         vi = rsx_vp_decompile_compact_ex(vp_uc, vp_instrs * 16u, vtex_mask,
+                                          layout->mask, s_vs_hlsl,
+                                          sizeof s_vs_hlsl);
+-        fi = rsx_fp_decompile_buffered_shadow_color_ex(fp_uc, fp_size, fp_ctrl, cube_mask,
+-                shadow_mask ? shadow : NULL, gamma_masks, s_ps_hlsl, sizeof s_ps_hlsl, &nconst);
++        fi = rsx_fp_decompile_buffered_shadow_color_flags_ex(fp_uc, fp_size,
++                fp_ctrl, cube_mask, shadow_mask ? shadow : NULL, gamma_masks,
++                RSX_FP_DECOMPILE_FLAG_WPOS, s_ps_hlsl, sizeof s_ps_hlsl, &nconst);
+         if (fi > 0 && nconst != g.fp_constants.count) fi = -1;
+         if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
+                                                 (const u32 (*)[2])unnorm_dim, cube_mask) < 0)
+@@ -1647,12 +1669,22 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+                 (unsigned long long)key, fixed ? "built-in" : "guest",
+                 vi, fi, nconst, handle ? "ok" : "FAILED (draw dropped)"); }
+ 
++    u32 wpos_flags = 0;
++    if (!fixed) {
++        if (strstr(s_ps_hlsl, "fp_wpos")) wpos_flags |= ENG_WPOS_NEEDS_SLOT;
++        /* input.position appears only in an emitted WPOS read (raw or inside
++         * _rsx_wpos); the helper definition/name distinguishes converted. */
++        if (strstr(s_ps_hlsl, "input.position")) wpos_flags |= ENG_WPOS_READS;
++        if (strstr(s_ps_hlsl, "_rsx_wpos(")) wpos_flags |= ENG_WPOS_CONVERTED;
++    }
+     g.pipelines[g.n_pipelines].key = key;
+     g.pipelines[g.n_pipelines].handle = handle;
+     g.pipelines[g.n_pipelines].fixed = (u8)fixed;
++    g.pipelines[g.n_pipelines].wpos_flags = (u8)wpos_flags;
+     g.pipelines[g.n_pipelines].tex_used =
+         (u16)(fixed ? 0xFFFFu : eng_sampled_units(s_ps_hlsl));
+     *out_tex_used = g.pipelines[g.n_pipelines].tex_used;
++    *out_wpos_flags = wpos_flags;
+     g.n_pipelines++;
+     *out_fixed = fixed;
+     return handle;
+@@ -2482,16 +2514,25 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+      * see than a missing object and hides the translation failure. */
+     int pipeline_is_fixed = 1;
+     u32 tex_used = 0;
++    u32 wpos_flags = 0;
+     if (perf) pipe_t0 = eng_now_ms();
+     const u32 pipeline = eng_pipeline_get(&layout, &rs,
+                                           eng_surface_format(sf.color_format),
+-                                          n_targets, &pipeline_is_fixed, &tex_used);
++                                          n_targets, &pipeline_is_fixed, &tex_used,
++                                          &wpos_flags);
+     if (perf) s_eperf.pipeline_get_calls++;
+     if (perf) s_eperf.pipeline_get_ms += eng_now_ms() - pipe_t0;
+     if (!pipeline) {
+         if (perf) s_eperf.draws_dropped_pipeline++;
+         return;
+     }
++    /* Sanity guard: a WPOS-reading program on an antialiased target must have
++     * gone through the PS3 window conversion. The engine always requests it;
++     * seeing this line means a path compiled the program without the flag. */
++    if (!pipeline_is_fixed && sf.aa_sx * sf.aa_sy > 1 &&
++        (wpos_flags & ENG_WPOS_READS) && !(wpos_flags & ENG_WPOS_CONVERTED)) {
++        rsx_fp_note_unconverted_wpos(sf.aa_sx, sf.aa_sy);
++    }
+ 
+     /* Textures before any pipeline or target binding: a cache refresh can
+      * replace a resource, and the backend is free to submit while doing it. */
+@@ -2540,10 +2581,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
+     memcpy(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf);
+ 
+-    /* The buffered fragment constants, then fp_alpha: the layout
+-     * rsx_fp_decompile_buffered_ex compiled the shader against. */
++    /* The buffered fragment constants, then fp_alpha, then fp_wpos for a
++     * program that uses WPOS or DDX/DDY: the layout
++     * rsx_fp_decompile_buffered_shadow_color_flags_ex compiled against. */
++    const int needs_wpos = (wpos_flags & ENG_WPOS_NEEDS_SLOT) != 0;
+     const u32 nslots = g.fp_constants.count ? g.fp_constants.count : 1u;
+-    const u32 fp_bytes = (nslots + 1u) * 16u;
++    const u32 fp_bytes = (nslots + 1u + (needs_wpos ? 1u : 0u)) * 16u;
+     if (g.fp_cb_cap < fp_bytes) {
+         u8* n = (u8*)realloc(g.fp_cb, fp_bytes);
+         if (!n) return;
+@@ -2556,6 +2599,26 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     { float* alpha = (float*)(g.fp_cb + nslots * 16u);
+       alpha[0] = rsx_fp_alpha_ref(rs.alpha_ref_raw, rs.alpha_ref_format);
+       alpha[1] = alpha[2] = alpha[3] = 0.0f; }
++    if (needs_wpos) {
++        /* PS3 window coordinates from the RSX sample-grid fragment position:
++         *   x = SV.x / aa_sx - (integer centre ? 0.5 : 0)
++         *   y = (origin == bottom ? window_h - SV.y / aa_sy
++         *                         : SV.y / aa_sy) - (integer ? 0.5 : 0)
++         * RPCS3's wpos_scale/wpos_bias (RSXDrawCommands /
++         * RSXFragmentPrologue.glsl get_wpos) modulo two disclosed
++         * deviations: the host sample-grid position is divided by the AA
++         * grid instead of resolution scaling, and derivatives are
++         * rescaled to logical pixels (no RPCS3 counterpart).
++         * The derivative helpers recover aa_sx/aa_sy from fp_wpos.x/y. */
++        rsx_dsp_shader_window sw;
++        rsx_dsp_get_shader_window(&g.rsx, &sw);
++        float* wp = (float*)(g.fp_cb + (nslots + 1u) * 16u);
++        const float pc = sw.pixel_center_integer ? 0.5f : 0.0f;
++        wp[0] = 1.0f / (float)sf.aa_sx;
++        wp[1] = (sw.origin_bottom ? -1.0f : 1.0f) / (float)sf.aa_sy;
++        wp[2] = -pc;
++        wp[3] = (sw.origin_bottom ? (float)sw.height : 0.0f) - pc;
++    }
+ 
+     pd_note(targets, n_targets, zslot, &rs, pipeline, tex_mask);
+ 
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 42d1bef..4cd48e7 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -332,15 +332,17 @@ static void decode_src(u32 w, int abs_bit, Src* s)
+ }
+ 
+ /* HLSL expression for the interpolated input selected by OPDEST.INPUT_SRC.
+- * The backend's passthrough VS forwards COL0/COL1/FOG/TEXCOORD0..7; WPOS maps
+- * to SV_POSITION (screen-space — an approximation of the RSX window coord). */
+-static const char* input_expr(u32 input_src)
++ * The backend's passthrough VS forwards COL0/COL1/FOG/TEXCOORD0..7. WPOS is
++ * SV_POSITION in host sample-grid pixels; with wpos_convert it goes through
++ * the PS3 window-coordinate helper (window origin/height and AA grid scale,
++ * see docs/WPOS_FIX.md). */
++static const char* input_expr(u32 input_src, int wpos_convert)
+ {
+     static const char* tc[8] = {
+         "input.tc0", "input.tc1", "input.tc2", "input.tc3",
+         "input.tc4", "input.tc5", "input.tc6", "input.tc7" };
+     switch (input_src) {
+-    case 0x0: return "input.position"; /* WPOS */
++    case 0x0: return wpos_convert ? "_rsx_wpos(input.position)" : "input.position"; /* WPOS */
+     /* RSX clamps fragment color-input reads before swizzle/abs/negate.
+      * Texture coordinates and the vertex output registers remain unbounded. */
+     case 0x1: return "saturate(input.col0)"; /* COL0 */
+@@ -354,13 +356,14 @@ static const char* input_expr(u32 input_src)
+ 
+ /* Build the swizzled/negated/abs'd HLSL for one source into `buf`. */
+ static void emit_src(const Src* s, u32 input_src, const float* k, int has_k,
+-                     int buffered, u32 constant_slot, char* buf, u32 bufsz)
++                     int buffered, u32 constant_slot, int wpos_convert,
++                     char* buf, u32 bufsz)
+ {
+     char base[96];
+     if (s->type == FP_REG_TYPE_TEMP) {
+         snprintf(base, sizeof(base), "%s[%u]", s->half ? "h" : "r", s->index);
+     } else if (s->type == FP_REG_TYPE_INPUT) {
+-        snprintf(base, sizeof(base), "%s", input_expr(input_src));
++        snprintf(base, sizeof(base), "%s", input_expr(input_src, wpos_convert));
+     } else { /* CONST */
+         if (buffered && has_k)
+             snprintf(
+@@ -527,6 +530,93 @@ u32 rsx_fp_texture_gamma_units(const u8* ucode, u32 max_bytes,
+     return 0;
+ }
+ 
++/* Which source operands an opcode's emitted expression actually reads:
++ * bit 0 = src0, bit 1 = src1, bit 2 = src2. A WPOS input in an unused source
++ * slot is not an emitted WPOS read (and must not trigger the AA diagnostic). */
++static int fp_opcode_src_mask(u32 op)
++{
++    switch (op) {
++    case OP_MOV: case OP_FRC: case OP_FLR: case OP_RCP: case OP_RSQ:
++    case OP_EX2: case OP_LG2: case OP_COS: case OP_SIN: case OP_NRM:
++    case OP_LIF: case OP_DDX: case OP_DDY: case OP_PK4UB: case OP_UP4UB:
++    case OP_PKG: case OP_UPG: case OP_PK4B: case OP_UP4B: case OP_PK2US:
++    case OP_UP2US: case OP_PK2H: case OP_UP2H: case OP_TEX: case OP_TXP:
++        return 1;
++    case OP_MUL: case OP_ADD: case OP_DP3: case OP_DP4: case OP_MIN:
++    case OP_MAX: case OP_SLT: case OP_SGE: case OP_SLE: case OP_SGT:
++    case OP_SNE: case OP_SEQ: case OP_POW: case OP_DIV: case OP_DIVSQ:
++    case OP_DP2: case OP_TXB: case OP_TXL:
++        return 3;
++    case OP_MAD: case OP_LRP:
++        return 7;
++    default:
++        return 0;
++    }
++}
++
++/* Which PS3-window features a program needs from the fragment preamble.
++ * Mirrors the decompiler's instruction walk (inline CONST slots consumed). */
++static void fp_scan_window_uses(const u8* ucode, u32 max_bytes,
++                                int* out_wpos, int* out_deriv)
++{
++    *out_wpos = 0;
++    *out_deriv = 0;
++    if (!ucode) return;
++    for (u32 off = 0; off + 16 <= max_bytes;) {
++        const u32 w0 = rsx_fp_read_word(ucode + off);
++        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
++        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
++        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
++        off += 16;
++        const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
++        const u32 input_src = (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT;
++        if (!(w2 & FP_BRANCH)) {
++            if (op == OP_DDX || op == OP_DDY) *out_deriv = 1;
++            const int sm = fp_opcode_src_mask(op);
++            if (sm && input_src == 0) {
++                if (((sm & 1) &&
++                     (((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_INPUT)) ||
++                    ((sm & 2) &&
++                     (((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_INPUT)) ||
++                    ((sm & 4) &&
++                     (((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_INPUT)))
++                    *out_wpos = 1;
++            }
++        }
++        if (fp_instruction_has_constant(w1, w2, w3)) {
++            if (off + 16 > max_bytes) break;
++            off += 16;
++        }
++        if (w0 & FP_END) break;
++    }
++}
++
++int rsx_fp_uses_wpos(const u8* ucode, u32 max_bytes)
++{
++    int wpos = 0, deriv = 0;
++    fp_scan_window_uses(ucode, max_bytes, &wpos, &deriv);
++    return wpos;
++}
++
++int rsx_fp_uses_derivatives(const u8* ucode, u32 max_bytes)
++{
++    int wpos = 0, deriv = 0;
++    fp_scan_window_uses(ucode, max_bytes, &wpos, &deriv);
++    return deriv;
++}
++
++/* One-time diagnostic for a draw path that has no PS3 window conversion and
++ * runs a WPOS-reading fragment program on an antialiased target. */
++void rsx_fp_note_unconverted_wpos(u32 aa_sx, u32 aa_sy)
++{
++    static int noted;
++    if (noted) return;
++    noted = 1;
++    ps3_log_errf("[RSX fp] fragment program reads WPOS on a %ux%u AA target "
++                 "without PS3 window-coordinate conversion; screen-space UVs "
++                 "and deferred lighting will be wrong\n", aa_sx, aa_sy);
++}
++
+ static void fp_gamma_helper(Out* out)
+ {
+     out_puts(out,
+@@ -546,9 +636,11 @@ static void fp_gamma_helper(Out* out)
+ static int rsx_fp_decompile_internal(
+     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
+     int buffered, const rsx_fp_shadow_desc* shadow, const u8 gamma_masks[16],
+-    char* out, u32 out_size, u32* out_constant_count)
++    u32 flags, char* out, u32 out_size, u32* out_constant_count)
+ {
+     if (!ucode || !out || out_size == 0) return -1;
++    if ((flags & RSX_FP_DECOMPILE_FLAG_WPOS) && !buffered) return -1;
++    const int wpos_convert = (flags & RSX_FP_DECOMPILE_FLAG_WPOS) != 0;
+     const u32 gamma_units = rsx_fp_texture_gamma_units(ucode, max_bytes, gamma_masks);
+ 
+     const u32 sampled_units = rsx_fp_texture_units(ucode, max_bytes);
+@@ -691,13 +783,13 @@ static int rsx_fp_decompile_internal(
+ 
+         char a[200], b[200], c[200];
+         emit_src(
+-            &s0, input_src, k, has_k, buffered, constant_slot,
++            &s0, input_src, k, has_k, buffered, constant_slot, wpos_convert,
+             a, sizeof(a));
+         emit_src(
+-            &s1, input_src, k, has_k, buffered, constant_slot,
++            &s1, input_src, k, has_k, buffered, constant_slot, wpos_convert,
+             b, sizeof(b));
+         emit_src(
+-            &s2, input_src, k, has_k, buffered, constant_slot,
++            &s2, input_src, k, has_k, buffered, constant_slot, wpos_convert,
+             c, sizeof(c));
+         if (has_k)
+             constant_slot++;
+@@ -788,8 +880,12 @@ static int rsx_fp_decompile_internal(
+          * coverage: dropping them left r0.x/r0.y holding stale position
+          * values and smeared every glyph. HLSL ps_5_0 and glslang/spirv-cross
+          * both provide ddx()/ddy() directly. */
+-        case OP_DDX: snprintf(rhs, sizeof(rhs), "ddx(%s)", a); break;
+-        case OP_DDY: snprintf(rhs, sizeof(rhs), "ddy(%s)", a); break;
++        case OP_DDX:
++            snprintf(rhs, sizeof(rhs), wpos_convert ? "_rsx_ddx(%s)" : "ddx(%s)", a);
++            break;
++        case OP_DDY:
++            snprintf(rhs, sizeof(rhs), wpos_convert ? "_rsx_ddy(%s)" : "ddy(%s)", a);
++            break;
+         case OP_RCP: snprintf(rhs, sizeof(rhs), "(1.0 / (%s).x)", a); break;
+         /* Pack/unpack (RPCS3 FragmentProgramDecompiler PK/UP cases and the pkg/upg
+          * builtins): the packed word is a scalar that replicates. */
+@@ -1088,6 +1184,18 @@ static int rsx_fp_decompile_internal(
+         out_puts(&o, "    return _out;\n}\n");
+     }
+ 
++    /* WPOS/derivative helpers and their extra PSConstants field exist only
++     * for programs that actually use them, so every other program's HLSL is
++     * byte-identical to the decompiler before the conversion support. The
++     * body is already emitted, so its own text is the authoritative answer. */
++    int uses_wpos_convert = 0, uses_deriv_convert = 0;
++    if (wpos_convert) {
++        uses_wpos_convert = strstr(out, "_rsx_wpos(") != NULL;
++        uses_deriv_convert = strstr(out, "_rsx_ddx(") != NULL ||
++                             strstr(out, "_rsx_ddy(") != NULL;
++    }
++    const int needs_fp_wpos = uses_wpos_convert || uses_deriv_convert;
++
+     /* Preamble: PSInput matches the backend's placeholder layout; temp/half
+      * register files; texture+sampler banks for TEX. Built here, in front of
+      * the body, now that the return type is known. */
+@@ -1119,16 +1227,34 @@ static int rsx_fp_decompile_internal(
+         "SamplerState rsx_samp[16] : register(s0);\n"
+     );
+     if (buffered) {
+-        char constants_decl[192];
+-        snprintf(
+-            constants_decl, sizeof(constants_decl),
+-            "cbuffer PSConstants : register(b1) {\n"
+-            "    float4 fp_constants[%u];\n"
+-            "    float4 fp_alpha;\n"
+-            "};\n",
+-            buffered_constant_count ? buffered_constant_count : 1u);
++        char constants_decl[256];
++        if (needs_fp_wpos)
++            snprintf(
++                constants_decl, sizeof(constants_decl),
++                "cbuffer PSConstants : register(b1) {\n"
++                "    float4 fp_constants[%u];\n"
++                "    float4 fp_alpha;\n"
++                "    float4 fp_wpos;\n"
++                "};\n",
++                buffered_constant_count ? buffered_constant_count : 1u);
++        else
++            snprintf(
++                constants_decl, sizeof(constants_decl),
++                "cbuffer PSConstants : register(b1) {\n"
++                "    float4 fp_constants[%u];\n"
++                "    float4 fp_alpha;\n"
++                "};\n",
++                buffered_constant_count ? buffered_constant_count : 1u);
+         out_puts(&p, constants_decl);
+     }
++    if (uses_wpos_convert) out_puts(&p,
++        "float4 _rsx_wpos(float4 p) {\n"
++        "    return float4(p.x * fp_wpos.x + fp_wpos.z, "
++        "p.y * fp_wpos.y + fp_wpos.w, p.z, p.w);\n"
++        "}\n");
++    if (uses_deriv_convert) out_puts(&p,
++        "float4 _rsx_ddx(float4 v) { return ddx(v) * (1.0 / fp_wpos.x); }\n"
++        "float4 _rsx_ddy(float4 v) { return ddy(v) * abs(1.0 / fp_wpos.y); }\n");
+     if (shadow) for (u32 u = 0; u < 16; u++)
+         if ((sampled_units & (1u << u)) && shadow[u].enabled)
+             fp_shadow_helper(&p, u, tex_cube_mask, &shadow[u]);
+@@ -1178,7 +1304,8 @@ int rsx_fp_decompile_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
+                         u32 tex_cube_mask, char* out, u32 out_size)
+ {
+     return rsx_fp_decompile_internal(
+-        ucode, max_bytes, ctrl, tex_cube_mask, 0, NULL, NULL, out, out_size, NULL);
++        ucode, max_bytes, ctrl, tex_cube_mask, 0, NULL, NULL, 0u,
++        out, out_size, NULL);
+ }
+ 
+ int rsx_fp_decompile_buffered_ex(
+@@ -1186,8 +1313,8 @@ int rsx_fp_decompile_buffered_ex(
+     char* out, u32 out_size, u32* out_constant_count)
+ {
+     return rsx_fp_decompile_internal(
+-        ucode, max_bytes, ctrl, tex_cube_mask, 1, NULL, NULL, out, out_size,
+-        out_constant_count);
++        ucode, max_bytes, ctrl, tex_cube_mask, 1, NULL, NULL, 0u,
++        out, out_size, out_constant_count);
+ }
+ 
+ int rsx_fp_decompile_buffered_shadow_ex(
+@@ -1196,7 +1323,7 @@ int rsx_fp_decompile_buffered_shadow_ex(
+     char* out, u32 out_size, u32* out_constant_count)
+ {
+     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask,
+-        1, shadow, NULL, out, out_size, out_constant_count);
++        1, shadow, NULL, 0u, out, out_size, out_constant_count);
+ }
+ 
+ int rsx_fp_decompile_buffered_shadow_color_ex(
+@@ -1205,7 +1332,24 @@ int rsx_fp_decompile_buffered_shadow_color_ex(
+     char* out, u32 out_size, u32* out_constant_count)
+ {
+     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask,
+-        1, shadow, gamma_masks, out, out_size, out_constant_count);
++        1, shadow, gamma_masks, 0u, out, out_size, out_constant_count);
++}
++
++int rsx_fp_decompile_buffered_flags_ex(
++    const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
++    u32 flags, char* out, u32 out_size, u32* out_constant_count)
++{
++    return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask,
++        1, NULL, NULL, flags, out, out_size, out_constant_count);
++}
++
++int rsx_fp_decompile_buffered_shadow_color_flags_ex(
++    const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
++    const rsx_fp_shadow_desc shadow[16], const u8 gamma_masks[16],
++    u32 flags, char* out, u32 out_size, u32* out_constant_count)
++{
++    return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask,
++        1, shadow, gamma_masks, flags, out, out_size, out_constant_count);
+ }
+ 
+ static float fp_half_to_float(u16 h)
+@@ -1596,5 +1740,5 @@ int rsx_fp_decompile_buffered_color_ex(
+     const u8 gamma_masks[16], char* out, u32 out_size, u32* out_constant_count)
+ {
+     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask,
+-        1, NULL, gamma_masks, out, out_size, out_constant_count);
++        1, NULL, gamma_masks, 0u, out, out_size, out_constant_count);
+ }
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index e012255..ce54f83 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -201,6 +201,29 @@ int rsx_fp_decompile_buffered_shadow_color_ex(
+     const rsx_fp_shadow_desc shadow[16], const u8 gamma_masks[16],
+     char* out, u32 out_size, u32* out_constant_count);
+ 
++/* PS3 window-coordinate conversion for WPOS and screen-space derivatives.
++ * RSX_FP_DECOMPILE_FLAG_WPOS makes a WPOS input read emit
++ * _rsx_wpos(input.position) (window origin/height, AA sample grid and pixel
++ * centre from the trailing fp_wpos float4 in PSConstants) and makes DDX/DDY
++ * scale by the AA grid so derivatives stay per logical pixel. Requires
++ * buffered mode. The helper, cbuffer field and derivative scaling are emitted
++ * only when the program actually reads WPOS or uses DDX/DDY; every other
++ * program is byte-identical to the same call without the flag. */
++#define RSX_FP_DECOMPILE_FLAG_WPOS 0x1u
++int rsx_fp_decompile_buffered_flags_ex(
++    const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
++    u32 flags, char* out, u32 out_size, u32* out_constant_count);
++int rsx_fp_decompile_buffered_shadow_color_flags_ex(
++    const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
++    const rsx_fp_shadow_desc shadow[16], const u8 gamma_masks[16],
++    u32 flags, char* out, u32 out_size, u32* out_constant_count);
++
++/* Static scans used by the shared engine/backends for constant layout, the
++ * pipeline key and the one-time unconverted-WPOS diagnostic. */
++int rsx_fp_uses_wpos(const u8* ucode, u32 max_bytes);
++int rsx_fp_uses_derivatives(const u8* ucode, u32 max_bytes);
++void rsx_fp_note_unconverted_wpos(u32 aa_sx, u32 aa_sy);
++
+ /* Return the mnemonic for an NV40 fragment opcode (or "?" if unknown).
+  * Useful for disassembly/logging. */
+ const char* rsx_fp_opcode_name(u32 opcode);
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+index dd3d7cb..bbac9b2 100644
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -886,6 +886,14 @@ static int fp_slot_for(const rsx_state* st, const u8** uc, u32 cube_mask)
+                                           st->shader_program & ~3u);
+     if (off == 0xFFFFFFFFu) return -1;
+     *uc = vm_base + off;
++    /* This legacy vtable path does not apply the shared engine's PS3 WPOS
++     * conversion; report the one combination that is visibly wrong. */
++    {
++        const u32 aa = (st->surface_format >> 12) & 0xFu;
++        if (aa >= 3u && aa <= 5u &&
++            rsx_fp_uses_wpos(*uc, MTL_FP_MAX_BYTES))
++            rsx_fp_note_unconverted_wpos(2u, (aa == 4u || aa == 5u) ? 2u : 1u);
++    }
+ 
+     u64 key = rsx_fp_structural_hash(*uc, MTL_FP_MAX_BYTES, 1469598103934665603ull);
+     if (!key) return -1;                    /* malformed or unterminated */
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 881eeec..f33548d 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -1371,6 +1371,14 @@ static int vk_fp_slot(const rsx_state* st, const u8** uc)
+                                           st->shader_program & ~3u);
+     if (off == 0xFFFFFFFFu) return -1;
+     *uc = vm_base + off;
++    /* This legacy vtable path does not apply the shared engine's PS3 WPOS
++     * conversion; report the one combination that is visibly wrong. */
++    {
++        const u32 aa = (st->surface_format >> 12) & 0xFu;
++        if (aa >= 3u && aa <= 5u &&
++            rsx_fp_uses_wpos(*uc, VK_FP_MAX_BYTES))
++            rsx_fp_note_unconverted_wpos(2u, (aa == 4u || aa == 5u) ? 2u : 1u);
++    }
+     u64 key = rsx_fp_structural_hash(*uc, VK_FP_MAX_BYTES, 1469598103934665603ull);
+     if (!key) return -1;                       /* malformed or unterminated */
+     const u32 ctrl     = st->shader_control;
+@@ -1547,8 +1555,10 @@ static int vk_guest_init(void)
+                                         .setLayoutCount = 1, .pSetLayouts = &s_g.set_layout };
+     VK_CHECK(pvkCreatePipelineLayout(s_vk.device, &plci, NULL, &s_g.pipe_layout),
+              "vkCreatePipelineLayout(guest)");
++    /* +2 slots: fp_alpha and the trailing fp_wpos of a WPOS/derivative
++     * fragment program (see docs/WPOS_FIX.md). */
+     if (vk_create_host_buffer(&s_g.ubo,
+-                              s_g.ps_off + (RSX_FP_MAX_INLINE_CONSTANTS + 1u) * 16u,
++                              s_g.ps_off + (RSX_FP_MAX_INLINE_CONSTANTS + 2u) * 16u,
+                               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_g.ubo.coherent) {
+         VK_LOG("guest programs: no host-coherent uniform memory\n");
+         return -1;
+diff --git a/libs/video/tests/test_fp_decompiler.c b/libs/video/tests/test_fp_decompiler.c
+index 6e42abb..712e443 100644
+--- a/libs/video/tests/test_fp_decompiler.c
++++ b/libs/video/tests/test_fp_decompiler.c
+@@ -392,6 +392,101 @@ int main(void)
+         check("no_depth_export_entry", hlsl, "float4 main(PSInput input) : SV_TARGET {");
+     }
+ 
++    /* Test 12: PS3 window-coordinate WPOS conversion. The default API keeps
++     * WPOS as raw SV_POSITION; the engine's WPOS flag emits the helper and
++     * its fp_wpos constants slot, with no derivative helper for a program
++     * that does not use DDX/DDY. */
++    {
++        u8 prog[16];
++        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL | INSRC(0) | END); /* MOV r0, WPOS */
++        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
++        put_word(prog + 8, 0);
++        put_word(prog + 12, 0);
++        u32 nk = 0;
++        check_true("wpos_scan",
++                   rsx_fp_uses_wpos(prog, sizeof prog) &&
++                   !rsx_fp_uses_derivatives(prog, sizeof prog));
++        rsx_fp_decompile_buffered_flags_ex(prog, sizeof prog, CTRL_32BIT, 0,
++                                           0u, hlsl, sizeof(hlsl), &nk);
++        check("wpos_legacy_raw", hlsl, "(input.position).xyzw");
++        check_absent("wpos_legacy_no_helper", hlsl, "_rsx_wpos(");
++        check_absent("wpos_legacy_no_field", hlsl, "fp_wpos");
++
++        rsx_fp_decompile_buffered_flags_ex(prog, sizeof prog, CTRL_32BIT, 0,
++                                           RSX_FP_DECOMPILE_FLAG_WPOS,
++                                           hlsl, sizeof(hlsl), &nk);
++        check("wpos_converted_read", hlsl, "(_rsx_wpos(input.position)).xyzw");
++        check("wpos_helper_x", hlsl, "p.x * fp_wpos.x + fp_wpos.z");
++        check("wpos_helper_y", hlsl, "p.y * fp_wpos.y + fp_wpos.w");
++        check("wpos_helper_zw", hlsl, "p.z, p.w);");
++        check("wpos_cbuffer_field", hlsl,
++              "    float4 fp_alpha;\n"
++              "    float4 fp_wpos;\n"
++              "};\n");
++        check_absent("wpos_no_deriv_helper", hlsl, "_rsx_ddx(");
++    }
++
++    /* Test 13: derivative scaling under the same flag. DDX/DDY become
++     * per-logical-pixel derivatives by multiplying the sample-grid
++     * derivative by aa_sx/aa_sy (recovered from fp_wpos), even when the
++     * program does not read WPOS. Without the flag the old ddx()/ddy()
++     * text is byte-identical. */
++    {
++        u8 prog[48];
++        put_word(prog +  0, OPC(0x15) | OUTMASK_ALL | OUTREG(0)); /* DDX */
++        put_word(prog +  4, T_TEMP | REG(0) | SWZ_IDENT | EXEC_ALWAYS);
++        put_word(prog +  8, 0);
++        put_word(prog + 12, 0);
++        put_word(prog + 16, OPC(0x16) | OUTMASK_ALL | OUTREG(1) | END); /* DDY */
++        put_word(prog + 20, T_TEMP | REG(0) | SWZ_IDENT | EXEC_ALWAYS);
++        put_word(prog + 24, 0);
++        put_word(prog + 28, 0);
++        u32 nk = 0;
++        check_true("deriv_scan",
++                   !rsx_fp_uses_wpos(prog, sizeof prog) &&
++                   rsx_fp_uses_derivatives(prog, sizeof prog));
++        rsx_fp_decompile_buffered_flags_ex(prog, sizeof prog, CTRL_32BIT, 0,
++                                           0u, hlsl, sizeof(hlsl), &nk);
++        check("deriv_legacy_ddx", hlsl, "ddx((r[0]).xyzw)");
++        check("deriv_legacy_ddy", hlsl, "ddy((r[0]).xyzw)");
++        check_absent("deriv_legacy_no_field", hlsl, "fp_wpos");
++
++        rsx_fp_decompile_buffered_flags_ex(prog, sizeof prog, CTRL_32BIT, 0,
++                                           RSX_FP_DECOMPILE_FLAG_WPOS,
++                                           hlsl, sizeof(hlsl), &nk);
++        check("deriv_scaled_ddx", hlsl, "_rsx_ddx((r[0]).xyzw)");
++        check("deriv_scaled_ddy", hlsl, "_rsx_ddy((r[0]).xyzw)");
++        check("deriv_ddx_helper", hlsl,
++              "float4 _rsx_ddx(float4 v) { return ddx(v) * (1.0 / fp_wpos.x); }");
++        check("deriv_ddy_helper", hlsl,
++              "float4 _rsx_ddy(float4 v) { return ddy(v) * abs(1.0 / fp_wpos.y); }");
++        check("deriv_cbuffer_field", hlsl,
++              "    float4 fp_alpha;\n"
++              "    float4 fp_wpos;\n"
++              "};\n");
++        check_absent("deriv_no_wpos_helper", hlsl, "float4 _rsx_wpos(");
++    }
++
++    /* Test 14: a program that reads neither WPOS nor DDX/DDY is byte-
++     * identical with and without the flag, so unaffected shaders see no
++     * source change and no cache churn. */
++    {
++        u8 prog[16];
++        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL | INSRC(1) | END); /* MOV r0, COL0 */
++        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
++        put_word(prog + 8, 0);
++        put_word(prog + 12, 0);
++        char plain[16384], flagged[16384];
++        u32 nk0 = 0, nk1 = 0;
++        int n0 = rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0,
++                                              plain, sizeof(plain), &nk0);
++        int n1 = rsx_fp_decompile_buffered_flags_ex(
++                     prog, sizeof prog, CTRL_32BIT, 0,
++                     RSX_FP_DECOMPILE_FLAG_WPOS, flagged, sizeof(flagged), &nk1);
++        check_true("non_wpos_byte_identical",
++                   n0 == n1 && n0 > 0 && nk0 == nk1 && strcmp(plain, flagged) == 0);
++    }
++
+     printf("\n===========================================\n");
+     printf("Results: %d passed, %d failed\n", g_pass, g_fail);
+     return g_fail ? 1 : 0;
+diff --git a/libs/video/tests/test_rsx_draw_engine.c b/libs/video/tests/test_rsx_draw_engine.c
+index 117efa0..4da3541 100644
+--- a/libs/video/tests/test_rsx_draw_engine.c
++++ b/libs/video/tests/test_rsx_draw_engine.c
+@@ -14,6 +14,7 @@
+  */
+ #include "rsx_draw_engine.h"
+ #include "rsx_primitives.h"   /* RSX_PRIMITIVE_* */
++#include "../rsx_test_programs.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -97,6 +98,9 @@ typedef struct {
+     int n_depth_readback;
+     u32 color_w, color_h;         /* size of the last colour surface created */
+     float vp_xf[8];               /* viewport epilogue after the VS constants */
++    char last_ps_hlsl[8192];      /* fragment HLSL of the last pipeline built */
++    u8 last_ps_cb[512];           /* last PSConstants bytes bound */
++    u32 last_ps_cb_bytes;
+ } StubState;
+ 
+ static StubState stub;
+@@ -173,6 +177,8 @@ static u32 stub_pipeline_create(void* u, const char* vs, const char* ps,
+     if (!vs || !ps || !*vs || !*ps) return 0;
+     stub.n_pipeline_create++;
+     stub.pipeline_rt_count = rt_count;
++    if (ps) snprintf(stub.last_ps_hlsl, sizeof stub.last_ps_hlsl, "%s", ps);
++    else stub.last_ps_hlsl[0] = '\0';
+     return stub_handle();
+ }
+ 
+@@ -194,7 +200,13 @@ static void stub_bind_vs(void* u, const void* d, u32 n)
+     if (d && n >= RSX_DSP_NUM_CONSTANTS * 16u + sizeof stub.vp_xf)
+         memcpy(stub.vp_xf, (const u8*)d + RSX_DSP_NUM_CONSTANTS * 16u, sizeof stub.vp_xf);
+ }
+-static void stub_bind_ps(void* u, const void* d, u32 n) { (void)u; (void)d; (void)n; }
++static void stub_bind_ps(void* u, const void* d, u32 n)
++{
++    (void)u;
++    stub.last_ps_cb_bytes = n;
++    if (d && n) memcpy(stub.last_ps_cb, d,
++                       n < sizeof stub.last_ps_cb ? n : sizeof stub.last_ps_cb);
++}
+ 
+ static void stub_bind_textures(void* u, const u32* tex,
+                                const rsx_be_sampler_desc* smp, u32 mask)
+@@ -373,6 +385,12 @@ static const rsx_draw_backend g_stub_backend = {
+ #define M_CLEAR_BUFFERS       0x1D94
+ #define M_VP_UPLOAD_CONST_ID  0x1EFC
+ #define M_VP_UPLOAD_CONST     0x1F00
++#define M_VP_UPLOAD_FROM_ID   0x1E9C
++#define M_VP_START            0x1EA0
++#define M_FP_ACTIVE           0x08E4
++#define M_SHADER_CTRL         0x1D60
++#define M_SHADER_WINDOW       0x1D88
++#define M_SHADER_PACKER       0x1FEC
+ 
+ #define DMA_LOCAL  0xFEED0000u
+ #define DMA_MAIN   0xFEED0001u
+@@ -1392,6 +1410,162 @@ static void test_immediate_packed_zero_and_inline(void)
+     engine_down();
+ }
+ 
++/* ---- 9c. PS3 WPOS window conversion ------------------------------------ */
++
++static void load_wpos_test_vp(void)
++{
++    u8 vp[32];
++    rsx_test_vp_mov_out(vp +  0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++    rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 1);
++    m(M_VP_UPLOAD_FROM_ID, 0);
++    for (u32 i = 0; i < 8; i++) {
++        u32 w; memcpy(&w, vp + i * 4, 4);
++        m(0xB80 + i * 4, w);
++    }
++    m(M_VP_START, 0);
++}
++
++static void wpos_consts(float out[4])
++{
++    memcpy(out, stub.last_ps_cb + 32, 16);
++}
++
++static void test_wpos_conversion(void)
++{
++    printf("-- WPOS conversion\n");
++    engine_up();
++    load_wpos_test_vp();
++    m(M_SHADER_CTRL, 0x40);        /* 32-bit exports (r0) */
++    m(M_SHADER_PACKER, 0);
++    /* MOV r0, WPOS: WPOS is fragment input register 0 (INPUT_SRC 0). */
++    rsx_test_fp_instr(vm_base + 0x60000,
++        RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
++        RSX_TEST_FP_INSRC(0) | RSX_TEST_FP_END,
++        RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++    m(M_FP_ACTIVE, 0x60002);
++
++    /* LBP's lighting target: 1280x720 logical, 2x1 AA (2560x720 sample grid),
++     * SET_SHADER_WINDOW = 0x12D0 (height 720, origin BOTTOM, centre HALF). */
++    m(M_SURFACE_FORMAT, 8u | (3u << 12));
++    m(M_SURFACE_CLIP_H, 1280u << 16);
++    m(M_SURFACE_CLIP_V, 720u << 16);
++    m(M_COLOR_A_OFFSET, 0x80000u);
++    m(M_SHADER_WINDOW, 720u | (1u << 12));
++    draw_triangle();
++
++    CHECK(stub.n_pipeline_create == 1, "the WPOS fragment program builds a pipeline");
++    CHECK(strstr(stub.last_ps_hlsl, "_rsx_wpos(input.position)") != NULL,
++          "WPOS read goes through the PS3 window-coordinate helper");
++    CHECK(strstr(stub.last_ps_hlsl, "p.x * fp_wpos.x + fp_wpos.z") != NULL &&
++          strstr(stub.last_ps_hlsl, "p.y * fp_wpos.y + fp_wpos.w") != NULL,
++          "helper scales and biases SV_Position");
++    CHECK(strstr(stub.last_ps_hlsl, "    float4 fp_wpos;\n};") != NULL,
++          "PSConstants carries the trailing fp_wpos slot");
++    CHECK(stub.last_ps_cb_bytes == 48u,
++          "WPOS program sends constants + fp_alpha + fp_wpos (%u bytes)",
++          stub.last_ps_cb_bytes);
++    float w[4]; wpos_consts(w);
++    CHECK(w[0] == 0.5f && w[1] == -1.0f && w[2] == 0.0f && w[3] == 720.0f,
++          "2x1 AA bottom-origin window: fp_wpos = (%g, %g, %g, %g)",
++          w[0], w[1], w[2], w[3]);
++    CHECK(stub.color_w == 2560u && stub.color_h == 720u,
++          "the target is the 2560x720 sample grid (%ux%u)", stub.color_w, stub.color_h);
++    const u32 wpos_pipe = stub.bound_pipeline;
++
++    /* Window origin/height and AA grid are per-draw constants, never a new
++     * pipeline variant. Origin TOP: y is +SV.y/aa_sy with no height bias. */
++    m(M_SHADER_WINDOW, 720u);
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == 1,
++          "window origin change reuses the pipeline (%d)", stub.n_pipeline_create);
++    wpos_consts(w);
++    CHECK(w[0] == 0.5f && w[1] == 1.0f && w[2] == 0.0f && w[3] == 0.0f,
++          "2x1 AA top-origin window: fp_wpos = (%g, %g, %g, %g)",
++          w[0], w[1], w[2], w[3]);
++
++    /* Pixel center INTEGER subtracts 0.5 from both axes (RPCS3 wpos_bias). */
++    m(M_SHADER_WINDOW, 720u | (1u << 12) | (1u << 16));
++    draw_triangle();
++    wpos_consts(w);
++    CHECK(stub.n_pipeline_create == 1, "pixel-centre change reuses the pipeline");
++    CHECK(w[0] == 0.5f && w[1] == -1.0f && w[2] == -0.5f && w[3] == 719.5f,
++          "2x1 AA integer-centre bottom: fp_wpos = (%g, %g, %g, %g)",
++          w[0], w[1], w[2], w[3]);
++
++    /* 2x2 AA (SQUARE_CENTERED_4): both axes divide by 2. */
++    m(M_SURFACE_FORMAT, 8u | (4u << 12));
++    m(M_SHADER_WINDOW, 720u | (1u << 12));
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == 1,
++          "2x2 AA reuses the same pipeline, only constants change (%d)",
++          stub.n_pipeline_create);
++    CHECK(stub.color_w == 2560u && stub.color_h == 1440u,
++          "the same logical target becomes 2560x1440 samples (%ux%u)",
++          stub.color_w, stub.color_h);
++    wpos_consts(w);
++    CHECK(w[0] == 0.5f && w[1] == -0.5f && w[2] == 0.0f && w[3] == 720.0f,
++          "2x2 AA bottom-origin: fp_wpos = (%g, %g, %g, %g)",
++          w[0], w[1], w[2], w[3]);
++
++    /* No AA: x/y scale 1 (origin bottom still flips y). */
++    m(M_SURFACE_FORMAT, 8u);
++    draw_triangle();
++    wpos_consts(w);
++    CHECK(stub.n_pipeline_create == 1 &&
++          w[0] == 1.0f && w[1] == -1.0f && w[2] == 0.0f && w[3] == 720.0f,
++          "no AA scale: fp_wpos = (%g, %g, %g, %g)",
++          w[0], w[1], w[2], w[3]);
++
++    /* The bottom-origin bias is the SET_SHADER_WINDOW height, not whatever
++     * the render target happens to be. */
++    m(M_SHADER_WINDOW, 360u | (1u << 12));
++    draw_triangle();
++    wpos_consts(w);
++    CHECK(stub.n_pipeline_create == 1 && w[3] == 360.0f,
++          "window height comes from SET_SHADER_WINDOW (%g)", w[3]);
++    m(M_SHADER_WINDOW, 720u | (1u << 12));
++
++    /* A program that reads neither WPOS nor DDX/DDY gets none of this: no
++     * helper, no cbuffer slot, and its own ordinary pipeline. */
++    rsx_test_fp_mov_r0_col0(vm_base + 0x60040, RSX_TEST_FP_SWZ_IDENT);
++    m(M_FP_ACTIVE, 0x60042);
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == 2 &&
++          strstr(stub.last_ps_hlsl, "fp_wpos") == NULL &&
++          strstr(stub.last_ps_hlsl, "_rsx_wpos") == NULL,
++          "a non-WPOS program has no helper or fp_wpos field (pipelines %d)",
++          stub.n_pipeline_create);
++    CHECK(stub.last_ps_cb_bytes == 32u,
++          "a non-WPOS program keeps the two-slot PSConstants block (%u bytes)",
++          stub.last_ps_cb_bytes);
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == 2, "the ordinary program reuses its pipeline");
++    m(M_FP_ACTIVE, 0x60002);
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == 2 && stub.bound_pipeline == wpos_pipe &&
++          stub.last_ps_cb_bytes == 48u,
++          "switching back reuses the converted WPOS pipeline");
++
++    /* DDX/DDY without a WPOS read still scale by the AA grid, so it also
++     * gets fp_wpos and the derivative helpers. */
++    rsx_test_fp_instr(vm_base + 0x60080,
++        RSX_TEST_FP_OPC(0x15) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_END,
++        RSX_TEST_FP_SWZ_IDENT);
++    m(M_FP_ACTIVE, 0x60082);
++    draw_triangle();
++    CHECK(stub.n_pipeline_create == 3 &&
++          strstr(stub.last_ps_hlsl, "_rsx_ddx((r[0]).xyzw)") != NULL &&
++          strstr(stub.last_ps_hlsl,
++                 "ddx(v) * (1.0 / fp_wpos.x)") != NULL &&
++          strstr(stub.last_ps_hlsl, "fp_wpos") != NULL,
++          "a derivative-only program scales DDX by aa_sx");
++    CHECK(stub.last_ps_cb_bytes == 48u,
++          "a derivative-only program also sends fp_wpos (%u bytes)",
++          stub.last_ps_cb_bytes);
++
++    engine_down();
++}
++
+ int main(void)
+ {
+     vm_base = (u8*)calloc(1, GUEST_BYTES);
+@@ -1419,6 +1593,7 @@ int main(void)
+     test_inline_array();
+     test_depth_clear_value();
+     test_antialiased_surface();
++    test_wpos_conversion();
+     test_depth_read_as_color();
+     test_color_read_as_float();
+     test_immediate_compositor();
+diff --git a/libs/video/tests/test_shader_msl.c b/libs/video/tests/test_shader_msl.c
+index bbab5b5..99fc8fa 100644
+--- a/libs/video/tests/test_shader_msl.c
++++ b/libs/video/tests/test_shader_msl.c
+@@ -305,6 +305,33 @@ int main(int argc, char** argv)
+         }
+     }
+ 
++    /* ---- WPOS conversion + derivative scaling through glslang ------------
++     * MOV r0, WPOS ; DDX r0, r0 (END), decompiled with the engine's WPOS
++     * flag. The helper and fp_wpos PSConstants field must parse and survive
++     * translation (the same glslang HLSL front end feeds both MSL and SPIR-V). */
++    {
++        u8 fp[32];
++        rsx_test_fp_instr(fp,
++            RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
++            RSX_TEST_FP_INSRC(0) | RSX_TEST_FP_OUTREG(0),
++            RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++        rsx_test_fp_instr(fp + 16,
++            RSX_TEST_FP_OPC(0x15 /* DDX */) | RSX_TEST_FP_MASK_XYZW |
++            RSX_TEST_FP_OUTREG(0) | RSX_TEST_FP_END,
++            RSX_TEST_FP_SWZ_IDENT);
++        check_count("WPOS FP",
++                    rsx_fp_decompile_buffered_flags_ex(
++                        fp, sizeof fp, 0x40u, 0, RSX_FP_DECOMPILE_FLAG_WPOS,
++                        g_hlsl, sizeof g_hlsl, NULL), 2);
++        check("WPOS FP HLSL", g_hlsl, "_rsx_wpos(input.position)");
++        check("WPOS FP HLSL", g_hlsl, "float4 fp_wpos;");
++        check("WPOS FP HLSL", g_hlsl, "_rsx_ddx((r[0]).xyzw)");
++        if (translate("WPOS FP", RSX_SHADER_STAGE_FRAGMENT) == 0) {
++            check("WPOS FP MSL", g_msl, "fragment ");
++            check("WPOS FP MSL", g_msl, "[[buffer(1)]]");
++        }
++    }
++
+     /* ---- fragment program writing TWO colour targets ---------------------
+      * MOV r0, COL0 ; MOV r2, COL0.zyxw (END). With 32-bit exports r0 is
+      * target A and r2 is target B, so the decompiler returns a struct of two

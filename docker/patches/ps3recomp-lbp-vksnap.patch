@@ -1,0 +1,2056 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index eb7c05e..e81baf3 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -880,6 +880,8 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+         return (slot < g.n_zdepths && g.zdepths[slot].handle) ? slot : ENG_INVALID;
+ 
+     eng_zdepth* z = &g.zdepths[slot];
++    if (z->snapshot) g.be->texture_release(g.be->user, z->snapshot);
++    if (z->argb_snap) g.be->texture_release(g.be->user, z->argb_snap);
+     if (z->handle) g.be->depth_target_release(g.be->user, z->handle);
+     z->location = location; z->offset = offset;
+     z->w = want_w; z->h = want_h;
+@@ -910,6 +912,8 @@ static u32 eng_zdepth_snapshot(u32 slot)
+     if (eng_perf_on()) s_eperf.snapshots++;
+     tex = g.be->depth_snapshot(g.be->user, z->handle, z->w, z->h);
+     if (!tex) return 0;
++    if (z->snapshot && z->snapshot != tex)
++        g.be->texture_release(g.be->user, z->snapshot);
+     z->snapshot = tex;
+     z->snapshot_valid = 1;
+     return tex;
+@@ -1212,6 +1216,19 @@ static int eng_surface_to_guest(u32 slot)
+ static float* s_depth_rows;
+ static u32 s_depth_cap;
+ 
++/* The CPU fallback's Z24S8 packing, shared with the Vulkan snapshot verifier
++ * so both paths quantize through the same code: clamp, quantize in double,
++ * store the big-endian depth in the top 24 bits and stencil 0. */
++void rsx_draw_engine_pack_depth24(float d, u8 out[4])
++{
++    if (!(d > 0.0f)) d = 0.0f;
++    if (d > 1.0f) d = 1.0f;
++    /* Float32 rounding at this magnitude can turn depth 1 into
++     * 0x1000000. Quantize in double before storing the 24-bit value. */
++    const u32 v = (u32)((double)d * 16777215.0 + 0.5);
++    out[0] = (u8)(v >> 16); out[1] = (u8)(v >> 8); out[2] = (u8)v; out[3] = 0;
++}
++
+ /* Store a depth target into guest memory as its zeta format lays it out:
+  * Z16 as one big-endian 16-bit value, Z24S8 as a big-endian word with the
+  * depth in the top 24 bits. The stencil byte is written as 0: the host depth
+@@ -1247,10 +1264,7 @@ static int eng_zdepth_to_guest_impl(u32 slot)
+                 const u32 v = (u32)(d * 65535.0f + 0.5f);
+                 dst[0] = (u8)(v >> 8); dst[1] = (u8)v;
+             } else {
+-                /* Float32 rounding at this magnitude can turn depth 1 into
+-                 * 0x1000000. Quantize in double before storing the 24-bit value. */
+-                const u32 v = (u32)((double)d * 16777215.0 + 0.5);
+-                dst[0] = (u8)(v >> 16); dst[1] = (u8)(v >> 8); dst[2] = (u8)v; dst[3] = 0;
++                rsx_draw_engine_pack_depth24(d, dst);
+             }
+             dst += bpp;
+         }
+@@ -1285,6 +1299,7 @@ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
+     eng_zdepth* z = &g.zdepths[slot];
+     z->depth_serial = ++g.write_serial;
+     z->guest_dirty = 1;
++    z->snapshot_valid = 0;      /* refresh the next sample of this version */
+     z->zfmt = sf->depth_format;
+     z->pitch = sf->zeta_pitch;
+     z->used_w = sf->clip_w ? sf->clip_w : g.width;
+@@ -2020,7 +2035,8 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                 if (!zz->argb_snap || zz->argb_serial != zz->depth_serial) {
+                     const u32 snap = g.be->depth_argb_snapshot(g.be->user, zz->handle, zz->w, zz->h);
+                     if (snap) {
+-                        if (zz->argb_snap) g.be->texture_release(g.be->user, zz->argb_snap);
++                        if (zz->argb_snap && zz->argb_snap != snap)
++                            g.be->texture_release(g.be->user, zz->argb_snap);
+                         zz->argb_snap = snap; zz->argb_serial = zz->depth_serial;
+                     }
+                 }
+@@ -2058,7 +2074,8 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                 if (eng_perf_on()) s_eperf.color_snapshots++;
+                 copy = g.be->color_snapshot(g.be->user, s->handle);
+                 if (!copy) return eng_color_feedback_failure(u, s, &t);
+-                if (s->feedback) g.be->texture_release(g.be->user, s->feedback);
++                if (s->feedback && s->feedback != copy)
++                    g.be->texture_release(g.be->user, s->feedback);
+                 s->feedback = feedback[k] = copy;
+             }
+             if (g.be->surface_view) {
+@@ -2896,8 +2913,11 @@ void rsx_draw_engine_shutdown(void)
+         if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
+         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
+     }
+-    for (u32 i = 0; i < g.n_zdepths; i++)
++    for (u32 i = 0; i < g.n_zdepths; i++) {
++        if (g.zdepths[i].snapshot) g.be->texture_release(g.be->user, g.zdepths[i].snapshot);
++        if (g.zdepths[i].argb_snap) g.be->texture_release(g.be->user, g.zdepths[i].argb_snap);
+         if (g.zdepths[i].handle) g.be->depth_target_release(g.be->user, g.zdepths[i].handle);
++    }
+     if (g.ready && g.be->shutdown) g.be->shutdown(g.be->user);
+ 
+     rsx_draw_engine_set_guest_memory(NULL, NULL);
+@@ -2969,17 +2989,26 @@ u32 rsx_draw_engine_guest_draws(void)
+     return g.last_guest_draws;
+ }
+ 
+-u32 rsx_draw_engine_readback_center(void)
++u32 rsx_draw_engine_readback_pixel(u32 x, u32 y)
+ {
+     if (!g.ready || !g.be->readback) return 0;
+     const u32 slot = g.last_present_surface;
+     if (slot >= g.n_surfaces) return 0;
+     const eng_surface* s = &g.surfaces[slot];
+     if (!s->handle || s->fmt != RSX_BE_FMT_R8G8B8A8 || !s->w || !s->h) return 0;
++    if (x >= s->w || y >= s->h) return 0;
+     u8 px[4] = { 0, 0, 0, 0 };
+-    g.be->readback(g.be->user, s->handle, s->w / 2u, s->h / 2u, 1, 1, px, 4);
++    g.be->readback(g.be->user, s->handle, x, y, 1, 1, px, 4);
+     /* Decoded rows are R,G,B,A; the guest's own clear colour is A8R8G8B8, and
+      * a host comparing the two wants them in the same order. */
+     return ((u32)px[3] << 24) | ((u32)px[0] << 16) |
+            ((u32)px[1] << 8)  |  (u32)px[2];
+ }
++
++u32 rsx_draw_engine_readback_center(void)
++{
++    const u32 slot = g.last_present_surface;
++    if (slot >= g.n_surfaces) return 0;
++    const eng_surface* s = &g.surfaces[slot];
++    return rsx_draw_engine_readback_pixel(s->w / 2u, s->h / 2u);
++}
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 892e77c..eba2752 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -340,6 +340,14 @@ u32  rsx_draw_engine_guest_draws(void);
+  * 8-bit-per-channel one. */
+ u32  rsx_draw_engine_readback_center(void);
+ 
++/* One pixel of the last presented surface, same A8R8G8B8 convention. */
++u32  rsx_draw_engine_readback_pixel(u32 x, u32 y);
++
++/* The CPU fallback's Z24S8 packing: clamp to [0,1], quantize with
++ * floor((double)d * 16777215.0 + 0.5), emit guest bytes
++ * [v>>16, v>>8, v, 0]. Shared with the snapshot verifier. */
++void rsx_draw_engine_pack_depth24(float d, u8 out[4]);
++
+ /* ---- pieces the engine exposes for its own tests ------------------------ */
+ /*
+  * These are the neutral parts the unit tests in libs/video/tests exercise
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index f33548d..0141f93 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -74,6 +74,9 @@
+ #include "rsx_draw_engine.h"
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+ #include "vulkan/rsx_vk_fallback_frag.spv.h"
++#include "vulkan/rsx_vk_snapshot_vert.spv.h"
++#include "vulkan/rsx_vk_snapshot_frag.spv.h"
++#include "vulkan/rsx_vk_snapshot_raw_frag.spv.h"
+ 
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -111,12 +114,12 @@
+     X(vkCreateShaderModule) X(vkDestroyShaderModule) \
+     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
+     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) \
+-    X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
++    X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) \
+     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+     X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
+     X(vkCreateSampler) X(vkDestroySampler) \
+     X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
+-    X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) \
++    X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) \
+     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
+     X(vkCmdBindVertexBuffers) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) \
+     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) \
+@@ -186,6 +189,8 @@ typedef struct vk_state {
+     vk_image         depth;           /* D32_SFLOAT or fallback         */
+     VkFormat         depth_format;
+     VkImageAspectFlags depth_aspect;  /* DEPTH, plus STENCIL if it has one  */
++    VkFormat         depth_sample_format; /* depth-only view format for snapshots */
++    int              depth_sampled;   /* device can sample depth snapshots   */
+ 
+     VkRenderPass     render_pass;
+     VkFramebuffer    framebuffer;
+@@ -674,12 +679,19 @@ static void vk_invalidate(vk_buffer* b)
+ /* ---------------------------------------------------------------------------
+  * One-shot command submission
+  * -------------------------------------------------------------------------*/
++/* GPU snapshot work is queued between operations and recorded into the next
++ * command buffer that begins (the draw that samples it), so it costs no
++ * extra submit or wait. */
++static void vk_snap_record_pending(void);
++static void vk_snap_before_destroy(VkImage img);
++
+ static int vk_begin(void)
+ {
+     VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
+     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+     VK_CHECK(pvkBeginCommandBuffer(s_vk.cmd, &bi), "vkBeginCommandBuffer");
++    vk_snap_record_pending();
+     return 0;
+ }
+ 
+@@ -966,6 +978,18 @@ chosen:
+     if (s_vk.depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+         s_vk.depth_format == VK_FORMAT_D24_UNORM_S8_UINT)
+         s_vk.depth_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
++    /* Snapshot resolves sample the depth aspect of this same format through
++     * a depth-aspect view. Keeping the image format (rather than a depth-only
++     * view format) is both valid for combined depth/stencil images and what
++     * drivers expect; the aspect selects depth. */
++    s_vk.depth_sample_format = s_vk.depth_format;
++    s_vk.depth_sampled = 0;
++    {
++        VkFormatProperties fp;
++        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, s_vk.depth_format, &fp);
++        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
++            s_vk.depth_sampled = 1;
++    }
+     return 0;
+ }
+ 
+@@ -2353,10 +2377,62 @@ typedef struct vk_eng_obj {
+     u32      block;                  /* bytes per 4x4 block, 0 = not BC     */
+     u32      surface, remap, rsx_fmt;/* VIEW: what it is a view of          */
+     u8       cube;                   /* TEXTURE: six layers, a CUBE view    */
++    /* GPU snapshots: depth targets keep a depth-only sample view and its
++     * descriptor set; snapshot destinations are render-pass framebuffers. */
++    VkImageView   sample_view;
++    VkDescriptorSet snap_set;
++    VkFramebuffer snap_fb;
++    u8            snap_ready;        /* image has left UNDEFINED            */
++    u32           argb_snap;         /* DEPTH: cached RGBA8 ARGB snapshot   */
+ } vk_eng_obj;
+ 
+ static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
+ 
++/* ---- GPU snapshot work ---------------------------------------------------
++ * Snapshot callbacks must return a sampleable handle before the next draw is
++ * recorded, without an extra submit or wait in the synchronous model. They
++ * allocate the destination image now and queue one small GPU operation here;
++ * vk_begin() records every queued operation into the next command buffer
++ * (the draw that samples the snapshot), ahead of that draw's own commands.
++ * Submission therefore stays with the draw stream; the only barrier is the
++ * layout/visibility barrier each recorded operation carries. */
++enum { VK_SNAP_DEPTH_ARGB = 1, VK_SNAP_DEPTH_R32F, VK_SNAP_COLOR_COPY };
++#define VK_SNAP_PENDING_MAX 64
++
++typedef struct vk_snap_pending {
++    int             kind;
++    VkImage         src_img, dst_img;
++    VkDescriptorSet set;             /* depth resolve: source depth sample set */
++    VkFramebuffer   fb;              /* depth resolve: destination pass fb     */
++    u32             dst_obj;         /* destination engine object              */
++    int             dst_undef;       /* transition destination from UNDEFINED  */
++    int             raw;             /* D24: read exact 24-bit code points  */
++    u32             w, h;
++} vk_snap_pending;
++
++static struct {
++    int              inited;
++    VkRenderPass     rp_rgba, rp_r32f;
++    VkDescriptorSetLayout dsl;
++    VkPipelineLayout pl;
++    VkDescriptorPool pool;
++    VkShaderModule   vs, fs, fs_raw;
++    VkPipeline       pipe_argb, pipe_r32f, pipe_argb_raw, pipe_r32f_raw;
++    VkSampler        sampler;
++    /* D24 raw path: depth -> device-local transfer buffer -> R32_UINT image
++     * -> exact integer snapshot, shared sequentially by pending ops. */
++    int              raw_ok, raw_ready;
++    vk_image         raw_img;
++    vk_buffer        raw_buf;
++    VkDescriptorSet  raw_set;
++    u32              raw_w, raw_h;
++    vk_snap_pending  pend[VK_SNAP_PENDING_MAX];
++    u32              npend;
++    int              verify_env;
++    int              verify_reported[3];
++    u64              verify_ok[3], verify_bad[3];
++} s_snap;
++
+ /* Defined with the E2 pipeline state further down. */
+ static void vk_eng_drop_framebuffers(void);
+ static void vk_eng2_shutdown(void* user);
+@@ -2520,16 +2596,33 @@ static void vk_eng_release(void* user, u32 handle)
+ {
+     (void)user;
+     if (!handle || handle >= VK_ENG_MAX_OBJ || s_eobj[handle].kind == VK_ENG_FREE) return;
+-    if (s_eobj[handle].kind == VK_ENG_COLOR)
+-        for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+-            if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) {
+-                vk_destroy_image(&s_eobj[i].im);
+-                memset(&s_eobj[i], 0, sizeof s_eobj[i]);
+-            }
+-    if (s_eobj[handle].kind == VK_ENG_DEPTH && s_eobj[handle].surface) {
+-        const u32 snap = s_eobj[handle].surface;
++    if (s_eobj[handle].im.img) vk_snap_before_destroy(s_eobj[handle].im.img);
++    /* A view cut from this object stops being valid with it (colour targets,
++     * uploaded textures, depth snapshots and colour copies alike). */
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
++        if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) {
++            vk_destroy_image(&s_eobj[i].im);
++            memset(&s_eobj[i], 0, sizeof s_eobj[i]);
++        }
++    if (s_eobj[handle].kind == VK_ENG_DEPTH) {
++        const u32 r32 = s_eobj[handle].surface;
++        const u32 argb = s_eobj[handle].argb_snap;
+         s_eobj[handle].surface = 0;
+-        if (vk_eng_get(snap, VK_ENG_TEXTURE)) vk_eng_release(user, snap);
++        s_eobj[handle].argb_snap = 0;
++        if (r32 && vk_eng_get(r32, VK_ENG_TEXTURE)) vk_eng_release(user, r32);
++        if (argb && vk_eng_get(argb, VK_ENG_TEXTURE)) vk_eng_release(user, argb);
++        if (s_eobj[handle].sample_view) {
++            pvkDestroyImageView(s_vk.device, s_eobj[handle].sample_view, NULL);
++            s_eobj[handle].sample_view = VK_NULL_HANDLE;
++        }
++        if (s_eobj[handle].snap_set && s_snap.pool) {
++            pvkFreeDescriptorSets(s_vk.device, s_snap.pool, 1, &s_eobj[handle].snap_set);
++            s_eobj[handle].snap_set = VK_NULL_HANDLE;
++        }
++    }
++    if (s_eobj[handle].snap_fb) {
++        pvkDestroyFramebuffer(s_vk.device, s_eobj[handle].snap_fb, NULL);
++        s_eobj[handle].snap_fb = VK_NULL_HANDLE;
+     }
+     if (s_eobj[handle].kind == VK_ENG_COLOR || s_eobj[handle].kind == VK_ENG_DEPTH)
+         vk_eng_drop_framebuffers();
+@@ -2545,7 +2638,10 @@ static void vk_eng_shutdown(void* user)
+ 
+ static void vk_eng_submit_and_wait(void* user, u32 reason)
+ {
+-    (void)user; (void)reason;      /* every submission has already completed */
++    (void)user; (void)reason;
++    /* Every ordinary operation has already waited; this only has work to do
++     * when a snapshot was queued and no following draw ever consumed it. */
++    if (s_snap.npend && vk_begin() == 0) vk_submit_and_wait();
+ }
+ 
+ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+@@ -2591,7 +2687,8 @@ static u32 vk_eng_depth_target_create(void* user, u32 w, u32 h)
+     vk_eng_obj* o = &s_eobj[hd];
+     if (vk_create_image(&o->im, s_vk.depth_format, w, h,
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+-                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                        (s_vk.depth_sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u),
+                         s_vk.depth_aspect)) {
+         vk_destroy_image(&o->im); return 0;
+     }
+@@ -2803,6 +2900,7 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
+ {
+     (void)user;
+     vk_eng_obj* t = vk_eng_get(surface, VK_ENG_COLOR);
++    if (!t) t = vk_eng_get(surface, VK_ENG_TEXTURE);   /* snapshot image */
+     if (!t) return 0;
+     for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
+         if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == surface &&
+@@ -2818,78 +2916,638 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
+     o->surface = surface; o->remap = remap; o->rsx_fmt = rsx_format;
+     return hd;
+ }
+-/* ---- E4: depth snapshots --------------------------------------------------
+- * A depth target read as a texture, which the engine asks for only after a
+- * depth-writing draw. Metal resolves it with a fullscreen pass into R32Float;
+- * Vulkan can do it with two copies on the GPU, since a D32_SFLOAT depth
+- * aspect copies out as 32-bit floats: depth -> buffer -> an R32_SFLOAT
+- * texture. Other depth formats would need a conversion pass: they report 0.
+- *
+- * Each depth target keeps ONE snapshot texture (its handle in `surface`),
+- * refilled on every request, so nothing accumulates however often the engine
+- * invalidates and asks again; it goes when the depth target goes. */
++/* ---- E4: GPU snapshots ---------------------------------------------------
++ * depth_snapshot resolves the depth target into R32F, depth_argb_snapshot
++ * resolves it into RGBA8 encoded the way the Z24S8 guest bytes decode as
++ * A8R8G8B8, and color_snapshot copies the bound colour surface into a fresh
++ * immutable sampleable image. All three are GPU-only: no host readback, no
++ * allocation per snapshot except a colour copy (which the engine retires),
++ * and the recorded commands ride the next draw's command buffer (see the
++ * pending queue above). Depth formats D32_SFLOAT, D32_SFLOAT_S8_UINT,
++ * D24_UNORM_S8_UINT, X8_D24_UNORM_PACK32 and D16_UNORM resolve by sampling
++ * the depth aspect through a depth-only view; a device without sampled depth
++ * support returns 0 and the engine keeps its CPU fallback. */
++
++static int vk_snap_verify_on(void)
++{
++    if (s_snap.verify_env < 0) {
++        const char* e = getenv("PS3RECOMP_VK_SNAPSHOT_VERIFY");
++        s_snap.verify_env = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return s_snap.verify_env;
++}
++
++static int vk_snap_make_render_pass(VkFormat fmt, VkRenderPass* out)
++{
++    VkAttachmentDescription att = {
++        .format = fmt, .samples = VK_SAMPLE_COUNT_1_BIT,
++        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
++        .initialLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
++    };
++    VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_GENERAL };
++    VkSubpassDescription sub = {
++        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
++        .colorAttachmentCount = 1, .pColorAttachments = &ref,
++    };
++    VkRenderPassCreateInfo rci = {
++        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
++        .attachmentCount = 1, .pAttachments = &att,
++        .subpassCount = 1, .pSubpasses = &sub,
++    };
++    return pvkCreateRenderPass(s_vk.device, &rci, NULL, out) == VK_SUCCESS ? 0 : -1;
++}
++
++static int vk_snap_make_pipeline(VkRenderPass rp, VkShaderModule fs, VkPipeline* out)
++{
++    VkPipelineShaderStageCreateInfo st[2] = {
++        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++          .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = s_snap.vs, .pName = "main" },
++        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++          .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
++    };
++    VkPipelineVertexInputStateCreateInfo vi = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
++    VkPipelineInputAssemblyStateCreateInfo ia = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
++        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
++    VkPipelineViewportStateCreateInfo vps = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
++        .viewportCount = 1, .scissorCount = 1 };
++    VkPipelineRasterizationStateCreateInfo ras = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
++        .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
++        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
++    VkPipelineMultisampleStateCreateInfo ms = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
++    VkPipelineColorBlendAttachmentState cba = {
++        .blendEnable = VK_FALSE, .colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
++        VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT };
++    VkPipelineColorBlendStateCreateInfo cb = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++        .attachmentCount = 1, .pAttachments = &cba };
++    VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
++    VkPipelineDynamicStateCreateInfo dy = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++        .dynamicStateCount = 2, .pDynamicStates = dyn };
++    VkGraphicsPipelineCreateInfo gci = {
++        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++        .stageCount = 2, .pStages = st, .pVertexInputState = &vi,
++        .pInputAssemblyState = &ia, .pViewportState = &vps,
++        .pRasterizationState = &ras, .pMultisampleState = &ms,
++        .pColorBlendState = &cb, .pDynamicState = &dy,
++        .layout = s_snap.pl, .renderPass = rp, .subpass = 0 };
++    return pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, out)
++               == VK_SUCCESS ? 0 : -1;
++}
++
++static void vk_snap_shutdown(void)
++{
++    if (s_snap.verify_env > 0) {
++        static const char* names[3] = { "depth_argb", "depth_r32f", "color_copy" };
++        for (int i = 0; i < 3; i++)
++            if (s_snap.verify_ok[i] || s_snap.verify_bad[i])
++                ps3_log_errf("[RSX vulkan] snapshot verify: %s ok=%llu mismatched=%llu\n",
++                             names[i], (unsigned long long)s_snap.verify_ok[i],
++                             (unsigned long long)s_snap.verify_bad[i]);
++    }
++    if (s_vk.device) {
++        if (s_snap.pipe_argb) pvkDestroyPipeline(s_vk.device, s_snap.pipe_argb, NULL);
++        if (s_snap.pipe_r32f) pvkDestroyPipeline(s_vk.device, s_snap.pipe_r32f, NULL);
++        if (s_snap.pipe_argb_raw) pvkDestroyPipeline(s_vk.device, s_snap.pipe_argb_raw, NULL);
++        if (s_snap.pipe_r32f_raw) pvkDestroyPipeline(s_vk.device, s_snap.pipe_r32f_raw, NULL);
++        if (s_snap.vs) pvkDestroyShaderModule(s_vk.device, s_snap.vs, NULL);
++        if (s_snap.fs) pvkDestroyShaderModule(s_vk.device, s_snap.fs, NULL);
++        if (s_snap.fs_raw) pvkDestroyShaderModule(s_vk.device, s_snap.fs_raw, NULL);
++        vk_destroy_image(&s_snap.raw_img);
++        vk_destroy_buffer(&s_snap.raw_buf);
++        if (s_snap.sampler) pvkDestroySampler(s_vk.device, s_snap.sampler, NULL);
++        if (s_snap.pl) pvkDestroyPipelineLayout(s_vk.device, s_snap.pl, NULL);
++        if (s_snap.pool) pvkDestroyDescriptorPool(s_vk.device, s_snap.pool, NULL);
++        if (s_snap.dsl) pvkDestroyDescriptorSetLayout(s_vk.device, s_snap.dsl, NULL);
++        if (s_snap.rp_rgba) pvkDestroyRenderPass(s_vk.device, s_snap.rp_rgba, NULL);
++        if (s_snap.rp_r32f) pvkDestroyRenderPass(s_vk.device, s_snap.rp_r32f, NULL);
++    }
++    const int verify_env = s_snap.verify_env;
++    memset(&s_snap, 0, sizeof s_snap);
++    s_snap.verify_env = verify_env;
++}
++
++static int vk_snap_init(void)
++{
++    if (s_snap.inited) return 0;
++    if (!s_vk.device) return -1;
++    if (vk_snap_make_render_pass(VK_FORMAT_R8G8B8A8_UNORM, &s_snap.rp_rgba) ||
++        vk_snap_make_render_pass(VK_FORMAT_R32_SFLOAT, &s_snap.rp_r32f))
++        goto fail;
++    VkDescriptorSetLayoutBinding b = {
++        .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
++    VkDescriptorSetLayoutCreateInfo lci = {
++        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++        .bindingCount = 1, .pBindings = &b };
++    if (pvkCreateDescriptorSetLayout(s_vk.device, &lci, NULL, &s_snap.dsl) != VK_SUCCESS)
++        goto fail;
++    VkDescriptorPoolSize ps = {
++        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256 };
++    VkDescriptorPoolCreateInfo pci = {
++        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++        .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
++        .maxSets = 256, .poolSizeCount = 1, .pPoolSizes = &ps };
++    if (pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_snap.pool) != VK_SUCCESS)
++        goto fail;
++    VkPushConstantRange pcr = {
++        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = sizeof(int) };
++    VkPipelineLayoutCreateInfo plci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++        .setLayoutCount = 1, .pSetLayouts = &s_snap.dsl,
++        .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
++    if (pvkCreatePipelineLayout(s_vk.device, &plci, NULL, &s_snap.pl) != VK_SUCCESS)
++        goto fail;
++    VkSamplerCreateInfo sci = {
++        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
++        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
++        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .maxLod = 0.0f, .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK };
++    if (pvkCreateSampler(s_vk.device, &sci, NULL, &s_snap.sampler) != VK_SUCCESS)
++        goto fail;
++    VkShaderModuleCreateInfo vci = {
++        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++        .codeSize = sizeof rsx_vk_snapshot_vert_spv,
++        .pCode = rsx_vk_snapshot_vert_spv };
++    if (pvkCreateShaderModule(s_vk.device, &vci, NULL, &s_snap.vs) != VK_SUCCESS)
++        goto fail;
++    VkShaderModuleCreateInfo fci = {
++        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++        .codeSize = sizeof rsx_vk_snapshot_frag_spv,
++        .pCode = rsx_vk_snapshot_frag_spv };
++    if (pvkCreateShaderModule(s_vk.device, &fci, NULL, &s_snap.fs) != VK_SUCCESS)
++        goto fail;
++    if (vk_snap_make_pipeline(s_snap.rp_rgba, s_snap.fs, &s_snap.pipe_argb) ||
++        vk_snap_make_pipeline(s_snap.rp_r32f, s_snap.fs, &s_snap.pipe_r32f))
++        goto fail;
++    {
++        VkFormatProperties rp_props;
++        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, VK_FORMAT_R32_UINT, &rp_props);
++        if (rp_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
++            VkShaderModuleCreateInfo rci = {
++                .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++                .codeSize = sizeof rsx_vk_snapshot_raw_frag_spv,
++                .pCode = rsx_vk_snapshot_raw_frag_spv };
++            if (pvkCreateShaderModule(s_vk.device, &rci, NULL, &s_snap.fs_raw) == VK_SUCCESS &&
++                vk_snap_make_pipeline(s_snap.rp_rgba, s_snap.fs_raw, &s_snap.pipe_argb_raw) == 0 &&
++                vk_snap_make_pipeline(s_snap.rp_r32f, s_snap.fs_raw, &s_snap.pipe_r32f_raw) == 0)
++                s_snap.raw_ok = 1;
++        }
++    }
++    s_snap.inited = 1;
++    return 0;
++fail:
++    VK_LOG("engine: GPU snapshot resources unavailable; using CPU fallback\n");
++    vk_snap_shutdown();
++    return -1;
++}
++
++/* Exact-integer raw path for D24 depth formats: grow the shared intermediate
++ * image/buffer and point its descriptor set at it. Pending ops record later,
++ * so resizing before recording is safe in this synchronous model. */
++static int vk_snap_raw_ensure(u32 w, u32 h)
++{
++    if (!s_snap.raw_ok) return 0;
++    if (s_snap.raw_img.img && s_snap.raw_w >= w && s_snap.raw_h >= h)
++        return s_snap.raw_set ? 1 : 0;
++    u32 nw = s_snap.raw_w > w ? s_snap.raw_w : w;
++    u32 nh = s_snap.raw_h > h ? s_snap.raw_h : h;
++    vk_destroy_image(&s_snap.raw_img);
++    if (s_snap.raw_buf.buf) vk_destroy_buffer(&s_snap.raw_buf);
++    if (vk_create_image(&s_snap.raw_img, VK_FORMAT_R32_UINT, nw, nh,
++                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++                        VK_IMAGE_ASPECT_COLOR_BIT)) {
++        s_snap.raw_ok = 0; return 0;
++    }
++    VkBufferCreateInfo bci = {
++        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++        .size = (VkDeviceSize)nw * nh * 4u, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
++    if (pvkCreateBuffer(s_vk.device, &bci, NULL, &s_snap.raw_buf.buf) != VK_SUCCESS)
++        goto fail;
++    VkMemoryRequirements req; u32 type;
++    pvkGetBufferMemoryRequirements(s_vk.device, s_snap.raw_buf.buf, &req);
++    if (vk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
++        vk_find_memory_type(req.memoryTypeBits, 0, &type)) goto fail;
++    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++                                 .allocationSize = req.size, .memoryTypeIndex = type };
++    if (pvkAllocateMemory(s_vk.device, &mai, NULL, &s_snap.raw_buf.mem) != VK_SUCCESS ||
++        pvkBindBufferMemory(s_vk.device, s_snap.raw_buf.buf, s_snap.raw_buf.mem, 0) != VK_SUCCESS)
++        goto fail;
++    s_snap.raw_buf.size = bci.size;
++    if (!s_snap.raw_set) {
++        VkDescriptorSetAllocateInfo dai = {
++            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++            .descriptorPool = s_snap.pool, .descriptorSetCount = 1,
++            .pSetLayouts = &s_snap.dsl };
++        if (pvkAllocateDescriptorSets(s_vk.device, &dai, &s_snap.raw_set) != VK_SUCCESS) {
++            s_snap.raw_set = VK_NULL_HANDLE; goto fail;
++        }
++    }
++    {
++        VkDescriptorImageInfo ii = { s_snap.sampler, s_snap.raw_img.view,
++                                     VK_IMAGE_LAYOUT_GENERAL };
++        VkWriteDescriptorSet wd = {
++            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = s_snap.raw_set, .dstBinding = 0, .descriptorCount = 1,
++            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++            .pImageInfo = &ii };
++        pvkUpdateDescriptorSets(s_vk.device, 1, &wd, 0, NULL);
++    }
++    s_snap.raw_w = nw; s_snap.raw_h = nh; s_snap.raw_ready = 0;
++    return 1;
++fail:
++    vk_destroy_image(&s_snap.raw_img);
++    vk_destroy_buffer(&s_snap.raw_buf);
++    s_snap.raw_w = s_snap.raw_h = 0;
++    s_snap.raw_ready = 0;
++    return 0;
++}
++
++/* A depth target's depth-only sample view and descriptor set, made once and
++ * released with the depth target. */
++static int vk_snap_get_depth_set(vk_eng_obj* z)
++{
++    if (!s_vk.depth_sampled || !z) return 0;
++    if (!z->sample_view) {
++        VkImageViewCreateInfo vci = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = z->im.img,
++            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = s_vk.depth_sample_format,
++            .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 } };
++        if (pvkCreateImageView(s_vk.device, &vci, NULL, &z->sample_view) != VK_SUCCESS) {
++            static int warned;
++            if (!warned) { VK_LOG("engine: depth sample view unsupported for format %d\n",
++                                  (int)s_vk.depth_format); warned = 1; }
++            return 0;
++        }
++    }
++    if (!z->snap_set) {
++        VkDescriptorSetAllocateInfo dai = {
++            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++            .descriptorPool = s_snap.pool, .descriptorSetCount = 1,
++            .pSetLayouts = &s_snap.dsl };
++        if (pvkAllocateDescriptorSets(s_vk.device, &dai, &z->snap_set) != VK_SUCCESS) {
++            VK_LOG("engine: snapshot descriptor pool exhausted\n");
++            z->snap_set = VK_NULL_HANDLE;
++            return 0;
++        }
++        VkDescriptorImageInfo ii = { s_snap.sampler, z->sample_view,
++                                     VK_IMAGE_LAYOUT_GENERAL };
++        VkWriteDescriptorSet w = {
++            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = z->snap_set, .dstBinding = 0, .descriptorCount = 1,
++            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++            .pImageInfo = &ii };
++        pvkUpdateDescriptorSets(s_vk.device, 1, &w, 0, NULL);
++    }
++    return 1;
++}
++
++static void vk_snap_flush_now(void);
++
++static int vk_snap_add(const vk_snap_pending* p)
++{
++    if (s_snap.npend >= VK_SNAP_PENDING_MAX) vk_snap_flush_now();
++    if (s_snap.npend >= VK_SNAP_PENDING_MAX) return -1;
++    s_snap.pend[s_snap.npend++] = *p;
++    return 0;
++}
++
++/* Called from vk_begin(): record every queued snapshot into this command
++ * buffer, ahead of the operation that will consume the snapshot. */
++static void vk_snap_record_pending(void)
++{
++    const u32 n = s_snap.npend;
++    if (!n || !s_vk.device) return;
++    s_snap.npend = 0;
++    for (u32 i = 0; i < n; i++) {
++        const vk_snap_pending* p = &s_snap.pend[i];
++        if (p->dst_obj < VK_ENG_MAX_OBJ) s_eobj[p->dst_obj].snap_ready = 1;
++        if (p->kind == VK_SNAP_COLOR_COPY) {
++            vk_barrier_image(p->src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++            vk_barrier_image(p->dst_img, VK_IMAGE_ASPECT_COLOR_BIT,
++                             p->dst_undef ? VK_IMAGE_LAYOUT_UNDEFINED
++                                          : VK_IMAGE_LAYOUT_GENERAL);
++            VkImageCopy ic = {
++                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                .extent = { p->w, p->h, 1 } };
++            pvkCmdCopyImage(s_vk.cmd, p->src_img, VK_IMAGE_LAYOUT_GENERAL,
++                            p->dst_img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
++            vk_barrier_image(p->dst_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++            continue;
++        }
++        const int argb = (p->kind == VK_SNAP_DEPTH_ARGB);
++        const int raw = p->raw && s_snap.raw_ok;
++        VkRenderPass rp = argb ? s_snap.rp_rgba : s_snap.rp_r32f;
++        VkPipeline pipe = raw ? (argb ? s_snap.pipe_argb_raw : s_snap.pipe_r32f_raw)
++                              : (argb ? s_snap.pipe_argb : s_snap.pipe_r32f);
++        VkDescriptorSet set = raw ? s_snap.raw_set : p->set;
++        if (!rp || !pipe || !set || !p->fb) continue;
++        vk_barrier_image(p->src_img, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_GENERAL);
++        if (raw) {
++            VkBufferImageCopy to_buf = {
++                .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
++                .imageExtent = { p->w, p->h, 1 } };
++            pvkCmdCopyImageToBuffer(s_vk.cmd, p->src_img, VK_IMAGE_LAYOUT_GENERAL,
++                                    s_snap.raw_buf.buf, 1, &to_buf);
++            VkBufferMemoryBarrier bb = {
++                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .buffer = s_snap.raw_buf.buf, .offset = 0,
++                .size = VK_WHOLE_SIZE };
++            pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &bb, 0, NULL);
++            vk_barrier_image(s_snap.raw_img.img, VK_IMAGE_ASPECT_COLOR_BIT,
++                             s_snap.raw_ready ? VK_IMAGE_LAYOUT_GENERAL
++                                              : VK_IMAGE_LAYOUT_UNDEFINED);
++            s_snap.raw_ready = 1;
++            VkBufferImageCopy from_buf = {
++                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                .imageExtent = { p->w, p->h, 1 } };
++            pvkCmdCopyBufferToImage(s_vk.cmd, s_snap.raw_buf.buf, s_snap.raw_img.img,
++                                    VK_IMAGE_LAYOUT_GENERAL, 1, &from_buf);
++            vk_barrier_image(s_snap.raw_img.img, VK_IMAGE_ASPECT_COLOR_BIT,
++                             VK_IMAGE_LAYOUT_GENERAL);
++        }
++        vk_barrier_image(p->dst_img, VK_IMAGE_ASPECT_COLOR_BIT,
++                         p->dst_undef ? VK_IMAGE_LAYOUT_UNDEFINED
++                                      : VK_IMAGE_LAYOUT_GENERAL);
++        VkRenderPassBeginInfo rbi = {
++            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
++            .renderPass = rp, .framebuffer = p->fb,
++            .renderArea = { { 0, 0 }, { p->w, p->h } } };
++        pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
++        pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
++        VkViewport vp = { 0.0f, 0.0f, (float)p->w, (float)p->h, 0.0f, 1.0f };
++        VkRect2D sc = { { 0, 0 }, { p->w, p->h } };
++        pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
++        pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
++        pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_snap.pl,
++                                 0, 1, &set, 0, NULL);
++        int mode = argb ? 0 : 1;
++        pvkCmdPushConstants(s_vk.cmd, s_snap.pl, VK_SHADER_STAGE_FRAGMENT_BIT,
++                            0, sizeof mode, &mode);
++        pvkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
++        pvkCmdEndRenderPass(s_vk.cmd);
++        vk_barrier_image(p->dst_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    }
++}
++
++/* Debug verification (PS3RECOMP_VK_SNAPSHOT_VERIFY=1) needs the just-queued
++ * work completed before it can compare bytes; that extra submit+wait is
++ * debug-only and never taken in a normal run. */
++static void vk_snap_flush_now(void)
++{
++    if (!s_snap.npend || !s_vk.device) return;
++    if (vk_begin() == 0) vk_submit_and_wait();
++}
++
++static void vk_snap_before_destroy(VkImage img)
++{
++    if (!img || !s_snap.npend) return;
++    for (u32 i = 0; i < s_snap.npend; i++)
++        if (s_snap.pend[i].src_img == img || s_snap.pend[i].dst_img == img) {
++            vk_snap_flush_now();
++            return;
++        }
++}
++
++static int vk_snap_read_image(VkImage img, u32 bpp, u32 w, u32 h, void* out)
++{
++    vk_buffer st = {0};
++    if (vk_create_host_buffer(&st, (VkDeviceSize)bpp * w * h,
++                              VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
++        vk_destroy_buffer(&st); return -1;
++    }
++    int rc = vk_begin();
++    if (!rc) {
++        vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++        VkBufferImageCopy r = {
++            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++            .imageExtent = { w, h, 1 } };
++        pvkCmdCopyImageToBuffer(s_vk.cmd, img, VK_IMAGE_LAYOUT_GENERAL, st.buf, 1, &r);
++        VkBufferMemoryBarrier hb = {
++            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .buffer = st.buf, .offset = 0, .size = VK_WHOLE_SIZE };
++        pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                              VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &hb, 0, NULL);
++        rc = vk_submit_and_wait();
++        if (!rc) {
++            vk_invalidate(&st);
++            memcpy(out, st.ptr, (size_t)bpp * w * h);
++        }
++    }
++    vk_destroy_buffer(&st);
++    return rc ? -1 : 0;
++}
++
++static int vk_eng_depth_readback_impl(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
++                                      float* out, u32 out_pitch);
++
++static void vk_snap_verify_depth_common(int kind, u32 depth, u32 dst, u32 w, u32 h)
++{
++    vk_eng_obj* o = vk_eng_get(dst, VK_ENG_TEXTURE);
++    if (!o) return;
++    if (kind == 0) {
++        u8* gpu = (u8*)malloc((size_t)w * h * 4u);
++        float* z = (float*)malloc((size_t)w * h * sizeof(float));
++        if (!gpu || !z) { free(gpu); free(z); return; }
++        if (vk_snap_read_image(o->im.img, 4, w, h, gpu) ||
++            vk_eng_depth_readback_impl(NULL, depth, 0, 0, w, h, z, w * 4u)) {
++            free(gpu); free(z); return;
++        }
++        int bad = 0;
++        u32 bx = 0, by = 0;
++        u8 ge[4] = {0}, ce[4] = {0};
++        for (u32 y = 0; y < h && !bad; y++)
++            for (u32 x = 0; x < w; x++) {
++                const u8* g = gpu + ((size_t)y * w + x) * 4u;
++                u8 kb[4];
++                rsx_draw_engine_pack_depth24(z[(size_t)y * w + x], kb);
++                const u8 e[4] = { kb[1], kb[2], kb[3], kb[0] };
++                if (memcmp(g, e, 4)) {
++                    bad = 1; bx = x; by = y;
++                    memcpy(ge, g, 4); memcpy(ce, e, 4);
++                    break;
++                }
++            }
++        if (bad) {
++            s_snap.verify_bad[0]++;
++            if (!s_snap.verify_reported[0]) {
++                s_snap.verify_reported[0] = 1;
++                ps3_log_errf("[RSX vulkan] snapshot verify: depth_argb mismatch at (%u,%u)"
++                             " gpu=%02X%02X%02X%02X cpu=%02X%02X%02X%02X depth=%g\n",
++                             bx, by, ge[0], ge[1], ge[2], ge[3],
++                             ce[0], ce[1], ce[2], ce[3], z[(size_t)by * w + bx]);
++            }
++        } else {
++            s_snap.verify_ok[0]++;
++            if (s_snap.verify_ok[0] == 1 || (s_snap.verify_ok[0] % 1000) == 0)
++                ps3_log_errf("[RSX vulkan] snapshot verify: depth_argb ok=%llu mismatched=%llu\n",
++                             (unsigned long long)s_snap.verify_ok[0],
++                             (unsigned long long)s_snap.verify_bad[0]);
++        }
++        free(gpu); free(z);
++    } else {
++        float* gpu = (float*)malloc((size_t)w * h * sizeof(float));
++        float* z = (float*)malloc((size_t)w * h * sizeof(float));
++        if (!gpu || !z) { free(gpu); free(z); return; }
++        if (vk_snap_read_image(o->im.img, 4, w, h, gpu) ||
++            vk_eng_depth_readback_impl(NULL, depth, 0, 0, w, h, z, w * 4u)) {
++            free(gpu); free(z); return;
++        }
++        int bad = 0;
++        u32 bx = 0, by = 0;
++        for (u32 y = 0; y < h && !bad; y++)
++            for (u32 x = 0; x < w; x++) {
++                size_t i = (size_t)y * w + x;
++                if (memcmp(&gpu[i], &z[i], 4)) {
++                    bad = 1; bx = x; by = y; break;
++                }
++            }
++        if (bad) {
++            s_snap.verify_bad[1]++;
++            if (!s_snap.verify_reported[1]) {
++                s_snap.verify_reported[1] = 1;
++                size_t i = (size_t)by * w + bx;
++                ps3_log_errf("[RSX vulkan] snapshot verify: depth_r32f mismatch at (%u,%u)"
++                             " gpu=%g cpu=%g\n", bx, by, gpu[i], z[i]);
++            }
++        } else {
++            s_snap.verify_ok[1]++;
++            if (s_snap.verify_ok[1] == 1 || (s_snap.verify_ok[1] % 1000) == 0)
++                ps3_log_errf("[RSX vulkan] snapshot verify: depth_r32f ok=%llu mismatched=%llu\n",
++                             (unsigned long long)s_snap.verify_ok[1],
++                             (unsigned long long)s_snap.verify_bad[1]);
++        }
++        free(gpu); free(z);
++    }
++}
++
++static void vk_snap_verify_color(u32 surface, u32 copy, u32 w, u32 h, u32 bpp)
++{
++    vk_eng_obj* src = vk_eng_get(surface, VK_ENG_COLOR);
++    vk_eng_obj* dst = vk_eng_get(copy, VK_ENG_TEXTURE);
++    if (!src || !dst) return;
++    size_t bytes = (size_t)bpp * w * h;
++    u8* a = (u8*)malloc(bytes);
++    u8* b = (u8*)malloc(bytes);
++    if (!a || !b) { free(a); free(b); return; }
++    if (vk_snap_read_image(src->im.img, bpp, w, h, a) ||
++        vk_snap_read_image(dst->im.img, bpp, w, h, b)) {
++        free(a); free(b); return;
++    }
++    int bad = 0;
++    u32 bp = 0;
++    for (size_t i = 0; i < bytes; i++)
++        if (a[i] != b[i]) { bad = 1; bp = (u32)i; break; }
++    if (bad) {
++        s_snap.verify_bad[2]++;
++        if (!s_snap.verify_reported[2]) {
++            s_snap.verify_reported[2] = 1;
++            ps3_log_errf("[RSX vulkan] snapshot verify: color_copy mismatch at byte %u"
++                         " (pixel %u) src=%02X dst=%02X\n", bp, bp / bpp,
++                         a[bp], b[bp]);
++        }
++    } else {
++        s_snap.verify_ok[2]++;
++        if (s_snap.verify_ok[2] == 1 || (s_snap.verify_ok[2] % 1000) == 0)
++            ps3_log_errf("[RSX vulkan] snapshot verify: color_copy ok=%llu mismatched=%llu\n",
++                         (unsigned long long)s_snap.verify_ok[2],
++                         (unsigned long long)s_snap.verify_bad[2]);
++    }
++    free(a); free(b);
++}
++
++/* Build a depth snapshot destination object for `fmt` and, for a render-pass
++ * resolve, its framebuffer. Returns the engine handle or 0. */
++static u32 vk_snap_new_dest(VkFormat fmt, u32 bpp, u32 w, u32 h,
++                            VkImageUsageFlags usage, VkRenderPass rp,
++                            VkFramebuffer* out_fb)
++{
++    const u32 hd = vk_eng_alloc();
++    if (!hd) return 0;
++    vk_eng_obj* o = &s_eobj[hd];
++    if (vk_create_image(&o->im, fmt, w, h, usage, VK_IMAGE_ASPECT_COLOR_BIT)) {
++        vk_destroy_image(&o->im); memset(o, 0, sizeof *o); return 0;
++    }
++    o->kind = VK_ENG_TEXTURE; o->fmt = fmt; o->bpp = bpp; o->w = w; o->h = h;
++    if (rp) {
++        VkFramebufferCreateInfo fci = {
++            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
++            .renderPass = rp, .attachmentCount = 1, .pAttachments = &o->im.view,
++            .width = w, .height = h, .layers = 1 };
++        if (pvkCreateFramebuffer(s_vk.device, &fci, NULL, &o->snap_fb) != VK_SUCCESS) {
++            vk_destroy_image(&o->im); memset(o, 0, sizeof *o); return 0;
++        }
++        if (out_fb) *out_fb = o->snap_fb;
++    }
++    return hd;
++}
++
+ static u32 vk_eng_depth_snapshot_impl(void* user, u32 depth, u32 w, u32 h)
+ {
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+-    if (!z) return 0;
+-    if (s_vk.depth_format != VK_FORMAT_D32_SFLOAT &&
+-        s_vk.depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT) {
+-        static int warned_fmt;
+-        if (!warned_fmt) { VK_LOG("engine: depth snapshots need D32_SFLOAT, this device uses %d\n",
+-                                  (int)s_vk.depth_format); warned_fmt = 1; }
+-        return 0;
+-    }
++    if (!z || !s_vk.depth_sampled) return 0;
+     if (w > z->w) w = z->w;
+     if (h > z->h) h = z->h;
+     if (!w || !h) return 0;
++    if (vk_snap_init()) return 0;
++    if (!vk_snap_get_depth_set(z)) return 0;
+ 
+     u32 snap = z->surface;
+     vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
+-    if (!t || t->w != w || t->h != h) {
++    int fresh = 0;
++    if (!t || t->w != w || t->h != h || t->fmt != VK_FORMAT_R32_SFLOAT) {
+         if (t) vk_eng_release(user, snap);
++        z = vk_eng_get(depth, VK_ENG_DEPTH);
++        if (!z) return 0;
+         z->surface = 0;
+-        snap = vk_eng_alloc();
++        snap = vk_snap_new_dest(VK_FORMAT_R32_SFLOAT, 4, w, h,
++                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                                VK_IMAGE_USAGE_SAMPLED_BIT |
++                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++                                s_snap.rp_r32f, NULL);
+         if (!snap) return 0;
+         t = &s_eobj[snap];
+-        if (vk_create_image(&t->im, VK_FORMAT_R32_SFLOAT, w, h,
+-                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+-                            VK_IMAGE_ASPECT_COLOR_BIT)) {
+-            vk_destroy_image(&t->im); memset(t, 0, sizeof *t); return 0;
+-        }
+-        t->kind = VK_ENG_TEXTURE; t->fmt = VK_FORMAT_R32_SFLOAT; t->bpp = 4; t->w = w; t->h = h;
+-        z = vk_eng_get(depth, VK_ENG_DEPTH);          /* same slot; reload for clarity */
+         z->surface = snap;
+-        if (vk_begin()) return 0;
+-        vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+-        if (vk_submit_and_wait()) return 0;
++        fresh = 1;
+     }
+-
+-    vk_buffer st = {0};
+-    if (vk_create_host_buffer(&st, (VkDeviceSize)w * h * 4u,
+-                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+-        vk_destroy_buffer(&st); return 0;
++    int raw = (s_vk.depth_format == VK_FORMAT_D24_UNORM_S8_UINT ||
++               s_vk.depth_format == VK_FORMAT_X8_D24_UNORM_PACK32) && s_snap.raw_ok;
++    if (raw && !vk_snap_raw_ensure(w, h)) raw = 0;
++    vk_snap_pending p = {
++        .kind = VK_SNAP_DEPTH_R32F, .src_img = z->im.img, .dst_img = t->im.img,
++        .set = z->snap_set, .fb = t->snap_fb, .dst_obj = snap,
++        .dst_undef = fresh || !t->snap_ready, .raw = raw, .w = w, .h = h };
++    if (vk_snap_add(&p)) { if (fresh) vk_eng_release(user, snap); return 0; }
++    if (vk_snap_verify_on()) {
++        vk_snap_flush_now();
++        vk_snap_verify_depth_common(1, depth, snap, w, h);
+     }
+-    int rc = vk_begin();
+-    if (!rc) {
+-        vk_barrier_image(z->im.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_GENERAL);
+-        vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+-        VkBufferImageCopy out = { .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+-                                  .imageExtent = { w, h, 1 } };
+-        pvkCmdCopyImageToBuffer(s_vk.cmd, z->im.img, VK_IMAGE_LAYOUT_GENERAL, st.buf, 1, &out);
+-        VkBufferMemoryBarrier bb = {
+-            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-            .buffer = st.buf, .offset = 0, .size = VK_WHOLE_SIZE };
+-        pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                              0, 0, NULL, 1, &bb, 0, NULL);
+-        VkBufferImageCopy in = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+-                                 .imageExtent = { w, h, 1 } };
+-        pvkCmdCopyBufferToImage(s_vk.cmd, st.buf, t->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &in);
+-        rc = vk_submit_and_wait();
+-    }
+-    vk_destroy_buffer(&st);
+-    return rc ? 0 : snap;
++    return snap;
+ }
+ 
+ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+@@ -2898,19 +3556,95 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+     return vk_eng_depth_snapshot_impl(user, depth, w, h);
+ }
+ 
+-/* The depth aspect of a D32_SFLOAT target copies out as 32-bit floats, which
+- * is what the engine asks for; other depth formats report failure. */
++static u32 vk_eng_depth_argb_snapshot(void* user, u32 depth, u32 w, u32 h)
++{
++    vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
++    if (!z || !s_vk.depth_sampled) return 0;
++    if (w > z->w) w = z->w;
++    if (h > z->h) h = z->h;
++    if (!w || !h) return 0;
++    if (vk_snap_init()) return 0;
++    if (!vk_snap_get_depth_set(z)) return 0;
++
++    u32 snap = z->argb_snap;
++    vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
++    int fresh = 0;
++    if (!t || t->w != w || t->h != h || t->fmt != VK_FORMAT_R8G8B8A8_UNORM) {
++        if (t) vk_eng_release(user, snap);
++        z = vk_eng_get(depth, VK_ENG_DEPTH);
++        if (!z) return 0;
++        z->argb_snap = 0;
++        snap = vk_snap_new_dest(VK_FORMAT_R8G8B8A8_UNORM, 4, w, h,
++                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                                VK_IMAGE_USAGE_SAMPLED_BIT |
++                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++                                s_snap.rp_rgba, NULL);
++        if (!snap) return 0;
++        t = &s_eobj[snap];
++        z->argb_snap = snap;
++        fresh = 1;
++    }
++    int raw = (s_vk.depth_format == VK_FORMAT_D24_UNORM_S8_UINT ||
++               s_vk.depth_format == VK_FORMAT_X8_D24_UNORM_PACK32) && s_snap.raw_ok;
++    if (raw && !vk_snap_raw_ensure(w, h)) raw = 0;
++    vk_snap_pending p = {
++        .kind = VK_SNAP_DEPTH_ARGB, .src_img = z->im.img, .dst_img = t->im.img,
++        .set = z->snap_set, .fb = t->snap_fb, .dst_obj = snap,
++        .dst_undef = fresh || !t->snap_ready, .raw = raw, .w = w, .h = h };
++    if (vk_snap_add(&p)) { if (fresh) vk_eng_release(user, snap); return 0; }
++    if (vk_snap_verify_on()) {
++        vk_snap_flush_now();
++        vk_snap_verify_depth_common(0, depth, snap, w, h);
++    }
++    return snap;
++}
++
++static u32 vk_eng_color_snapshot(void* user, u32 surface)
++{
++    vk_eng_obj* src = vk_eng_get(surface, VK_ENG_COLOR);
++    if (!src || !src->w || !src->h) return 0;
++    const u32 w = src->w, h = src->h, bpp = src->bpp;
++    u32 copy = vk_snap_new_dest(src->fmt, bpp, w, h,
++                                VK_IMAGE_USAGE_SAMPLED_BIT |
++                                VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++                                VK_NULL_HANDLE, NULL);
++    if (!copy) return 0;
++    vk_eng_obj* dst = &s_eobj[copy];
++    vk_snap_pending p = {
++        .kind = VK_SNAP_COLOR_COPY, .src_img = src->im.img, .dst_img = dst->im.img,
++        .dst_obj = copy, .dst_undef = 1, .w = w, .h = h };
++    if (vk_snap_add(&p)) { vk_eng_release(user, copy); return 0; }
++    if (vk_snap_verify_on()) {
++        vk_snap_flush_now();
++        vk_snap_verify_color(surface, copy, w, h, bpp);
++    }
++    return copy;
++}
++
++/* Read a rectangle of a depth target back as floats. D32 formats copy out as
++ * 32-bit floats; D24 and D16 decode their integer UNORM lanes on the CPU
++ * after the same GPU transfer. */
+ static int vk_eng_depth_readback_impl(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
+                                       float* out, u32 out_pitch)
+ {
+     (void)user;
+     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
+-    if (!z || !out || !w || !h || x + w > z->w || y + h > z->h ||
+-        out_pitch < w * 4u || (s_vk.depth_format != VK_FORMAT_D32_SFLOAT &&
+-                                  s_vk.depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT))
++    if (!z || !out || !w || !h || x + w > z->w || y + h > z->h || out_pitch < w * 4u)
+         return -1;
++    u32 in_bpp; int decode;
++    switch (s_vk.depth_format) {
++    case VK_FORMAT_D32_SFLOAT:      in_bpp = 4; decode = 0; break;
++    case VK_FORMAT_D32_SFLOAT_S8_UINT: in_bpp = 4; decode = 0; break;
++    case VK_FORMAT_D24_UNORM_S8_UINT:
++    case VK_FORMAT_X8_D24_UNORM_PACK32: in_bpp = 4; decode = 1; break;
++    case VK_FORMAT_D16_UNORM:       in_bpp = 2; decode = 2; break;
++    default: return -1;
++    }
+     vk_buffer st = {0};
+-    if (vk_create_host_buffer(&st, (VkDeviceSize)w * h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
++    if (vk_create_host_buffer(&st, (VkDeviceSize)in_bpp * w * h,
++                              VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+         vk_destroy_buffer(&st); return -1;
+     }
+     int rc = vk_begin();
+@@ -2932,9 +3666,22 @@ static int vk_eng_depth_readback_impl(void* user, u32 depth, u32 x, u32 y, u32 w
+         rc = vk_submit_and_wait();
+         if (!rc) {
+             vk_invalidate(&st);
+-            for (u32 row = 0; row < h; row++)
+-                memcpy((u8*)out + (size_t)row * out_pitch,
+-                       (const u8*)st.ptr + (size_t)row * w * 4u, (size_t)w * 4u);
++            const u8* src = (const u8*)st.ptr;
++            for (u32 row = 0; row < h; row++) {
++                float* dst = (float*)((u8*)out + (size_t)row * out_pitch);
++                const u8* sp = src + (size_t)row * w * in_bpp;
++                for (u32 col = 0; col < w; col++) {
++                    if (decode == 0) {
++                        float v; memcpy(&v, sp + (size_t)col * 4u, 4); dst[col] = v;
++                    } else if (decode == 1) {
++                        u32 v; memcpy(&v, sp + (size_t)col * 4u, 4);
++                        dst[col] = (float)(v & 0xFFFFFFu) / 16777215.0f;
++                    } else {
++                        u16 v; memcpy(&v, sp + (size_t)col * 2u, 2);
++                        dst[col] = (float)v / 65535.0f;
++                    }
++                }
++            }
+         }
+     }
+     vk_destroy_buffer(&st);
+@@ -3711,6 +4458,8 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .depth_target_create  = vk_eng_depth_target_create,
+     .depth_target_release = vk_eng_release,
+     .depth_snapshot       = vk_eng_depth_snapshot,
++    .depth_argb_snapshot  = vk_eng_depth_argb_snapshot,
++    .color_snapshot       = vk_eng_color_snapshot,
+     .pipeline_create      = vk_eng_pipeline_create,
+     .pipeline_release     = vk_eng_pipeline_release,
+     .bind_targets         = vk_eng_bind_targets,
+@@ -3900,6 +4649,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+         return -1;
+     }
+     memset(&s_vk, 0, sizeof s_vk);
++    s_snap.verify_env = -1;
+     if (vk_init_all(width, height, title)) {
+         rsx_vulkan_backend_shutdown();
+         return -1;
+@@ -3950,6 +4700,7 @@ void rsx_vulkan_backend_shutdown(void)
+     if (s_vk.windowed) vk_window_drop(NULL);
+     if (s_vk.device) {
+         if (pvkDeviceWaitIdle) pvkDeviceWaitIdle(s_vk.device);
++        vk_snap_shutdown();
+         vk_guest_shutdown();
+         for (int i = 0; i < VK_PIPELINE_SLOTS; i++)
+             if (s_vk.pipelines[i]) pvkDestroyPipeline(s_vk.device, s_vk.pipelines[i], NULL);
+@@ -4028,6 +4779,12 @@ u32 rsx_vulkan_backend_readback_center(void)
+     return s_vk.presented ? (0xFF000000u | s_vk.last_center) : 0u;
+ }
+ 
++u32 rsx_vulkan_backend_readback_pixel(u32 x, u32 y)
++{
++    if (s_vk.eng_active) return rsx_draw_engine_readback_pixel(x, y);
++    return rsx_vulkan_backend_readback_center();
++}
++
+ u32 rsx_vulkan_backend_guest_draws(void)
+ {
+     return s_vk.eng_active ? rsx_draw_engine_guest_draws() : s_g.last_draws;
+diff --git a/libs/video/rsx_vulkan_backend.h b/libs/video/rsx_vulkan_backend.h
+index 61fcb2f..6d9a7d6 100644
+--- a/libs/video/rsx_vulkan_backend.h
++++ b/libs/video/rsx_vulkan_backend.h
+@@ -55,6 +55,13 @@
+  *   PS3RECOMP_RSX_ENGINE=dispatch|vtable
+  *                             pick the path explicitly (the engine's own
+  *                             switch, shared with the Metal backend).
++ *   PS3RECOMP_VK_SNAPSHOT_VERIFY=1
++ *                             debug: force each GPU snapshot to complete and
++ *                             compare it byte-for-byte with the CPU fallback
++ *                             (depth_argb/depth_r32f) or the source image
++ *                             (color_copy); mismatches log the first pixel.
++ *                             Adds an extra submit+wait per snapshot, so never
++ *                             use it for performance measurements.
+  */
+ 
+ #ifndef PS3RECOMP_RSX_VULKAN_BACKEND_H
+@@ -88,6 +95,10 @@ u32  rsx_vulkan_backend_debug_color(void);
+  * has been presented yet. */
+ u32  rsx_vulkan_backend_readback_center(void);
+ 
++/* One pixel of the last presented frame (A8R8G8B8), for the host snapshot
++ * regression. Zero outside the presented surface. */
++u32  rsx_vulkan_backend_readback_pixel(u32 x, u32 y);
++
+ /* Draws of the last presented frame that ran the guest's own programs. */
+ u32  rsx_vulkan_backend_guest_draws(void);
+ 
+diff --git a/libs/video/tests/test_snapshot_engine.c b/libs/video/tests/test_snapshot_engine.c
+new file mode 100644
+index 0000000..d213b80
+--- /dev/null
++++ b/libs/video/tests/test_snapshot_engine.c
+@@ -0,0 +1,109 @@
++/* Engine-side snapshot caching/lifetime checks; synthetic addresses only. */
++#define main engine_snapshot_main
++#include "test_rsx_draw_engine.c"
++#undef main
++#include "rsx_draw_engine.c"
++static rsx_draw_backend snap_backend;
++static unsigned checks, failures;
++static int argb_calls, r32_calls;
++static int argb_same, r32_same;
++static u32 argb_handle, r32_handle;
++#define T(c,msg) do{checks++;if(!(c)){failures++;fprintf(stderr,"FAIL %s\n",msg);}}while(0)
++static u32 snap_argb(void* user,u32 depth,u32 w,u32 h){
++    (void)user;(void)depth;(void)w;(void)h;argb_calls++;
++    if(argb_same && argb_handle) return argb_handle;
++    argb_handle=stub_handle(); return argb_handle;
++}
++static u32 snap_r32(void* user,u32 depth,u32 w,u32 h){
++    (void)user;(void)depth;(void)w;(void)h;r32_calls++;
++    if(r32_same && r32_handle) return r32_handle;
++    r32_handle=stub_handle(); return r32_handle;
++}
++static void bind_fn(u32 off,u32 w,u32 h,u32 fmt,u32 remap){
++    m(M_TEX_UNIT+0x00,off);
++    m(M_TEX_UNIT+0x04,1u|(2u<<4)|(fmt<<8)|(1u<<16));
++    m(M_TEX_UNIT+0x0C,0x80000000u);
++    m(M_TEX_UNIT+0x10,remap);
++    m(M_TEX_UNIT+0x18,(w<<16)|h);
++    m(0x1840,w*4u);
++}
++static void up(void){
++    engine_up();
++    snap_backend=g_stub_backend;
++    snap_backend.depth_argb_snapshot=snap_argb;
++    snap_backend.depth_snapshot=snap_r32;
++    rsx_draw_engine_set_backend(&snap_backend);
++    argb_calls=r32_calls=0; argb_same=r32_same=0;
++    argb_handle=r32_handle=0;
++    m(M_SURFACE_FORMAT,0x148u);
++    m(M_SURFACE_CLIP_H,1280u<<16);
++    m(M_SURFACE_CLIP_V,720u<<16);
++    m(M_COLOR_A_OFFSET,0x40000u);
++    m(M_CONTEXT_DMA_ZETA,DMA_LOCAL);
++    m(M_ZETA_OFFSET,0x30000u);
++    m(M_ZETA_PITCH,1280u*4u);
++    m(M_DEPTH_TEST,1); m(M_DEPTH_WRITE,1); m(M_DEPTH_FUNC,0x201u);
++    draw_triangle();                      /* depth-writing pass at 0x30000 */
++}
++static void down(void){
++    engine_down();
++    rsx_draw_engine_set_backend(NULL);
++}
++int main(void){
++    vm_base=calloc(1,GUEST_BYTES); ppu_vm_size=GUEST_BYTES;
++    up();
++    m(M_DEPTH_TEST,0); m(M_DEPTH_WRITE,0);
++    bind_fn(0x30000u,1280,720,0x85u|0x20u,0xAA93u);
++    draw_triangle();
++    T(argb_calls==1 && stub.n_depth_readback==0 && stub.bound_tex[0]==argb_handle,
++      "first depth-as-ARGB sample uses GPU snapshot, not guest readback");
++    draw_triangle();
++    T(argb_calls==1 && stub.bound_tex[0]==argb_handle,
++      "repeated sample of same depth version reuses snapshot");
++    /* New depth write: snapshot invalidated and old handle released. */
++    const u32 old_argb=argb_handle;
++    m(M_DEPTH_TEST,1); m(M_DEPTH_WRITE,1); draw_triangle();
++    m(M_DEPTH_TEST,0); m(M_DEPTH_WRITE,0); draw_triangle();
++    T(argb_calls==2 && argb_handle!=old_argb && stub.alive[old_argb]==0 &&
++      stub.bound_tex[0]==argb_handle,
++      "depth write refreshes snapshot and releases old handle");
++    /* Backend reusing the same handle must not be released by the refresh. */
++    argb_same=1;
++    m(M_DEPTH_TEST,1); m(M_DEPTH_WRITE,1); draw_triangle();
++    m(M_DEPTH_TEST,0); m(M_DEPTH_WRITE,0); draw_triangle();
++    T(argb_calls==3 && stub.alive[argb_handle]==1 && stub.bound_tex[0]==argb_handle,
++      "reused snapshot handle survives refresh");
++    /* DEPTH24_D8 sampling: cache is invalidated by a depth write, refreshed
++     * once per version, and the old snapshot is released when replaced. */
++    m(M_ZETA_OFFSET,0x31000u);            /* current zeta differs from sample */
++    bind_fn(0x30000u,1280,720,0x90u|0x20u,0xAAE4u);
++    draw_triangle();
++    T(r32_calls==1 && stub.bound_tex[0]==r32_handle,
++      "depth snapshot callback serves DEPTH24_D8 sampling");
++    draw_triangle();
++    T(r32_calls==1 && stub.bound_tex[0]==r32_handle,
++      "unchanged depth version reuses depth snapshot");
++    m(M_ZETA_OFFSET,0x30000u);            /* depth write bumps the version */
++    m(M_DEPTH_TEST,1); m(M_DEPTH_WRITE,1); draw_triangle();
++    const u32 old_r32=r32_handle;
++    m(M_ZETA_OFFSET,0x31000u);
++    m(M_DEPTH_TEST,0); m(M_DEPTH_WRITE,0); draw_triangle();
++    T(r32_calls==2 && r32_handle!=old_r32 && stub.alive[old_r32]==0 &&
++      stub.bound_tex[0]==r32_handle,
++      "depth write invalidates depth snapshot and releases old handle");
++    /* Same-handle reuse on the R32F callback also survives. */
++    r32_same=1;
++    m(M_ZETA_OFFSET,0x30000u);
++    m(M_DEPTH_TEST,1); m(M_DEPTH_WRITE,1); draw_triangle();
++    m(M_ZETA_OFFSET,0x31000u);
++    m(M_DEPTH_TEST,0); m(M_DEPTH_WRITE,0); draw_triangle();
++    T(r32_calls==3 && stub.alive[r32_handle]==1 && stub.bound_tex[0]==r32_handle,
++      "reused depth snapshot handle survives refresh");
++    const u32 live_argb=argb_handle, live_r32=r32_handle;
++    down();
++    T(stub.alive[live_argb]==0 && stub.alive[live_r32]==0,
++      "shutdown releases cached depth snapshots");
++    free(vm_base);
++    printf("engine snapshot checks=%u failures=%u\n",checks,failures);
++    return failures?1:0;
++}
+diff --git a/libs/video/vulkan/rsx_vk_snapshot.frag b/libs/video/vulkan/rsx_vk_snapshot.frag
+new file mode 100644
+index 0000000..29bd69b
+--- /dev/null
++++ b/libs/video/vulkan/rsx_vk_snapshot.frag
+@@ -0,0 +1,59 @@
++#version 450
++// ps3recomp Vulkan backend: GPU snapshot resolve.
++//   mode 0: depth -> RGBA8 encoded exactly like the Z24S8 byte layout read as
++//           A8R8G8B8 decodes: guest bytes [v>>16, v>>8, v, 0] become host
++//           R,G,B,A = [(v>>8)&255, v&255, 0, (v>>16)&255] / 255.
++//   mode 1: depth -> R32F holding the sampled depth value bit for bit.
++//
++// The 24-bit quantization reproduces the CPU fallback's
++//   floor((double)d * 16777215.0 + 0.5)
++// exactly using 32-bit integer arithmetic on the float's IEEE-754 fields, so
++// every float depth maps to the same code point on both paths (float product
++// rounding would not).
++layout(set = 0, binding = 0) uniform sampler2D u_depth;
++layout(push_constant) uniform PC { int mode; } pc;
++layout(location = 0) out vec4 o_color;
++
++uint depth24_quantize(float dc)
++{
++    if (!(dc > 0.0)) dc = 0.0;
++    if (dc > 1.0) dc = 1.0;
++    uint bits = floatBitsToUint(dc);
++    uint efield = (bits >> 23) & 0xFFu;
++    uint m = (bits & 0x7FFFFFu) | ((efield != 0u) ? 0x800000u : 0u);
++    // dc = m * 2^(efield-150) for normals, m * 2^-149 for subnormals; the
++    // product m * (2^24-1) needs 48 bits and is shifted right by k with half-up
++    // rounding: v = floor(P / 2^k + 0.5) = (P + 2^(k-1)) >> k.
++    uint k = (efield == 0u) ? 149u : (150u - efield);
++    if (k >= 49u) return 0u;               // P < 2^48, round half adds < 2^48
++    uint lo_a = (m & 0xFFu) << 24;         // low 32 bits of m << 24
++    uint hi_a = m >> 8;                    // high bits of m << 24
++    uint lo = lo_a - m;                    // P = (m << 24) - m
++    uint borrow = (lo_a < m) ? 1u : 0u;
++    uint hi = hi_a - borrow;
++    uint kk = k - 1u;                      // 22..47 (k is 23..48 here)
++    if (kk < 32u) {
++        uint lo2 = lo + (1u << kk);
++        if (lo2 < lo) hi += 1u;
++        lo = lo2;
++    } else {
++        hi += 1u << (kk - 32u);
++    }
++    uint v;
++    if (k < 32u)       v = (lo >> k) | (hi << (32u - k));
++    else if (k == 32u) v = hi;
++    else               v = hi >> (k - 32u);
++    return min(v, 0xFFFFFFu);
++}
++
++void main()
++{
++    float d = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
++    if (pc.mode == 0) {
++        uint v = depth24_quantize(d);
++        o_color = vec4(float((v >> 8) & 255u), float(v & 255u),
++                       0.0, float((v >> 16) & 255u)) / 255.0;
++    } else {
++        o_color = vec4(d, 0.0, 0.0, 0.0);
++    }
++}
+diff --git a/libs/video/vulkan/rsx_vk_snapshot.vert b/libs/video/vulkan/rsx_vk_snapshot.vert
+new file mode 100644
+index 0000000..ed63153
+--- /dev/null
++++ b/libs/video/vulkan/rsx_vk_snapshot.vert
+@@ -0,0 +1,9 @@
++#version 450
++// ps3recomp Vulkan backend: fullscreen triangle for GPU snapshot resolves.
++// No vertex buffer: gl_VertexIndex picks one of three vertices covering the
++// whole viewport; fragment work addresses pixels with gl_FragCoord.
++void main()
++{
++    vec2 p = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
++    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
++}
+diff --git a/libs/video/vulkan/rsx_vk_snapshot_frag.spv.h b/libs/video/vulkan/rsx_vk_snapshot_frag.spv.h
+new file mode 100644
+index 0000000..e74aeb2
+--- /dev/null
++++ b/libs/video/vulkan/rsx_vk_snapshot_frag.spv.h
+@@ -0,0 +1,141 @@
++    // 1115.1.0
++     #pragma once
++const uint32_t rsx_vk_snapshot_frag_spv[] = {
++    0x07230203,0x00010000,0x0008000b,0x000000c3,0x00000000,0x00020011,0x00000001,0x0006000b,
++    0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
++    0x0007000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x00000097,0x000000af,0x00030010,
++    0x00000004,0x00000007,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,
++    0x00000000,0x00080005,0x0000000b,0x74706564,0x5f343268,0x6e617571,0x657a6974,0x3b316628,
++    0x00000000,0x00030005,0x0000000a,0x00006364,0x00040005,0x0000001a,0x73746962,0x00000000,
++    0x00040005,0x0000001d,0x65696665,0x0000646c,0x00030005,0x00000024,0x0000006d,0x00030005,
++    0x0000002e,0x0000006b,0x00040005,0x00000040,0x615f6f6c,0x00000000,0x00040005,0x00000045,
++    0x615f6968,0x00000000,0x00030005,0x00000049,0x00006f6c,0x00040005,0x0000004d,0x72726f62,
++    0x0000776f,0x00030005,0x00000053,0x00006968,0x00030005,0x00000057,0x00006b6b,0x00030005,
++    0x0000005f,0x00326f6c,0x00030005,0x00000076,0x00000076,0x00030005,0x0000008f,0x00000064,
++    0x00040005,0x00000093,0x65645f75,0x00687470,0x00060005,0x00000097,0x465f6c67,0x43676172,
++    0x64726f6f,0x00000000,0x00030005,0x000000a1,0x00004350,0x00050006,0x000000a1,0x00000000,
++    0x65646f6d,0x00000000,0x00030005,0x000000a3,0x00006370,0x00030005,0x000000aa,0x00000076,
++    0x00040005,0x000000ab,0x61726170,0x0000006d,0x00040005,0x000000af,0x6f635f6f,0x00726f6c,
++    0x00040047,0x00000093,0x00000021,0x00000000,0x00040047,0x00000093,0x00000022,0x00000000,
++    0x00040047,0x00000097,0x0000000b,0x0000000f,0x00030047,0x000000a1,0x00000002,0x00050048,
++    0x000000a1,0x00000000,0x00000023,0x00000000,0x00040047,0x000000af,0x0000001e,0x00000000,
++    0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00030016,0x00000006,0x00000020,
++    0x00040020,0x00000007,0x00000007,0x00000006,0x00040015,0x00000008,0x00000020,0x00000000,
++    0x00040021,0x00000009,0x00000008,0x00000007,0x0004002b,0x00000006,0x0000000e,0x00000000,
++    0x00020014,0x0000000f,0x0004002b,0x00000006,0x00000015,0x3f800000,0x00040020,0x00000019,
++    0x00000007,0x00000008,0x00040015,0x0000001f,0x00000020,0x00000001,0x0004002b,0x0000001f,
++    0x00000020,0x00000017,0x0004002b,0x00000008,0x00000022,0x000000ff,0x0004002b,0x00000008,
++    0x00000026,0x007fffff,0x0004002b,0x00000008,0x00000029,0x00000000,0x0004002b,0x00000008,
++    0x0000002b,0x00800000,0x0004002b,0x00000008,0x00000034,0x00000095,0x0004002b,0x00000008,
++    0x00000036,0x00000096,0x0004002b,0x00000008,0x0000003b,0x00000031,0x0004002b,0x0000001f,
++    0x00000043,0x00000018,0x0004002b,0x0000001f,0x00000047,0x00000008,0x0004002b,0x00000008,
++    0x00000051,0x00000001,0x0004002b,0x00000008,0x0000005b,0x00000020,0x0004002b,0x00000008,
++    0x0000008b,0x00ffffff,0x00090019,0x00000090,0x00000006,0x00000001,0x00000000,0x00000000,
++    0x00000000,0x00000001,0x00000000,0x0003001b,0x00000091,0x00000090,0x00040020,0x00000092,
++    0x00000000,0x00000091,0x0004003b,0x00000092,0x00000093,0x00000000,0x00040017,0x00000095,
++    0x00000006,0x00000004,0x00040020,0x00000096,0x00000001,0x00000095,0x0004003b,0x00000096,
++    0x00000097,0x00000001,0x00040017,0x00000098,0x00000006,0x00000002,0x00040017,0x0000009b,
++    0x0000001f,0x00000002,0x0004002b,0x0000001f,0x0000009d,0x00000000,0x0003001e,0x000000a1,
++    0x0000001f,0x00040020,0x000000a2,0x00000009,0x000000a1,0x0004003b,0x000000a2,0x000000a3,
++    0x00000009,0x00040020,0x000000a4,0x00000009,0x0000001f,0x00040020,0x000000ae,0x00000003,
++    0x00000095,0x0004003b,0x000000ae,0x000000af,0x00000003,0x0004002b,0x0000001f,0x000000b8,
++    0x00000010,0x0004002b,0x00000006,0x000000bd,0x437f0000,0x00050036,0x00000002,0x00000004,
++    0x00000000,0x00000003,0x000200f8,0x00000005,0x0004003b,0x00000007,0x0000008f,0x00000007,
++    0x0004003b,0x00000019,0x000000aa,0x00000007,0x0004003b,0x00000007,0x000000ab,0x00000007,
++    0x0004003d,0x00000091,0x00000094,0x00000093,0x0004003d,0x00000095,0x00000099,0x00000097,
++    0x0007004f,0x00000098,0x0000009a,0x00000099,0x00000099,0x00000000,0x00000001,0x0004006e,
++    0x0000009b,0x0000009c,0x0000009a,0x00040064,0x00000090,0x0000009e,0x00000094,0x0007005f,
++    0x00000095,0x0000009f,0x0000009e,0x0000009c,0x00000002,0x0000009d,0x00050051,0x00000006,
++    0x000000a0,0x0000009f,0x00000000,0x0003003e,0x0000008f,0x000000a0,0x00050041,0x000000a4,
++    0x000000a5,0x000000a3,0x0000009d,0x0004003d,0x0000001f,0x000000a6,0x000000a5,0x000500aa,
++    0x0000000f,0x000000a7,0x000000a6,0x0000009d,0x000300f7,0x000000a9,0x00000000,0x000400fa,
++    0x000000a7,0x000000a8,0x000000c0,0x000200f8,0x000000a8,0x0004003d,0x00000006,0x000000ac,
++    0x0000008f,0x0003003e,0x000000ab,0x000000ac,0x00050039,0x00000008,0x000000ad,0x0000000b,
++    0x000000ab,0x0003003e,0x000000aa,0x000000ad,0x0004003d,0x00000008,0x000000b0,0x000000aa,
++    0x000500c2,0x00000008,0x000000b1,0x000000b0,0x00000047,0x000500c7,0x00000008,0x000000b2,
++    0x000000b1,0x00000022,0x00040070,0x00000006,0x000000b3,0x000000b2,0x0004003d,0x00000008,
++    0x000000b4,0x000000aa,0x000500c7,0x00000008,0x000000b5,0x000000b4,0x00000022,0x00040070,
++    0x00000006,0x000000b6,0x000000b5,0x0004003d,0x00000008,0x000000b7,0x000000aa,0x000500c2,
++    0x00000008,0x000000b9,0x000000b7,0x000000b8,0x000500c7,0x00000008,0x000000ba,0x000000b9,
++    0x00000022,0x00040070,0x00000006,0x000000bb,0x000000ba,0x00070050,0x00000095,0x000000bc,
++    0x000000b3,0x000000b6,0x0000000e,0x000000bb,0x00070050,0x00000095,0x000000be,0x000000bd,
++    0x000000bd,0x000000bd,0x000000bd,0x00050088,0x00000095,0x000000bf,0x000000bc,0x000000be,
++    0x0003003e,0x000000af,0x000000bf,0x000200f9,0x000000a9,0x000200f8,0x000000c0,0x0004003d,
++    0x00000006,0x000000c1,0x0000008f,0x00070050,0x00000095,0x000000c2,0x000000c1,0x0000000e,
++    0x0000000e,0x0000000e,0x0003003e,0x000000af,0x000000c2,0x000200f9,0x000000a9,0x000200f8,
++    0x000000a9,0x000100fd,0x00010038,0x00050036,0x00000008,0x0000000b,0x00000000,0x00000009,
++    0x00030037,0x00000007,0x0000000a,0x000200f8,0x0000000c,0x0004003b,0x00000019,0x0000001a,
++    0x00000007,0x0004003b,0x00000019,0x0000001d,0x00000007,0x0004003b,0x00000019,0x00000024,
++    0x00000007,0x0004003b,0x00000019,0x0000002e,0x00000007,0x0004003b,0x00000019,0x00000031,
++    0x00000007,0x0004003b,0x00000019,0x00000040,0x00000007,0x0004003b,0x00000019,0x00000045,
++    0x00000007,0x0004003b,0x00000019,0x00000049,0x00000007,0x0004003b,0x00000019,0x0000004d,
++    0x00000007,0x0004003b,0x00000019,0x00000053,0x00000007,0x0004003b,0x00000019,0x00000057,
++    0x00000007,0x0004003b,0x00000019,0x0000005f,0x00000007,0x0004003b,0x00000019,0x00000076,
++    0x00000007,0x0004003d,0x00000006,0x0000000d,0x0000000a,0x000500ba,0x0000000f,0x00000010,
++    0x0000000d,0x0000000e,0x000400a8,0x0000000f,0x00000011,0x00000010,0x000300f7,0x00000013,
++    0x00000000,0x000400fa,0x00000011,0x00000012,0x00000013,0x000200f8,0x00000012,0x0003003e,
++    0x0000000a,0x0000000e,0x000200f9,0x00000013,0x000200f8,0x00000013,0x0004003d,0x00000006,
++    0x00000014,0x0000000a,0x000500ba,0x0000000f,0x00000016,0x00000014,0x00000015,0x000300f7,
++    0x00000018,0x00000000,0x000400fa,0x00000016,0x00000017,0x00000018,0x000200f8,0x00000017,
++    0x0003003e,0x0000000a,0x00000015,0x000200f9,0x00000018,0x000200f8,0x00000018,0x0004003d,
++    0x00000006,0x0000001b,0x0000000a,0x0004007c,0x00000008,0x0000001c,0x0000001b,0x0003003e,
++    0x0000001a,0x0000001c,0x0004003d,0x00000008,0x0000001e,0x0000001a,0x000500c2,0x00000008,
++    0x00000021,0x0000001e,0x00000020,0x000500c7,0x00000008,0x00000023,0x00000021,0x00000022,
++    0x0003003e,0x0000001d,0x00000023,0x0004003d,0x00000008,0x00000025,0x0000001a,0x000500c7,
++    0x00000008,0x00000027,0x00000025,0x00000026,0x0004003d,0x00000008,0x00000028,0x0000001d,
++    0x000500ab,0x0000000f,0x0000002a,0x00000028,0x00000029,0x000600a9,0x00000008,0x0000002c,
++    0x0000002a,0x0000002b,0x00000029,0x000500c5,0x00000008,0x0000002d,0x00000027,0x0000002c,
++    0x0003003e,0x00000024,0x0000002d,0x0004003d,0x00000008,0x0000002f,0x0000001d,0x000500aa,
++    0x0000000f,0x00000030,0x0000002f,0x00000029,0x000300f7,0x00000033,0x00000000,0x000400fa,
++    0x00000030,0x00000032,0x00000035,0x000200f8,0x00000032,0x0003003e,0x00000031,0x00000034,
++    0x000200f9,0x00000033,0x000200f8,0x00000035,0x0004003d,0x00000008,0x00000037,0x0000001d,
++    0x00050082,0x00000008,0x00000038,0x00000036,0x00000037,0x0003003e,0x00000031,0x00000038,
++    0x000200f9,0x00000033,0x000200f8,0x00000033,0x0004003d,0x00000008,0x00000039,0x00000031,
++    0x0003003e,0x0000002e,0x00000039,0x0004003d,0x00000008,0x0000003a,0x0000002e,0x000500ae,
++    0x0000000f,0x0000003c,0x0000003a,0x0000003b,0x000300f7,0x0000003e,0x00000000,0x000400fa,
++    0x0000003c,0x0000003d,0x0000003e,0x000200f8,0x0000003d,0x000200fe,0x00000029,0x000200f8,
++    0x0000003e,0x0004003d,0x00000008,0x00000041,0x00000024,0x000500c7,0x00000008,0x00000042,
++    0x00000041,0x00000022,0x000500c4,0x00000008,0x00000044,0x00000042,0x00000043,0x0003003e,
++    0x00000040,0x00000044,0x0004003d,0x00000008,0x00000046,0x00000024,0x000500c2,0x00000008,
++    0x00000048,0x00000046,0x00000047,0x0003003e,0x00000045,0x00000048,0x0004003d,0x00000008,
++    0x0000004a,0x00000040,0x0004003d,0x00000008,0x0000004b,0x00000024,0x00050082,0x00000008,
++    0x0000004c,0x0000004a,0x0000004b,0x0003003e,0x00000049,0x0000004c,0x0004003d,0x00000008,
++    0x0000004e,0x00000040,0x0004003d,0x00000008,0x0000004f,0x00000024,0x000500b0,0x0000000f,
++    0x00000050,0x0000004e,0x0000004f,0x000600a9,0x00000008,0x00000052,0x00000050,0x00000051,
++    0x00000029,0x0003003e,0x0000004d,0x00000052,0x0004003d,0x00000008,0x00000054,0x00000045,
++    0x0004003d,0x00000008,0x00000055,0x0000004d,0x00050082,0x00000008,0x00000056,0x00000054,
++    0x00000055,0x0003003e,0x00000053,0x00000056,0x0004003d,0x00000008,0x00000058,0x0000002e,
++    0x00050082,0x00000008,0x00000059,0x00000058,0x00000051,0x0003003e,0x00000057,0x00000059,
++    0x0004003d,0x00000008,0x0000005a,0x00000057,0x000500b0,0x0000000f,0x0000005c,0x0000005a,
++    0x0000005b,0x000300f7,0x0000005e,0x00000000,0x000400fa,0x0000005c,0x0000005d,0x0000006c,
++    0x000200f8,0x0000005d,0x0004003d,0x00000008,0x00000060,0x00000049,0x0004003d,0x00000008,
++    0x00000061,0x00000057,0x000500c4,0x00000008,0x00000062,0x00000051,0x00000061,0x00050080,
++    0x00000008,0x00000063,0x00000060,0x00000062,0x0003003e,0x0000005f,0x00000063,0x0004003d,
++    0x00000008,0x00000064,0x0000005f,0x0004003d,0x00000008,0x00000065,0x00000049,0x000500b0,
++    0x0000000f,0x00000066,0x00000064,0x00000065,0x000300f7,0x00000068,0x00000000,0x000400fa,
++    0x00000066,0x00000067,0x00000068,0x000200f8,0x00000067,0x0004003d,0x00000008,0x00000069,
++    0x00000053,0x00050080,0x00000008,0x0000006a,0x00000069,0x00000051,0x0003003e,0x00000053,
++    0x0000006a,0x000200f9,0x00000068,0x000200f8,0x00000068,0x0004003d,0x00000008,0x0000006b,
++    0x0000005f,0x0003003e,0x00000049,0x0000006b,0x000200f9,0x0000005e,0x000200f8,0x0000006c,
++    0x0004003d,0x00000008,0x0000006d,0x00000057,0x00050082,0x00000008,0x0000006e,0x0000006d,
++    0x0000005b,0x000500c4,0x00000008,0x0000006f,0x00000051,0x0000006e,0x0004003d,0x00000008,
++    0x00000070,0x00000053,0x00050080,0x00000008,0x00000071,0x00000070,0x0000006f,0x0003003e,
++    0x00000053,0x00000071,0x000200f9,0x0000005e,0x000200f8,0x0000005e,0x0004003d,0x00000008,
++    0x00000072,0x0000002e,0x000500b0,0x0000000f,0x00000073,0x00000072,0x0000005b,0x000300f7,
++    0x00000075,0x00000000,0x000400fa,0x00000073,0x00000074,0x0000007f,0x000200f8,0x00000074,
++    0x0004003d,0x00000008,0x00000077,0x00000049,0x0004003d,0x00000008,0x00000078,0x0000002e,
++    0x000500c2,0x00000008,0x00000079,0x00000077,0x00000078,0x0004003d,0x00000008,0x0000007a,
++    0x00000053,0x0004003d,0x00000008,0x0000007b,0x0000002e,0x00050082,0x00000008,0x0000007c,
++    0x0000005b,0x0000007b,0x000500c4,0x00000008,0x0000007d,0x0000007a,0x0000007c,0x000500c5,
++    0x00000008,0x0000007e,0x00000079,0x0000007d,0x0003003e,0x00000076,0x0000007e,0x000200f9,
++    0x00000075,0x000200f8,0x0000007f,0x0004003d,0x00000008,0x00000080,0x0000002e,0x000500aa,
++    0x0000000f,0x00000081,0x00000080,0x0000005b,0x000300f7,0x00000083,0x00000000,0x000400fa,
++    0x00000081,0x00000082,0x00000085,0x000200f8,0x00000082,0x0004003d,0x00000008,0x00000084,
++    0x00000053,0x0003003e,0x00000076,0x00000084,0x000200f9,0x00000083,0x000200f8,0x00000085,
++    0x0004003d,0x00000008,0x00000086,0x00000053,0x0004003d,0x00000008,0x00000087,0x0000002e,
++    0x00050082,0x00000008,0x00000088,0x00000087,0x0000005b,0x000500c2,0x00000008,0x00000089,
++    0x00000086,0x00000088,0x0003003e,0x00000076,0x00000089,0x000200f9,0x00000083,0x000200f8,
++    0x00000083,0x000200f9,0x00000075,0x000200f8,0x00000075,0x0004003d,0x00000008,0x0000008a,
++    0x00000076,0x0007000c,0x00000008,0x0000008c,0x00000001,0x00000026,0x0000008a,0x0000008b,
++    0x000200fe,0x0000008c,0x00010038
++};
+diff --git a/libs/video/vulkan/rsx_vk_snapshot_raw.frag b/libs/video/vulkan/rsx_vk_snapshot_raw.frag
+new file mode 100644
+index 0000000..baaceec
+--- /dev/null
++++ b/libs/video/vulkan/rsx_vk_snapshot_raw.frag
+@@ -0,0 +1,23 @@
++#version 450
++// ps3recomp Vulkan backend: raw-integer depth snapshot resolve for D24 formats
++// (whose hardware depth sample conversion can differ by a float ULP from the
++// CPU fallback's integer decode). The depth aspect was copied through a
++// device-local buffer into an R32_UINT image, so this reads the exact 24-bit
++// stored code point:
++//   mode 0: ARGB8 encoding as rsx_vk_snapshot.frag mode 0
++//   mode 1: R32F depth = code / 16777215.0
++layout(set = 0, binding = 0) uniform usampler2D u_raw;
++layout(push_constant) uniform PC { int mode; } pc;
++layout(location = 0) out vec4 o_color;
++void main()
++{
++    uint q = texelFetch(u_raw, ivec2(gl_FragCoord.xy), 0).r;
++    if (pc.mode == 0) {
++        uint v = min(q & 0xFFFFFFu, 0xFFFFFFu);
++        o_color = vec4(float((v >> 8) & 255u), float(v & 255u),
++                       0.0, float((v >> 16) & 255u)) / 255.0;
++    } else {
++        float d = float(q & 0xFFFFFFu) / 16777215.0;
++        o_color = vec4(d, 0.0, 0.0, 0.0);
++    }
++}
+diff --git a/libs/video/vulkan/rsx_vk_snapshot_raw_frag.spv.h b/libs/video/vulkan/rsx_vk_snapshot_raw_frag.spv.h
+new file mode 100644
+index 0000000..a8adc9e
+--- /dev/null
++++ b/libs/video/vulkan/rsx_vk_snapshot_raw_frag.spv.h
+@@ -0,0 +1,59 @@
++    // 1115.1.0
++     #pragma once
++const uint32_t rsx_vk_snapshot_raw_frag_spv[] = {
++    0x07230203,0x00010000,0x0008000b,0x0000004c,0x00000000,0x00020011,0x00000001,0x0006000b,
++    0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
++    0x0007000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x00000011,0x0000002e,0x00030010,
++    0x00000004,0x00000007,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,
++    0x00000000,0x00030005,0x00000008,0x00000071,0x00040005,0x0000000c,0x61725f75,0x00000077,
++    0x00060005,0x00000011,0x465f6c67,0x43676172,0x64726f6f,0x00000000,0x00030005,0x0000001e,
++    0x00004350,0x00050006,0x0000001e,0x00000000,0x65646f6d,0x00000000,0x00030005,0x00000020,
++    0x00006370,0x00030005,0x00000028,0x00000076,0x00040005,0x0000002e,0x6f635f6f,0x00726f6c,
++    0x00030005,0x00000044,0x00000064,0x00040047,0x0000000c,0x00000021,0x00000000,0x00040047,
++    0x0000000c,0x00000022,0x00000000,0x00040047,0x00000011,0x0000000b,0x0000000f,0x00030047,
++    0x0000001e,0x00000002,0x00050048,0x0000001e,0x00000000,0x00000023,0x00000000,0x00040047,
++    0x0000002e,0x0000001e,0x00000000,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,
++    0x00040015,0x00000006,0x00000020,0x00000000,0x00040020,0x00000007,0x00000007,0x00000006,
++    0x00090019,0x00000009,0x00000006,0x00000001,0x00000000,0x00000000,0x00000000,0x00000001,
++    0x00000000,0x0003001b,0x0000000a,0x00000009,0x00040020,0x0000000b,0x00000000,0x0000000a,
++    0x0004003b,0x0000000b,0x0000000c,0x00000000,0x00030016,0x0000000e,0x00000020,0x00040017,
++    0x0000000f,0x0000000e,0x00000004,0x00040020,0x00000010,0x00000001,0x0000000f,0x0004003b,
++    0x00000010,0x00000011,0x00000001,0x00040017,0x00000012,0x0000000e,0x00000002,0x00040015,
++    0x00000015,0x00000020,0x00000001,0x00040017,0x00000016,0x00000015,0x00000002,0x0004002b,
++    0x00000015,0x00000018,0x00000000,0x00040017,0x0000001a,0x00000006,0x00000004,0x0004002b,
++    0x00000006,0x0000001c,0x00000000,0x0003001e,0x0000001e,0x00000015,0x00040020,0x0000001f,
++    0x00000009,0x0000001e,0x0004003b,0x0000001f,0x00000020,0x00000009,0x00040020,0x00000021,
++    0x00000009,0x00000015,0x00020014,0x00000024,0x0004002b,0x00000006,0x0000002a,0x00ffffff,
++    0x00040020,0x0000002d,0x00000003,0x0000000f,0x0004003b,0x0000002d,0x0000002e,0x00000003,
++    0x0004002b,0x00000015,0x00000030,0x00000008,0x0004002b,0x00000006,0x00000032,0x000000ff,
++    0x0004002b,0x0000000e,0x00000038,0x00000000,0x0004002b,0x00000015,0x0000003a,0x00000010,
++    0x0004002b,0x0000000e,0x0000003f,0x437f0000,0x00040020,0x00000043,0x00000007,0x0000000e,
++    0x0004002b,0x0000000e,0x00000048,0x4b7fffff,0x00050036,0x00000002,0x00000004,0x00000000,
++    0x00000003,0x000200f8,0x00000005,0x0004003b,0x00000007,0x00000008,0x00000007,0x0004003b,
++    0x00000007,0x00000028,0x00000007,0x0004003b,0x00000043,0x00000044,0x00000007,0x0004003d,
++    0x0000000a,0x0000000d,0x0000000c,0x0004003d,0x0000000f,0x00000013,0x00000011,0x0007004f,
++    0x00000012,0x00000014,0x00000013,0x00000013,0x00000000,0x00000001,0x0004006e,0x00000016,
++    0x00000017,0x00000014,0x00040064,0x00000009,0x00000019,0x0000000d,0x0007005f,0x0000001a,
++    0x0000001b,0x00000019,0x00000017,0x00000002,0x00000018,0x00050051,0x00000006,0x0000001d,
++    0x0000001b,0x00000000,0x0003003e,0x00000008,0x0000001d,0x00050041,0x00000021,0x00000022,
++    0x00000020,0x00000018,0x0004003d,0x00000015,0x00000023,0x00000022,0x000500aa,0x00000024,
++    0x00000025,0x00000023,0x00000018,0x000300f7,0x00000027,0x00000000,0x000400fa,0x00000025,
++    0x00000026,0x00000042,0x000200f8,0x00000026,0x0004003d,0x00000006,0x00000029,0x00000008,
++    0x000500c7,0x00000006,0x0000002b,0x00000029,0x0000002a,0x0007000c,0x00000006,0x0000002c,
++    0x00000001,0x00000026,0x0000002b,0x0000002a,0x0003003e,0x00000028,0x0000002c,0x0004003d,
++    0x00000006,0x0000002f,0x00000028,0x000500c2,0x00000006,0x00000031,0x0000002f,0x00000030,
++    0x000500c7,0x00000006,0x00000033,0x00000031,0x00000032,0x00040070,0x0000000e,0x00000034,
++    0x00000033,0x0004003d,0x00000006,0x00000035,0x00000028,0x000500c7,0x00000006,0x00000036,
++    0x00000035,0x00000032,0x00040070,0x0000000e,0x00000037,0x00000036,0x0004003d,0x00000006,
++    0x00000039,0x00000028,0x000500c2,0x00000006,0x0000003b,0x00000039,0x0000003a,0x000500c7,
++    0x00000006,0x0000003c,0x0000003b,0x00000032,0x00040070,0x0000000e,0x0000003d,0x0000003c,
++    0x00070050,0x0000000f,0x0000003e,0x00000034,0x00000037,0x00000038,0x0000003d,0x00070050,
++    0x0000000f,0x00000040,0x0000003f,0x0000003f,0x0000003f,0x0000003f,0x00050088,0x0000000f,
++    0x00000041,0x0000003e,0x00000040,0x0003003e,0x0000002e,0x00000041,0x000200f9,0x00000027,
++    0x000200f8,0x00000042,0x0004003d,0x00000006,0x00000045,0x00000008,0x000500c7,0x00000006,
++    0x00000046,0x00000045,0x0000002a,0x00040070,0x0000000e,0x00000047,0x00000046,0x00050088,
++    0x0000000e,0x00000049,0x00000047,0x00000048,0x0003003e,0x00000044,0x00000049,0x0004003d,
++    0x0000000e,0x0000004a,0x00000044,0x00070050,0x0000000f,0x0000004b,0x0000004a,0x00000038,
++    0x00000038,0x00000038,0x0003003e,0x0000002e,0x0000004b,0x000200f9,0x00000027,0x000200f8,
++    0x00000027,0x000100fd,0x00010038
++};
+diff --git a/libs/video/vulkan/rsx_vk_snapshot_vert.spv.h b/libs/video/vulkan/rsx_vk_snapshot_vert.spv.h
+new file mode 100644
+index 0000000..3087ba8
+--- /dev/null
++++ b/libs/video/vulkan/rsx_vk_snapshot_vert.spv.h
+@@ -0,0 +1,40 @@
++    // 1115.1.0
++     #pragma once
++const uint32_t rsx_vk_snapshot_vert_spv[] = {
++    0x07230203,0x00010000,0x0008000b,0x0000002b,0x00000000,0x00020011,0x00000001,0x0006000b,
++    0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
++    0x0007000f,0x00000000,0x00000004,0x6e69616d,0x00000000,0x0000000c,0x0000001d,0x00030003,
++    0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,0x00000000,0x00030005,0x00000009,
++    0x00000070,0x00060005,0x0000000c,0x565f6c67,0x65747265,0x646e4978,0x00007865,0x00060005,
++    0x0000001b,0x505f6c67,0x65567265,0x78657472,0x00000000,0x00060006,0x0000001b,0x00000000,
++    0x505f6c67,0x7469736f,0x006e6f69,0x00070006,0x0000001b,0x00000001,0x505f6c67,0x746e696f,
++    0x657a6953,0x00000000,0x00070006,0x0000001b,0x00000002,0x435f6c67,0x4470696c,0x61747369,
++    0x0065636e,0x00070006,0x0000001b,0x00000003,0x435f6c67,0x446c6c75,0x61747369,0x0065636e,
++    0x00030005,0x0000001d,0x00000000,0x00040047,0x0000000c,0x0000000b,0x0000002a,0x00030047,
++    0x0000001b,0x00000002,0x00050048,0x0000001b,0x00000000,0x0000000b,0x00000000,0x00050048,
++    0x0000001b,0x00000001,0x0000000b,0x00000001,0x00050048,0x0000001b,0x00000002,0x0000000b,
++    0x00000003,0x00050048,0x0000001b,0x00000003,0x0000000b,0x00000004,0x00020013,0x00000002,
++    0x00030021,0x00000003,0x00000002,0x00030016,0x00000006,0x00000020,0x00040017,0x00000007,
++    0x00000006,0x00000002,0x00040020,0x00000008,0x00000007,0x00000007,0x00040015,0x0000000a,
++    0x00000020,0x00000001,0x00040020,0x0000000b,0x00000001,0x0000000a,0x0004003b,0x0000000b,
++    0x0000000c,0x00000001,0x0004002b,0x0000000a,0x0000000e,0x00000001,0x0004002b,0x0000000a,
++    0x00000010,0x00000002,0x00040017,0x00000017,0x00000006,0x00000004,0x00040015,0x00000018,
++    0x00000020,0x00000000,0x0004002b,0x00000018,0x00000019,0x00000001,0x0004001c,0x0000001a,
++    0x00000006,0x00000019,0x0006001e,0x0000001b,0x00000017,0x00000006,0x0000001a,0x0000001a,
++    0x00040020,0x0000001c,0x00000003,0x0000001b,0x0004003b,0x0000001c,0x0000001d,0x00000003,
++    0x0004002b,0x0000000a,0x0000001e,0x00000000,0x0004002b,0x00000006,0x00000020,0x40000000,
++    0x0004002b,0x00000006,0x00000022,0x3f800000,0x0004002b,0x00000006,0x00000025,0x00000000,
++    0x00040020,0x00000029,0x00000003,0x00000017,0x00050036,0x00000002,0x00000004,0x00000000,
++    0x00000003,0x000200f8,0x00000005,0x0004003b,0x00000008,0x00000009,0x00000007,0x0004003d,
++    0x0000000a,0x0000000d,0x0000000c,0x000500c4,0x0000000a,0x0000000f,0x0000000d,0x0000000e,
++    0x000500c7,0x0000000a,0x00000011,0x0000000f,0x00000010,0x0004006f,0x00000006,0x00000012,
++    0x00000011,0x0004003d,0x0000000a,0x00000013,0x0000000c,0x000500c7,0x0000000a,0x00000014,
++    0x00000013,0x00000010,0x0004006f,0x00000006,0x00000015,0x00000014,0x00050050,0x00000007,
++    0x00000016,0x00000012,0x00000015,0x0003003e,0x00000009,0x00000016,0x0004003d,0x00000007,
++    0x0000001f,0x00000009,0x0005008e,0x00000007,0x00000021,0x0000001f,0x00000020,0x00050050,
++    0x00000007,0x00000023,0x00000022,0x00000022,0x00050083,0x00000007,0x00000024,0x00000021,
++    0x00000023,0x00050051,0x00000006,0x00000026,0x00000024,0x00000000,0x00050051,0x00000006,
++    0x00000027,0x00000024,0x00000001,0x00070050,0x00000017,0x00000028,0x00000026,0x00000027,
++    0x00000025,0x00000022,0x00050041,0x00000029,0x0000002a,0x0000001d,0x0000001e,0x0003003e,
++    0x0000002a,0x00000028,0x000100fd,0x00010038
++};
+diff --git a/runtime/host/host_posix.c b/runtime/host/host_posix.c
+index 23c1e0a..c1395e2 100644
+--- a/runtime/host/host_posix.c
++++ b/runtime/host/host_posix.c
+@@ -39,6 +39,7 @@
+ #  define host_backend_color    rsx_metal_backend_debug_color
+ #  define host_backend_center   rsx_metal_backend_readback_center
+ #  define host_backend_guest_draws rsx_metal_backend_guest_draws
++#  define HOST_BACKEND_PIXEL_READ 0
+ #  define HOST_BACKEND_DEPTH_BOUNDS 0
+ #elif defined(PS3RECOMP_RSX_VULKAN)
+ /* Opt-in (-DPS3RECOMP_RSX_VULKAN=ON): same entry points and test hooks. */
+@@ -52,6 +53,8 @@
+ #  define host_backend_color    rsx_vulkan_backend_debug_color
+ #  define host_backend_center   rsx_vulkan_backend_readback_center
+ #  define host_backend_guest_draws rsx_vulkan_backend_guest_draws
++#  define host_backend_pixel    rsx_vulkan_backend_readback_pixel
++#  define HOST_BACKEND_PIXEL_READ 1
+ #  define HOST_BACKEND_DEPTH_BOUNDS rsx_vulkan_backend_depth_bounds()
+ #else
+ #  include "rsx_null_backend.h"
+@@ -64,6 +67,7 @@
+ #  define host_backend_color    rsx_null_backend_debug_color
+ #  define host_backend_center   rsx_null_backend_readback_center
+ #  define host_backend_guest_draws rsx_null_backend_guest_draws
++#  define HOST_BACKEND_PIXEL_READ 0
+ #  define HOST_BACKEND_DEPTH_BOUNDS 0
+ #endif
+ #include "rsx_test_programs.h"
+@@ -141,6 +145,37 @@ extern uint32_t ppu_vm_size;
+  * 1.0 and presents saturated red, and so does one that samples a zeta
+  * nothing wrote -- one recognisable wrong answer rather than two. */
+ #define DTEX_BACKING 0xFFFFFF00u
++/* --colorsnap: draw into an offscreen colour surface while sampling that same
++ * surface (own-target feedback), which makes the engine take color_snapshot.
++ * The present pass then samples the surface normally; its centre must be the
++ * clear colour the GPU copy captured, not the guest backing bytes. */
++#define CSNP_OFFSET 0x001A0000u
++#define CSNP_DIM    256u
++#define CSNP_CLEAR  0xFF336699u
++#define CSNP_BACKING 0xFF00FF00u
++
++/* --depthsnap: a known depth ramp written into an offscreen zeta, then read as
++ * A8R8G8B8 through the engine's GPU depth_argb_snapshot. Sixteen vertical strips
++ * each carry a distinct clip-space z; the sampling remap 0xAA93 puts the three
++ * bytes of the quantized 24-bit depth into the presented R,G,B lanes, so the
++ * centre pixel of each strip must equal the expected code point. */
++#define DSNP_OFFSET   0x001C0000u
++#define DSNP_STRIPS   16u
++#define DSNP_W        1280u
++#define DSNP_H        720u
++#define DSNP_VTX_OFFSET (VTX_OFFSET + 0x7000u)
++static const u32 DSNP_Z_BITS[DSNP_STRIPS] = {
++    0x00000000u, 0x3DCCCCCDu, 0x3E000000u, 0x3E800000u,
++    0x3EAAAAABu, 0x3F000000u, 0x3F000001u, 0x3F19999Au,
++    0x3F400000u, 0x3F666666u, 0x3F7FBE77u, 0x3F7FFFFFu,
++    0x3F800000u, 0x33000000u, 0x33000001u, 0x33000002u,
++};
++static const u32 DSNP_EXPECT[DSNP_STRIPS] = {
++    0x000000u, 0x19999Au, 0x200000u, 0x400000u,
++    0x555555u, 0x800000u, 0x800000u, 0x999999u,
++    0xBFFFFFu, 0xE66665u, 0xFFBE76u, 0xFFFFFEu,
++    0xFFFFFFu, 0x000000u, 0x000001u, 0x000001u,
++};
+ /* --mrt: two offscreen colour surfaces for an MRT1 set (A and B), the size
+  * the guest clips them to, and the colour each one is drawn. One fragment
+  * program writes both -- r0 is target A and r2 is target B under 32-bit
+@@ -303,6 +338,25 @@ static void upload_depthtex_backing(void)
+         guest_w32(IO_ADDR + DTEX_OFFSET + i * 4u, DTEX_BACKING);
+ }
+ 
++/* The --depthsnap ramp: 16 full-viewport triangles, each a constant z, read
++ * from one vertex buffer with DRAW_ARRAYS' first index selecting the strip. */
++static void upload_depthsnap_ramp(void)
++{
++    for (u32 i = 0; i < DSNP_STRIPS; i++) {
++        float z; memcpy(&z, &DSNP_Z_BITS[i], 4);
++        const float v[3][8] = {
++            { -1.0f, -1.0f, z, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f },
++            {  3.0f, -1.0f, z, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f },
++            { -1.0f,  3.0f, z, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f },
++        };
++        for (int vert = 0; vert < 3; vert++)
++            for (int k = 0; k < 8; k++)
++                guest_f32(IO_ADDR + DSNP_VTX_OFFSET +
++                          (u32)((i * 3u + (u32)vert) * 32u + (u32)k * 4u),
++                          v[vert][k]);
++    }
++}
++
+ /* ...and for both members of --mrt's set, so neither surface can pass by
+  * holding what the CPU left there. */
+ static void upload_mrt_backing(void)
+@@ -783,6 +837,120 @@ static void emit_mrt_draws(int sample_b)
+  * The depth clear is emitted here rather than with the frame's colour clear
+  * because it has to land while the FIRST zeta is the bound one -- it is what
+  * makes each frame resolve the depth again instead of reusing frame 1's. */
++/* --depthsnap: write the ramp into a zeta of its own with depth writes on,
++ * then sample THAT zeta as A8R8G8B8 with the AA93 crossbar into the display.
++ * The depth_argb_snapshot path is taken because the surface format declares
++ * Z24S8 (depth field 2) and the texture unit uses the target's size. */
++static void upload_colorsnap_backing(void)
++{
++    for (u32 i = 0; i < CSNP_DIM * CSNP_DIM; i++)
++        guest_w32(IO_ADDR + CSNP_OFFSET + i * 4u, CSNP_BACKING);
++}
++
++static void emit_colorsnap_draws(void)
++{
++    emit(NV4097_SET_CONTEXT_DMA_COLOR_A,   CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++    emit(NV4097_SET_SURFACE_COLOR_AOFFSET, CSNP_OFFSET);
++    emit(NV4097_SET_SURFACE_COLOR_TARGET,  CELL_GCM_SURFACE_TARGET_0);
++    emit(NV4097_SET_SURFACE_CLIP_HORIZONTAL, CSNP_DIM << 16);
++    emit(NV4097_SET_SURFACE_CLIP_VERTICAL,   CSNP_DIM << 16);
++    emit(NV4097_SET_SURFACE_PITCH_A,         CSNP_DIM * 4u);
++    emit(NV4097_SET_SURFACE_FORMAT,          0x148u);
++    emit(NV4097_SET_COLOR_CLEAR_VALUE,       CSNP_CLEAR);
++    emit(NV4097_CLEAR_SURFACE,               0xF0u);
++
++    u8 vp[48];
++    rsx_test_vp_mov_out(vp +  0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++    rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 0);
++    rsx_test_vp_mov_out(vp + 32, 8, RSX_TEST_VP_SWZ_IDENT, 7, 1);
++    emit_programs(vp, sizeof vp, TFP_OFFSET);
++
++    emit(NV4097_SET_TEXTURE_OFFSET     + 0, CSNP_OFFSET);
++    emit(NV4097_SET_TEXTURE_FORMAT     + 0, 2u | (2u << 4) |
++                                            ((0x85u | 0x20u) << 8) | (1u << 16));
++    emit(NV4097_SET_TEXTURE_CONTROL0   + 0, 0x80000000u);
++    emit(NV4097_SET_TEXTURE_CONTROL1   + 0, 0xAAE4u);
++    emit(NV4097_SET_TEXTURE_CONTROL3   + 0, CSNP_DIM * 4u);
++    emit(NV4097_SET_TEXTURE_IMAGE_RECT + 0, (CSNP_DIM << 16) | CSNP_DIM);
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 0 * 4, VTX_MAIN(TVTX_OFFSET +  0));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 0 * 4, VFMT(4, 48));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 3 * 4, VTX_MAIN(TVTX_OFFSET + 16));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 3 * 4, VFMT(4, 48));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8 * 4, VTX_MAIN(TVTX_OFFSET + 32));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 8 * 4, VFMT(4, 48));
++    emit(NV4097_SET_BEGIN_END, 5u);
++    emit(NV4097_DRAW_ARRAYS, 0u | ((6u - 1u) << 24));
++    emit(NV4097_SET_BEGIN_END, 0u);
++
++    /* Present the target: back on display buffer 0, sample the surface. */
++    emit(NV4097_SET_CONTEXT_DMA_COLOR_A,   CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
++    emit(NV4097_SET_SURFACE_COLOR_AOFFSET, 0u);
++    emit(NV4097_SET_SURFACE_CLIP_HORIZONTAL, 1280u << 16);
++    emit(NV4097_SET_SURFACE_CLIP_VERTICAL,   720u << 16);
++    emit(NV4097_SET_SURFACE_PITCH_A,         1280u * 4u);
++    emit(NV4097_SET_TEXTURE_CONTROL3   + 0, CSNP_DIM * 4u);
++    emit(NV4097_SET_TEXTURE_IMAGE_RECT + 0, (CSNP_DIM << 16) | CSNP_DIM);
++    emit(NV4097_SET_BEGIN_END, 5u);
++    emit(NV4097_DRAW_ARRAYS, 0u | ((6u - 1u) << 24));
++    emit(NV4097_SET_BEGIN_END, 0u);
++}
++
++static void emit_depthsnap_draws(void)
++{
++    emit(NV4097_SET_CONTEXT_DMA_ZETA,      CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++    emit(NV4097_SET_SURFACE_ZETA_OFFSET,   DSNP_OFFSET);
++    emit(NV4097_SET_SURFACE_FORMAT,        0x148u);   /* RGBA8 colour, Z24S8 */
++    emit(NV4097_SET_ZSTENCIL_CLEAR_VALUE,  0xFFFFFF00u);
++    emit(NV4097_CLEAR_SURFACE,             0x3u);     /* depth + stencil */
++
++    emit(NV4097_SET_DEPTH_TEST_ENABLE, 1u);
++    emit(NV4097_SET_DEPTH_FUNC,        0x0207u);      /* GL_ALWAYS */
++    emit(NV4097_SET_DEPTH_MASK,        1u);
++    emit(NV4097_SET_SHADER_PROGRAM,    0u);
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 0 * 4, VTX_MAIN(DSNP_VTX_OFFSET +  0));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 0 * 4, VFMT(4, 32));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 3 * 4, VTX_MAIN(DSNP_VTX_OFFSET + 16));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 3 * 4, VFMT(4, 32));
++    for (u32 i = 0; i < DSNP_STRIPS; i++) {
++        const u32 x = i * (DSNP_W / DSNP_STRIPS);
++        const u32 w = DSNP_W / DSNP_STRIPS;
++        emit(NV4097_SET_SCISSOR_HORIZONTAL, x | (w << 16));
++        emit(NV4097_SET_SCISSOR_VERTICAL,   0u | (DSNP_H << 16));
++        emit(NV4097_SET_BEGIN_END, 5u);               /* TRIANGLES */
++        emit(NV4097_DRAW_ARRAYS, (i * 3u) | ((3u - 1u) << 24));
++        emit(NV4097_SET_BEGIN_END, 0u);
++    }
++
++    emit(NV4097_SET_SURFACE_ZETA_OFFSET,  0u);
++    emit(NV4097_SET_DEPTH_TEST_ENABLE,    0u);
++    emit(NV4097_SET_DEPTH_MASK,           0u);
++    emit(NV4097_SET_SCISSOR_HORIZONTAL,   0u | (DSNP_W << 16));
++    emit(NV4097_SET_SCISSOR_VERTICAL,     0u | (DSNP_H << 16));
++
++    u8 vp[48];
++    rsx_test_vp_mov_out(vp +  0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++    rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 0);
++    rsx_test_vp_mov_out(vp + 32, 8, RSX_TEST_VP_SWZ_IDENT, 7, 1);
++    emit_programs(vp, sizeof vp, TFP_OFFSET);
++
++    emit(NV4097_SET_TEXTURE_OFFSET     + 0, DSNP_OFFSET);
++    emit(NV4097_SET_TEXTURE_FORMAT     + 0, 2u | (2u << 4) |
++                                            ((0x85u | 0x20u) << 8) | (1u << 16));
++    emit(NV4097_SET_TEXTURE_CONTROL0   + 0, 0x80000000u);
++    emit(NV4097_SET_TEXTURE_CONTROL1   + 0, 0xAA93u);
++    emit(NV4097_SET_TEXTURE_IMAGE_RECT + 0, (DSNP_W << 16) | DSNP_H);
++
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 0 * 4, VTX_MAIN(TVTX_OFFSET +  0));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 0 * 4, VFMT(4, 48));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 3 * 4, VTX_MAIN(TVTX_OFFSET + 16));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 3 * 4, VFMT(4, 48));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8 * 4, VTX_MAIN(TVTX_OFFSET + 32));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 8 * 4, VFMT(4, 48));
++    emit(NV4097_SET_BEGIN_END, 5u);
++    emit(NV4097_DRAW_ARRAYS, 0u | ((6u - 1u) << 24));
++    emit(NV4097_SET_BEGIN_END, 0u);
++}
++
+ static void emit_depthtex_draws(void)
+ {
+     emit(NV4097_SET_CONTEXT_DMA_ZETA,      CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+@@ -970,6 +1138,8 @@ static void submit_frame(int with_draw)
+     }
+     if (with_draw == 12)     emit_depth_bounds_draw();
+     else if (with_draw == 11) emit_cube_draw();
++    else if (with_draw == 13) emit_depthsnap_draws();
++    else if (with_draw == 14) emit_colorsnap_draws();
+     else if (with_draw == 10) emit_mrt_draws(0);
+     else if (with_draw == 9) emit_mrt_draws(1);
+     else if (with_draw == 8) emit_depthtex_draws();
+@@ -1180,7 +1350,7 @@ static int run_audio_pad_check(void)
+ static int mode_needs_translator(int mode)
+ {
+     return mode == 3 || mode == 5 || mode == 6 || mode == 8 ||
+-           mode == 9 || mode == 10 || mode == 11;
++           mode == 9 || mode == 10 || mode == 11 || mode == 13 || mode == 14;
+ }
+ 
+ /* ...and which ones must, on a backend that has a translator, have run the
+@@ -1200,6 +1370,8 @@ static const char* mode_flag_name(int mode)
+     case 9:  return "--mrt";
+     case 10: return "--mrt-a";
+     case 11: return "--cube";
++    case 13: return "--depthsnap";
++    case 14: return "--colorsnap";
+     default: return "(mode)";
+     }
+ }
+@@ -1291,6 +1463,11 @@ int main(int argc, char** argv)
+          * the depthBounds feature; anywhere else the mode says so and stops
+          * without a verdict. */
+         else if (strcmp(argv[i], "--depthbounds") == 0) do_draw = 12;
++        /* --depthsnap: write a known depth ramp into a zeta and read it back
++         * through the GPU A8R8G8B8 depth snapshot, checking 16 code points. */
++        else if (strcmp(argv[i], "--depthsnap") == 0) do_draw = 13;
++        /* --colorsnap: same-target colour feedback through color_snapshot. */
++        else if (strcmp(argv[i], "--colorsnap") == 0) do_draw = 14;
+     }
+     /* The guest-program modes, which a backend without a translator cannot
+      * run. --depth and --quads are not among them: both are fixed-function. */
+@@ -1309,6 +1486,13 @@ int main(int argc, char** argv)
+         free(vm_base);
+         return 1;
+     }
++    if (do_draw == 13 && !HOST_BACKEND_PIXEL_READ) {
++        printf("[host] --depthsnap: skipped, no per-pixel readback on the %s backend\n",
++               HOST_BACKEND_NAME);
++        host_backend_shutdown();
++        free(vm_base);
++        return 0;
++    }
+     /* Known only once the backend is up: the device decides. A skip is
+      * reported in words the Vulkan workflow recognises, not as a pass. */
+     if (do_draw == 12 && !HOST_BACKEND_DEPTH_BOUNDS) {
+@@ -1358,12 +1542,15 @@ int main(int argc, char** argv)
+         upload_mrt_backing();
+     }
+     if (do_draw == 11) { upload_cube_texture(); upload_cube_quad(); }
++    if (do_draw == 13) { upload_depthsnap_ramp(); upload_textured_quad(); }
++    if (do_draw == 14) { upload_textured_quad(); upload_colorsnap_backing(); }
+     if (mode_runs_guest_programs(do_draw)) upload_fragment_programs();
+     submit_frame(do_draw);
+ 
+     u32 got = host_backend_color();
++    const u32 clear_expect = (do_draw == 14) ? CSNP_CLEAR : CLEAR_ARGB;
+     printf("[host] clear colour through the FIFO: 0x%08X (expected 0x%08X) %s\n",
+-           got, CLEAR_ARGB, got == CLEAR_ARGB ? "OK" : "MISMATCH");
++           got, clear_expect, got == clear_expect ? "OK" : "MISMATCH");
+ 
+     /* Flip loop, as cellGcmSetFlipCommand + the vblank ticker drive it. */
+     cellGcmSetFlipCommand(0);
+@@ -1381,7 +1568,7 @@ int main(int argc, char** argv)
+     printf("[host] presented %d frame(s)\n", presented);
+ 
+     u32 back = host_backend_center();
+-    int rc = (got == CLEAR_ARGB) ? 0 : 2;
++    int rc = (got == clear_expect) ? 0 : 2;
+     if (back) {
+         /* Headless: the drawable is ours, so verify what actually landed.
+          * RSX ARGB -> Metal BGRA8Unorm keeps R, G and B in the same bytes. */
+@@ -1412,7 +1599,9 @@ int main(int argc, char** argv)
+          * face's colour: any other face's colour means a face went missing on
+          * the way up or the image was sampled as 2D.
+          */
+-        u32 want = (do_draw == 12) ? 0xFF0000FFu   /* blue, inside its bounds */
++        u32 want = (do_draw == 14) ? CSNP_CLEAR
++                 : (do_draw == 13) ? DSNP_EXPECT[8]  /* strip 8 holds centre x=640 */
++                 : (do_draw == 12) ? 0xFF0000FFu   /* blue, inside its bounds */
+                  : (do_draw == 11) ? CUBE_ARGB
+                  : (do_draw == 10) ? MRT_A_ARGB
+                  : (do_draw == 9) ? MRT_B_ARGB
+@@ -1429,6 +1618,23 @@ int main(int argc, char** argv)
+                back, want, (back & 0x00FFFFFFu) == (want & 0x00FFFFFFu) ? "OK" : "MISMATCH");
+         if ((back & 0x00FFFFFFu) != (want & 0x00FFFFFFu)) rc = 3;
+     }
++#if HOST_BACKEND_PIXEL_READ
++    if (do_draw == 13 && HOST_BACKEND_PIXEL_READ) {
++        int bad = 0;
++        for (u32 i = 0; i < DSNP_STRIPS; i++) {
++            const u32 x = i * (DSNP_W / DSNP_STRIPS) + DSNP_W / (2u * DSNP_STRIPS);
++            const u32 px = host_backend_pixel(x, DSNP_H / 2u) & 0x00FFFFFFu;
++            if (px != DSNP_EXPECT[i]) {
++                printf("[host] --depthsnap strip %u (x=%u): 0x%06X (expected 0x%06X) MISMATCH\n",
++                       i, x, px, DSNP_EXPECT[i]);
++                bad++;
++            }
++        }
++        printf("[host] --depthsnap: %u/%u depth->ARGB code points exact %s\n",
++               DSNP_STRIPS - (u32)bad, DSNP_STRIPS, bad ? "FAIL" : "OK");
++        if (bad) rc = 5;
++    }
++#endif
+     if (mode_runs_guest_programs(do_draw) && HOST_BACKEND_GUEST_SHADERS) {
+         /* The pixel alone cannot prove the programs ran: a backend that
+          * ignored them would draw the triangle blue, which the check above
