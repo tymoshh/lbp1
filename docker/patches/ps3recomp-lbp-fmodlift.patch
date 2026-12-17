@@ -1,5 +1,5 @@
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 174fb72..99e00db 100644
+index 174fb72..3f0ee74 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -17,6 +17,7 @@
@@ -17,7 +17,7 @@ index 174fb72..99e00db 100644
 +    /* FMOD DSP plugins are resolved through their own recorded base, not through
 +     * the context's image id: the mixer context that runs a plugin is the mixer's
 +     * own image, and the gate must agree the bytes in LS are the lifted ones. */
-+    spu_lifted_fn fm = (spu_lifted_fn)spu_fmod_resolve(ctx, lsa);
++    spu_lifted_fn fm = spu_fmod_resolve(ctx, lsa);   /* same type as spu_lifted_fn */
 +    if (fm) return fm;
      for (unsigned slot = 0; slot < 4; ++slot) {
          const uint32_t lsa0 = ctx->resident_code[slot].lsa;
@@ -90,10 +90,10 @@ index 0000000..ef41235
 +#endif
 diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
 new file mode 100644
-index 0000000..48be0a4
+index 0000000..917c23c
 --- /dev/null
 +++ b/runtime/spu/spu_fmod_lift.c
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,234 @@
 +/*
 + * FMOD DSP plugin lift path (opt-in: PS3_FMOD_LIFT=1).
 + *
@@ -131,9 +131,14 @@ index 0000000..48be0a4
 + */
 +#include "spu_fmod_lift.h"
 +#include "spu_workload.h"      /* spu_workload_fingerprint */
++#include "../ps3_log.h"        /* ps3_env_flag_on: same flag semantics as every other knob */
 +#include <stdio.h>
-+#include <stdlib.h>
-+#include <time.h>
++#include <stdlib.h>            /* getenv */
++#ifdef _WIN32
++#include <windows.h>           /* QueryPerformanceCounter / QueryPerformanceFrequency */
++#else
++#include <time.h>              /* clock_gettime(CLOCK_MONOTONIC) */
++#endif
 +
 +typedef struct {
 +    int image_id;        /* registry image the plugin's lifted functions live under */
@@ -153,17 +158,34 @@ index 0000000..48be0a4
 +static unsigned long long s_window, s_printed_lifted, s_printed_interp;
 +static unsigned s_reported;
 +
++/* Monotonic clock in ns. Windows has no clock_gettime(CLOCK_MONOTONIC), so use
++ * QueryPerformanceCounter with a cached frequency, same shape as ub_now_us() in
++ * runtime/syscalls/sys_timer.c; the seconds/remainder split avoids overflowing a
++ * 64-bit tick count when multiplying by 1e9. */
 +static unsigned long long mono_ns(void)
 +{
++#ifdef _WIN32
++    static LARGE_INTEGER s_qpf;
++    static int s_qpf_init;
++    if (!s_qpf_init) { QueryPerformanceFrequency(&s_qpf); s_qpf_init = 1; }
++    const unsigned long long qpf = (unsigned long long)s_qpf.QuadPart;
++    if (!qpf) return 0;
++    LARGE_INTEGER now;
++    QueryPerformanceCounter(&now);
++    const unsigned long long sec = (unsigned long long)((long long)now.QuadPart / (long long)qpf);
++    const unsigned long long rem = (unsigned long long)((long long)now.QuadPart % (long long)qpf);
++    return sec * 1000000000ull + (rem * 1000000000ull) / qpf;
++#else
 +    struct timespec ts;
 +    clock_gettime(CLOCK_MONOTONIC, &ts);
 +    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
++#endif
 +}
 +
 +int spu_fmod_lift_on(void)
 +{
 +    static int s = -1;
-+    if (s < 0) s = getenv("PS3_FMOD_LIFT") ? 1 : 0;
++    if (s < 0) s = ps3_env_flag_on("PS3_FMOD_LIFT") ? 1 : 0;   /* "0" = off, like every knob */
 +    return s;
 +}
 +
@@ -191,16 +213,20 @@ index 0000000..48be0a4
 +static void print_window(void)
 +{
 +    unsigned long long now = mono_ns();
-+    if (!s_window) { s_window = now; return; }
-+    if (now - s_window < 1000000000ull) return;
-+    unsigned long long dl = s_lifted - s_printed_lifted, di = s_interp - s_printed_interp;
++    unsigned long long win = __atomic_load_n(&s_window, __ATOMIC_RELAXED);
++    if (!win) { __atomic_store_n(&s_window, now, __ATOMIC_RELAXED); return; }
++    if (now - win < 1000000000ull) return;
++    unsigned long long lifted = __atomic_load_n(&s_lifted, __ATOMIC_RELAXED);
++    unsigned long long interp = __atomic_load_n(&s_interp, __ATOMIC_RELAXED);
++    unsigned long long dl = lifted - __atomic_load_n(&s_printed_lifted, __ATOMIC_RELAXED);
++    unsigned long long di = interp - __atomic_load_n(&s_printed_interp, __ATOMIC_RELAXED);
 +    if (dl || di) {
 +        fprintf(stderr, "[FMODLIFT] lifted=%llu interp=%llu\n", dl, di);
 +        fflush(stderr);
 +    }
-+    s_printed_lifted = s_lifted;
-+    s_printed_interp = s_interp;
-+    s_window = now;
++    __atomic_store_n(&s_printed_lifted, lifted, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_printed_interp, interp, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_window, now, __ATOMIC_RELAXED);
 +}
 +
 +/* Byte-equality gate for one plugin, evaluated once per plugin per base and
@@ -209,19 +235,20 @@ index 0000000..48be0a4
 + * cost is only the cached state test. */
 +static int gate_ok(fmod_plugin* p, const uint8_t* ls)
 +{
-+    if (p->state) return p->state == 1;
-+    if (p->ls_code + p->code_size > SPU_LS_SIZE) return 0;
++    unsigned char st = __atomic_load_n(&p->state, __ATOMIC_RELAXED);
++    if (st) return st == 1;
++    if (p->ls_code + p->code_size > (uint32_t)SPU_LS_SIZE) return 0;
 +    uint64_t now_fp = spu_workload_fingerprint(ls + p->ls_code, p->code_size);
-+    p->state = (uint8_t)(now_fp == p->gate_fp ? 1 : 2);
-+    if (s_reported < FMOD_PLUGIN_MAX) {
-+        s_reported++;
++    st = (unsigned char)(now_fp == p->gate_fp ? 1 : 2);
++    __atomic_store_n(&p->state, st, __ATOMIC_RELAXED);
++    if (__atomic_fetch_add(&s_reported, 1u, __ATOMIC_RELAXED) < FMOD_PLUGIN_MAX) {
 +        fprintf(stderr, "[FMODLIFT] %s image %d lifted at LS 0x%05X: %s\n",
 +                p->name, p->image_id, p->ls_code,
-+                p->state == 1 ? "byte-equal, lifted dispatch allowed"
++                st == 1 ? "byte-equal, lifted dispatch allowed"
 +                              : "byte mismatch, interpreter keeps it");
 +        fflush(stderr);
 +    }
-+    return p->state == 1;
++    return st == 1;
 +}
 +
 +spu_fmod_fn spu_fmod_resolve(const spu_context* ctx, uint32_t lsa)
@@ -232,7 +259,7 @@ index 0000000..48be0a4
 +    if (!gate_ok(p, ctx->ls)) return NULL;
 +    extern spu_fmod_fn spu_lookup(uint32_t addr, int image_id);
 +    spu_fmod_fn fn = spu_lookup(lsa, p->image_id);
-+    if (fn) { s_lifted++; print_window(); }
++    if (fn) { __atomic_fetch_add(&s_lifted, 1ull, __ATOMIC_RELAXED); print_window(); }
 +    return fn;
 +}
 +
@@ -240,7 +267,7 @@ index 0000000..48be0a4
 +{
 +    if (!spu_fmod_lift_on() || !ctx) return;
 +    if (!plugin_at(lsa)) return;      /* only the DSP plugin region is counted */
-+    s_interp++;
++    __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
 +    print_window();
 +}
 +
@@ -251,7 +278,7 @@ index 0000000..48be0a4
 + *    because the game patches words in LS after the copy (.fixup pass). */
 +void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
 +{
-+    if (!spu_fmod_lift_on() || !ctx || !size || lsa + size > SPU_LS_SIZE) return;
++    if (!spu_fmod_lift_on() || !ctx || !size || lsa + size > (uint32_t)SPU_LS_SIZE) return;
 +
 +    fmod_plugin* p = NULL;
 +    for (unsigned i = 0; i < s_plugin_count; i++) {
@@ -264,20 +291,19 @@ index 0000000..48be0a4
 +             * the lifted ones, this is the plugin we recorded, landing at the base it
 +             * was lifted at -- that is a confirmed base. */
 +            int ok = spu_workload_fingerprint(ctx->ls + p->ls_code, p->code_size) == p->gate_fp;
-+            if (ok && lsa == p->ls_code && !p->seen) {
-+                p->seen = lsa;
-+                if (s_reported < FMOD_PLUGIN_MAX) {
-+                    s_reported++;
++            if (ok && lsa == p->ls_code && !__atomic_load_n(&p->seen, __ATOMIC_RELAXED)) {
++                __atomic_store_n(&p->seen, lsa, __ATOMIC_RELAXED);
++                if (__atomic_fetch_add(&s_reported, 1u, __ATOMIC_RELAXED) < FMOD_PLUGIN_MAX) {
 +                    fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X: byte-equal, "
 +                            "base confirmed\n", p->name, p->image_id, lsa);
 +                    fflush(stderr);
 +                }
 +            }
-+            p->state = (uint8_t)(ok ? 1 : 2);
++            __atomic_store_n(&p->state, (unsigned char)(ok ? 1 : 2), __ATOMIC_RELAXED);
 +        } else {
 +            /* A write that only covers part of the region can change bytes there, so
 +             * drop the cached verdict; the next lookup re-hashes. */
-+            p->state = 0;
++            __atomic_store_n(&p->state, 0, __ATOMIC_RELAXED);
 +        }
 +        return;
 +    }
@@ -290,14 +316,14 @@ index 0000000..48be0a4
 +        fmod_plugin* q = &s_plugins[i];
 +        if (q->code_size != size) continue;
 +        if (spu_workload_fingerprint(ctx->ls + lsa, size) != q->gate_fp) continue;
-+        if (!q->seen) {
-+            q->seen = lsa;
++        if (!__atomic_load_n(&q->seen, __ATOMIC_RELAXED)) {
++            __atomic_store_n(&q->seen, lsa, __ATOMIC_RELAXED);
 +            fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X (lifted at LS 0x%05X, %s)\n",
 +                    q->name, q->image_id, lsa, q->ls_code,
 +                    lsa == q->ls_code ? "matches" : "does not match: cannot be served");
 +            fflush(stderr);
 +        }
-+        q->state = (uint8_t)(lsa == q->ls_code ? 1 : 2);
++        __atomic_store_n(&q->state, (unsigned char)(lsa == q->ls_code ? 1 : 2), __ATOMIC_RELAXED);
 +        return;
 +    }
 +    return;

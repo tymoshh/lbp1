@@ -15,7 +15,9 @@
  *   7. the same bytes landing at a DIFFERENT base are not served by that lift.
  *
  * Only spu_workload_fingerprint() and the gate are exercised, so the runner links
- * with unresolved symbols ignored; see docker/scripts/fmod-gate-test.sh.
+ * with unresolved symbols ignored; see docker/scripts/fmod-gate-test.sh. The runner
+ * runs the test three times: knob unset, knob "0" (must be off, like every other knob),
+ * knob "1".
  */
 #include <stdio.h>
 #include <stdlib.h>

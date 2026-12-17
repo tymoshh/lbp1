@@ -216,8 +216,9 @@ Patches 13-15 in `out/` are the merge-ready versions:
 
 Adds `runtime/spu/spu_fmod_lift.c` + `runtime/spu/spu_fmod_lift.h` and four hooks in
 `runtime/spu/spu_channels.c` (include, `spu_lifted_lookup`, `spu_indirect_branch`,
-`spu_overlay_note_get`). Off unless `PS3_FMOD_LIFT=1`: every hook is one cached-int
-test, so a build without the knob behaves exactly as before.
+`spu_overlay_note_get`). Off unless `PS3_FMOD_LIFT=1` (`ps3_env_flag_on`, so `PS3_FMOD_LIFT=0`
+means off exactly like every other knob): every hook is one cached-int test, so a build
+without the knob behaves exactly as before.
 
 Why it is needed: LBP's FMOD mixer SPU (image 4 in the logs) streams each DSP plugin
 ELF into local store and applies the SCE `.fixup` itself, so the base a plugin runs at
@@ -241,7 +242,18 @@ Counters, per second (`[FMODLIFT] lifted=N interp=N`, deltas): dispatches in a p
 region served by lifted code vs handed to the interpreter. A plugin whose gate fails
 can only ever show up in `interp`, so the line is how a recorded base is confirmed or
 falsified on a real run. Per-plugin gate decisions and any base mismatch are printed
-once.
+once. Counters and the per-plugin state/seen marks are `__atomic_*` (RELAXED) because SPU
+dispatch runs on several host workers on the 4-core target; the print itself is not locked,
+which is acceptable for a per-second diagnostic line.
+
+Per-second window (`mono_ns()`), portable: QueryPerformanceCounter with a cached frequency
+under `#ifdef _WIN32` (`<windows.h>` included only there), same shape as `ub_now_us()` in
+`runtime/syscalls/sys_timer.c` -- seconds plus remainder so multiplying by 1e9 cannot
+overflow a 64-bit tick count; `clock_gettime(CLOCK_MONOTONIC)` with `<time.h>` elsewhere.
+The first version used `clock_gettime` unguarded and failed a real clang-cl build
+(`call to undeclared function 'clock_gettime'`, `undeclared identifier 'CLOCK_MONOTONIC'`);
+the file and hooks were then read through for other POSIX-only calls (`unistd.h`,
+`ssize_t`, `strcasecmp`, `pthread`, non-atomic counter races) and none remain.
 
 Status of the bases (`tools/lbp_fmod_bases.py`): measured from runtime LS dumps in
 `logs/` (the interpreter's per-miss diagnostic), matched against the recovered ELFs
@@ -269,13 +281,18 @@ Test: `tools/fmod_gate_test.c` (`make fmod-gate-test`) is a synthetic gate test 
 no game data: it drives the gate directly and checks the safety property -- mismatched
 bytes at a recorded base are refused, a partial write invalidates the cached verdict,
 bytes identical to the lifted bytes are accepted, the same bytes at a different base are
-not served, and the hooks are inert when the knob is off (7 checks, 7 pass).
+not served, and the hooks are inert when the knob is off (the runner runs it three times: knob unset,
+knob `0` -- must be off -- and knob `1`; 8 checks, 8 pass).
 
 Review state: unreviewed (NSSubMono, 2026-12-17). Verified: `make patch-check` PASS
 (patch 23 applies in stack order; the pre-existing `makefile-dist-win.patch` WARN is
 unrelated), `clang -fsyntax-only -Wall -Wextra` on the new TU and on `spu_channels.c`
 (5 warnings, all pre-existing in `spu_dma.h`), `bash -n` on the lift step and the test
-runner, `make fmod-gate-test` 7 checks / 0 fail, and a dry run of the lift step over the
+runner, `make fmod-gate-test` 8 checks / 0 fail (three passes), a
+`clang --target=x86_64-pc-windows-msvc -fsyntax-only -Wall -Wextra` check of the new TU and
+of `spu_channels.c` against the xwin MSVC/SDK headers (clean for this patch; the only
+warnings are pre-existing, plus the project-wide `getenv` deprecation in `spu_context.h`),
+and a dry run of the lift step over the
 recovered ELFs (8 plugins re-lifted at their recorded bases; the emitted
 `fmod_register.c` and a generated TU compile cleanly with clang). NOT run: a real game
 run, so no gate decision has ever been made on the bytes the game really loads and no

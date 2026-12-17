@@ -10,7 +10,9 @@
 #
 # Only spu_workload_fingerprint() and the gate itself are exercised, so the link
 # ignores unresolved symbols (the rest of spu_workload.c needs the whole runtime);
-# nothing unresolved is ever called.
+# nothing unresolved is ever called. The --unresolved-symbols trick needs GNU ld or
+# lld, so this runner is a Linux host test; the Windows build is validated by the
+# normal build (`make dist-win`), not here.
 #
 # Optional: LBP_DRY_RUN=1 prints the plan and runs nothing.
 #           LBP_FMOD_TEST_OUT= (default out/fmod-gate-test) where the binary goes.
@@ -84,7 +86,8 @@ fi
 
 echo "==> Running ($CC_BIN, no game data, no game run)"
 rc=0
-"$bin" || rc=1
-PS3_FMOD_LIFT=1 "$bin" || rc=1
+"$bin" || rc=1                                  # knob unset
+PS3_FMOD_LIFT=0 "$bin" || rc=1                  # knob explicitly off (flag helper: "0" = off)
+PS3_FMOD_LIFT=1 "$bin" || rc=1                  # knob on: the gate decisions
 [ "$rc" = 0 ] || echo "fmod-gate-test: FAIL" >&2
 exit "$rc"
