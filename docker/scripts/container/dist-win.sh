@@ -175,7 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -326,6 +326,13 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch"
 # tooling, so it must NOT enter the lift PATCH_HASH (and, like usleepyield and
 # fmodlift, it is not in VK_PATCH_HASH either).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-diagcounters.patch"
+# Frame-pacing experiment knobs (PS3_SETWAITFLIP=legacy|pump|block,
+# PS3_VBLANK_HZ, PS3_FLIP_IMMEDIATE, PS3_USLEEP0_NAP_US; all legacy/off by
+# default; launcher only documents them). Runtime-only, all backends: no
+# lifter or lift-output tooling change, so it must NOT enter the lift
+# PATCH_HASH (nor VK_PATCH_HASH, like diagcounters). Extends the same
+# functions as 25; keep 25 in the stack if this one is applied.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-paceknobs.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
