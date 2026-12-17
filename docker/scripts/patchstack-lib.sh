@@ -91,7 +91,10 @@ patchstack_verify_sentinels() {
   local base="$1" fail=0 f fpath pat
   for f in libs/video/rsx_shader_cache.c \
            tools/test_ppu_store_fastpath.py \
-           tools/test_usleep_backoff.py; do
+           tools/test_usleep_backoff.py \
+           runtime/diag/pace_stats.c \
+           runtime/platform/ps3_thread_prof.c \
+           runtime/spu/spu_job_prof.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -101,7 +104,11 @@ patchstack_verify_sentinels() {
              "fp_wpos:libs/video/rsx_fp_decompiler.c" \
              "PS3_USLEEP0_YIELD:runtime/syscalls/sys_timer.c" \
              "rsx_bisect.c:tools/test_rsx_immediate_vertices.py" \
-             "spu_fmod_lift.c:tools/test_spu_interpreter_handoff.py"; do
+             "spu_fmod_lift.c:tools/test_spu_interpreter_handoff.py" \
+             "PS3_PACE_STATS:runtime/diag/pace_stats.c" \
+             "PS3_PACE_STATS:libs/video/cellGcmSys.c" \
+             "PS3_THREAD_PROF:runtime/platform/ps3_thread_prof.c" \
+             "PS3_SPUJOB_PROF:runtime/spu/spu_job_prof.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
