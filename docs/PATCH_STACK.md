@@ -40,6 +40,7 @@ so it is part of the base for the runtime patches below.
 | 24 | `ps3recomp-lbp-fmodtestfix.patch` | both | CI link fix for 23: the SPU fixtures in `tools/` compile `runtime/spu/spu_channels.c` with a hand-written source list, so they must also compile `runtime/spu/spu_fmod_lift.c` (was: undefined reference `spu_fmod_resolve`, 63 pass / 5 fail). Tooling only, no runtime effect; not in `PATCH_HASH`, recorded in `VK_PATCH_HASH` like patch 22. |
 | 25 | `ps3recomp-lbp-diagcounters.patch` | both | Diagnostic counters: `[PACE]` (vblank/flip/SetWaitFlip/pump/syscall-130 recv+timeout), `[THREADS]` (per-host-thread CPU via the existing `GetThreadTimes` seam incl. main tid=1, tid-tagged trow blocked/poll, in-flight syscall/HLE, guest PC breadcrumb), `[SPUJOBS]` (per-image runs/avg/max/busy/stage/interp + SPURS walkers/guards/evf/PM counters), `PS3_WAIT_OBJ` nested producer probe + `if (!lr)` breadcrumb guard. Pure diagnostic, runtime-only, all backends; knobs default OFF in the runtime, the Windows launcher sets all three on. Not in `PATCH_HASH` or `VK_PATCH_HASH` (like 17-20/23). See the section at the end. |
 | 26 | `ps3recomp-lbp-paceknobs.patch` | both | Frame-pacing experiment knobs, all legacy/off by default, runtime-only: `PS3_SETWAITFLIP=legacy\|pump\|block` (SetWaitFlip 64xSleep(1) / same wait pumping `ppu_gcm_pump` and exiting when DONE / blocking flip-done event wait with 100 ms safety timeout, no polling), `PS3_VBLANK_HZ=<30..240>` (QPC-scheduled ticker beat instead of the GetTickCount64 15.6 ms lattice), `PS3_FLIP_IMMEDIATE=1` (flip status DONE at request time), `PS3_USLEEP0_NAP_US=<10..5000>` (override the 50 us usleep(0) streak nap). Active settings printed once at startup in a `[PACE] knobs` line. Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
+| 27 | `ps3recomp-lbp-audiointerp.patch` | both | Unlifted-local-store log honesty and `SPU_INTERP_UNLIFTED` semantics (`unset` = interpret runtime-loaded code, `=0` = old loud stop; the decision is made before the log line, dedupe 16→64, dump cap 8) plus the always-on `[mfc0]` tally of rejected zero-size MFC GET/PUT transfers (still rejected, never legalised). Runtime-only, not lift-hashed. Applied after `diagcounters` (25) and `paceknobs` (26): 25 and 27 edit the unlifted-LS block in `runtime/spu/spu_channels.c`, and the hunks here are generated on top of 25 (`spu_job_prof_interp_entry` is kept in the new `if (interp)` block); 26 touches disjoint files (`cellGcmSys.c`, `boot_main.cpp`, `sys_timer.c`). See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -430,13 +431,13 @@ run, so no gate decision has ever been made on the bytes the game really loads a
 - **Cost / 4-core:** off = one cached int test per hook (no clock, no atomics); on = relaxed atomics on the hooked sites (flip/pump/event-queue are per-frame or per-poll, not per-instruction), one `GetThreadTimes` per registered thread per second, no new host threads, no spin loops; when only the 1 Hz printers are enabled the reporter blocks until the next 1 s window boundary instead of sampling every 5 ms. No runtime lock is held while printing; on POSIX hosts `GetThreadTimes`/`WaitForSingleObject(0)` inside `win32_compat` take that shim's internal lock, and on Windows they are lock-free syscalls. `PS3_THREAD_PROF=1` also enables the trow blocked/poll counters, so `blocked=`/`poll=` work even with `PS3_GUEST_PROF=0`. The `[wait-obj-delta]` sample state is per host thread (thread-local), so concurrent pollers on the same LR cannot garble each other.
 - **Fixture wiring:** the new TUs are added to the hand-written SPU/SPURS fixture source lists (`tools/test_spu_context_registries.py`, `test_spu_interpreter_handoff.py`, `test_spu_machine_status.py`, `test_spu_sdcrz.py`, `test_spu_interpreter_ilh.py`, `test_spurs_scheduler.py`, `test_spurs_task_exit_code_initialize.py`, `test_spurs_taskset_size.py`, `test_gcm_map_flags.py`, `tests/bench/spu/run_spu_bench.sh`) so the standalone links keep resolving the hooks. `tools/test_diagcounters.py` is a self-contained synthetic test (knob off/on, counter deltas, snapshot/reset semantics).
 - **Sentinel:** `docker/scripts/patchstack-lib.sh` checks the three new files exist and greps `PS3_PACE_STATS` in `runtime/diag/pace_stats.c` and `libs/video/cellGcmSys.c`, `PS3_THREAD_PROF` in `runtime/platform/ps3_thread_prof.c`, `PS3_SPUJOB_PROF` in `runtime/spu/spu_job_prof.c`.
-- **How to disable / roll back:** `PS3_PACE_STATS=0 PS3_THREAD_PROF=0 PS3_SPUJOB_PROF=0` (or unset in the launcher; no rebuild). To remove the patch: delete its `apply_patch` line and its preflight entry in `dist-win.sh`, its sentinel lines and this entry; nothing else depends on it. `ps3recomp-lbp-paceknobs.patch` (26) extends the same functions, so it must go too if 25 is rolled back.
+- **How to disable / roll back:** `PS3_PACE_STATS=0 PS3_THREAD_PROF=0 PS3_SPUJOB_PROF=0` (or unset in the launcher; no rebuild). To remove the patch: delete its `apply_patch` line and its preflight entry in `dist-win.sh`, its sentinel lines and this entry; nothing else depends on it. `ps3recomp-lbp-paceknobs.patch` (26) extends the same functions as 25 and `ps3recomp-lbp-audiointerp.patch` (27) is generated on top of 25's `spu_channels.c` block, so both must go if 25 is rolled back (roll back in reverse order: 27, 26, then 25).
 - **Review state:** unreviewed (shared runtime; NSSub+ review required). Verified: `make patch-check` PASS (25 patches, documentation complete, sentinels PASS); `make ci-tests` 69 pass / 0 fail / 3 skip (test_diagcounters added); `clang --target=x86_64-pc-windows-msvc -fsyntax-only` on every touched C/C++ TU against the xwin headers; `python3 tools/check_ppu_scaffold.py` clean. NOT run: `make pkg`, `make wine-test` (NSBuild runs them), no Windows/RTX game run.
 
 ## ps3recomp-lbp-paceknobs (patch 26; runtime, frame-pacing experiment knobs; all legacy/off by default)
 
 - **File:** `docker/patches/ps3recomp-lbp-paceknobs.patch` (edits `libs/video/cellGcmSys.c`, `runtime/ppu/tests/boot_main.cpp`, `runtime/syscalls/sys_timer.c`; new `tools/test_paceknobs.py`).
-- **Order:** after `diagcounters` (25), in the base stack for both backends. Base preflight `for _p` loop entry added in `docker/scripts/container/dist-win.sh`. Extends the same functions as 25 (`cellGcmSetWaitFlip`/`gcm_flip_request`/`ppu_gcm_pump`, the `vblank_ticker`, `u0_zero_call`), so 25 must stay in the stack if 26 is applied.
+- **Order:** slot 26, after `diagcounters` (25) and before `audiointerp` (27): 24 `fmodtestfix` -> 25 `diagcounters` -> 26 `paceknobs` -> 27 `audiointerp`, in the base stack for both backends. Base preflight `for _p` loop entry in `docker/scripts/container/dist-win.sh`. Extends the same functions as 25 (`cellGcmSetWaitFlip`/`gcm_flip_request`/`ppu_gcm_pump`, the `vblank_ticker`, `u0_zero_call`), so 25 must stay in the stack if 26 is applied; 27 touches disjoint files (`spu_channels.c`/`spu_dma.h`), so 26 and 27 do not conflict in content.
 - **Applies to:** all backends (generic runtime). Runtime-only, NOT in the lift `PATCH_HASH`; not in `VK_PATCH_HASH` either (same as `diagcounters`/`usleepyield`/`fmodlift`), no relift needed. Portable: no new host APIs — uses the existing `ps3_qpc_us` (QPC on Windows, `clock_gettime(CLOCK_MONOTONIC)` on POSIX), `runtime/platform/win32_compat` events/waits (`CreateEventA`/`ResetEvent`/`WaitForSingleObject` with the POSIX shim), no new host threads, no spin loops.
 - **Purpose:** A/B knobs for the ~15 fps pacing hypotheses without a rebuild. Every knob keeps the legacy behaviour when unset/empty/`0` (`PS3_VBLANK_HZ` unset/0 = legacy 60 Hz GetTickCount64 schedule; `PS3_USLEEP0_NAP_US` unset/0 = 50 us):
   - `PS3_SETWAITFLIP=legacy|pump|block`:
@@ -451,5 +452,114 @@ run, so no gate decision has ever been made on the bytes the game really loads a
 - **Cost / 4-core:** default = legacy (one cached branch in `cellGcmSetWaitFlip`, one cached flip-immediate test per `gcm_flip_request`, one cached vblank_hz check per ticker loop, one cached nap lookup per streak nap, one atomic event-handle load per flip `DONE` transition in `ppu_gcm_pump`). No new host threads, no spin loops, no new host API; `pump` keeps the 1 ms blocking sleep between pumps, `block` blocks in the single wait, the QPC ticker keeps the 4 ms blocking `cellGcm_fifo_kick_wait`.
 - **Fixture wiring / tests:** `tools/test_paceknobs.py` is a self-contained synthetic test (skips on Windows like the other POSIX fixtures): it extracts the real knob parsers and `cellGcmSetWaitFlip` from the runtime sources into a host program and checks defaults/clamps/parsing for all four knobs, plus the three `PS3_SETWAITFLIP` modes (legacy 64 sleeps + forced, pump exits early after N pumps with N-1 sleeps and not forced, block does one 100 ms event wait with a lazily created event and forced on timeout). No existing fixture compiles `cellGcmSys.c` unlinked beyond `tools/test_gcm_map_flags.py`, whose `-ffunction-sections -fdata-sections --gc-sections` drops the untouched wait path; `tools/test_gcm_map_flags.py` still links `runtime/diag/pace_stats.c` as before.
 - **Sentinel:** `docker/scripts/patchstack-lib.sh` greps `PS3_SETWAITFLIP` and `PS3_FLIP_IMMEDIATE` in `libs/video/cellGcmSys.c`, `PS3_VBLANK_HZ` in `runtime/ppu/tests/boot_main.cpp`, `PS3_USLEEP0_NAP_US` in `runtime/syscalls/sys_timer.c`.
-- **How to disable / roll back:** unset the env vars (or set `PS3_SETWAITFLIP=legacy`, `PS3_VBLANK_HZ=0`, `PS3_FLIP_IMMEDIATE=0`, `PS3_USLEEP0_NAP_US=0`) — no rebuild. To remove the patch: delete its `apply_patch` line and its preflight entry in `dist-win.sh`, its sentinel lines and this row/section; nothing depends on 26, but 26 depends on 25's context in the same functions.
-- **Review state:** unreviewed (shared runtime; NSSub+ review required). Verified: `make patch-check` PASS (26 patches, documentation complete, sentinels PASS incl. the four new knob checks); `make ci-tests` 70 pass / 0 fail / 3 skip (test_paceknobs added; 73 total); `bash -n` clean on `docker/scripts/container/dist-win.sh` and `docker/scripts/patchstack-lib.sh`; `clang --target=x86_64-pc-windows-msvc -fsyntax-only` clean on `libs/video/cellGcmSys.c`, `runtime/syscalls/sys_timer.c` and `runtime/ppu/tests/boot_main.cpp` against the xwin headers (boot_main with the scaffold stub `ppu_recomp.h`). NOT run: `make pkg`, `make wine-test` (NSBuild runs them), no Windows/RTX game run, no knob-enabled run yet.
+- **How to disable / roll back:** unset the env vars (or set `PS3_SETWAITFLIP=legacy`, `PS3_VBLANK_HZ=0`, `PS3_FLIP_IMMEDIATE=0`, `PS3_USLEEP0_NAP_US=0`) — no rebuild. To remove the patch: delete its `apply_patch` line and its preflight entry in `dist-win.sh`, its sentinel lines and this row/section; nothing else depends on 26, but 26 depends on 25's context in the same functions, and 27 sits after 26 in the stack (disjoint files; roll back in reverse order).
+- **Review state:** unreviewed (shared runtime; NSSub+ review required). Verified: `make patch-check` PASS (all 27 patches incl. 25 -> 26 -> 27, documentation complete, sentinels PASS incl. the four new knob checks); `make ci-tests` 70 pass / 0 fail / 3 skip (test_paceknobs added; 73 total); `make fmod-gate-test` PASS; `bash -n` clean on `docker/scripts/container/dist-win.sh` and `docker/scripts/patchstack-lib.sh`; `clang --target=x86_64-pc-windows-msvc -fsyntax-only` clean on `libs/video/cellGcmSys.c`, `runtime/syscalls/sys_timer.c` and `runtime/ppu/tests/boot_main.cpp` against the xwin headers (boot_main with the scaffold stub `ppu_recomp.h`). NOT run: `make pkg`, `make wine-test` (NSBuild runs them), no Windows/RTX game run, no knob-enabled run yet.
+
+## ps3recomp-lbp-audiointerp (patch 27; runtime, shared SPU dispatch; unlifted-LS log + `SPU_INTERP_UNLIFTED` semantics + `[mfc0]` zero-size tally)
+
+- **File:** `docker/patches/ps3recomp-lbp-audiointerp.patch` (14 files, 17 hunks:
+  `runtime/spu/spu_channels.c` 2 hunks, `runtime/spu/spu_dma.h` 3 hunks, and 1-hunk stub
+  definitions of the two new `spu_dma.h` externs in the 12 standalone SPU test harnesses that
+  include `spu_dma.h` without linking `spu_channels.c`: `runtime/spu/tests/test_mfc_resume_elements.c`
+  plus the eleven `test_*_main.c` (`adapter`, `bringup`, `brsl_return`, `dma`, `event`,
+  `lfqueue`, `shufb`, `sum`, `taskset`, `torture`, `workload`). The stubs follow the existing
+  "diagnostics externs referenced from spu_dma.h in the full runtime" section in those files
+  (`int g_cri_video_dma = 0;`) and do nothing: the tally is never printed by a harness).
+- **Order:** in the base stack for both backends, slot 27, applied right after `paceknobs` (26)
+  (which itself follows `diagcounters` (25)): `dist-win.sh` preflight `for _p` loop and
+  `apply_patch` lines are 25 then 26 then 27. The hunks are generated on top of the
+  `origin/lbp` + patches 1-25 stack (rebased on 25; 26 touches `cellGcmSys.c`/`boot_main.cpp`/
+  `sys_timer.c` only, disjoint from this patch): patch 25 and this patch touch the **same**
+  unlifted-LS block of `spu_indirect_branch` in `runtime/spu/spu_channels.c` (`diagcounters`
+  adds `if (spu_job_prof_enabled()) spu_job_prof_interp_entry(ctx->image_id);` after
+  `spu_fmod_count_interp(ctx, p);` at old line ~2421, and this patch rewrites that block), so
+  the order is strictly 25 before 27 and the new `if (interp)` branch keeps the
+  `spu_job_prof_interp_entry` call between `spu_fmod_count_interp` and `spu_interp_run`. The
+  other hunk (the `spu_dma_zero_check` definition at the top of the file, ~line 57) sits away
+  from `diagcounters`' `spu_run_with_halt` hook (~line 202) and from its top-of-file includes.
+  Also in the preflight `for _p` loop in `dist-win.sh` and the `make patch-check` sentinel list.
+- **Applies to:** all backends (`spu_channels.c`/`spu_dma.h` are generic runtime code).
+  Runtime-only: NOT in `PATCH_HASH` or `VK_PATCH_HASH` (it changes no lifter or lift-output
+  tooling), so a rebuild needs no relift. Portable: no new host API (`spu_host_ns` is the
+  existing QPC/`clock_gettime` seam, `ps3_env_flag_on` is the existing env helper).
+- **Problem it fixes (log honesty + knob semantics):** the unlifted-LS guard printed
+  `[spu] img=%d branched into unlifted LS ... -- ending the job` *before* deciding whether the
+  SPU interpreter would run the target, so a launcher run (which sets `SPU_INTERP_UNLIFTED=1`)
+  read as if FMOD DSP plugin work was dropped. `SPU_INTERP_UNLIFTED` was also presence-only, so
+  `=0` still enabled the interpreter, and a direct exe launch (without the `.bat`, knob unset)
+  fell into the loud stop. This patch:
+  - reads `SPU_INTERP_UNLIFTED` once and decides first: **unset = interpret** (default ON,
+    matching the launcher), empty or a value starting with `'0'` = old loud stop
+    (`ps3_env_flag_on` semantics when set), any other value = interpret. The interpreter still
+    takes over only when the target word `w0 != 0`, exactly as before;
+  - prints the outcome, once per unique LS target: `[spu] img=%d unlifted LS 0x%05X
+    (lr=0x%05X): interpreting (runtime-loaded code)` or `...: ending the job
+    (SPU_INTERP_UNLIFTED=0)` / `...: ending the job (zero word 0x00000000)` (the zero-word text is
+    kept for the pre-existing condition; in practice an all-zero word is caught earlier by the
+    synthesised-stop decode);
+  - raises the unique-target dedupe `seen[16]` → `seen[64]` and keeps the `last dispatched PCs`
+    + LS hex dump capped at 8 unique targets (was tied to the 16-entry dedupe); the old separate
+    8-line "interpreting" print is gone (the outcome line replaces it);
+  - still calls `spu_fmod_count_interp(ctx, p)` before `spu_interp_run(ctx, p)` (keeping
+    `diagcounters`' `if (spu_job_prof_enabled()) spu_job_prof_interp_entry(ctx->image_id);`
+    between them, in the rewritten `if (interp)` branch) and keeps `spu_halt` as the only halt.
+    `PS3_FMOD_LIFT` stays off/default and the gate TU is unchanged (`spu_fmod_count_interp` is
+    still gated on it; DECISION P3 does not un-gate it).
+- **Zero-size MFC tally (diagnostic only, always on):** the malformed-transfer guard in
+  `mfc_do_transfer` still REJECTS `size == 0` GET/PUT transfers (never legalised: accepting one
+  would have to book MFC completion/tag state, which is unproven). It now bumps
+  `g_spu_dma_zero_rejected` (defined in `spu_channels.c`, declared in `spu_dma.h`) and calls
+  `spu_dma_zero_check()`. That prints at most one stderr line per second, only while the count
+  is moving: `[mfc0] zero-size GET/PUT rejected=N (last 1s)`; the check also runs once per 4096
+  DMA transfers (TLS counter in `mfc_do_transfer`) so a per-second delta is flushed after a
+  burst stops. Zero lines while the count is zero, so titles without the bug log nothing new;
+  the host clock is read only on rejected transfers and the 1-in-4096 check, not per DMA. The
+  try-lock exchange is `__ATOMIC_ACQUIRE` / the release `__ATOMIC_RELEASE` and `s_win` is
+  accessed with relaxed atomics (review advisory A1), so the rate limiter is race-free by the
+  C11 model on the 4-core target; `s_prev`/`s_lock` are only touched under the lock.
+- **Knobs & defaults:** `SPU_INTERP_UNLIFTED`: runtime default ON when unset (behaviour change
+  vs before for titles that relied on the old unset = stop; `=0` restores the old behaviour
+  exactly); the Windows launcher already sets `=1` and its comment now documents `=0` and the
+  unset default. `[mfc0]`: no knob; the tally is always on and prints only when non-zero.
+  `SPU_INTERP_UNLIFTED` now carries a source comment next to its `getenv` so
+  `tools/gen_diagnostics_index.py` picks up a description (generated `docs/DIAGNOSTICS.md` is
+  not regenerated by this patch; run the tool in the ps3recomp tree to refresh it).
+- **Sentinel:** added to `docker/scripts/patchstack-lib.sh` as
+  `SPU_INTERP_UNLIFTED=0:runtime/spu/spu_channels.c` and
+  `g_spu_dma_zero_rejected:runtime/spu/spu_dma.h` (both markers exist only when this patch
+  landed).
+- **How to disable / roll back:** `set "SPU_INTERP_UNLIFTED=0"` before launching restores the
+  old loud-stop behaviour with no rebuild; `[mfc0]` prints nothing unless the title rejects
+  zero-size transfers and cannot be turned off (cheap). To remove the change entirely: delete
+  the `apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiointerp.patch"` line, its entry in the
+  preflight loop, the two sentinel lines and this entry — or `git revert -m 1 <merge commit>`.
+  Nothing else in the stack depends on it.
+- **Review state:** reviewed by an independent NSSub+ session (2026-12-17): verdict CONDITIONAL,
+  no branch-local blockers; the one condition was merge-time: `main` had moved to `51d9b66`
+  (patch 25 `diagcounters` merged) and both patches edit the same unlifted-LS block, so patch 27
+  was rebased on 25. Fix round 1: merged `main` (25), replaced the patch with the reviewer's
+  tested rebased-on-25 version (`spu_job_prof_interp_entry` kept between
+  `spu_fmod_count_interp` and `spu_interp_run` in the new `if (interp)` block), resolved the
+  superproject conflicts keeping both sides in order 25 -> 26 -> 27 (26 `paceknobs` before 27), corrected the earlier false
+  "line-disjoint" claim, and applied review advisory A1 (acquire/release + atomic `s_win` in
+  `spu_dma_zero_check`). Round-0 note kept: the first cut declared the two `spu_dma.h` externs
+  without the fixture stubs and `make ci-tests` dropped to 67 pass / 1 fail / 3 skip
+  (`tools/test_mfc_resume_elements.py`: undefined reference `spu_dma_zero_check`, because that
+  fixture compiles `test_mfc_resume_elements.c` without `spu_channels.c`); the 12 stub hunks
+  fix that and `test_mfc_resume_elements.py` passes (4 tests OK). Verified after the merge:
+  `make patch-check` PASS (all 27 patches: 25 -> 26 -> 27 apply in stack order, reverse-check
+  OK, sentinels PASS, documentation complete); `make ci-tests` **69 pass / 0 fail / 3 skip** at
+  that round (72 total, incl. `test_diagcounters.py`; 70 pass / 0 fail / 3 skip / 73 total after
+  merging patch 26 `paceknobs`, which adds `test_paceknobs.py`); `make fmod-gate-test` 47 checks / 0 fail over 7 passes;
+  `bash -n` clean on `docker/scripts/patchstack-lib.sh` and
+  `docker/scripts/container/dist-win.sh`; `clang --target=x86_64-pc-windows-msvc -fsyntax-only`
+  against the xwin CRT/SDK headers on `spu_channels.c` (0 errors; only pre-existing warnings plus
+  the project-wide `getenv` deprecation); `clang -Wall -Wextra` on Linux (5 pre-existing warnings
+  in `spu_dma.h`); the SPU fixtures that compile `spu_channels.c`
+  (`test_spu_interpreter_handoff.py` etc.) PASS and link (no new TU needed); an ad-hoc scratch
+  harness (not committed) exercised the four `SPU_INTERP_UNLIFTED` forms (unset / `=1` /
+  `=0` / empty), the dedupe (2 visits, 1 line) and the `[mfc0]` tally (3 rejects, 1 line,
+  counter==3), plus the synthetic handoff fixture's `halt` mode (unchanged: it runs with
+  `policy_mode=1` and `pc < 0x15000` so it never reaches this branch). NOT run: a real game run
+  (no `interpreting`/`ending the job`/`[mfc0]` line from the game itself, no Wine/Windows
+  boot), `make wine-test`, `make host-tests`, `make pkg`.

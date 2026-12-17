@@ -112,7 +112,9 @@ patchstack_verify_sentinels() {
              "PS3_SETWAITFLIP:libs/video/cellGcmSys.c" \
              "PS3_FLIP_IMMEDIATE:libs/video/cellGcmSys.c" \
              "PS3_VBLANK_HZ:runtime/ppu/tests/boot_main.cpp" \
-             "PS3_USLEEP0_NAP_US:runtime/syscalls/sys_timer.c"; do
+             "PS3_USLEEP0_NAP_US:runtime/syscalls/sys_timer.c" \
+             "SPU_INTERP_UNLIFTED=0:runtime/spu/spu_channels.c" \
+             "g_spu_dma_zero_rejected:runtime/spu/spu_dma.h"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
