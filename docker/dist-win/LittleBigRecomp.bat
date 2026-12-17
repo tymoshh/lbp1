@@ -171,24 +171,31 @@ if not defined PS3_THREAD_PROF set "PS3_THREAD_PROF=1"
 if not defined PS3_SPUJOB_PROF set "PS3_SPUJOB_PROF=1"
 rem PS3_HOSTPROF / PS3_GPROF_HZ: second-wave host profiling
 rem   (ps3recomp-lbp-hostprof). The runtime defaults are OFF (PS3_HOSTPROF unset);
-rem   this launcher turns PS3_HOSTPROF=1 on at PS3_GPROF_HZ=500 (samples/s). The
-rem   existing 1 Hz reporter thread wakes at that rate with a blocking waitable-
-rem   timer wait (no spinning, no new host thread) and prints once per second:
+rem   this launcher turns PS3_HOSTPROF=1 on at PS3_GPROF_HZ=500 (samples/s).
+rem   PS3_HOSTPROF implies the thread registry and trow blocked-time accounting
+rem   while on (without enabling the [THREADS]/[GUEST] printers if their own
+rem   knobs are 0). The existing 1 Hz reporter thread wakes at that rate with a
+rem   blocking waitable-timer wait (no spinning, no new host thread) and prints
+rem   once per second:
 rem   [GPROF2] top-8 sampled guest/SPU function addresses per interesting thread
 rem     (main tid=1, JobManagerWorker*, spurs-pm*, spu-task, FMOD*, audio-mix) with
-rem     the thread's call-site lr; [SPUJOBS] per-job-binary lines (kind=JOB/PM/THREAD,
-rem     img=, bin=0xADDR+SIZE, runs/s avg_ms max_ms busy_ms/s split into stage/
-rem     compute/wait ms/s, top 8 per second); [AUDIO] per-second health line
-rem     (mix blocks, samples produced/consumed, device ring fill min/max,
-rem     underruns/s, overruns samples/s -- note the commented-out AUDIO_UNDERRUN
-rem     env knob above is NOT implemented elsewhere; this line is the underrun
-rem     counter) plus top-5 SPU interpreter entry buckets (img+pc, entries/s,
-rem     steps/s; FMOD DSP plugin code runs in the interpreter); [FRAMEBRK]
-rem     per-frame mean ms split (main sys:141 wait, other syscall waits, sampled
-rem     HLE time, main CPU time from GetThreadTimes, remainder); [HOSTINFO] one
-rem     startup line (logical CPUs, priority class, timer resolution, power
-rem     throttling, OS version). Cost when on: <1% of a core at 500 Hz; set
-rem     PS3_HOSTPROF=0 before launching to turn all of it off.
+rem     the thread's call-site lr; shares are sampled WALL-TIME occupancy at the
+rem     last syscall/HLE callsite (parked-time share, not CPU; guest code between
+rem     syscalls is invisible);
+rem   [SPUJOBS] jobbin rows (kind=JOB/PM/THREAD, img=, bin=0xADDR+SIZE, runs/s
+rem     avg_ms win_max_ms busy_ms/s split into stage/compute/wait ms/s, top 8 per
+rem     second; distinct from patch 25's per-image rows by the jobbin token);
+rem   [AUDIO] per-second health line (mix blocks, prod/cons frames in stereo
+rem     frames, device ring fill min/max, underruns/s, overruns frames/s -- the
+rem     commented-out AUDIO_UNDERRUN env knob above is NOT implemented elsewhere;
+rem     this line is the underrun counter) plus top-5 SPU interpreter entry buckets
+rem     (img+pc, entries/s, steps/s; FMOD DSP plugin code runs in the interpreter);
+rem   [FRAMEBRK] per-frame mean ms split (main sys:141 wait, other syscall waits,
+rem     sampled HLE wall-time share clamped to main CPU ms, main CPU time from
+rem     GetThreadTimes, remainder clamped at 0); [HOSTINFO] one startup line
+rem     (logical CPUs, priority class, timer resolution, power throttling, OS
+rem     version). Cost when on: <1% of a core at 500 Hz; set PS3_HOSTPROF=0
+rem     before launching to turn all of it off.
 if not defined PS3_HOSTPROF set "PS3_HOSTPROF=1"
 if not defined PS3_GPROF_HZ set "PS3_GPROF_HZ=500"
 rem PS3_WAIT_OBJ: set before launching to get the producer wait-object probe in
@@ -318,7 +325,7 @@ rem report it as stats/diagnostics instead of an error log. findstr /v prints li
 rem containing the literal prefix; errorlevel 1 = none = stats-only.
 set "STATS_ONLY="
 if exist "%ERRLOG%" (
-  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" "%ERRLOG%" >nul 2>&1
+  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" "%ERRLOG%" >nul 2>&1
   if errorlevel 1 set "STATS_ONLY=1"
 )
 

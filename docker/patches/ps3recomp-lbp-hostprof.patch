@@ -1,5 +1,5 @@
 diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
-index 74844f5..b08e21e 100644
+index 74844f5..22dfe02 100644
 --- a/libs/audio/cellAudio.c
 +++ b/libs/audio/cellAudio.c
 @@ -16,6 +16,7 @@
@@ -40,18 +40,19 @@ index 74844f5..b08e21e 100644
  static volatile int  s_mix_thread_running = 0;
  static thread_t      s_mix_thread;
  #ifndef _WIN32
-@@ -352,7 +376,9 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+@@ -352,7 +376,10 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
  
      UINT32 available = s_wasapi_buf_frames - padding;
      if (num_samples > available) {
 -        g_audio_dropped += num_samples - available;
 +        const u32 dropped = num_samples - available;
 +        g_audio_dropped += dropped;
-+        __atomic_fetch_add(&hp_overruns, (uint64_t)dropped, __ATOMIC_RELAXED);
++        if (hostprof_enabled())
++            __atomic_fetch_add(&hp_overruns, (uint64_t)dropped, __ATOMIC_RELAXED);
          num_samples = available;
      }
      if (num_samples == 0) return;
-@@ -391,6 +417,23 @@ static void audio_backend_wait(void)
+@@ -391,6 +418,23 @@ static void audio_backend_wait(void)
  
  #endif /* AUDIO_BACKEND_WASAPI */
  
@@ -75,18 +76,20 @@ index 74844f5..b08e21e 100644
  /* ---------------------------------------------------------------------------
   * Mixing
   * -----------------------------------------------------------------------*/
-@@ -503,6 +546,10 @@ static void audio_mix_one_block(void)
+@@ -503,6 +547,12 @@ static void audio_mix_one_block(void)
           * ring slot to the guest. SurMixer multiplies this value by the block
           * size directly; an unbounded counter walks beyond the audio buffer. */
          port->read_index++;
++        /* [AUDIO] cons_samples is in STEREO FRAMES (same unit as prod_samples:
++         * 256 frames per active port-block), not channel samples. */
 +        if (hostprof_enabled())
 +            __atomic_fetch_add(&hp_cons_samples,
-+                               (uint64_t)CELL_AUDIO_BLOCK_SAMPLES * (uint64_t)nch,
++                               (uint64_t)CELL_AUDIO_BLOCK_SAMPLES,
 +                               __ATOMIC_RELAXED);
          if (port->read_idx_addr)
              vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
      }
-@@ -550,8 +597,11 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -550,8 +600,11 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
       * With no device, pace on the performance counter instead. */
      LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
      unsigned long long blocks = 0;
@@ -98,7 +101,7 @@ index 74844f5..b08e21e 100644
          if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
          if (room < 0) {
              LARGE_INTEGER now; QueryPerformanceCounter(&now);
-@@ -581,6 +631,12 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -581,6 +634,12 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
            if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); _wf = e ? fopen(e, "wb") : NULL; }
            if (_wf) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); }
          audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
@@ -111,7 +114,7 @@ index 74844f5..b08e21e 100644
          /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
          { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
            if (on) { static ULONGLONG t0; static unsigned n, z; static unsigned long long d0;
-@@ -611,9 +667,18 @@ static void* audio_mix_thread_func(void* arg)
+@@ -611,9 +670,18 @@ static void* audio_mix_thread_func(void* arg)
      ps3_thread_claim("audio-mix", 0);
      printf("[cellAudio] Mixing thread started\n");
  
@@ -130,7 +133,7 @@ index 74844f5..b08e21e 100644
          audio_notify_event_queues();
  
          u32 queued = audio_backend_queued_samples();
-@@ -1105,6 +1170,23 @@ s32 cellAudioPortGetStatus(u32 portNum, u32* status)
+@@ -1105,6 +1173,23 @@ s32 cellAudioPortGetStatus(u32 portNum, u32* status)
      return CELL_OK;
  }
  
@@ -207,10 +210,10 @@ index 6980276..5b0be7b 100644
                  WakeAllConditionVariable(&si->wake);
 diff --git a/runtime/diag/hostprof.c b/runtime/diag/hostprof.c
 new file mode 100644
-index 0000000..736606a
+index 0000000..551d222
 --- /dev/null
 +++ b/runtime/diag/hostprof.c
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,700 @@
 +/*
 + * ps3recomp - second-wave host profiling diagnostics
 + * (ps3recomp-lbp-hostprof; see hostprof.h).
@@ -434,27 +437,27 @@ index 0000000..736606a
 +
 +unsigned hostprof_hist_buckets(void) { return s_hist_used; }
 +
-+/* ---- SPU host-thread stamp ------------------------------------------------ */
++/* ---- SPU host-thread stamp (values, no pointer dereference by the reader) - */
 +
 +#define HP_SPU_SLOTS 32
 +#define HP_SPU_STACK 8
 +
 +typedef struct hp_spu_slot {
 +    volatile unsigned long htid;
-+    const uint32_t* volatile pc;
-+    const int* volatile image_id;
++    volatile uint32_t pc;
++    volatile int image_id;
 +    volatile int state;       /* 0 free, 1 claiming, 2 ready */
 +} hp_spu_slot;
 +
 +static hp_spu_slot s_spu[HP_SPU_SLOTS];
 +static HP_TLS int s_spu_slot = -1;
 +static HP_TLS int s_spu_depth = 0;
-+static HP_TLS const uint32_t* s_spu_prev_pc[HP_SPU_STACK];
-+static HP_TLS const int* s_spu_prev_img[HP_SPU_STACK];
++static HP_TLS uint32_t s_spu_prev_pc[HP_SPU_STACK];
++static HP_TLS int s_spu_prev_img[HP_SPU_STACK];
 +
-+void hostprof_spu_publish(const uint32_t* pc, const int* image_id)
++void hostprof_spu_publish(uint32_t pc, int image_id)
 +{
-+    if (!hostprof_enabled() || !pc) return;
++    if (!hostprof_enabled()) return;
 +    if (s_spu_slot < 0) {
 +        const unsigned long ht = hostprof_thread_id();
 +        int s = -1;
@@ -475,12 +478,24 @@ index 0000000..736606a
 +        s_spu_depth = 1;
 +        return;
 +    }
-+    if (s_spu_depth >= HP_SPU_STACK) return;
++    if (s_spu_depth >= HP_SPU_STACK) {
++        /* unreachable in practice (depth <= 8): refresh in place without
++         * drifting the pop pairing. */
++        s_spu[s_spu_slot].pc = pc;
++        s_spu[s_spu_slot].image_id = image_id;
++        return;
++    }
 +    s_spu_prev_pc[s_spu_depth]  = s_spu[s_spu_slot].pc;
 +    s_spu_prev_img[s_spu_depth] = s_spu[s_spu_slot].image_id;
 +    s_spu_depth++;
 +    s_spu[s_spu_slot].pc = pc;
 +    s_spu[s_spu_slot].image_id = image_id;
++}
++
++void hostprof_spu_set_pc(uint32_t pc)
++{
++    if (!hostprof_enabled() || s_spu_slot < 0) return;
++    s_spu[s_spu_slot].pc = pc;
 +}
 +
 +void hostprof_spu_pop(void)
@@ -495,8 +510,8 @@ index 0000000..736606a
 +    s_spu_depth = 0;
 +    __atomic_store_n(&s_spu[s_spu_slot].state, 0, __ATOMIC_RELEASE);
 +    s_spu[s_spu_slot].htid = 0;
-+    s_spu[s_spu_slot].pc = NULL;
-+    s_spu[s_spu_slot].image_id = NULL;
++    s_spu[s_spu_slot].pc = 0;
++    s_spu[s_spu_slot].image_id = 0;
 +    s_spu_slot = -1;
 +}
 +
@@ -506,13 +521,9 @@ index 0000000..736606a
 +    for (int i = 0; i < HP_SPU_SLOTS; i++) {
 +        if (__atomic_load_n(&s_spu[i].state, __ATOMIC_ACQUIRE) != 2) continue;
 +        if (s_spu[i].htid != htid) continue;
-+        {
-+            const volatile uint32_t* p = (const volatile uint32_t*)s_spu[i].pc;
-+            const volatile int* im = (const volatile int*)s_spu[i].image_id;
-+            if (pc) *pc = p ? *p : 0;
-+            if (image_id) *image_id = im ? *im : 0;
-+            return 1;
-+        }
++        if (pc) *pc = s_spu[i].pc;
++        if (image_id) *image_id = s_spu[i].image_id;
++        return 1;
 +    }
 +    return 0;
 +}
@@ -534,6 +545,7 @@ index 0000000..736606a
 +} hp_job_slot;
 +
 +static hp_job_slot s_jobs[HOSTPROF_JOB_SLOTS];
++static uint64_t    s_job_dropped;
 +
 +typedef struct hp_job_cur {
 +    int active;
@@ -599,6 +611,7 @@ index 0000000..736606a
 +            }
 +        }
 +    }
++    __atomic_fetch_add(&s_job_dropped, 1u, __ATOMIC_RELAXED);
 +    return NULL;
 +}
 +
@@ -690,6 +703,11 @@ index 0000000..736606a
 +    return 1;
 +}
 +
++uint64_t hostprof_job_dropped(void)
++{
++    return __atomic_load_n(&s_job_dropped, __ATOMIC_RELAXED);
++}
++
 +/* ---- SPU interpreter entry buckets ---------------------------------------- */
 +
 +typedef struct hp_interp_slot {
@@ -701,6 +719,7 @@ index 0000000..736606a
 +} hp_interp_slot;
 +
 +static hp_interp_slot s_interp[HOSTPROF_INTERP_SLOTS];
++static uint64_t       s_interp_dropped;
 +
 +static unsigned hp_interp_hash(int image_id, uint32_t pc)
 +{
@@ -738,6 +757,7 @@ index 0000000..736606a
 +            }
 +        }
 +    }
++    __atomic_fetch_add(&s_interp_dropped, 1u, __ATOMIC_RELAXED);
 +}
 +
 +unsigned hostprof_interp_read(unsigned idx, hostprof_interp_snap* out)
@@ -752,6 +772,11 @@ index 0000000..736606a
 +    out->entries  = __atomic_load_n(&sl->entries, __ATOMIC_RELAXED);
 +    out->steps    = __atomic_load_n(&sl->steps, __ATOMIC_RELAXED);
 +    return 1;
++}
++
++uint64_t hostprof_interp_dropped(void)
++{
++    return __atomic_load_n(&s_interp_dropped, __ATOMIC_RELAXED);
 +}
 +
 +/* ---- [HOSTINFO] ----------------------------------------------------------- */
@@ -891,30 +916,41 @@ index 0000000..736606a
 +}
 diff --git a/runtime/diag/hostprof.h b/runtime/diag/hostprof.h
 new file mode 100644
-index 0000000..98e3a6e
+index 0000000..8d0f8a1
 --- /dev/null
 +++ b/runtime/diag/hostprof.h
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,174 @@
 +/*
 + * ps3recomp - second-wave host profiling diagnostics
 + * (ps3recomp-lbp-hostprof, master knob PS3_HOSTPROF=1; default OFF).
 + *
 + * When PS3_HOSTPROF is unset/empty/0 every hook below is one cached integer
 + * test and the runtime output is unchanged. The Windows launcher sets it on.
++ * PS3_HOSTPROF implies the two companion data sources it needs without turning
++ * on their own output: the thread registry (PS3_THREAD_PROF's claim/handle
++ * table) and the per-thread syscall blocked-time trow slots (PS3_GUEST_PROF's
++ * accounting) are enabled internally while PS3_HOSTPROF is on; the [THREADS]
++ * and [GUEST] tables still print only under their own knobs.
 + * The existing 1 Hz reporter thread (guest_prof_thread in boot_main.cpp) is
 + * reused: it wakes at PS3_GPROF_HZ (default 500) with a blocking waitable-timer
 + * wait (never a spin loop) and prints, once per second:
 + *   [GPROF2]   per interesting thread (main tid=1, JobManagerWorker*, spurs-pm*,
 + *              spu-task, FMOD*, audio-mix): top-8 sampled guest/SPU function
-+ *              addresses by sampled time share plus the thread's call-site lr;
-+ *   [SPUJOBS]  per-job-binary table (bin=0xADDR+SIZE, or pm_job image id):
-+ *              runs/s avg_ms max_ms busy_ms/s split into stage/compute/wait
-+ *              (top 8 by busy time per second);
-+ *   [AUDIO]    cellAudio health (samples produced/consumed, device fill
-+ *              min/max, underruns/overruns) + top-5 SPU interpreter entry
-+ *              buckets (image + entry PC) with entries/s and steps/s;
++ *              addresses by sampled WALL-TIME occupancy plus the thread's
++ *              call-site lr. The stamp is the last syscall/HLE callsite, so a
++ *              thread blocked in a syscall shows ~100% at its wait callsite:
++ *              these percentages are parked-time shares, not CPU shares, and
++ *              guest code between syscalls is invisible;
++ *   [SPUJOBS]  per-job-binary rows (`jobbin`, key kind+img+bin=0xADDR+SIZE or
++ *              PM image id): runs/s avg_ms win_max_ms busy_ms/s split into
++ *              stage/compute/wait (top 8 by busy time per second); distinct
++ *              from patch 25's per-image rows by the `jobbin` token;
++ *   [AUDIO]    cellAudio health (samples produced/consumed both in stereo
++ *              frames, device fill min/max, underruns/overruns) + top-5 SPU
++ *              interpreter entry buckets (image + entry PC) with entries/s and
++ *              steps/s;
 + *   [FRAMEBRK] per guest frame mean ms split (main sys:141 wait, other syscall
-+ *              waits, sampled HLE time, main CPU time);
++ *              waits, sampled HLE wall-time share, main CPU time);
 + *   [HOSTINFO] one startup line (CPU count, priority class, timer resolution,
 + *              power throttling, OS version).
 + *
@@ -966,10 +1002,12 @@ index 0000000..98e3a6e
 +unsigned hostprof_hist_buckets(void);
 +
 +/* ---- SPU host-thread stamp for [GPROF2] ----------------------------------
-+ * A host thread running SPU code publishes its ctx->pc/image_id for the run
-+ * (stacked so a nested run restores the outer stamp on pop). The reporter
-+ * samples it with a relaxed volatile read; best-effort diagnostic only. */
-+void hostprof_spu_publish(const uint32_t* pc, const int* image_id);
++ * A host thread running SPU code publishes its current pc/image_id as VALUES
++ * (not pointers, so the reporter can never dereference a retired stack ctx);
++ * publish/pop stack so a nested run restores the outer stamp, and set_pc
++ * refreshes the live PC at indirect branches. Best-effort diagnostic only. */
++void hostprof_spu_publish(uint32_t pc, int image_id);
++void hostprof_spu_set_pc(uint32_t pc);
 +void hostprof_spu_pop(void);
 +int  hostprof_spu_read(unsigned long htid, uint32_t* pc, int* image_id);
 +
@@ -1009,6 +1047,9 @@ index 0000000..98e3a6e
 +/* Read slot idx; returns 1 when the slot is in use. ns_max is exchanged to 0
 + * (window maximum semantics); the other counters are cumulative. */
 +unsigned hostprof_job_read(unsigned idx, hostprof_job_snap* out);
++/* Cumulative count of job records dropped because the 128-slot table was full
++ * (reported as jobbin_table_dropped= in the [SPUJOBS] stream). */
++uint64_t hostprof_job_dropped(void);
 +
 +/* ---- [AUDIO] SPU interpreter entry buckets ------------------------------- */
 +#define HOSTPROF_INTERP_SLOTS 128
@@ -1021,12 +1062,16 @@ index 0000000..98e3a6e
 +
 +void hostprof_interp_done(int image_id, uint32_t entry_pc, uint64_t steps);
 +unsigned hostprof_interp_read(unsigned idx, hostprof_interp_snap* out);
++/* Cumulative count of interpreter buckets dropped because the 128-slot table
++ * was full (reported as interp_table_dropped= in the [AUDIO] stream). */
++uint64_t hostprof_interp_dropped(void);
 +
 +/* ---- [AUDIO] cellAudio health counters (libs/audio/cellAudio.c) ---------- */
 +typedef struct hostprof_audio_snap {
 +    uint64_t mix_blocks;      /* cumulative mixer blocks */
-+    uint64_t prod_samples;    /* cumulative mixer output frames (stereo) */
-+    uint64_t cons_samples;    /* cumulative guest port ring frames consumed */
++    uint64_t prod_samples;    /* cumulative mixer output STEREO FRAMES (256/block) */
++    uint64_t cons_samples;    /* cumulative guest port-ring STEREO FRAMES consumed
++                               * (256 per active port-block; same unit as prod) */
 +    uint64_t fill_min;        /* device queued frames, window min (UINT64_MAX = none) */
 +    uint64_t fill_max;        /* device queued frames, window max */
 +    uint64_t underruns;       /* cumulative: mixer woke with the device buffer empty */
@@ -1049,8 +1094,70 @@ index 0000000..98e3a6e
 +#endif
 +
 +#endif /* PS3_HOSTPROF_H */
+diff --git a/runtime/platform/ps3_thread_prof.c b/runtime/platform/ps3_thread_prof.c
+index b3277f9..c967676 100644
+--- a/runtime/platform/ps3_thread_prof.c
++++ b/runtime/platform/ps3_thread_prof.c
+@@ -22,14 +22,20 @@ typedef struct tprof_entry {
+     int used;                       /* published last with release semantics */
+ } tprof_entry;
+ 
+-/* PS3_THREAD_PROF=1: the whole registry is opt-in. Off (default) = the claim/
+- * rename/get accessors are cached integer tests and never take a handle. */
++/* PS3_THREAD_PROF=1 (or PS3_HOSTPROF=1: the second-wave profiler implies the
++ * thread registry for its [GPROF2]/[FRAMEBRK] data without turning on the
++ * [THREADS] printer, which stays gated on PS3_THREAD_PROF in boot_main.cpp):
++ * the whole registry is opt-in. Off (default) = the claim/rename/get accessors
++ * are cached integer tests and never take a handle. */
+ static int ps3_thread_prof_on(void)
+ {
+     static int on = -1;
+     if (on < 0) {
+         const char* e = getenv("PS3_THREAD_PROF");
+-        on = (e && *e && *e != '0') ? 1 : 0;
++        const char* h = getenv("PS3_HOSTPROF");
++        const int a = (e && *e && *e != '0') ? 1 : 0;
++        const int b = (h && *h && *h != '0') ? 1 : 0;
++        on = (a || b) ? 1 : 0;
+     }
+     return on;
+ }
+diff --git a/runtime/platform/ps3_thread_prof.h b/runtime/platform/ps3_thread_prof.h
+index c41bc28..c8e407d 100644
+--- a/runtime/platform/ps3_thread_prof.h
++++ b/runtime/platform/ps3_thread_prof.h
+@@ -2,8 +2,11 @@
+  * ps3recomp - host-thread name/CPU registry for the [THREADS] diagnostic
+  * (ps3recomp-lbp-diagcounters, PS3_THREAD_PROF=1; default OFF).
+  *
+- * A fixed 64-entry table, claimed once per host thread through a TLS slot; no
+- * malloc, no lock on read. Each entry keeps a duplicated handle to its thread
++ * On by PS3_THREAD_PROF=1, or implied by PS3_HOSTPROF=1 (the second-wave
++ * profiler needs the table/handles for [GPROF2]/[FRAMEBRK] without enabling
++ * the [THREADS] printer). A fixed 64-entry table, claimed once per host thread
++ * through a TLS slot; no malloc, no lock on read. Each entry keeps a
++ * duplicated handle to its thread
+  * (DuplicateHandle(GetCurrentThread()) at claim) so the 1 Hz printer can read
+  * GetThreadTimes without a pseudo-handle from another thread. Both APIs are
+  * the existing runtime/platform/win32_compat seam (real Win32 on Windows,
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index cad1bd2..0b24fe2 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -3348,7 +3348,10 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+              * syscall totals for [GUEST], but ONLY for the four profiled
+              * syscalls (early-out below); the [BLOCK]/[BLOCKSUM] prints stay
+              * SCBLOCK-only. */
+-            s_sgp = ps3_env_flag_on("PS3_GUEST_PROF") ? 1 : 0;
++            /* PS3_HOSTPROF=1 implies the trow blocked-time accounting too (the
++             * [GUEST] printer itself stays gated on PS3_GUEST_PROF only). */
++            s_sgp = (ps3_env_flag_on("PS3_GUEST_PROF") ||
++                     ps3_env_flag_on("PS3_HOSTPROF")) ? 1 : 0;
+         }
+         const int _gslot = s_sgp ? ps3_sc_guest_slot(num) : -1;
+         if (s_sbp || _gslot >= 0) {
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index 4fdfd6d..bc01077 100644
+index 4fdfd6d..4b4867d 100644
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
 @@ -45,6 +45,7 @@
@@ -1061,7 +1168,7 @@ index 4fdfd6d..bc01077 100644
  #include "../../platform/ps3_thread_prof.h"  /* PS3_THREAD_PROF=1 registry */
  #include "../../spu/spu_job_prof.h"          /* PS3_SPUJOB_PROF=1 counters */
  
-@@ -794,6 +795,124 @@ extern "C" uint64_t ps3_scblock_cumulative(int num);
+@@ -794,6 +795,129 @@ extern "C" uint64_t ps3_scblock_cumulative(int num);
  extern "C" uint32_t g_sc_inflight[];       /* ppu_loader.cpp; 64 entries */
  extern "C" const char* g_hle_inflight[];   /* ppu_hle.cpp; 64 entries */
  
@@ -1069,7 +1176,12 @@ index 4fdfd6d..bc01077 100644
 + * The 1 Hz reporter thread also samples the "interesting" threads at
 + * PS3_GPROF_HZ (default 500) using a blocking waitable-timer wait (never a
 + * spin loop), feeding the hostprof histogram and the [FRAMEBRK] HLE-sample
-+ * counter. Off (default) = none of this runs and the output is unchanged. */
++ * counter. Samples are WALL-TIME occupancy at the sampling instants (not CPU
++ * time): a guest thread parked in a syscall keeps its last syscall/HLE callsite
++ * stamp and therefore reads as ~100% at that wait site. PS3_HOSTPROF implies
++ * the thread registry and the trow blocked-time accounting while it is on
++ * (their own printer knobs stay independent). Off (default) = none of this
++ * runs and the output is unchanged. */
 +struct HpWatch {
 +    char name[32];
 +    uint32_t guest_tid;
@@ -1186,7 +1298,7 @@ index 4fdfd6d..bc01077 100644
  static DWORD WINAPI guest_prof_thread(LPVOID)
  {
      ps3_thread_claim("gprof", 0);
-@@ -803,6 +922,8 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+@@ -803,6 +927,8 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
      const int pace_on = ps3_env_flag_on("PS3_PACE_STATS");
      const int th_on   = ps3_env_flag_on("PS3_THREAD_PROF");
      const int spuj_on = ps3_env_flag_on("PS3_SPUJOB_PROF");
@@ -1195,7 +1307,7 @@ index 4fdfd6d..bc01077 100644
      struct Site { uint32_t tid, cia; uint32_t hits; };
      static Site sites[256];
      int nsites = 0;
-@@ -826,17 +947,20 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+@@ -826,17 +952,21 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
      /* [SPUJOBS] previous per-image + global snapshots */
      static spu_job_image_snap sj_prev[SPU_JOB_PROF_IMAGES];
      static spu_job_global_snap sjg_prev;
@@ -1222,12 +1334,13 @@ index 4fdfd6d..bc01077 100644
 +    static hostprof_job_snap hp_jprev[HOSTPROF_JOB_SLOTS];
 +    static hostprof_audio_snap hp_aprev;
 +    static hostprof_interp_snap hp_iprev[HOSTPROF_INTERP_SLOTS];
++    uint64_t hp_jdrop_prev = 0, hp_idrop_prev = 0;
 +    if (hp_on) { hp_timer = hp_timer_open(); hp_refresh_watch(); }
 +    auto gp_sample_all = [&]() {
            for (int i = 0; i < PPU_THREAD_MAX; i++) {
              ppu_thread_info* t = &g_ppu_threads[i];
              if (t->state != 1 /*RUNNING-ish; harmless if enum differs*/ && t->state != 2) continue;
-@@ -852,6 +976,28 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+@@ -852,6 +982,28 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
              if (f < 0 && nsites < 256) { f = nsites++; sites[f].tid = tid; sites[f].cia = cia; sites[f].hits = 0; }
              if (f >= 0) sites[f].hits++;
            }
@@ -1256,13 +1369,19 @@ index 4fdfd6d..bc01077 100644
          }
          ULONGLONG now = GetTickCount64();
          if (now - g_t0 >= 1000) {
-@@ -1098,6 +1244,214 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+@@ -1098,6 +1250,262 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
                        (double)(gc.async_spawn - sjg_prev.async_spawn) / win_s);
                sjg_prev = gc;
              }
 +            if (hp_on) {
 +              /* [GPROF2]: per interesting thread top-8 guest/SPU function
-+               * stamps by sampled time share + the thread's call-site lr. */
++               * stamps by sampled WALL-TIME occupancy + the thread's call-site
++               * lr. The guest stamp is the last syscall/HLE callsite, so a
++               * thread blocked in a syscall shows ~100% at its wait callsite:
++               * read the shares as parked-time, not CPU, and note that guest
++               * code between syscalls is invisible to this stamp. Host SPU
++               * threads sample ctx->pc (updated at indirect branches; pc 0 is
++               * host/idle). */
 +              if (hp_ticks) {
 +                  for (unsigned wi = 0; wi < s_hp_nwatch; wi++) {
 +                      const HpWatch* w = &s_hp_watch[wi];
@@ -1282,14 +1401,20 @@ index 4fdfd6d..bc01077 100644
 +                      fprintf(stderr, "\n");
 +                  }
 +              }
-+              /* [FRAMEBRK]: per guest frame mean ms split. Main-thread
-+               * sys:141 wait and other syscall waits come from the main
-+               * thread's trow row (or the cumulative rows when the registry is
-+               * off); guest_ms is the main thread's CPU time per frame from
-+               * GetThreadTimes (the [THREADS] source); hle_ms is the sampled
-+               * subset of that CPU time with g_hle_inflight[1] set; other_ms
-+               * is the unaccounted remainder of the frame. No new hot-path
-+               * timers: all values derive from existing rows. */
++              /* [FRAMEBRK]: per guest frame mean ms split from existing rows
++               * only. sys141_ms = main trow slot 3 (syscall 141 usleep wait),
++               * other_sys_ms = main trow slots 0-2 (syscalls 92/102/130);
++               * guest_ms = main thread CPU time per frame from GetThreadTimes
++               * (the [THREADS] source); hle_ms = sampled WALL-TIME occupancy of
++               * an HLE handler on main (samples with g_hle_inflight[1] set),
++               * clamped to guest_ms -- an upper bound, since a BLOCKING HLE
++               * handler (file I/O, legacy SetWaitFlip) counts wall time there;
++               * other_ms = frame_ms - guest_ms - sys141_ms - other_sys_ms,
++               * clamped at 0 when measured parts overlap/exceed the frame.
++               * Wait fields use ONLY main's own trow row (matched by host tid):
++               * when that row is unavailable they print "-" rather than
++               * attributing global rows to main. PS3_HOSTPROF implies the
++               * thread registry and trow accounting while it is on. */
 +              {
 +                  unsigned long main_htid = 0;
 +                  void* main_handle = NULL;
@@ -1301,7 +1426,8 @@ index 4fdfd6d..bc01077 100644
 +                      }
 +                  }
 +                  uint64_t s141 = 0, soth = 0;
-+                  if (main_htid) {
++                  const int have_main = main_htid != 0;
++                  if (have_main) {
 +                      const unsigned trn = ps3_trow_rows();
 +                      for (unsigned r = 0; r < trn; r++) {
 +                          unsigned long ht = 0; uint64_t sl[5];
@@ -1310,33 +1436,49 @@ index 4fdfd6d..bc01077 100644
 +                          s141 += sl[3];
 +                          soth += sl[0] + sl[1] + sl[2];
 +                      }
-+                  } else {
-+                      s141 = ps3_scblock_cumulative(141);
-+                      soth = ps3_scblock_cumulative(92) + ps3_scblock_cumulative(102)
-+                           + ps3_scblock_cumulative(130);
 +                  }
 +                  uint64_t cpu_us = 0;
 +                  const int cpu_ok = main_handle ? ps3_thread_cpu_us(main_handle, &cpu_us) : 0;
-+                  const uint64_t d141 = (hp_prev_ok && s141 >= hp_prev_m141) ? s141 - hp_prev_m141 : s141;
-+                  const uint64_t doth = (hp_prev_ok && soth >= hp_prev_moth) ? soth - hp_prev_moth : soth;
-+                  const uint64_t dcpu = (hp_prev_ok && cpu_us >= hp_prev_mcpu) ? cpu_us - hp_prev_mcpu : cpu_us;
-+                  hp_prev_m141 = s141; hp_prev_moth = soth; hp_prev_mcpu = cpu_us;
-+                  hp_prev_ok = 1;
++                  const uint64_t d141 = (hp_prev_ok && s141 >= hp_prev_m141) ? s141 - hp_prev_m141 : 0;
++                  const uint64_t doth = (hp_prev_ok && soth >= hp_prev_moth) ? soth - hp_prev_moth : 0;
++                  const uint64_t dcpu = (hp_prev_ok && cpu_us >= hp_prev_mcpu) ? cpu_us - hp_prev_mcpu : 0;
++                  if (have_main) {
++                      hp_prev_m141 = s141; hp_prev_moth = soth; hp_prev_mcpu = cpu_us;
++                      hp_prev_ok = 1;
++                  }
 +                  const unsigned df = ppu_boot_frames_presented() - hp_frames;
 +                  if (df > 0) {
 +                      const double frame_ms = win_ms / (double)df;
-+                      const double sys141_ms = (double)d141 / 1000.0 / (double)df;
-+                      const double othsys_ms = (double)doth / 1000.0 / (double)df;
-+                      const double guest_ms = cpu_ok ? (double)dcpu / 1000.0 / (double)df : 0.0;
-+                      const double tick_ms = hp_ticks ? win_ms / (double)hp_ticks : 0.0;
-+                      double hle_ms = (double)hp_main_hle * tick_ms / (double)df;
-+                      if (hle_ms > guest_ms) hle_ms = guest_ms;
-+                      const double other_ms = frame_ms - guest_ms - sys141_ms - othsys_ms;
-+                      fprintf(stderr,
-+                              "[FRAMEBRK] t=%.0fs fr=%u frame_ms=%.1f sys141_ms=%.1f"
-+                              " other_sys_ms=%.1f hle_ms=%.1f guest_ms=%.1f other_ms=%.1f\n",
-+                              t_sec, df, frame_ms, sys141_ms, othsys_ms, hle_ms,
-+                              guest_ms, other_ms);
++                      if (!have_main) {
++                          fprintf(stderr,
++                                  "[FRAMEBRK] t=%.0fs fr=%u frame_ms=%.1f sys141_ms=-"
++                                  " other_sys_ms=- hle_ms=- guest_ms=- other_ms=-"
++                                  " (main thread row unavailable)\n",
++                                  t_sec, df, frame_ms);
++                      } else {
++                          const double sys141_ms = (double)d141 / 1000.0 / (double)df;
++                          const double othsys_ms = (double)doth / 1000.0 / (double)df;
++                          if (!cpu_ok) {
++                              fprintf(stderr,
++                                      "[FRAMEBRK] t=%.0fs fr=%u frame_ms=%.1f"
++                                      " sys141_ms=%.1f other_sys_ms=%.1f hle_ms=-"
++                                      " guest_ms=- other_ms=- (main CPU time unavailable)\n",
++                                      t_sec, df, frame_ms, sys141_ms, othsys_ms);
++                          } else {
++                              const double guest_ms = (double)dcpu / 1000.0 / (double)df;
++                              const double tick_ms = hp_ticks ? win_ms / (double)hp_ticks : 0.0;
++                              double hle_ms = (double)hp_main_hle * tick_ms / (double)df;
++                              if (hle_ms > guest_ms) hle_ms = guest_ms;
++                              double other_ms = frame_ms - guest_ms - sys141_ms - othsys_ms;
++                              if (other_ms < 0.0) other_ms = 0.0;
++                              fprintf(stderr,
++                                      "[FRAMEBRK] t=%.0fs fr=%u frame_ms=%.1f"
++                                      " sys141_ms=%.1f other_sys_ms=%.1f hle_ms=%.1f"
++                                      " guest_ms=%.1f other_ms=%.1f\n",
++                                      t_sec, df, frame_ms, sys141_ms, othsys_ms,
++                                      hle_ms, guest_ms, other_ms);
++                          }
++                      }
 +                  }
 +                  hp_frames += df;
 +              }
@@ -1396,15 +1538,26 @@ index 4fdfd6d..bc01077 100644
 +                      const char* kind = r->kind == HP_JOB_PM ? "PM"
 +                                       : r->kind == HP_JOB_JOB ? "JOB" : "THREAD";
 +                      fprintf(stderr,
-+                              "[SPUJOBS] t=%.0fs kind=%s img=%d bin=0x%08X+%u"
-+                              " runs=%.1f/s avg_ms=%.3f max_ms=%.3f busy_ms/s=%.1f"
++                              "[SPUJOBS] jobbin t=%.0fs kind=%s img=%d bin=0x%08X+%u"
++                              " runs=%.1f/s avg_ms=%.3f win_max_ms=%.3f busy_ms/s=%.1f"
 +                              " stage_ms/s=%.1f compute_ms/s=%.1f wait_ms/s=%.1f\n",
 +                              t_sec, kind, r->image_id, r->addr, r->size,
 +                              r->runs_s, r->avg_ms, r->max_ms, r->busy,
 +                              r->stage, r->compute, r->wait);
 +                  }
++                  const uint64_t jd = hostprof_job_dropped();
++                  if (jd != hp_jdrop_prev) {
++                      fprintf(stderr,
++                              "[SPUJOBS] jobbin t=%.0fs table_dropped=%llu total=%llu\n",
++                              t_sec, (unsigned long long)(jd - hp_jdrop_prev),
++                              (unsigned long long)jd);
++                      hp_jdrop_prev = jd;
++                  }
 +              }
-+              /* [AUDIO]: cellAudio health line + top-5 interpreter buckets. */
++              /* [AUDIO]: cellAudio health line (prod/cons both STEREO FRAMES;
++               * ring fill = device queue frames; underruns = mixer saw the
++               * device buffer empty; overruns = dropped frames) + top-5 SPU
++               * interpreter entry buckets (image + entry PC). */
 +              {
 +                  hostprof_audio_snap au;
 +                  if (cellAudio_hostprof_read(&au)) {
@@ -1418,9 +1571,9 @@ index 4fdfd6d..bc01077 100644
 +                      else snprintf(fmin, sizeof fmin, "%llu", (unsigned long long)au.fill_min);
 +                      snprintf(fmax, sizeof fmax, "%llu", (unsigned long long)au.fill_max);
 +                      fprintf(stderr,
-+                              "[AUDIO] t=%.0fs mix_blocks/s=%.1f prod_samples/s=%.0f"
-+                              " cons_samples/s=%.0f ring_fill_min=%s ring_fill_max=%s"
-+                              " underruns/s=%.1f overruns_samples/s=%.0f\n",
++                              "[AUDIO] t=%.0fs mix_blocks/s=%.1f prod_frames/s=%.0f"
++                              " cons_frames/s=%.0f ring_fill_min=%s ring_fill_max=%s"
++                              " underruns/s=%.1f overruns_frames/s=%.0f\n",
 +                              t_sec, (double)dmix / win_s, (double)dprod / win_s,
 +                              (double)dcons / win_s, fmin, fmax,
 +                              (double)dund / win_s, (double)dov / win_s);
@@ -1462,6 +1615,14 @@ index 4fdfd6d..bc01077 100644
 +                              t_sec, r->img, r->pc,
 +                              (double)r->de / win_s, (double)r->ds / win_s);
 +                  }
++                  const uint64_t idr = hostprof_interp_dropped();
++                  if (idr != hp_idrop_prev) {
++                      fprintf(stderr,
++                              "[AUDIO] t=%.0fs interp_table_dropped=%llu total=%llu\n",
++                              t_sec, (unsigned long long)(idr - hp_idrop_prev),
++                              (unsigned long long)idr);
++                      hp_idrop_prev = idr;
++                  }
 +              }
 +              hostprof_hist_clear();
 +              hp_main_hle = 0;
@@ -1471,7 +1632,7 @@ index 4fdfd6d..bc01077 100644
              g_t0 = now;
              fflush(stderr);
          }
-@@ -2001,7 +2355,7 @@ int main(int argc, char** argv)
+@@ -2001,7 +2409,7 @@ int main(int argc, char** argv)
  
  #ifdef _WIN32
  #pragma comment(lib, "winmm.lib")
@@ -1480,7 +1641,7 @@ index 4fdfd6d..bc01077 100644
                             * inflates every sub-15ms wait (the game's event polls,
                             * usleeps) and throttled the whole title. */
      atexit(win_timer_cleanup);
-@@ -2009,7 +2363,15 @@ int main(int argc, char** argv)
+@@ -2009,7 +2417,15 @@ int main(int argc, char** argv)
      AddVectoredExceptionHandler(0 /*last*/, ps3_stack_overflow_veh);
      { ULONG g=256*1024; SetThreadStackGuarantee(&g); }  /* reserve stack so the SO handler can run */
      signal(SIGABRT, ydkj_abort_handler);
@@ -1496,7 +1657,7 @@ index 4fdfd6d..bc01077 100644
  
      /* Flat VM: one host buffer, guest addr -> vm_base + addr. This maps the
       * FULL 32-bit guest space uniformly (page 0, the 0x60000000..0xD0000000
-@@ -2110,7 +2472,8 @@ int main(int argc, char** argv)
+@@ -2110,7 +2526,8 @@ int main(int argc, char** argv)
       * vblank or drains the FIFO, and the guest waits on fences forever. */
      CreateThread(NULL, 4u * 1024 * 1024, vblank_ticker, NULL, 0, NULL);
      if (ps3_env_flag_on("PS3_GUEST_PROF") || ps3_env_flag_on("PS3_PACE_STATS") ||
@@ -1507,7 +1668,7 @@ index 4fdfd6d..bc01077 100644
  #ifdef _WIN32
      CreateThread(NULL, 0, hang_watchdog, NULL, 0, NULL);
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 122d66c..0644b43 100644
+index 122d66c..6167ba4 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -19,6 +19,7 @@
@@ -1529,7 +1690,7 @@ index 122d66c..0644b43 100644
 +    const int _hp_own = _hp_on && !hostprof_job_active();
 +    const uint64_t _hp_t0 = _hp_on ? hostprof_now_ns() : 0;
 +    if (_hp_on) {
-+        hostprof_spu_publish(&ctx->pc, &ctx->image_id);
++        hostprof_spu_publish(ctx->pc & SPU_LS_MASK, ctx->image_id);
 +        if (_hp_own) hostprof_job_begin(HP_JOB_THREAD, ctx->image_id, 0, 0);
 +    }
      /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
@@ -1548,6 +1709,16 @@ index 122d66c..0644b43 100644
      return halted;
  }
  
+@@ -2184,6 +2201,9 @@ void spu_indirect_branch(spu_context* ctx)
+      * and falls into branch-to-0. All lifted funcs live below SPU_LS_SIZE, so
+      * masking is a no-op for already-valid targets. */
+     ctx->pc &= SPU_LS_MASK;
++    /* PS3_HOSTPROF=1: refresh this host thread's SPU PC sample (value, not a
++     * pointer) so [GPROF2] follows the run across indirect branches. */
++    if (hostprof_enabled()) hostprof_spu_set_pc(ctx->pc);
+     /* Interrupt-return register restore (see spu_drain.c spu_irq_regs_save):
+      * the WWS handler's save/restore shim lives at unlifted top-of-LS, so we
+      * enforce the preserve-all-registers hardware contract here -- the first
 diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
 index 04cacc2..8e9880e 100644
 --- a/runtime/spu/spu_interp.c
@@ -1720,10 +1891,18 @@ index c821ab6..14e06ab 100644
      /* A lane's run should only end through exitToKernel. Anything else strands
       * the jobs it had claimed (GH3's once-per-~10-songs freeze): say how. */
 diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
-index a56df96..92fe38d 100644
+index a56df96..ccebf02 100644
 --- a/runtime/syscalls/sys_ppu_thread.c
 +++ b/runtime/syscalls/sys_ppu_thread.c
-@@ -336,6 +336,17 @@ unsigned ppu_thread_prof_pc(unsigned tid)
+@@ -24,6 +24,7 @@ static PPU_TLS int     s_exit_armed = 0;
+ #include "sys_ppu_thread.h"
+ #include "../platform/win32_compat.h"   /* GetCurrentThreadId on POSIX */
+ #include "../platform/ps3_thread_prof.h" /* PS3_THREAD_PROF=1 registry ([THREADS]) */
++#include "../diag/hostprof.h"          /* PS3_HOSTPROF=1 [GPROF2] call-site lr */
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>   /* getenv (else return value truncated to int on x64) */
+@@ -336,6 +337,17 @@ unsigned ppu_thread_prof_pc(unsigned tid)
   * a live thread, filling tid/cia/name. Lets a host-side sampling profiler
   * iterate guest threads without depending on ppu_thread_info's layout. */
  static unsigned s_prof_main_pc = 0;   /* main guest thread: ctx lives outside the table */
@@ -1741,20 +1920,27 @@ index a56df96..92fe38d 100644
  
  int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
  {
-@@ -376,12 +387,15 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
+@@ -376,12 +388,22 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
      char* p = (char*)vctx - offsetof(ppu_thread_info, ctx);
      ppu_thread_info* t = (ppu_thread_info*)p;
      int in_range = (t >= g_ppu_threads && t < g_ppu_threads + PPU_THREAD_MAX);
 -    if (!in_range) { s_prof_main_pc = lr; return; }
-+    const unsigned glr = vctx ? (unsigned)((ppu_context*)vctx)->lr : 0u;
-+    if (!in_range) { s_prof_main_pc = lr; s_prof_main_lr = glr; return; }
++    if (!in_range) {
++        s_prof_main_pc = lr;
++        /* PS3_HOSTPROF=1 only: the extra call-site lr load/store is behind the
++         * cached flag so an off run is byte-identical on this hot path. */
++        if (hostprof_enabled())
++            s_prof_main_lr = vctx ? (unsigned)((ppu_context*)vctx)->lr : 0u;
++        return;
++    }
      { static int _n = 0; if (_n++ < 0)
          fprintf(stderr, "[prof-stamp] ctx=%p base=%p in_range=%d lr=0x%X\n",
                  vctx, (void*)g_ppu_threads, in_range, lr); }
 -    if (in_range)
 +    if (in_range) {
          t->prof_pc = lr;
-+        t->prof_lr = glr;
++        if (hostprof_enabled())
++            t->prof_lr = vctx ? (unsigned)((ppu_context*)vctx)->lr : 0u;
 +    }
  }
  
@@ -1793,12 +1979,26 @@ index d9c4d69..762dfa4 100755
 +    "$S/spu_job_prof.c" "$S/../platform/ps3_thread_prof.c" "$S/../diag/hostprof.c" \
      "$REPO/runtime/platform/win32_compat.c" -lpthread -lm
  "$OUT/spu_bench" "$@"
+diff --git a/tools/test_diagcounters.py b/tools/test_diagcounters.py
+index 90ba6bf..bdc21fa 100644
+--- a/tools/test_diagcounters.py
++++ b/tools/test_diagcounters.py
+@@ -236,7 +236,8 @@ def build_and_run(tmp: Path, mode_on: bool):
+     ]
+     subprocess.run(cmd, check=True)
+     env = {k: v for k, v in os.environ.items()
+-           if k not in ('PS3_PACE_STATS', 'PS3_SPUJOB_PROF', 'PS3_THREAD_PROF')}
++           if k not in ('PS3_PACE_STATS', 'PS3_SPUJOB_PROF', 'PS3_THREAD_PROF',
++                      'PS3_HOSTPROF')}
+     if mode_on:
+         env.update(PS3_PACE_STATS='1', PS3_SPUJOB_PROF='1', PS3_THREAD_PROF='1')
+     r = subprocess.run([str(binp)], capture_output=True, text=True, timeout=10,
 diff --git a/tools/test_hostprof.py b/tools/test_hostprof.py
 new file mode 100644
-index 0000000..5bd479e
+index 0000000..ec79b9d
 --- /dev/null
 +++ b/tools/test_hostprof.py
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,314 @@
 +#!/usr/bin/env python3
 +"""Synthetic checks for the ps3recomp-lbp-hostprof TU (no game data).
 +
@@ -1878,22 +2078,25 @@ index 0000000..5bd479e
 +    CHECK(hostprof_hist_total(7) == 2049);
 +    hostprof_hist_clear();
 +
-+    /* ---- SPU stamp publish / nested push / pop / read ---- */
++    /* ---- SPU stamp publish (values) / set_pc / nested push / pop ---- */
 +    {
-+        uint32_t pc = 0x1234; int img = 100;
 +        uint32_t rpc = 0; int rimg = 0;
-+        hostprof_spu_publish(&pc, &img);
++        hostprof_spu_publish(0x1234, 100);
 +        CHECK(hostprof_spu_read(hostprof_thread_id(), &rpc, &rimg) == 1);
 +        CHECK(rpc == 0x1234 && rimg == 100);
 +        CHECK(hostprof_spu_read(hostprof_thread_id() ^ 0x10000000ul, &rpc, &rimg) == 0);
-+        uint32_t pc2 = 0x4444; int img2 = 4;
-+        hostprof_spu_publish(&pc2, &img2);
++        hostprof_spu_set_pc(0x2222);
++        CHECK(hostprof_spu_read(hostprof_thread_id(), &rpc, &rimg) == 1);
++        CHECK(rpc == 0x2222 && rimg == 100);
++        hostprof_spu_publish(0x4444, 4);
 +        CHECK(hostprof_spu_read(hostprof_thread_id(), &rpc, &rimg) == 1);
 +        CHECK(rpc == 0x4444 && rimg == 4);
 +        hostprof_spu_pop();
 +        CHECK(hostprof_spu_read(hostprof_thread_id(), &rpc, &rimg) == 1);
-+        CHECK(rpc == 0x1234 && rimg == 100);
++        CHECK(rpc == 0x2222 && rimg == 100);
 +        hostprof_spu_pop();
++        CHECK(hostprof_spu_read(hostprof_thread_id(), &rpc, &rimg) == 0);
++        hostprof_spu_set_pc(0x9999);                  /* no slot: no-op */
 +        CHECK(hostprof_spu_read(hostprof_thread_id(), &rpc, &rimg) == 0);
 +    }
 +
@@ -1963,6 +2166,15 @@ index 0000000..5bd479e
 +            }
 +        }
 +        CHECK(seen_job && seen_pm && seen_thr && !seen_99);
++        /* overflow is visible through the dropped counter, not silent */
++        {
++            const uint64_t d0 = hostprof_job_dropped();
++            for (int i = 0; i < 140; i++) {
++                hostprof_job_begin(HP_JOB_THREAD, 1000 + i, 0, 0);
++                hostprof_job_end();
++            }
++            CHECK(hostprof_job_dropped() > d0);
++        }
 +    }
 +
 +    /* ---- [AUDIO] interpreter entry buckets ---- */
@@ -1991,6 +2203,12 @@ index 0000000..5bd479e
 +            }
 +        }
 +        CHECK(seen_a && seen_b && seen_c);
++        {
++            const uint64_t d0 = hostprof_interp_dropped();
++            for (int i = 0; i < 140; i++)
++                hostprof_interp_done(77, (uint32_t)(0x10000 + i * 4), 1);
++            CHECK(hostprof_interp_dropped() > d0);
++        }
 +    }
 +
 +    /* ---- [HOSTINFO] ---- */
@@ -2018,9 +2236,10 @@ index 0000000..5bd479e
 +    hostprof_job_end();
 +    hostprof_interp_done(4, 0x100, 10);
 +    {
-+        uint32_t pc = 0x10; int img = 4, rimg = 0;
++        uint32_t rimg = 0;
 +        uint32_t rpc = 0;
-+        hostprof_spu_publish(&pc, &img);
++        hostprof_spu_publish(0x10, 4);
++        hostprof_spu_set_pc(0x20);
 +        CHECK(hostprof_spu_read(hostprof_thread_id(), &rpc, &rimg) == 0);
 +        hostprof_spu_pop();
 +    }
