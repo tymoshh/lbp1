@@ -100,7 +100,8 @@ patchstack_verify_sentinels() {
   for pat in "PS3RECOMP_VK_BATCH:libs/video/rsx_vulkan_backend.c" \
              "fp_wpos:libs/video/rsx_fp_decompiler.c" \
              "PS3_USLEEP0_YIELD:runtime/syscalls/sys_timer.c" \
-             "rsx_bisect.c:tools/test_rsx_immediate_vertices.py"; do
+             "rsx_bisect.c:tools/test_rsx_immediate_vertices.py" \
+             "spu_fmod_lift.c:tools/test_spu_interpreter_handoff.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
