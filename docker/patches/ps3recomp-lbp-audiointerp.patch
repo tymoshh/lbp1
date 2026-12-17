@@ -1,0 +1,389 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 718d818..ce571f3 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -56,6 +56,41 @@ static uint64_t spu_host_ns(void)
+ #endif
+ }
+ 
++/* ---- zero-size MFC reject tally ([mfc0]), ps3recomp-lbp-audiointerp.patch --
++ * spu_dma.h still REJECTS zero-size GET/PUT transfers as malformed; this only
++ * counts them (g_spu_dma_zero_rejected is bumped there, read here). At most
++ * one stderr line per second, and only while the count is moving:
++ *   [mfc0] zero-size GET/PUT rejected=N (last 1s)
++ * spu_dma_zero_check is called on every rejected zero-size transfer and every
++ * 4096 DMA transfers, so the per-second delta is flushed even after a burst
++ * of rejections stops. Nothing is printed while the count is zero: titles
++ * without the bug see no new output. The host clock is read only on those
++ * rare paths, never on an ordinary transfer. */
++unsigned long long g_spu_dma_zero_rejected;
++
++void spu_dma_zero_check(void)
++{
++    static unsigned long long s_prev;
++    static uint64_t s_win;
++    static unsigned s_lock;
++    uint64_t now = spu_host_ns();
++    if (s_win && now - s_win < 1000000000ull) return;
++    if (__atomic_exchange_n(&s_lock, 1u, __ATOMIC_RELAXED)) return;
++    now = spu_host_ns();
++    if (s_win && now - s_win < 1000000000ull) {   /* another thread printed */
++        __atomic_store_n(&s_lock, 0u, __ATOMIC_RELAXED);
++        return;
++    }
++    unsigned long long c = __atomic_load_n(&g_spu_dma_zero_rejected, __ATOMIC_RELAXED);
++    unsigned long long d = c - s_prev;
++    s_prev = c;
++    s_win = now;
++    if (d)
++        fprintf(stderr, "[mfc0] zero-size GET/PUT rejected=%llu (last 1s)\n",
++                (unsigned long long)d);
++    __atomic_store_n(&s_lock, 0u, __ATOMIC_RELAXED);
++}
++
+ /* ---------------------------------------------------------------------------
+  * Clean SPU job abort (longjmp). The `br .` halt idiom and other terminal
+  * spins can't be escaped by setting a status flag (lifted code never checks
+@@ -2357,56 +2392,67 @@ void spu_indirect_branch(spu_context* ctx)
+     }
+ 
+     if (!fn && !ctx->policy_mode && ctx->pc >= SPU_JM2_KERNEL_BASE) {
+-        static uint32_t seen[16]; static int n_seen = 0;
++        /* Decide FIRST (interpret or loud stop), then log the outcome once per
++         * unique LS target. No lift can exist for a module the title loads at
++         * runtime -- FMOD relocates a DSP plugin into local store and calls it
++         * -- and the interpreter rejoins the compiled path as soon as it
++         * reaches a lifted address, which is what the plugin's return does.
++         * The interpreter takes over iff SPU_INTERP_UNLIFTED is on AND the
++         * target word is nonzero; a genuinely bad pc with a zero word keeps
++         * the loud stop. SPU_INTERP_UNLIFTED is read once: unset = interpret
++         * (default ON, matching the launcher), and a value that is empty or
++         * starts with '0' = the old loud stop. */
++        uint32_t p = ctx->pc & SPU_LS_MASK;
++        uint32_t w0 = ((uint32_t)ctx->ls[p] << 24) | ((uint32_t)ctx->ls[p+1] << 16) |
++                      ((uint32_t)ctx->ls[p+2] << 8) | ctx->ls[p+3];
++        static int s_iu = -1;
++        if (s_iu < 0) {
++            /* SPU_INTERP_UNLIFTED: unset = interpret runtime-loaded code (default ON, like the launcher);
++             * empty or a value starting with '0' = old loud stop (ending the job); any other value = interpret. */
++            const char* e = getenv("SPU_INTERP_UNLIFTED");
++            s_iu = (e == NULL || ps3_env_flag_on("SPU_INTERP_UNLIFTED")) ? 1 : 0;
++        }
++        const int interp = s_iu && w0 != 0;
++        static uint32_t seen[64]; static int n_seen = 0;
+         int known = 0;
+-        for (int i = 0; i < n_seen; i++) if (seen[i] == ctx->pc) { known = 1; break; }
+-        if (!known && n_seen < 16) {
+-            seen[n_seen++] = ctx->pc;
+-            fprintf(stderr, "[spu] img=%d branched into unlifted LS 0x%05X "
+-                    "(lr=0x%05X) -- ending the job\n",
+-                    ctx->image_id, ctx->pc, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+-            { fprintf(stderr, "      last dispatched PCs (oldest first):");
+-              for (unsigned q = 0; q < 8; q++) {
+-                  unsigned idx = (g_spu_pch_n + q) & 7u;
+-                  if (g_spu_pch_n > q || g_spu_pch[idx]) fprintf(stderr, " 0x%05X", g_spu_pch[idx]);
+-              }
+-              fprintf(stderr, "%c", 10); }
+-            /* Is there real code at the target, or is the pc garbage? Eight
+-             * words at the target and at the return address separate "the lift
+-             * missed a function" from "this branch should never have happened". */
+-            { uint32_t a[2]; a[0] = ctx->pc & SPU_LS_MASK;
+-              a[1] = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+-              for (int k = 0; k < 2; k++) {
+-                  fprintf(stderr, "      LS[0x%05X]:", a[k]);
+-                  for (uint32_t o = 0; o < 32 && a[k] + o + 3 < SPU_LS_SIZE; o += 4)
+-                      fprintf(stderr, " %02X%02X%02X%02X",
+-                              ctx->ls[a[k]+o], ctx->ls[a[k]+o+1],
+-                              ctx->ls[a[k]+o+2], ctx->ls[a[k]+o+3]);
+-                  fprintf(stderr, "\n");
+-              } }
++        for (int i = 0; i < n_seen; i++) if (seen[i] == p) { known = 1; break; }
++        if (!known && n_seen < 64) {
++            seen[n_seen++] = p;
++            fprintf(stderr, "[spu] img=%d unlifted LS 0x%05X (lr=0x%05X): %s\n",
++                    ctx->image_id, p, ctx->gpr[0]._u32[0] & SPU_LS_MASK,
++                    interp ? "interpreting (runtime-loaded code)"
++                           : (w0 ? "ending the job (SPU_INTERP_UNLIFTED=0)"
++                                 : "ending the job (zero word 0x00000000)"));
++            /* Where the code was loaded from and what is there: capped at 8
++             * targets total so a title that keeps branching here is not flooded. */
++            { static int n_dump = 0;
++              if (n_dump++ < 8) {
++                  fprintf(stderr, "      last dispatched PCs (oldest first):");
++                  for (unsigned q = 0; q < 8; q++) {
++                      unsigned idx = (g_spu_pch_n + q) & 7u;
++                      if (g_spu_pch_n > q || g_spu_pch[idx]) fprintf(stderr, " 0x%05X", g_spu_pch[idx]);
++                  }
++                  fprintf(stderr, "%c", 10);
++                  /* Is there real code at the target, or is the pc garbage? Eight
++                   * words at the target and at the return address separate "the lift
++                   * missed a function" from "this branch should never have happened". */
++                  { uint32_t a[2]; a[0] = p;
++                    a[1] = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++                    for (int k = 0; k < 2; k++) {
++                        fprintf(stderr, "      LS[0x%05X]:", a[k]);
++                        for (uint32_t o = 0; o < 32 && a[k] + o + 3 < SPU_LS_SIZE; o += 4)
++                            fprintf(stderr, " %02X%02X%02X%02X",
++                                    ctx->ls[a[k]+o], ctx->ls[a[k]+o+1],
++                                    ctx->ls[a[k]+o+2], ctx->ls[a[k]+o+3]);
++                        fprintf(stderr, "\n");
++                    } } } }
+             fflush(stderr);
+         }
+-        /* SPU_INTERP_UNLIFTED=1: if real code is present at the target, run it
+-         * through the interpreter instead of ending the job. No lift can exist
+-         * for a module the title loads at runtime -- You Don't Know Jack's FMOD
+-         * mixer relocates a DSP plugin into local store and calls it -- and the
+-         * interpreter rejoins the compiled path as soon as it reaches a lifted
+-         * address, which is what the plugin's return does. Opt-in so titles
+-         * that reach here on a genuinely bad pc keep the loud stop. */
+-        { uint32_t p = ctx->pc & SPU_LS_MASK;
+-          uint32_t w0 = ((uint32_t)ctx->ls[p] << 24) | ((uint32_t)ctx->ls[p+1] << 16) |
+-                        ((uint32_t)ctx->ls[p+2] << 8) | ctx->ls[p+3];
+-          static int s_iu = -1;
+-          if (s_iu < 0) { const char* e = getenv("SPU_INTERP_UNLIFTED"); s_iu = e ? 1 : 0; }
+-          if (s_iu && w0) {
+-              static int _n = 0;
+-              if (_n++ < 8)
+-                  fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
+-                          "(runtime-loaded code)\n", ctx->image_id, p);
+-              spu_fmod_count_interp(ctx, p);
+-              spu_interp_run(ctx, p);
+-              return;
+-          } }
++        if (interp) {
++            spu_fmod_count_interp(ctx, p);
++            spu_interp_run(ctx, p);
++            return;
++        }
+         spu_halt(ctx);
+         return;
+     }
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index ea024ad..4b4aa87 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -31,6 +31,18 @@ extern "C" {
+ 
+ extern uint8_t* vm_base;
+ 
++/* Zero-size MFC GET/PUT rejection tally (ps3recomp-lbp-audiointerp.patch).
++ * g_spu_dma_zero_rejected counts the size==0 transfers the malformed guard in
++ * mfc_do_transfer REJECTS. The rejection itself is unchanged: a zero-size
++ * transfer moves no bytes, but accepting one would have to book MFC
++ * completion/tag state and that is not proven safe. spu_dma_zero_check
++ * (defined in spu_channels.c) prints
++ *   [mfc0] zero-size GET/PUT rejected=N (last 1s)
++ * at most once per second and only while the count is moving, so titles
++ * without the bug log nothing new. */
++extern unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void);
++
+ /* Guard against a guest DMA whose effective address lands in reserved-but-
+  * uncommitted guest memory (the 4 GB VM is MEM_RESERVE; only main mem / RSX /
+  * SPU / lv2-heap / stack pages are committed). A garbage EA must be treated
+@@ -203,6 +215,11 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+         spu_lockline_unlock();
+         return 0;
+     }
++    /* One cheap window test per 4096 DMA transfers: flushes the [mfc0]
++     * zero-size rejection tally (spu_dma_zero_check in spu_channels.c) even
++     * after a burst of rejected transfers has stopped. */
++    { static SPU_THREAD_LOCAL uint32_t s_mfc0_n;
++      if (((++s_mfc0_n) & 4095u) == 0u) spu_dma_zero_check(); }
+     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
+      * this guest address. A DMA landing in the loaded ELF image is always a
+      * bug, and it is invisible to the sampling traces -- YDKJ had an SPU job
+@@ -267,6 +284,12 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                        || (((lsa ^ (uint32_t)ea) & 15) != 0)
+                        || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u);
+           if (malformed) {
++              /* Tally zero-size rejects separately: the [mfc] line below is
++               * capped at 8, the tally is not (and never legalises them). */
++              if (size == 0) {
++                  __atomic_fetch_add(&g_spu_dma_zero_rejected, 1ull, __ATOMIC_RELAXED);
++                  spu_dma_zero_check();
++              }
+               static int _n = 0;
+               if (_n++ < 8)
+                   fprintf(stderr, "[mfc] REJECTED malformed transfer: img=%d pc=0x%05X"
+diff --git a/runtime/spu/tests/test_adapter_main.c b/runtime/spu/tests/test_adapter_main.c
+index 3e68c44..25fa096 100644
+--- a/runtime/spu/tests/test_adapter_main.c
++++ b/runtime/spu/tests/test_adapter_main.c
+@@ -38,6 +38,10 @@ static void wbe32(uint8_t* p, uint32_t v) { p[0]=v>>24; p[1]=v>>16; p[2]=v>>8; p
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_bringup_main.c b/runtime/spu/tests/test_bringup_main.c
+index 2bce658..0ef530e 100644
+--- a/runtime/spu/tests/test_bringup_main.c
++++ b/runtime/spu/tests/test_bringup_main.c
+@@ -49,6 +49,10 @@ static uint32_t be32(const uint8_t* p) {
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_brsl_return_main.c b/runtime/spu/tests/test_brsl_return_main.c
+index 2f12014..d5469eb 100644
+--- a/runtime/spu/tests/test_brsl_return_main.c
++++ b/runtime/spu/tests/test_brsl_return_main.c
+@@ -20,6 +20,10 @@ void spu_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_dma_main.c b/runtime/spu/tests/test_dma_main.c
+index 34043e8..45ddbfd 100644
+--- a/runtime/spu/tests/test_dma_main.c
++++ b/runtime/spu/tests/test_dma_main.c
+@@ -31,6 +31,10 @@ void spu_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_event_main.c b/runtime/spu/tests/test_event_main.c
+index d7f9466..f79d9d2 100644
+--- a/runtime/spu/tests/test_event_main.c
++++ b/runtime/spu/tests/test_event_main.c
+@@ -72,6 +72,10 @@ static uint32_t be32(const uint8_t* p) {
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_lfqueue_main.c b/runtime/spu/tests/test_lfqueue_main.c
+index c864a3b..c768f47 100644
+--- a/runtime/spu/tests/test_lfqueue_main.c
++++ b/runtime/spu/tests/test_lfqueue_main.c
+@@ -56,6 +56,10 @@ static uint32_t be32(const uint8_t* p) {
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_mfc_resume_elements.c b/runtime/spu/tests/test_mfc_resume_elements.c
+index 2a930b5..a81be01 100644
+--- a/runtime/spu/tests/test_mfc_resume_elements.c
++++ b/runtime/spu/tests/test_mfc_resume_elements.c
+@@ -14,6 +14,10 @@ static uint8_t memory[0x40000];
+ uint8_t* vm_base = memory;
+ uint8_t g_vm_page_bitmap[65536 / 8];
+ int g_cri_video_dma;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
+ uint32_t g_barrier_sync_watch;
+ void (*g_spu_put_hook)(uint32_t, uint32_t);
+diff --git a/runtime/spu/tests/test_shufb_main.c b/runtime/spu/tests/test_shufb_main.c
+index 97e1778..2816774 100644
+--- a/runtime/spu/tests/test_shufb_main.c
++++ b/runtime/spu/tests/test_shufb_main.c
+@@ -20,6 +20,10 @@ void spu_register_function(uint32_t addr, void (*fn)(spu_context*)) { (void)addr
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_sum_main.c b/runtime/spu/tests/test_sum_main.c
+index 1023b76..13942f9 100644
+--- a/runtime/spu/tests/test_sum_main.c
++++ b/runtime/spu/tests/test_sum_main.c
+@@ -56,6 +56,10 @@ void spu_register_function(uint32_t addr, void (*fn)(spu_context*)) {
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_taskset_main.c b/runtime/spu/tests/test_taskset_main.c
+index 4ee9430..91f5909 100644
+--- a/runtime/spu/tests/test_taskset_main.c
++++ b/runtime/spu/tests/test_taskset_main.c
+@@ -75,6 +75,10 @@ static void taskset_run(spurs_taskset* ts) {
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }
+diff --git a/runtime/spu/tests/test_torture_main.c b/runtime/spu/tests/test_torture_main.c
+index 30485cc..afa235a 100644
+--- a/runtime/spu/tests/test_torture_main.c
++++ b/runtime/spu/tests/test_torture_main.c
+@@ -59,6 +59,10 @@ void spu_func_00000000(spu_context* ctx);
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ 
+ int main(void) {
+     spu_context* ctx = (spu_context*)calloc(1, sizeof(spu_context));
+diff --git a/runtime/spu/tests/test_workload_main.c b/runtime/spu/tests/test_workload_main.c
+index 11ffd6f..ff1cd64 100644
+--- a/runtime/spu/tests/test_workload_main.c
++++ b/runtime/spu/tests/test_workload_main.c
+@@ -47,6 +47,10 @@ static uint32_t be32(const uint8_t* p) {
+ 
+ /* diagnostics externs referenced from spu_dma.h in the full runtime */
+ int g_cri_video_dma = 0;
++/* ps3recomp-lbp-audiointerp.patch: zero-size MFC rejection tally referenced
++ * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
++unsigned long long g_spu_dma_zero_rejected;
++void spu_dma_zero_check(void) {}
+ /* stop/halt hooks required by current lifter output */
+ void spu_stop(spu_context* ctx) { (void)ctx; }
+ void spu_halt(spu_context* ctx) { (void)ctx; }

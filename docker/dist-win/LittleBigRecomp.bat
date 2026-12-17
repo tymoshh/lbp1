@@ -88,6 +88,11 @@ set "PS3_DEV_FLASH=%APPDATA%\rpcs3\dev_flash"
 rem --- 5. Runtime environment ------------------------------------------------
 rem FMOD relocates its codec/DSP plugins into local store at run time; those
 rem addresses have no static lift, so they run through the SPU interpreter.
+rem SPU_INTERP_UNLIFTED: the runtime default is ON when unset (interpret an
+rem unlifted local-store target with a nonzero first word and log
+rem "... unlifted LS ...: interpreting (runtime-loaded code)"). Set it to 0
+rem before launching for the old loud stop ("... ending the job
+rem (SPU_INTERP_UNLIFTED=0)"). See ps3recomp-lbp-audiointerp.
 if not defined SPU_INTERP_UNLIFTED set "SPU_INTERP_UNLIFTED=1"
 rem LBP runs single-player as a local network session over loopback sockets.
 if not defined PS3_NET_SOCKETS set "PS3_NET_SOCKETS=1"

@@ -218,7 +218,10 @@ ENVIRONMENT THE LAUNCHER SETS (and how guest paths map)
 -------------------------------------------------------
   PS3_VFS_ROOT=<game root>\hdd
   SPU_INTERP_UNLIFTED=1   (FMOD's runtime-relocated DSP plugins run in the SPU
-                           interpreter; no static lift exists for those addresses)
+                           interpreter; no static lift exists for those addresses.
+                           The runtime default is interpret when unset; set =0
+                           before launching for the old loud stop, logged as
+                           "... ending the job (SPU_INTERP_UNLIFTED=0)")
   PS3_NET_SOCKETS=1       (LBP runs single-player as a local network session
                            over loopback sockets)
   PS3RECOMP_VK_SHADER_CACHE=1  (Vulkan disk shader cache, on by default; set
