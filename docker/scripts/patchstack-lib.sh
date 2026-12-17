@@ -109,6 +109,10 @@ patchstack_verify_sentinels() {
              "PS3_PACE_STATS:libs/video/cellGcmSys.c" \
              "PS3_THREAD_PROF:runtime/platform/ps3_thread_prof.c" \
              "PS3_SPUJOB_PROF:runtime/spu/spu_job_prof.c" \
+             "PS3_SETWAITFLIP:libs/video/cellGcmSys.c" \
+             "PS3_FLIP_IMMEDIATE:libs/video/cellGcmSys.c" \
+             "PS3_VBLANK_HZ:runtime/ppu/tests/boot_main.cpp" \
+             "PS3_USLEEP0_NAP_US:runtime/syscalls/sys_timer.c" \
              "SPU_INTERP_UNLIFTED=0:runtime/spu/spu_channels.c" \
              "g_spu_dma_zero_rejected:runtime/spu/spu_dma.h"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"

@@ -175,7 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-audiointerp.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -326,11 +326,20 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch"
 # tooling, so it must NOT enter the lift PATCH_HASH (and, like usleepyield and
 # fmodlift, it is not in VK_PATCH_HASH either).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-diagcounters.patch"
+# Frame-pacing experiment knobs (PS3_SETWAITFLIP=legacy|pump|block,
+# PS3_VBLANK_HZ, PS3_FLIP_IMMEDIATE, PS3_USLEEP0_NAP_US; all legacy/off by
+# default; launcher only documents them). Runtime-only, all backends: no
+# lifter or lift-output tooling change, so it must NOT enter the lift
+# PATCH_HASH (nor VK_PATCH_HASH, like diagcounters). Extends the same
+# functions as 25; keep 25 in the stack if this one is applied. Slot 26, before
+# audiointerp (27) -- the two touch disjoint files.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-paceknobs.patch"
 # Truthful unlifted-LS log, SPU_INTERP_UNLIFTED semantics (unset = interpret,
 # =0 = old loud stop) and the [mfc0] zero-size MFC rejection tally. Runtime-only,
 # all backends, not lift-hashed (changes no lifter or lifted-output tooling).
-# Applied after diagcounters (25) -- both edit the unlifted-LS block in
-# runtime/spu/spu_channels.c, so these hunks are generated on top of 25.
+# Applied after diagcounters (25) and paceknobs (26) -- 25 and 27 edit the
+# unlifted-LS block in runtime/spu/spu_channels.c, so these hunks are generated
+# on top of 25; 26 touches cellGcmSys.c/boot_main.cpp/sys_timer.c only.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiointerp.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"

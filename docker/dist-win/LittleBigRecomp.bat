@@ -174,6 +174,31 @@ rem   the log. 0037E994 (and 0037E9F4) match the game's usleep poll loop and add
 rem   the nested entry/obj/7-counter dump plus a ~50 ms delta (ps3recomp-lbp-
 rem   diagcounters). Example: set "PS3_WAIT_OBJ=0037E994"
 
+rem PS3_SETWAITFLIP / PS3_VBLANK_HZ / PS3_FLIP_IMMEDIATE / PS3_USLEEP0_NAP_US:
+rem   frame-pacing experiment knobs (ps3recomp-lbp-paceknobs). All four stay at
+rem   the legacy/off default in this launcher (nothing is set here, so defaults
+rem   are unchanged); set one in the cmd window before launching to A/B it.
+rem   PS3_SETWAITFLIP=legacy|pump|block: cellGcmSetWaitFlip wait strategy.
+rem   legacy = today's 64 x Sleep(1) wait forcing DONE; pump = the same bounded
+rem   wait but calls ppu_gcm_pump() each iteration and exits as soon as the flip
+rem   is DONE; block = blocking wait on a flip-done event (100 ms safety timeout,
+rem   no polling; the timeout is longer than the legacy 64 ms so another guest
+rem   thread's HLE pump can deliver a pending flip before DONE is forced).
+rem   PS3_VBLANK_HZ=<30..240>: vblank beat rate; legacy default is 16 ms
+rem   (~62.5 Hz, the old "60 Hz"); when set the ticker schedules on QPC instead
+rem   of the 15.6 ms GetTickCount64 lattice. Garbage/negative values warn once
+rem   and keep the legacy beat. PS3_FLIP_IMMEDIATE=1: flip status becomes DONE
+rem   at request time (experiment only; skipped when GCM_FLIPCB_ONTICK=1 so the
+rem   on-tick flip callback is not lost). PS3_USLEEP0_NAP_US=<10..5000>: override
+rem   the 50 us usleep(0) streak nap (only with PS3_USLEEP0_YIELD=1; default 50).
+rem   The active settings are printed once at startup in a "[PACE] knobs ..."
+rem   line only when a knob is non-default or PS3_PACE_STATS is on.
+rem   Examples (one per run; remove "rem " or type them before launching):
+rem set "PS3_SETWAITFLIP=pump"
+rem set "PS3_VBLANK_HZ=120"
+rem set "PS3_FLIP_IMMEDIATE=1"
+rem set "PS3_USLEEP0_NAP_US=500"
+
 rem PS3RECOMP_BISECT: pipeline-bisect cuts (ps3recomp-lbp-bisect, Vulkan builds
 rem   only). Comma list, OFF when unset/empty. Tokens: skipdraw (backend counts
 rem   draws but records no vkCmdDraw*), skiptex (texture uploads skipped -- expect
