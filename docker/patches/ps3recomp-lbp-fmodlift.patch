@@ -1,0 +1,304 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 174fb72..99e00db 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -17,6 +17,7 @@
+ #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
+ #include "spu_lockstep.h"
+ #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
++#include "spu_fmod_lift.h" /* opt-in FMOD DSP plugin lift path (PS3_FMOD_LIFT=1) */
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1490,6 +1491,11 @@ int spu_have_function(uint32_t addr)
+ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+ {
+     if (!ctx) return (spu_lifted_fn)spu_lookup(lsa, 0);
++    /* FMOD DSP plugins are resolved through their own recorded base, not through
++     * the context's image id: the mixer context that runs a plugin is the mixer's
++     * own image, and the gate must agree the bytes in LS are the lifted ones. */
++    spu_lifted_fn fm = (spu_lifted_fn)spu_fmod_resolve(ctx, lsa);
++    if (fm) return fm;
+     for (unsigned slot = 0; slot < 4; ++slot) {
+         const uint32_t lsa0 = ctx->resident_code[slot].lsa;
+         if (ctx->resident_code[slot].image_id && lsa >= lsa0 &&
+@@ -1693,6 +1699,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+ {
+     uint32_t lsa = (uint32_t)(ls - ctx->ls);
+     spu_ovl_dump(ctx, ea, lsa, ls, size);
++    spu_fmod_note_get(ctx, lsa, size);   /* opt-in FMOD plugin gate + counters */
+     for (unsigned slot = 0; slot < 4; ++slot) {
+         if (!ctx->resident_code[slot].image_id) continue;
+         uint32_t base = ctx->resident_code[slot].lsa;
+@@ -2287,6 +2294,9 @@ void spu_indirect_branch(spu_context* ctx)
+      * may also be registered (historical junk lifts) and must lose. */
+     if (!code_owner && !fn && ctx->resident_ovl) fn = spu_lookup(ctx->pc, ctx->resident_ovl);
+     if (!code_owner && !fn) fn = spu_lookup(ctx->pc, ctx->image_id);
++    /* Nothing above served a branch into the FMOD DSP plugin region: try the
++     * plugin's own recorded base, but only if its byte-equality gate passes. */
++    if (!code_owner && !fn) fn = spu_fmod_resolve(ctx, ctx->pc & SPU_LS_MASK);
+     /* The job returned through the link register we planted: it is finished.
+      * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
+      * return landed on LS 0, which is the job's OWN entry, and it ran a second
+@@ -2390,6 +2400,7 @@ void spu_indirect_branch(spu_context* ctx)
+               if (_n++ < 8)
+                   fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
+                           "(runtime-loaded code)\n", ctx->image_id, p);
++              spu_fmod_count_interp(ctx, p);
+               spu_interp_run(ctx, p);
+               return;
+           } }
+diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
+new file mode 100644
+index 0000000..ef41235
+--- /dev/null
++++ b/runtime/spu/spu_fmod_lift.h
+@@ -0,0 +1,34 @@
++#ifndef PS3RECOMP_SPU_FMOD_LIFT_H
++#define PS3RECOMP_SPU_FMOD_LIFT_H
++
++#include <stdint.h>
++#include "spu_context.h"
++
++/* Opt-in FMOD DSP plugin lift path: PS3_FMOD_LIFT=1. See docs/PATCH_STACK.md.
++ *
++ * Off by default: every hook below is a cached-int test and the runtime behaves
++ * exactly as it did before this file existed. */
++
++typedef void (*spu_fmod_fn)(spu_context*);
++
++/* Called from the generated lift registration (tools/lbp_fmod_lift.sh emits it):
++ * image id the plugin's lifted functions are registered under, the LS address the
++ * lifter was told to lift at, the hashed byte count, the FNV-1a-64 gate hash of
++ * those bytes as they were lifted, and the plugin name. */
++void spu_fmod_register_plugin(int image_id, uint32_t ls_code, uint32_t code_size,
++                              uint64_t gate_fp, const char* name);
++
++int spu_fmod_lift_on(void);
++
++/* Lifted function for lsa through a plugin's recorded base, or NULL when the gate
++ * refuses it (plugin not byte-equal at its lifted base). Counts a lifted dispatch. */
++spu_fmod_fn spu_fmod_resolve(const spu_context* ctx, uint32_t lsa);
++
++/* Called from the MFC GET path with the just-copied bytes: byte-equality gate,
++ * first-observed-base record, and re-evaluation when the region is overwritten. */
++void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size);
++
++/* Counts one plugin dispatch that went to the interpreter. */
++void spu_fmod_count_interp(const spu_context* ctx, uint32_t lsa);
++
++#endif
+diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
+new file mode 100644
+index 0000000..48be0a4
+--- /dev/null
++++ b/runtime/spu/spu_fmod_lift.c
+@@ -0,0 +1,208 @@
++/*
++ * FMOD DSP plugin lift path (opt-in: PS3_FMOD_LIFT=1).
++ *
++ * LBP's FMOD mixer SPU (image 4 in the logs) streams each DSP plugin ELF into
++ * local store and applies the SCE .fixup itself, so the LS base a plugin runs at
++ * is chosen at load time. The lifter bakes absolute local-store addresses into
++ * the generated functions (ila targets, ls_read offsets), so a plugin's lifted
++ * functions are only correct for the base they were lifted at. The pipeline lifts
++ * these images at base 0, which can never serve a plugin that lands in the DSP
++ * region (LS 0x25000-0x36000 on this disc) -- that is why every DSP plugin still
++ * runs on the interpreter (SPU_INTERP_UNLIFTED).
++ *
++ * Two things are needed to run a plugin lifted:
++ *   1. its functions must be reachable by image id. The mixer context's image_id
++ *      is the mixer's own, so a lookup at a plugin address misses; this file
++ *      resolves the owning plugin from the recorded base instead; and
++ *   2. the bytes the game actually put in local store at that base must be
++ *      BYTE-IDENTICAL to the bytes that were lifted. That is the gate below:
++ *      FNV-1a-64 (the same function as spu_workload_fingerprint) over the lifted
++ *      region, evaluated on the bytes as they sit in LS. A plugin loaded at a
++ *      different base, or patched by .fixup after the copy, fails the gate and its
++ *      lifted functions are refused, so a lookup can never serve a function from a
++ *      different program -- the wrong-program class of bug issue #59 warns about.
++ *
++ * The per-plugin data (base + gate hash) is not in this file: it is generated by
++ * tools/lbp_fmod_lift.sh from the bases recorded in tools/lbp_fmod_bases.py, so no
++ * game bytes are stored in the repo.
++ *
++ * Counters, printed as per-second deltas at most once a second:
++ *     [FMODLIFT] lifted=N interp=N
++ * lifted = dispatches in a plugin region served by lifted code; interp = dispatches
++ * in a plugin region handed to the interpreter. A plugin whose gate fails can only
++ * ever show up in interp, which is how the recorded bases are confirmed or falsified
++ * on a real run.
++ */
++#include "spu_fmod_lift.h"
++#include "spu_workload.h"      /* spu_workload_fingerprint */
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++typedef struct {
++    int image_id;        /* registry image the plugin's lifted functions live under */
++    uint32_t ls_code;    /* LS address the lifter was told to lift at */
++    uint32_t code_size;  /* bytes lifted and hashed */
++    uint64_t gate_fp;    /* FNV-1a-64 over those bytes as they were lifted */
++    const char* name;
++    uint32_t seen;       /* first LS base the game actually loaded it at (0 = unseen) */
++    uint8_t state;       /* 0 untested, 1 byte-equal at ls_code, 2 mismatch */
++} fmod_plugin;
++
++#define FMOD_PLUGIN_MAX 40
++static fmod_plugin s_plugins[FMOD_PLUGIN_MAX];
++static unsigned s_plugin_count;
++
++static unsigned long long s_lifted, s_interp;
++static unsigned long long s_window, s_printed_lifted, s_printed_interp;
++static unsigned s_reported;
++
++static unsigned long long mono_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
++}
++
++int spu_fmod_lift_on(void)
++{
++    static int s = -1;
++    if (s < 0) s = getenv("PS3_FMOD_LIFT") ? 1 : 0;
++    return s;
++}
++
++void spu_fmod_register_plugin(int image_id, uint32_t ls_code, uint32_t code_size,
++                              uint64_t gate_fp, const char* name)
++{
++    if (s_plugin_count >= FMOD_PLUGIN_MAX) return;
++    fmod_plugin* p = &s_plugins[s_plugin_count++];
++    p->image_id = image_id;
++    p->ls_code = ls_code;
++    p->code_size = code_size;
++    p->gate_fp = gate_fp;
++    p->name = name ? name : "plugin";
++}
++
++static fmod_plugin* plugin_at(uint32_t lsa)
++{
++    for (unsigned i = 0; i < s_plugin_count; i++) {
++        const fmod_plugin* p = &s_plugins[i];
++        if (lsa >= p->ls_code && lsa - p->ls_code < p->code_size) return &s_plugins[i];
++    }
++    return NULL;
++}
++
++static void print_window(void)
++{
++    unsigned long long now = mono_ns();
++    if (!s_window) { s_window = now; return; }
++    if (now - s_window < 1000000000ull) return;
++    unsigned long long dl = s_lifted - s_printed_lifted, di = s_interp - s_printed_interp;
++    if (dl || di) {
++        fprintf(stderr, "[FMODLIFT] lifted=%llu interp=%llu\n", dl, di);
++        fflush(stderr);
++    }
++    s_printed_lifted = s_lifted;
++    s_printed_interp = s_interp;
++    s_window = now;
++}
++
++/* Byte-equality gate for one plugin, evaluated once per plugin per base and
++ * re-evaluated whenever something is written into its lifted region. DMA writes are
++ * not the hot path, so hashing the region here is affordable; the per-instruction
++ * cost is only the cached state test. */
++static int gate_ok(fmod_plugin* p, const uint8_t* ls)
++{
++    if (p->state) return p->state == 1;
++    if (p->ls_code + p->code_size > SPU_LS_SIZE) return 0;
++    uint64_t now_fp = spu_workload_fingerprint(ls + p->ls_code, p->code_size);
++    p->state = (uint8_t)(now_fp == p->gate_fp ? 1 : 2);
++    if (s_reported < FMOD_PLUGIN_MAX) {
++        s_reported++;
++        fprintf(stderr, "[FMODLIFT] %s image %d lifted at LS 0x%05X: %s\n",
++                p->name, p->image_id, p->ls_code,
++                p->state == 1 ? "byte-equal, lifted dispatch allowed"
++                              : "byte mismatch, interpreter keeps it");
++        fflush(stderr);
++    }
++    return p->state == 1;
++}
++
++spu_fmod_fn spu_fmod_resolve(const spu_context* ctx, uint32_t lsa)
++{
++    if (!spu_fmod_lift_on() || !ctx) return NULL;
++    fmod_plugin* p = plugin_at(lsa);
++    if (!p) return NULL;
++    if (!gate_ok(p, ctx->ls)) return NULL;
++    extern spu_fmod_fn spu_lookup(uint32_t addr, int image_id);
++    spu_fmod_fn fn = spu_lookup(lsa, p->image_id);
++    if (fn) { s_lifted++; print_window(); }
++    return fn;
++}
++
++void spu_fmod_count_interp(const spu_context* ctx, uint32_t lsa)
++{
++    if (!spu_fmod_lift_on() || !ctx) return;
++    if (!plugin_at(lsa)) return;      /* only the DSP plugin region is counted */
++    s_interp++;
++    print_window();
++}
++
++/* Called from the MFC GET path with the just-copied bytes. Two jobs:
++ *  - record the base the game really loaded a plugin at, so a recorded base that
++ *    is wrong on this run is visible (the gate hash identifies the plugin);
++ *  - re-evaluate the gate when a write lands inside a plugin's lifted region,
++ *    because the game patches words in LS after the copy (.fixup pass). */
++void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{
++    if (!spu_fmod_lift_on() || !ctx || !size || lsa + size > SPU_LS_SIZE) return;
++
++    fmod_plugin* p = NULL;
++    for (unsigned i = 0; i < s_plugin_count; i++) {
++        const fmod_plugin* q = &s_plugins[i];
++        if (lsa < q->ls_code + q->code_size && lsa + size > q->ls_code) { p = &s_plugins[i]; break; }
++    }
++    if (p) {
++        if (size >= p->code_size && lsa <= p->ls_code && lsa + size >= p->ls_code + p->code_size) {
++            /* The write covers the whole lifted region: check the bytes. If they are
++             * the lifted ones, this is the plugin we recorded, landing at the base it
++             * was lifted at -- that is a confirmed base. */
++            int ok = spu_workload_fingerprint(ctx->ls + p->ls_code, p->code_size) == p->gate_fp;
++            if (ok && lsa == p->ls_code && !p->seen) {
++                p->seen = lsa;
++                if (s_reported < FMOD_PLUGIN_MAX) {
++                    s_reported++;
++                    fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X: byte-equal, "
++                            "base confirmed\n", p->name, p->image_id, lsa);
++                    fflush(stderr);
++                }
++            }
++            p->state = (uint8_t)(ok ? 1 : 2);
++        } else {
++            /* A write that only covers part of the region can change bytes there, so
++             * drop the cached verdict; the next lookup re-hashes. */
++            p->state = 0;
++        }
++        return;
++    }
++
++    /* The copy landed outside every recorded region. Identify the plugin by its gate
++     * hash and say where it landed, so a base that is wrong on this run is visible.
++     * A size match alone is not enough -- several DSP plugins share the same
++     * prologue, so only the hash identifies one. */
++    for (unsigned i = 0; i < s_plugin_count; i++) {
++        fmod_plugin* q = &s_plugins[i];
++        if (q->code_size != size) continue;
++        if (spu_workload_fingerprint(ctx->ls + lsa, size) != q->gate_fp) continue;
++        if (!q->seen) {
++            q->seen = lsa;
++            fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X (lifted at LS 0x%05X, %s)\n",
++                    q->name, q->image_id, lsa, q->ls_code,
++                    lsa == q->ls_code ? "matches" : "does not match: cannot be served");
++            fflush(stderr);
++        }
++        q->state = (uint8_t)(lsa == q->ls_code ? 1 : 2);
++        return;
++    }
++    return;
++}

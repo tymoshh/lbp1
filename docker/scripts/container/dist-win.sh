@@ -175,7 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -310,6 +310,10 @@ if [ "$RSX_BACKEND" = "vulkan" ]; then
   # it must NOT enter the lift PATCH_HASH.
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch"
 fi
+# Opt-in FMOD DSP plugin lift path (PS3_FMOD_LIFT=1): byte-equality gate + counters
+# in the shared SPU dispatch layer. Runtime-only, all backends, off by default, so it
+# must NOT enter the lift PATCH_HASH.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
@@ -369,6 +373,13 @@ if [ "$need_lift" = "1" ]; then
   for f in src/recomp/ppu_recomp_table.cpp src/gen/ppu_hle_nids.cpp src/spu_gen/spu_workloads.c; do
     [ -s "$LIFT_STAGE/$f" ] || die "lift did not produce $f (see $OUT_STAGE/lift.log; stage kept at $LIFT_STAGE)"
   done
+  # Scripted FMOD plugin lift step: re-lift each plugin at the runtime LS base recorded
+  # in tools/lbp_fmod_bases.py and emit src/spu_gen/fmod_register.c (base + gate hash).
+  # No game bytes in the repo; nothing here is reached unless PS3_FMOD_LIFT=1.
+  (
+    cd "$LIFT_STAGE"
+    PYTHON="${PYTHON:-python3}" sh "$WORK/tools/lbp_fmod_lift.sh" "$WORK/tools/lbp_fmod_bases.py"
+  ) 2>&1 | tee -a "$OUT_STAGE/lift.log" || echo "WARNING: lbp_fmod_lift.sh failed (see $OUT_STAGE/lift.log)" >&2
   grep -E "relift_spu: WARNING|WARNING:" "$OUT_STAGE/lift.log" | sed 's/^/LIFT WARNING: /' >&2 || true
   mv "$LIFT_STAGE/src/recomp" "$LIFT_OUT/recomp"
   mv "$LIFT_STAGE/src/gen" "$LIFT_OUT/gen"
