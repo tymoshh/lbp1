@@ -169,6 +169,28 @@ rem   to 0 before launching to turn it off (e.g. set "PS3_THREAD_PROF=0").
 if not defined PS3_PACE_STATS set "PS3_PACE_STATS=1"
 if not defined PS3_THREAD_PROF set "PS3_THREAD_PROF=1"
 if not defined PS3_SPUJOB_PROF set "PS3_SPUJOB_PROF=1"
+rem PS3_HOSTPROF / PS3_GPROF_HZ: second-wave host profiling
+rem   (ps3recomp-lbp-hostprof). The runtime defaults are OFF (PS3_HOSTPROF unset);
+rem   this launcher turns PS3_HOSTPROF=1 on at PS3_GPROF_HZ=500 (samples/s). The
+rem   existing 1 Hz reporter thread wakes at that rate with a blocking waitable-
+rem   timer wait (no spinning, no new host thread) and prints once per second:
+rem   [GPROF2] top-8 sampled guest/SPU function addresses per interesting thread
+rem     (main tid=1, JobManagerWorker*, spurs-pm*, spu-task, FMOD*, audio-mix) with
+rem     the thread's call-site lr; [SPUJOBS] per-job-binary lines (kind=JOB/PM/THREAD,
+rem     img=, bin=0xADDR+SIZE, runs/s avg_ms max_ms busy_ms/s split into stage/
+rem     compute/wait ms/s, top 8 per second); [AUDIO] per-second health line
+rem     (mix blocks, samples produced/consumed, device ring fill min/max,
+rem     underruns/s, overruns samples/s -- note the commented-out AUDIO_UNDERRUN
+rem     env knob above is NOT implemented elsewhere; this line is the underrun
+rem     counter) plus top-5 SPU interpreter entry buckets (img+pc, entries/s,
+rem     steps/s; FMOD DSP plugin code runs in the interpreter); [FRAMEBRK]
+rem     per-frame mean ms split (main sys:141 wait, other syscall waits, sampled
+rem     HLE time, main CPU time from GetThreadTimes, remainder); [HOSTINFO] one
+rem     startup line (logical CPUs, priority class, timer resolution, power
+rem     throttling, OS version). Cost when on: <1% of a core at 500 Hz; set
+rem     PS3_HOSTPROF=0 before launching to turn all of it off.
+if not defined PS3_HOSTPROF set "PS3_HOSTPROF=1"
+if not defined PS3_GPROF_HZ set "PS3_GPROF_HZ=500"
 rem PS3_WAIT_OBJ: set before launching to get the producer wait-object probe in
 rem   the log. 0037E994 (and 0037E9F4) match the game's usleep poll loop and add
 rem   the nested entry/obj/7-counter dump plus a ~50 ms delta (ps3recomp-lbp-
@@ -296,7 +318,7 @@ rem report it as stats/diagnostics instead of an error log. findstr /v prints li
 rem containing the literal prefix; errorlevel 1 = none = stats-only.
 set "STATS_ONLY="
 if exist "%ERRLOG%" (
-  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" "%ERRLOG%" >nul 2>&1
+  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" "%ERRLOG%" >nul 2>&1
   if errorlevel 1 set "STATS_ONLY=1"
 )
 

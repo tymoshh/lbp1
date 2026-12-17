@@ -94,7 +94,8 @@ patchstack_verify_sentinels() {
            tools/test_usleep_backoff.py \
            runtime/diag/pace_stats.c \
            runtime/platform/ps3_thread_prof.c \
-           runtime/spu/spu_job_prof.c; do
+           runtime/spu/spu_job_prof.c \
+           runtime/diag/hostprof.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -114,7 +115,15 @@ patchstack_verify_sentinels() {
              "PS3_VBLANK_HZ:runtime/ppu/tests/boot_main.cpp" \
              "PS3_USLEEP0_NAP_US:runtime/syscalls/sys_timer.c" \
              "SPU_INTERP_UNLIFTED=0:runtime/spu/spu_channels.c" \
-             "g_spu_dma_zero_rejected:runtime/spu/spu_dma.h"; do
+             "g_spu_dma_zero_rejected:runtime/spu/spu_dma.h" \
+             "PS3_HOSTPROF:runtime/diag/hostprof.c" \
+             "PS3_GPROF_HZ:runtime/diag/hostprof.c" \
+             "GPROF2:runtime/ppu/tests/boot_main.cpp" \
+             "FRAMEBRK:runtime/ppu/tests/boot_main.cpp" \
+             "hostprof_hostinfo_line:runtime/ppu/tests/boot_main.cpp" \
+             "hostprof_interp_done:runtime/spu/spu_interp.c" \
+             "hostprof_job_begin:libs/spurs/cellSpurs.c" \
+             "cellAudio_hostprof_read:libs/audio/cellAudio.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

@@ -175,7 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -341,6 +341,13 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-paceknobs.patch"
 # unlifted-LS block in runtime/spu/spu_channels.c, so these hunks are generated
 # on top of 25; 26 touches cellGcmSys.c/boot_main.cpp/sys_timer.c only.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiointerp.patch"
+# Second-wave host profiling (PS3_HOSTPROF / PS3_GPROF_HZ, default OFF in the
+# runtime; the Windows launcher turns them on): [GPROF2] per-thread sampled
+# top-8, [SPUJOBS] per-job-binary stage/compute/wait table, [AUDIO] health +
+# interpreter buckets, [FRAMEBRK] frame split, [HOSTINFO] startup line.
+# Runtime-only, all backends (changes no lifter or lifted-output tooling), so
+# it must NOT enter the lift PATCH_HASH (nor VK_PATCH_HASH, like 25/27).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-hostprof.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
