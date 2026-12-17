@@ -24,11 +24,20 @@ Usage:
     python3 tools/lbp_fmod_bases.py --analysis DIR       # table + gate hash per plugin
     python3 tools/lbp_fmod_bases.py --emit-reg DIR       # C registration for lift step
 Prints addresses, sizes and hashes only -- never game bytes.
+
+Image ids: FMOD_ID_BASE + extract index (64+), NOT the runtime's own ids 1..63, so the
+plugin lift's lookup namespace cannot be confused with a task-management image.
 """
 import argparse
 import os
 import struct
 import sys
+
+# Image ids 1..63 are the runtime's own namespace (build_spu_workloads.py assigns them,
+# and 22/23 carry runtime-side taskset/resolver semantics for task-management images), so
+# the plugin lift uses its own range; runtime/spu/spu_fmod_lift.c refuses anything below
+# 64. Two programs under one id cannot be told apart by spu_lookup (issue #59 class).
+FMOD_ID_BASE = 64
 
 # (elf name, D = LS base for ELF vaddr 0, agreeing probes, evidence note)
 EVIDENCE = [
@@ -70,9 +79,14 @@ def rows(analysis):
         if not got:
             continue
         entry, off, va, fs, ms = got
-        # image id = index in extract_spu_images.py order (1-based), as emitted by
-        # build_spu_workloads.py: spu_0000 -> 1, so spu_00NN -> NN + 1.
-        out.append((int(name.split("_")[1]) + 1, name, d, va, fs,
+        # Image id the plugin's lifted functions are registered under. It is NOT the
+        # runtime's own image id: build_spu_workloads.py assigns ids 1..N in extract
+        # order, and some of those (22 = CRI task runner, 23 = SPU_RESOLVER_ONLY_IMAGE_ID)
+        # belong to task-management images whose taskset/event-flag semantics live in the
+        # runtime's HLE. Two programs under one id cannot be told apart by spu_lookup, so
+        # plugins get their own namespace: FMOD_ID_BASE + extract index. The gate hook
+        # looks up through this id only, which is what makes the namespace safe.
+        out.append((FMOD_ID_BASE + int(name.split("_")[1]), name, d, va, fs,
                     fnv1a64(raw[off:off + fs]), probes, note))
     return out
 

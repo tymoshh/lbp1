@@ -61,8 +61,10 @@ Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
                             FAIL). No docker.
   make fmod-gate-test       Compile and run the synthetic FMOD plugin gate test
                             (tools/fmod_gate_test.c) against the patched tree:
-                            byte-equality gate decisions, knob-off inertness.
-                            No docker, no game data, no game run.
+                            byte-equality gate decisions, knob-off inertness, the
+                            confirmed-base rule, the allowlist and the cap. Six passes
+                            (knob unset, 0, 1, +ONLY=65, +MAX=1, +CONFIRM=0). No docker,
+                            no game data, no game run.
 
 Build knobs (see docker/README.md):
   LBP_TMPFS=1               (default) build in a tmpfs work tree at /tmp
