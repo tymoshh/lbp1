@@ -36,7 +36,8 @@ so it is part of the base for the runtime patches below.
 | 20 | `ps3recomp-lbp-usleepyield.patch` | both | `sys_timer_usleep(0)` becomes a real host scheduler yield (`PS3_USLEEP0_YIELD`) with a bounded streak nap, plus a per-second usleep request histogram `[USLEEP]` (`PS3_USLEEP_HIST`) (runtime-only, not lift-hashed). |
 | 21 | `ps3recomp-lbp-bisect.patch` | vulkan | Pipeline-bisect cuts (`PS3RECOMP_BISECT=skipdraw,skiptex,skipengine`) + STATS `eng=`/`vrec=`/`drain=` fields behind `PS3RECOMP_VK_STATS` (runtime-only, Vulkan-only). |
 | 22 | `ps3recomp-lbp-bisecttestfix.patch` | vulkan | CI fix for 21: `tools/test_rsx_immediate_vertices.py` compiles `rsx_draw_engine.c` on its own, so it must also compile `libs/video/rsx_bisect.c` (was: undefined reference `rsx_bisect_on`, 67 pass / 1 fail). Tooling only, no runtime effect. |
-| 23 | `ps3recomp-lbp-fmodlift.patch` | both | Opt-in FMOD DSP plugin lift path (`PS3_FMOD_LIFT=1`): resolve a plugin's lifted functions through its recorded runtime LS base, gate them on byte equality of the bytes the game actually put in local store **and** on a base confirmed by a full-region load, refuse the image id the runtime reserves for taskset policy code, and print `[FMODLIFT] lifted=N interp=N` per second with the last PC served. Bisect knobs `PS3_FMOD_LIFT_ONLY` / `_MAX` / `_CONFIRM` / `_HEARTBEAT`. Off by default (no behaviour change); runtime-only, not lift-hashed. See the section at the end. |
+| 23 | `ps3recomp-lbp-fmodlift.patch` | both | Opt-in FMOD DSP plugin lift path (`PS3_FMOD_LIFT=1`): resolve a plugin's lifted functions through its recorded runtime LS base, gate them on byte equality of the bytes the game actually put in local store **and** on a base confirmed by a full-region load, refuse image ids below 64 (the runtime's own namespace, including the taskset policy image), and print `[FMODLIFT] lifted=N interp=N` per second with the last PC served. Bisect knobs `PS3_FMOD_LIFT_ONLY` / `_MAX` / `_CONFIRM` / `_HEARTBEAT`. Off by default (no behaviour change); runtime-only, not lift-hashed. See the section at the end. |
+| 24 | `ps3recomp-lbp-fmodtestfix.patch` | both | CI link fix for 23: the SPU fixtures in `tools/` compile `runtime/spu/spu_channels.c` with a hand-written source list, so they must also compile `runtime/spu/spu_fmod_lift.c` (was: undefined reference `spu_fmod_resolve`, 63 pass / 5 fail). Tooling only, no runtime effect; not in `PATCH_HASH`, recorded in `VK_PATCH_HASH` like patch 22. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -68,6 +69,11 @@ Roll back by removing the corresponding `apply_patch "$LBC" ...` lines from
   the lifted HLE table. Patches 16-22 (Vulkan-only) are also hashed here,
   including 21 (`bisect`) and 22 (`bisecttestfix`); changing 22 changes the
   hash even though it only touches a test script, so a rebuild reports it.
+  Patch 24 (`fmodtestfix`) is hashed here for the same reason: tooling only,
+  recorded so a rebuild reports it. Patches 23 and 24 are not in `PATCH_HASH`
+  (neither can change lifted output, and putting a tooling-only patch in the
+  lift key would force a relift for no reason); patch 23 is not in
+  `VK_PATCH_HASH` either, as it is off by default.
 
 Changing 13-15 therefore rebuilds the exe without relifting; changing 12
 relifts.
@@ -351,3 +357,53 @@ recovered ELFs (8 plugins re-lifted at their recorded bases; the emitted
 `fmod_register.c` and a generated TU compile cleanly with clang). NOT run: a real game
 run, so no gate decision has ever been made on the bytes the game really loads and no
 `[FMODLIFT]` line has been produced by the game.
+
+
+## ps3recomp-lbp-fmodtestfix (tooling only; CI link fix for patch 23)
+
+- **File:** `docker/patches/ps3recomp-lbp-fmodtestfix.patch` (6 files, 6 hunks: five
+  `tools/test_*.py` SPU fixtures and `tests/bench/spu/run_spu_bench.sh`).
+- **Order:** right after `fmodlift` (23), in the base stack for both backends. The hunks are
+  written against the state the earlier patches produce (`logfix` adds `runtime/ps3_log.c` to
+  these compile lines), so it must stay after `logfix` and after 23.
+- **Applies to:** both backends. Tooling only: no runtime code, no lifted output. Not in
+  `PATCH_HASH` (it cannot change lifted output), recorded in `VK_PATCH_HASH` the same way
+  patch 22 is, so a rebuild reports it.
+- **Problem it fixes:** after patch 23 `make ci-tests` was 63 pass / 5 fail / 3 skip. These
+  fixtures compile `runtime/spu/spu_channels.c` as a standalone binary from a hand-written
+  source list, and `spu_channels.c` now calls the gate hooks, which are defined only in
+  `runtime/spu/spu_fmod_lift.c` — a file no fixture knew about. Symptom: `undefined reference
+  to 'spu_fmod_resolve'`, `'spu_fmod_note_get'`, `'spu_fmod_count_interp'` at link time. The
+  exe was never affected (`runtime/*.c` is globbed into `ps3recomp_runtime`). Failing:
+  `test_spu_context_registries.py`, `test_spu_interpreter_handoff.py`,
+  `test_spu_machine_status.py`, `test_spurs_scheduler.py`, `test_spu_sdcrz.py`.
+- **Fix:** add `spu_fmod_lift.c` to each fixture's list plus a comment saying why. Test
+  behaviour is unchanged: none of the fixtures call the hooks, and the gate prints nothing
+  unless `PS3_FMOD_LIFT=1` is in the environment.
+- **Symbol check:** `spu_fmod_lift.c` needs only `spu_workload_fingerprint()` (in
+  `spu_workload.c`, already in every fixture list), `ps3_env_flag_on()` (static inline in
+  `runtime/ps3_log.h`) and its own `static mono_ns()`, so nothing else had to be added. This
+  differs from `tools/fmod_gate_test.c`, which links with unresolved symbols ignored because
+  it does not compile `spu_channels.c` at all.
+- **Scope check (other places that compile `spu_channels.c`):** `grep -rn "spu_channels.c"` in
+  the patched tree finds only the five fixtures above plus `tests/bench/spu/run_spu_bench.sh`
+  (also fixed here, so the SPU bench still links). `tools/test_spu_smc_lqa_stqa.py` reads the
+  file as text and compiles nothing; `tools/spu_lifter.py` only mentions it in generated
+  comments; `CMakeLists.txt` has no test target that compiles `spu_channels.c` on its own. The
+  `runtime/spu/tests/*.c` fixtures that `#include "../spu_channels.c"` are built through these
+  same lists, so they need no change.
+- **Sentinel:** added to `docker/scripts/patchstack-lib.sh` as
+  `spu_fmod_lift.c:tools/test_spu_interpreter_handoff.py` (the marker exists only when this
+  patch landed).
+- **How to disable / roll back:** delete the `apply_patch "$PS3"
+  "$PATCHES/ps3recomp-lbp-fmodtestfix.patch"` line, its entry in `VK_PATCH_HASH`, the sentinel
+  line and this entry — or `git revert -m 1 <merge commit>`. No env knob: the fix is not a
+  behaviour switch. Rolling back alone makes `make ci-tests` fail again if patch 23 stays.
+- **Review state:** unreviewed (NSSubMono, 2026-12-17). Verified: `make patch-check` PASS from a
+  fresh tree (24 patches, documentation complete, sentinels including the new one); the five
+  fixtures run individually in the patched tree, all PASS; full `make ci-tests` back to
+  **68 pass / 0 fail / 3 skip** (71 total, 2026-12-17); `bash -n` clean on
+  `docker/scripts/patchstack-lib.sh`, `docker/scripts/container/dist-win.sh` and on the patched
+  `tests/bench/spu/run_spu_bench.sh`; `python3 ast.parse` on the five fixtures. NOT run: the SPU
+  bench itself (needs a lift), no Windows run (these fixtures skip on `os.name == "nt"` by
+  design).

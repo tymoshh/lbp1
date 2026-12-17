@@ -175,7 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -199,7 +199,7 @@ EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # build-info.txt instead.
 PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
 if [ "$RSX_BACKEND" = "vulkan" ]; then
-  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" | sha256sum | awk '{print $1}')
+  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch" | sha256sum | awk '{print $1}')
 else
   VK_PATCH_HASH=none
 fi
@@ -314,6 +314,12 @@ fi
 # in the shared SPU dispatch layer. Runtime-only, all backends, off by default, so it
 # must NOT enter the lift PATCH_HASH.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift.patch"
+# CI fix for 23, like 22 for 21: the SPU fixtures in tools/ compile runtime/spu/
+# spu_channels.c with a hand-written source list, so they must also compile the gate
+# TU that list does not know about (was: undefined reference spu_fmod_resolve,
+# 63 pass / 5 fail). Tooling only, no runtime effect, so it is not in the lift
+# PATCH_HASH; recorded in VK_PATCH_HASH the same way patch 22 is.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \

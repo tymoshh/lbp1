@@ -1,0 +1,107 @@
+diff --git a/tests/bench/spu/run_spu_bench.sh b/tests/bench/spu/run_spu_bench.sh
+index c5958d8..423fb73 100755
+--- a/tests/bench/spu/run_spu_bench.sh
++++ b/tests/bench/spu/run_spu_bench.sh
+@@ -28,9 +28,11 @@ fi
+ S="$REPO/runtime/spu"
+ FLAGS=(-std=gnu17 -O2 -fwrapv -w -I "$S" -I "$REPO/include" -I "$REPO/runtime/platform" -I "$OUT")
+ "$CC" "${FLAGS[@]}" -include "$HERE/bench_barrier.h" -c "$OUT/lift/spu_recomp.c" -o "$OUT/lifted.o"
++# spu_fmod_lift.c is in the link list because spu_channels.c calls the FMOD plugin gate
++# hooks (ps3recomp-lbp-fmodlift.patch); the bench compiles spu_channels.c on its own.
+ "$CC" "${FLAGS[@]}" -o "$OUT/spu_bench" "$HERE/spu_bench_main.c" "$OUT/lifted.o" \
+     "$S/spu_channels.c" "$S/spu_drain.c" "$S/spu_lockstep.c" "$S/spu_coherency.c" \
+     "$S/spu_workload.c" "$S/spurs_policy.c" "$S/spurs_job.c" "$S/spu_tsp_weak.c" \
+-    "$S/spu_vm_pagemap.c" "$S/spurs_policy_blob_weak.c" "$S/spu_interp.c" \
++    "$S/spu_vm_pagemap.c" "$S/spurs_policy_blob_weak.c" "$S/spu_interp.c" "$S/spu_fmod_lift.c" \
+     "$REPO/runtime/platform/win32_compat.c" -lpthread -lm
+ "$OUT/spu_bench" "$@"
+diff --git a/tools/test_spu_context_registries.py b/tools/test_spu_context_registries.py
+index ddb5889..e8f4b5f 100644
+--- a/tools/test_spu_context_registries.py
++++ b/tools/test_spu_context_registries.py
+@@ -11,9 +11,12 @@ if os.name == 'nt':
+     raise SystemExit(0)
+ root = Path(__file__).resolve().parents[1]
+ spu = root / 'runtime/spu'
++# spu_fmod_lift.c must be in this list too: these fixtures compile or include
++# runtime/spu/spu_channels.c, which calls the FMOD plugin gate hooks added by
++# ps3recomp-lbp-fmodlift.patch (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+ common = ['spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
+           'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
+-          'spurs_policy_blob_weak.c', 'spu_interp.c']
++          'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c']
+ failed = []
+ with tempfile.TemporaryDirectory(prefix='spu-context-registry-') as tmp:
+     for name in ['test_spu_mfc_slots', 'test_spu_mfc_shared_lookup', 'test_spu_coherency', 'test_spu_lockline_peer', 'test_spu_registry_allocation']:
+diff --git a/tools/test_spu_interpreter_handoff.py b/tools/test_spu_interpreter_handoff.py
+index 9db3a82..248c658 100644
+--- a/tools/test_spu_interpreter_handoff.py
++++ b/tools/test_spu_interpreter_handoff.py
+@@ -10,9 +10,12 @@ if os.name == 'nt':
+     raise SystemExit(0)
+ root = Path(__file__).resolve().parents[1]
+ spu = root / 'runtime/spu'
++# spu_fmod_lift.c must be in this list too: these fixtures compile or include
++# runtime/spu/spu_channels.c, which calls the FMOD plugin gate hooks added by
++# ps3recomp-lbp-fmodlift.patch (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+ sources = ['spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c',
+            'spu_workload.c', 'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c',
+-           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c']
++           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c']
+ with tempfile.TemporaryDirectory(prefix='spu-interp-handoff-') as tmp:
+     binary = Path(tmp) / 'test'
+     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
+diff --git a/tools/test_spu_machine_status.py b/tools/test_spu_machine_status.py
+index 9859c9d..99c5474 100644
+--- a/tools/test_spu_machine_status.py
++++ b/tools/test_spu_machine_status.py
+@@ -10,9 +10,12 @@ if os.name == 'nt':
+     raise SystemExit(0)
+ root = Path(__file__).resolve().parents[1]
+ spu = root / 'runtime/spu'
++# spu_fmod_lift.c must be in this list too: these fixtures compile or include
++# runtime/spu/spu_channels.c, which calls the FMOD plugin gate hooks added by
++# ps3recomp-lbp-fmodlift.patch (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+ sources = ['spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c',
+            'spu_workload.c', 'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c',
+-           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c']
++           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c']
+ env = {k: v for k, v in os.environ.items()
+        if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
+ with tempfile.TemporaryDirectory(prefix='spu-machine-status-') as tmp:
+diff --git a/tools/test_spu_sdcrz.py b/tools/test_spu_sdcrz.py
+index 763df0e..6e2bcfd 100644
+--- a/tools/test_spu_sdcrz.py
++++ b/tools/test_spu_sdcrz.py
+@@ -11,9 +11,12 @@ if os.name == "nt":
+     raise SystemExit(0)
+ root = Path(__file__).resolve().parents[1]
+ spu = root / "runtime/spu"
++# spu_fmod_lift.c must be in this list too: these fixtures compile or include
++# runtime/spu/spu_channels.c, which calls the FMOD plugin gate hooks added by
++# ps3recomp-lbp-fmodlift.patch (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+ common = ["spu_drain.c", "spu_lockstep.c", "spu_coherency.c", "spu_workload.c",
+           "spurs_policy.c", "spurs_job.c", "spu_tsp_weak.c", "spu_vm_pagemap.c",
+-          "spurs_policy_blob_weak.c", "spu_interp.c"]
++          "spurs_policy_blob_weak.c", "spu_interp.c", "spu_fmod_lift.c"]
+ env = {k: v for k, v in os.environ.items()
+        if not k.startswith(("SPU_", "SPURS_", "YDKJ_", "LBP_", "GH3_"))}
+ with tempfile.TemporaryDirectory(prefix="spu-sdcrz-") as tmp:
+diff --git a/tools/test_spurs_scheduler.py b/tools/test_spurs_scheduler.py
+index b05f939..5f2d5e9 100644
+--- a/tools/test_spurs_scheduler.py
++++ b/tools/test_spurs_scheduler.py
+@@ -7,9 +7,12 @@ if os.name == 'nt':
+ r=Path(__file__).resolve().parents[1]
+ with tempfile.TemporaryDirectory(prefix='spurs-scheduler-') as tmp:
+     out=Path(tmp)/'test'
++    # spu_fmod_lift.c must be in this list too: this fixture compiles spu_channels.c,
++    # which calls the FMOD plugin gate hooks added by ps3recomp-lbp-fmodlift.patch
++    # (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+     units=['spu_channels','spu_drain','spu_lockstep','spu_coherency','spu_workload',
+            'spurs_policy','spurs_job','spu_tsp_weak','spu_vm_pagemap',
+-           'spurs_policy_blob_weak','spu_interp']
++           'spurs_policy_blob_weak','spu_interp','spu_fmod_lift']
+     subprocess.run([os.environ.get('CC','cc'),'-std=gnu17','-O1','-UNDEBUG',
+         '-ffunction-sections','-fdata-sections',
+         '-Wl,-dead_strip' if platform.system()=='Darwin' else '-Wl,--gc-sections',
