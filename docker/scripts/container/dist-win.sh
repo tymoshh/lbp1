@@ -175,7 +175,10 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch; do
+# Slot 29 is RESERVED for spuinterpfast (ps3recomp-lbp-spuinterpfast.patch,
+# written in parallel): it sits between hostprof (28) and pmwait (30); NSBuild
+# resolves the slot-29 insertion at merge.
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-pmwait.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -348,6 +351,13 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiointerp.patch"
 # Runtime-only, all backends (changes no lifter or lifted-output tooling), so
 # it must NOT enter the lift PATCH_HASH (nor VK_PATCH_HASH, like 25/27).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-hostprof.patch"
+# SLOT 29 GAP: reserved for spuinterpfast (ps3recomp-lbp-spuinterpfast.patch),
+# written in parallel and applied here at merge. pmwait is slot 30 (below).
+# SLOT 30: ps3recomp-lbp-pmwait -- PS3_PMWAIT_PROF=1 SPURS policy-module
+# wall-vs-CPU split + [PMWAIT] site/counter table, plus three A/B knobs that
+# default to LEGACY (PS3_PM_NOWAKE_GUARD=1, PS3_PM_SLOTCACHE=1,
+# PS3_LOCKLINE_BACKOFF=<n>). Runtime-only, all backends, not lift-hashed.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmwait.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
