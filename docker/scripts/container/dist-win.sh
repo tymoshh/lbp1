@@ -175,7 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-audiointerp.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-audiointerp.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -320,9 +320,17 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift.patch"
 # 63 pass / 5 fail). Tooling only, no runtime effect, so it is not in the lift
 # PATCH_HASH; recorded in VK_PATCH_HASH the same way patch 22 is.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch"
+# Frame-pacing/thread/SPU-job diagnostics (PS3_PACE_STATS / PS3_THREAD_PROF /
+# PS3_SPUJOB_PROF, all default OFF; the Windows launcher turns them on). Pure
+# diagnostic, runtime-only, all backends: it changes no lifter or lift-output
+# tooling, so it must NOT enter the lift PATCH_HASH (and, like usleepyield and
+# fmodlift, it is not in VK_PATCH_HASH either).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-diagcounters.patch"
 # Truthful unlifted-LS log, SPU_INTERP_UNLIFTED semantics (unset = interpret,
 # =0 = old loud stop) and the [mfc0] zero-size MFC rejection tally. Runtime-only,
 # all backends, not lift-hashed (changes no lifter or lifted-output tooling).
+# Applied after diagcounters (25) -- both edit the unlifted-LS block in
+# runtime/spu/spu_channels.c, so these hunks are generated on top of 25.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiointerp.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"

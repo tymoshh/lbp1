@@ -1,8 +1,8 @@
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 718d818..ce571f3 100644
+index 7a9fbcd..122d66c 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
-@@ -56,6 +56,41 @@ static uint64_t spu_host_ns(void)
+@@ -57,6 +57,45 @@ static uint64_t spu_host_ns(void)
  #endif
  }
  
@@ -24,27 +24,31 @@ index 718d818..ce571f3 100644
 +    static uint64_t s_win;
 +    static unsigned s_lock;
 +    uint64_t now = spu_host_ns();
-+    if (s_win && now - s_win < 1000000000ull) return;
-+    if (__atomic_exchange_n(&s_lock, 1u, __ATOMIC_RELAXED)) return;
++    uint64_t win = __atomic_load_n(&s_win, __ATOMIC_RELAXED);
++    if (win && now - win < 1000000000ull) return;
++    /* Acquire/release around the try-lock and atomic s_win: the fast path may
++     * read s_win while a printer updates it (diagnostic only; C11 race-free). */
++    if (__atomic_exchange_n(&s_lock, 1u, __ATOMIC_ACQUIRE)) return;
 +    now = spu_host_ns();
-+    if (s_win && now - s_win < 1000000000ull) {   /* another thread printed */
-+        __atomic_store_n(&s_lock, 0u, __ATOMIC_RELAXED);
++    win = __atomic_load_n(&s_win, __ATOMIC_RELAXED);
++    if (win && now - win < 1000000000ull) {   /* another thread printed */
++        __atomic_store_n(&s_lock, 0u, __ATOMIC_RELEASE);
 +        return;
 +    }
 +    unsigned long long c = __atomic_load_n(&g_spu_dma_zero_rejected, __ATOMIC_RELAXED);
 +    unsigned long long d = c - s_prev;
 +    s_prev = c;
-+    s_win = now;
++    __atomic_store_n(&s_win, now, __ATOMIC_RELAXED);
 +    if (d)
 +        fprintf(stderr, "[mfc0] zero-size GET/PUT rejected=%llu (last 1s)\n",
 +                (unsigned long long)d);
-+    __atomic_store_n(&s_lock, 0u, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_lock, 0u, __ATOMIC_RELEASE);
 +}
 +
  /* ---------------------------------------------------------------------------
   * Clean SPU job abort (longjmp). The `br .` halt idiom and other terminal
   * spins can't be escaped by setting a status flag (lifted code never checks
-@@ -2357,56 +2392,67 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -2374,57 +2413,68 @@ void spu_indirect_branch(spu_context* ctx)
      }
  
      if (!fn && !ctx->policy_mode && ctx->pc >= SPU_JM2_KERNEL_BASE) {
@@ -148,11 +152,13 @@ index 718d818..ce571f3 100644
 -                  fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
 -                          "(runtime-loaded code)\n", ctx->image_id, p);
 -              spu_fmod_count_interp(ctx, p);
+-              if (spu_job_prof_enabled()) spu_job_prof_interp_entry(ctx->image_id);
 -              spu_interp_run(ctx, p);
 -              return;
 -          } }
 +        if (interp) {
 +            spu_fmod_count_interp(ctx, p);
++            if (spu_job_prof_enabled()) spu_job_prof_interp_entry(ctx->image_id);
 +            spu_interp_run(ctx, p);
 +            return;
 +        }

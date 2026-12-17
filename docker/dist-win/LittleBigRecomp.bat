@@ -158,6 +158,22 @@ rem   yield0 = the calls that took the yield path. Cost is a few ns per call whe
 rem   off. Set to 0 to stop the lines.
 if not defined PS3_USLEEP_HIST set "PS3_USLEEP_HIST=1"
 
+rem PS3_PACE_STATS / PS3_THREAD_PROF / PS3_SPUJOB_PROF: frame-pacing, per-thread
+rem   and SPU-job diagnostics (ps3recomp-lbp-diagcounters). The runtime default is
+rem   OFF; this launcher turns all three on. Each prints one line per second on
+rem   stderr ([PACE], [THREADS] summary + per-thread rows, [SPUJOBS] per-image +
+rem   summary). Cheap: relaxed atomics only at the hook sites, the 1 Hz reporter
+rem   runs on the existing guest_prof_thread (no new thread); the [THREADS] block
+rem   reads GetThreadTimes once per registered thread per second. Set any of them
+rem   to 0 before launching to turn it off (e.g. set "PS3_THREAD_PROF=0").
+if not defined PS3_PACE_STATS set "PS3_PACE_STATS=1"
+if not defined PS3_THREAD_PROF set "PS3_THREAD_PROF=1"
+if not defined PS3_SPUJOB_PROF set "PS3_SPUJOB_PROF=1"
+rem PS3_WAIT_OBJ: set before launching to get the producer wait-object probe in
+rem   the log. 0037E994 (and 0037E9F4) match the game's usleep poll loop and add
+rem   the nested entry/obj/7-counter dump plus a ~50 ms delta (ps3recomp-lbp-
+rem   diagcounters). Example: set "PS3_WAIT_OBJ=0037E994"
+
 rem PS3RECOMP_BISECT: pipeline-bisect cuts (ps3recomp-lbp-bisect, Vulkan builds
 rem   only). Comma list, OFF when unset/empty. Tokens: skipdraw (backend counts
 rem   draws but records no vkCmdDraw*), skiptex (texture uploads skipped -- expect
