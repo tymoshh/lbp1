@@ -57,10 +57,10 @@ index 174fb72..60a42bb 100644
            } }
 diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
 new file mode 100644
-index 0000000..bed0b35
+index 0000000..9e20c60
 --- /dev/null
 +++ b/runtime/spu/spu_fmod_lift.c
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,387 @@
 +/*
 + * FMOD DSP plugin lift path (opt-in: PS3_FMOD_LIFT=1).
 + *
@@ -167,6 +167,7 @@ index 0000000..bed0b35
 +unsigned spu_fmod_only_count(void) { return s_only_count; }
 +unsigned long long spu_fmod_max_lifted(void) { return s_max_lifted; }
 +int spu_fmod_confirm_required(void) { return s_confirm; }
++unsigned spu_fmod_heartbeat(void) { return s_heartbeat; }
 +
 +static void parse_bisect(void)
 +{
@@ -449,10 +450,10 @@ index 0000000..bed0b35
 +}
 diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
 new file mode 100644
-index 0000000..b90ba2d
+index 0000000..aef6bf7
 --- /dev/null
 +++ b/runtime/spu/spu_fmod_lift.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,50 @@
 +#ifndef PS3RECOMP_SPU_FMOD_LIFT_H
 +#define PS3RECOMP_SPU_FMOD_LIFT_H
 +
@@ -487,6 +488,7 @@ index 0000000..b90ba2d
 +int spu_fmod_confirm_required(void);         /* 1 when a confirmed base is required */
 +unsigned spu_fmod_only_count(void);          /* number of ids in the allowlist */
 +unsigned long long spu_fmod_max_lifted(void); /* the cap, 0 = no cap */
++unsigned spu_fmod_heartbeat(void);            /* quiet-line interval, 0 = off */
 +
 +/* Lifted function for lsa through a plugin's recorded base, or NULL when the gate
 + * refuses it (plugin not byte-equal at its lifted base), when the base has not been

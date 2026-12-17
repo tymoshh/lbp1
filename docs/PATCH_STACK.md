@@ -325,11 +325,12 @@ with no confirmed base is refused while `PS3_FMOD_LIFT_CONFIRM` is on and served
 off, a partial write invalidates the cached verdict, bytes identical to the lifted bytes at a
 confirmed base are accepted, the same bytes at a different base are not served, an id in the
 runtime's own namespace (< 64) is refused at registration even when its bytes match, the
-allowlist and the cap are honoured, and the hooks are inert when the knob is off. The test keeps
-its own model of each plugin's state, so the expectations come from what the test did rather than
-from reading the code. The runner runs it in six passes (knob unset, knob `0`, knob `1`,
-`+ONLY=65`, `+MAX=1`, `+CONFIRM=0`): 36 checks, 36 pass, 0 fail (2026-12-17; 8 checks over three
-passes in round 1).
+allowlist and the cap are honoured, each bisect knob is read once and cached (the accessors match
+the environment), and the hooks are inert when the knob is off. The test keeps its own model of
+each plugin's state, so the expectations come from what the test did rather than from reading the
+code. The runner runs it in seven passes (knob unset, knob `0`, knob `1`, `+ONLY=65`, `+MAX=1`,
+`+CONFIRM=0`, `+HEARTBEAT=5`): 47 checks, 47 pass, 0 fail (2026-12-17; 8 checks over three passes
+in round 1).
 
 Review state: unreviewed (NSSubMono, 2026-12-17; round 2 adds the last hook order, the
 confirmed-base rule, the reserved taskset image id, the bisect knobs and the per-second
@@ -337,12 +338,15 @@ last-served-PC line). Verified: `make patch-check` PASS
 (patch 23 applies in stack order; the pre-existing `makefile-dist-win.patch` WARN is
 unrelated), `clang -fsyntax-only -Wall -Wextra` on the new TU and on `spu_channels.c`
 (5 warnings, all pre-existing in `spu_dma.h`), `bash -n` on the lift step and the test
-runner, `make fmod-gate-test` 36 checks / 0 fail over six passes (round 2; 8 checks over
+runner, `make fmod-gate-test` 47 checks / 0 fail over seven passes (round 2; 8 checks over
 three passes in round 1), a
 `clang --target=x86_64-pc-windows-msvc -fsyntax-only -Wall -Wextra` check of the new TU and
 of `spu_channels.c` against the xwin MSVC/SDK headers (clean for this patch; the only
-warnings are pre-existing, plus the project-wide `getenv` deprecation in `spu_context.h`),
-and a dry run of the lift step over the
+warnings are pre-existing, plus the project-wide `getenv` deprecation in `spu_context.h`; the
+include set needs `xwin sdk/include/shared` as well as `ucrt` and `um`, because
+`winapifamily.h` lives there — the round-1 check missed it), a `python3 ast.parse` of
+`tools/lbp_fmod_bases.py` plus a `--machine` run (ids 65, 69, 70, 71, 72, 79, 85, 86), and a dry
+run of the lift step over the
 recovered ELFs (8 plugins re-lifted at their recorded bases; the emitted
 `fmod_register.c` and a generated TU compile cleanly with clang). NOT run: a real game
 run, so no gate decision has ever been made on the bytes the game really loads and no

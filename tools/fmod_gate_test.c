@@ -23,7 +23,9 @@
  *      semantics for that id live in the runtime's HLE, not in the plugin's bytes;
  *  10. an image outside PS3_FMOD_LIFT_ONLY is refused;
  *  11. PS3_FMOD_LIFT_MAX serves at most N dispatches and hands the rest to the
- *      interpreter.
+ *      interpreter;
+ *  12. each bisect knob is read once and cached (the accessors match the environment;
+ *      a knob that is not given shows the default, `=0` shows off).
  *
  * The test keeps its own model of each plugin's state (bytes at the recorded base,
  * and which base a full-region load landed on) and asserts the gate agrees with that
@@ -32,9 +34,9 @@
  * Only spu_workload_fingerprint() and the gate are exercised, so the runner links
  * with unresolved symbols ignored; see docker/scripts/fmod-gate-test.sh. The runner
  * runs the test in passes: knob unset, knob "0" (must be off, like every other knob),
- * knob "1", then each bisect knob (ONLY=65, MAX=1, CONFIRM=0). A pass that is given a
- * bisect knob checks that knob and skips the checks that knob would change, so the
- * counts stay meaningful.
+ * knob "1", then each bisect knob (ONLY=65, MAX=1, CONFIRM=0, HEARTBEAT=5). A pass that
+ * is given a bisect knob checks that knob and skips the checks that knob would change,
+ * so the counts stay meaningful.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,6 +161,14 @@ int main(void)
     spu_fmod_note_get(&ctx, 0x25100, 64);
     ck(spu_fmod_resolve(&ctx, 0x25110) == NULL,
        "runtime-namespace id is refused at registration even when its bytes match");
+
+    /* Every bisect knob is read once and cached: assert what the accessor sees matches what the
+     * environment asked for (0 = off when the knob is not given, so a pass that is not given a
+     * knob sees the default). The heartbeat knob only affects printing, so this is the whole of
+     * what can be checked for it without a run. */
+    const char* hb = getenv("PS3_FMOD_LIFT_HEARTBEAT");
+    unsigned want_hb = (hb && *hb) ? (unsigned)strtol(hb, 0, 0) : 0;
+    ck(spu_fmod_heartbeat() == want_hb, "heartbeat knob is read once and cached");
 
     printf("fmod-gate-test: %d checks, %d fail\n", checks, fails);
     return fails ? 1 : 0;

@@ -4,13 +4,14 @@
 #
 # It uses the patched tree from `make patch-check` (same cached tree, rebuilt when
 # stale), compiles tools/fmod_gate_test.c against runtime/spu on the host with
-# ${CC:-clang} (fallback cc/gcc), and runs it in six passes:
+# ${CC:-clang} (fallback cc/gcc), and runs it in seven passes:
 #   1 PS3_FMOD_LIFT unset          (hooks must be inert)
 #   2 PS3_FMOD_LIFT=0              (must be off, like every other knob)
 #   3 PS3_FMOD_LIFT=1              (the gate decisions)
 #   4 + PS3_FMOD_LIFT_ONLY=65      (the allowlist: only the listed image is served)
 #   5 + PS3_FMOD_LIFT_MAX=1        (the cap: at most one lifted dispatch)
 #   6 + PS3_FMOD_LIFT_CONFIRM=0    (the confirmed-base rule can be turned off)
+#   7 + PS3_FMOD_LIFT_HEARTBEAT=5  (the quiet-line interval is read once and cached)
 # No Docker, no game data, no game run.
 #
 # Only spu_workload_fingerprint() and the gate itself are exercised, so the link
@@ -48,7 +49,7 @@ if [ "${LBP_DRY_RUN:-0}" = "1" ]; then
   echo "  1. build/refresh the patched tree via patchstack_build_tree (out/patch-check/)"
   echo "  2. $CC_BIN -std=gnu11 -Wall -Wextra -I include -I runtime/spu tools/fmod_gate_test.c \\"
   echo "       runtime/spu/spu_fmod_lift.c runtime/spu/spu_workload.c -o out/fmod-gate-test/fmod_gate_test"
-  echo "  3. run it in six passes: knob unset, knob 0, knob 1, +ONLY=2, +MAX=1, +CONFIRM=0"
+  echo "  3. run it in seven passes: knob unset, knob 0, knob 1, +ONLY=65, +MAX=1, +CONFIRM=0, +HEARTBEAT=5"
   exit 0
 fi
 
@@ -97,5 +98,6 @@ PS3_FMOD_LIFT=1 "$bin" || rc=1                          # pass 3: the gate decis
 PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_ONLY=65 "$bin" || rc=1   # pass 4: the allowlist
 PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_MAX=1 "$bin" || rc=1      # pass 5: the lifted-dispatch cap
 PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_CONFIRM=0 "$bin" || rc=1  # pass 6: confirmed-base rule off
+PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_HEARTBEAT=5 "$bin" || rc=1 # pass 7: heartbeat knob parsed
 [ "$rc" = 0 ] || echo "fmod-gate-test: FAIL" >&2
 exit "$rc"
