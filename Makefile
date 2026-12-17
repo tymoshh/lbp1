@@ -27,7 +27,7 @@ WIN_BUILDER_BUILD_ARGS ?= --build-arg ACCEPT_MSVC_LICENSE=yes --build-arg TOOLCH
 
 .PHONY: help images lift win-build dist-win dist-win-vulkan dist-win-d3d12 linux-vk-test wine-smoke \
         rpcs3-firmware rpcs3-run static-audit clean \
-        pkg wine-test host-tests patch-check ci-tests doctor \
+        pkg wine-test host-tests patch-check ci-tests doctor fmod-gate-test \
         $(addprefix image-,$(IMAGES)) $(addprefix shell-,$(IMAGES))
 
 help:
@@ -99,6 +99,11 @@ patch-check:
 
 ci-tests:
 	@bash docker/scripts/ci-tests.sh
+
+# Synthetic test of the FMOD plugin byte-equality gate (patch 23). Host compile
+# only, no Docker, no game data, no game run; uses the tree from `make patch-check`.
+fmod-gate-test:
+	@bash docker/scripts/fmod-gate-test.sh
 
 doctor:
 	@bash docker/scripts/doctor.sh

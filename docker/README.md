@@ -166,6 +166,7 @@ prints the exact docker command instead of running it.
 | `make host-tests` | ps3recomp Vulkan build + ctest + the 14 `ps3recomp_host` Vulkan modes (`PS3RECOMP_VK_GUEST_PROGRAMS=1`) on lavapipe (`lbp1:linux-vk`); build tree on tmpfs; compact table. | `BUILD_JOBS=8` |
 | `make patch-check` | Fresh `git archive origin/lbp` of ps3recomp + LittleBigRecomp copy, applies the ordered patch list parsed from `docker/scripts/container/dist-win.sh` (single source of truth), per-patch OK/FAIL; checks every `docker/patches/*.patch` is listed in `docs/PATCH_STACK.md`. No docker. | `LBP_PS3RECOMP_SRC=`, `LBP_LBR_SRC=`, `LBP_PATCHES=` |
 | `make ci-tests` | The ps3recomp `tools/test_*.py` suite from the (re)patched tree of `make patch-check`, run with `CI=1` from the patched ps3recomp root; prints `ci-tests: N pass, M fail, K skip` (skip = exit 77 or a `SKIP:` line; ZERO tests found = FAIL). No docker. | `LBP_CI_TEST_TIMEOUT=300` |
+| `make fmod-gate-test` | Compile and run `tools/fmod_gate_test.c` (synthetic byte-equality gate test for the FMOD plugin lift path, patch 23) against the patched tree, in seven passes: knob unset, knob `0` (must be off), knob `1`, `+PS3_FMOD_LIFT_ONLY=65`, `+PS3_FMOD_LIFT_MAX=1`, `+PS3_FMOD_LIFT_CONFIRM=0`, `+PS3_FMOD_LIFT_HEARTBEAT=5`. No docker, no game data, no game run. | `CC=clang`, `LBP_FMOD_TEST_OUT=` |
 
 Typical loop:
 

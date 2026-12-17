@@ -36,6 +36,7 @@ so it is part of the base for the runtime patches below.
 | 20 | `ps3recomp-lbp-usleepyield.patch` | both | `sys_timer_usleep(0)` becomes a real host scheduler yield (`PS3_USLEEP0_YIELD`) with a bounded streak nap, plus a per-second usleep request histogram `[USLEEP]` (`PS3_USLEEP_HIST`) (runtime-only, not lift-hashed). |
 | 21 | `ps3recomp-lbp-bisect.patch` | vulkan | Pipeline-bisect cuts (`PS3RECOMP_BISECT=skipdraw,skiptex,skipengine`) + STATS `eng=`/`vrec=`/`drain=` fields behind `PS3RECOMP_VK_STATS` (runtime-only, Vulkan-only). |
 | 22 | `ps3recomp-lbp-bisecttestfix.patch` | vulkan | CI fix for 21: `tools/test_rsx_immediate_vertices.py` compiles `rsx_draw_engine.c` on its own, so it must also compile `libs/video/rsx_bisect.c` (was: undefined reference `rsx_bisect_on`, 67 pass / 1 fail). Tooling only, no runtime effect. |
+| 23 | `ps3recomp-lbp-fmodlift.patch` | both | Opt-in FMOD DSP plugin lift path (`PS3_FMOD_LIFT=1`): resolve a plugin's lifted functions through its recorded runtime LS base, gate them on byte equality of the bytes the game actually put in local store **and** on a base confirmed by a full-region load, refuse the image id the runtime reserves for taskset policy code, and print `[FMODLIFT] lifted=N interp=N` per second with the last PC served. Bisect knobs `PS3_FMOD_LIFT_ONLY` / `_MAX` / `_CONFIRM` / `_HEARTBEAT`. Off by default (no behaviour change); runtime-only, not lift-hashed. See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -210,3 +211,143 @@ Patches 13-15 in `out/` are the merge-ready versions:
 - **How to disable / roll back:** delete the `apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch"` line, its entry in `VK_PATCH_HASH`, the sentinel line, and this entry — i.e. roll back patch 21 and 22 together. No env knob: the fix is not a behaviour switch.
 - **Review state:** reviewed mechanically (patch applies in stack order through `make patch-check`, `bash -n` clean, sentinel PASS). Checks run on Linux: the single fixture `tools/test_rsx_immediate_vertices.py` FAILed before the patch (undefined reference `rsx_bisect_on`), PASS after (158 checks, 0 FAIL); full `make ci-tests` back to `68 pass / 0 fail / 3 skip` (71 total). NOT run on Windows (`os.name == "nt"` => the test skips there by design).
 
+
+## ps3recomp-lbp-fmodlift (patch 23; runtime, shared SPU dispatch; opt-in FMOD plugin lift path)
+
+Adds `runtime/spu/spu_fmod_lift.c` + `runtime/spu/spu_fmod_lift.h` and four hooks in
+`runtime/spu/spu_channels.c` (include, `spu_lifted_lookup`, `spu_indirect_branch`,
+`spu_overlay_note_get`). Off unless `PS3_FMOD_LIFT=1` (`ps3_env_flag_on`, so `PS3_FMOD_LIFT=0`
+means off exactly like every other knob): every hook is one cached-int test, so a build
+without the knob behaves exactly as before. The `spu_lifted_lookup` hook is LAST, after the
+existing ownership order (resident code slots, resident overlay, own image id): byte equality
+of a code region cannot identify which program is resident there, so a plugin must not win
+over a resident owner. The taskset-syscall special case at LS 0xA70 is checked before the
+lookup order, so that path is unchanged.
+
+Why it is needed: LBP's FMOD mixer SPU (image 4 in the logs) streams each DSP plugin
+ELF into local store and applies the SCE `.fixup` itself, so the base a plugin runs at
+is chosen at load time. The lifter bakes absolute local-store addresses into the
+generated functions (`spu_ila` targets, `spu_ls_read` offsets), so lifting at base 0 --
+what `relift_spu.sh` does -- can never serve a plugin that lands in the DSP region
+(LS 0x25000-0x36000 on this disc), which is why every DSP plugin still runs on the
+interpreter (`SPU_INTERP_UNLIFTED`). Two things are missing: the mixer context's
+`image_id` is the mixer's own, so a lookup at a plugin address misses; and the lift
+must be done at the base the game uses.
+
+The gate (the safety part): a plugin's lifted functions are refused unless the bytes
+now in local store at the base the plugin was lifted at hash (FNV-1a-64, the same
+function as `spu_workload_fingerprint`) to the hash of the bytes that were lifted. A
+plugin loaded at a different base, or whose bytes were patched after the copy, fails
+the gate and stays on the interpreter, so a lookup can never serve a function from a
+different program (issue #59 class). Re-evaluated when a GET writes inside a plugin
+region; the per-instruction cost is the cached state test.
+
+Two rules the first run with the knob on showed to be necessary (stalled at t=10 s; finding
+`FMODLIFT-1`, full write-up in the worker's scratch `HANG_ANALYSIS.md`, to be moved to
+`docs/DISCREPANCIES.md` when that file is created):
+
+* a plugin is served only after a **full-region load confirmed its base**
+  (`PS3_FMOD_LIFT_CONFIRM`, default 1). Byte equality proves bytes, not which program
+  staged them, not its data segment, and not the `.fixup` state; a partial write can leave
+  a region byte-equal by chance while a different program owns it. On the stall run the one
+  plugin served by the lift had no "base confirmed" line -- it was accepted from a cached
+  hash decision, which is exactly the case this rule closes.
+* image ids below 64 are the runtime's own namespace and are refused at registration. Two of
+  them carry runtime-side semantics that are not in the plugin's bytes:
+  `SPU_RESOLVER_ONLY_IMAGE_ID` (23) needs the full resolver's r4 fixup, and image 22 is the CRI
+  task runner whose taskset syscall is serviced by `spu_spurs_taskset_syscall`
+  (`spu_channels.c`); the exit decode that signals a task completion only runs when *no* lifted
+  function is found. `spu_lookup` keys on (address, id) only, so a plugin sharing an id with a
+  runtime image cannot be told apart from it (issue #59 class). `tools/lbp_fmod_bases.py` now
+  numbers plugins with `FMOD_ID_BASE = 64`, so `spu_0022_at_00830B00` registers as 86 instead of
+  23; with that change, the stall run would have served zero lifted dispatches.
+* recorded regions can overlap (`plugin_at()` takes the first registration), so a dispatch in an
+  overlap is attributed ambiguously; the overlap is printed once at registration.
+
+The semantic difference itself is not fixed by these gates. Proposal for a shared-runtime patch
+(not applied here, needs review; this environment cannot run the game): when a `stop` is reached
+inside a region owned by a gated plugin, decode it as a task completion -- signal the task's event
+flag -- instead of only setting `SPU_STATUS_STOPPED_BY_STOP` (`spu_stop()` sets status and returns
+and signals nothing), and make the id-keyed taskset behaviour depend on the registry entry rather
+than on a hard-coded image number. Until that exists the confirm-required rule is the safe
+behaviour and the lift stays a performance experiment.
+
+Bisect knobs, all read once and cached, all empty/off by default:
+`PS3_FMOD_LIFT_ONLY=<ids>` (allowlist of image ids the lift may serve),
+`PS3_FMOD_LIFT_MAX=<N>` (serve at most N lifted dispatches, then the interpreter takes every
+plugin dispatch), `PS3_FMOD_LIFT_CONFIRM=<0|1>`, and `PS3_FMOD_LIFT_HEARTBEAT=<sec>` (print the
+counters even when nothing moved, plus the last PC the lift served and the last PC that went to
+the interpreter, capped at 30 lines). They exist so a stall can be attributed to one plugin and
+bisected without a rebuild.
+
+Counters, per second (`[FMODLIFT] lifted=N interp=N`, deltas): dispatches in a plugin
+region served by lifted code vs handed to the interpreter. A plugin whose gate fails
+can only ever show up in `interp`, so the line is how a recorded base is confirmed or
+falsified on a real run. Per-plugin gate decisions and any base mismatch are printed
+once. Counters and the per-plugin state/seen marks are `__atomic_*` (RELAXED) because SPU
+dispatch runs on several host workers on the 4-core target; the print itself is not locked,
+which is acceptable for a per-second diagnostic line.
+
+Per-second window (`mono_ns()`), portable: QueryPerformanceCounter with a cached frequency
+under `#ifdef _WIN32` (`<windows.h>` included only there), same shape as `ub_now_us()` in
+`runtime/syscalls/sys_timer.c` -- seconds plus remainder so multiplying by 1e9 cannot
+overflow a 64-bit tick count; `clock_gettime(CLOCK_MONOTONIC)` with `<time.h>` elsewhere.
+The first version used `clock_gettime` unguarded and failed a real clang-cl build
+(`call to undeclared function 'clock_gettime'`, `undeclared identifier 'CLOCK_MONOTONIC'`);
+the file and hooks were then read through for other POSIX-only calls (`unistd.h`,
+`ssize_t`, `strcasecmp`, `pthread`, non-atomic counter races) and none remain.
+
+Status of the bases (`tools/lbp_fmod_bases.py`): measured from runtime LS dumps in
+`logs/` (the interpreter's per-miss diagnostic), matched against the recovered ELFs
+through the ELF32 *program headers* (the section-header fields on these ELFs are
+scrambled). Eight plugins have bases; only four have two or more agreeing probes. The
+ranges those bases imply overlap inside a single run (`spu_0022` at 0x25180 spans
+0x25200-0x26FD0 while a `spu_0015` probe at 0x25428 puts it at 0x25360), so a base is
+a load-time choice, not a game constant: **the bases are unproven until the gate
+confirms them on a run**, and 15 plugins have no runtime evidence at all. Nothing in
+this patch depends on a base being right -- a wrong base costs performance, never
+correctness.
+
+How to update the table: `python3 tools/lbp_fmod_bases.py` prints the evidence table
+and the per-plugin gate hash; `--machine` feeds `tools/lbp_fmod_lift.sh` (run after
+`relift_spu.sh` in the lift stage, called by `dist-win.sh`), which re-lifts each plugin
+at its recorded base and emits `src/spu_gen/fmod_register.c`. The tool prints addresses,
+sizes and hashes only, never game bytes.
+
+Disable / roll back: unset `PS3_FMOD_LIFT` (the default). To remove the change entirely,
+drop the `apply_patch ... ps3recomp-lbp-fmodlift.patch` line in `dist-win.sh` and the
+`lbp_fmod_lift.sh` call in the lift block; nothing else in the stack depends on it.
+Not in `PATCH_HASH` or `VK_PATCH_HASH` (runtime-only, changes no lifted output).
+
+Test: `tools/fmod_gate_test.c` (`make fmod-gate-test`) is a synthetic gate test with
+no game data: it drives the gate directly and checks the safety property -- byte-equal
+with no confirmed base is refused while `PS3_FMOD_LIFT_CONFIRM` is on and served when it is
+off, a partial write invalidates the cached verdict, bytes identical to the lifted bytes at a
+confirmed base are accepted, the same bytes at a different base are not served, an id in the
+runtime's own namespace (< 64) is refused at registration even when its bytes match, the
+allowlist and the cap are honoured, each bisect knob is read once and cached (the accessors match
+the environment), and the hooks are inert when the knob is off. The test keeps its own model of
+each plugin's state, so the expectations come from what the test did rather than from reading the
+code. The runner runs it in seven passes (knob unset, knob `0`, knob `1`, `+ONLY=65`, `+MAX=1`,
+`+CONFIRM=0`, `+HEARTBEAT=5`): 47 checks, 47 pass, 0 fail (2026-12-17; 8 checks over three passes
+in round 1).
+
+Review state: unreviewed (NSSubMono, 2026-12-17; round 2 adds the last hook order, the
+confirmed-base rule, the reserved taskset image id, the bisect knobs and the per-second
+last-served-PC line). Verified: `make patch-check` PASS
+(patch 23 applies in stack order; the pre-existing `makefile-dist-win.patch` WARN is
+unrelated), `clang -fsyntax-only -Wall -Wextra` on the new TU and on `spu_channels.c`
+(5 warnings, all pre-existing in `spu_dma.h`), `bash -n` on the lift step and the test
+runner, `make fmod-gate-test` 47 checks / 0 fail over seven passes (round 2; 8 checks over
+three passes in round 1), a
+`clang --target=x86_64-pc-windows-msvc -fsyntax-only -Wall -Wextra` check of the new TU and
+of `spu_channels.c` against the xwin MSVC/SDK headers (clean for this patch; the only
+warnings are pre-existing, plus the project-wide `getenv` deprecation in `spu_context.h`; the
+include set needs `xwin sdk/include/shared` as well as `ucrt` and `um`, because
+`winapifamily.h` lives there — the round-1 check missed it), a `python3 ast.parse` of
+`tools/lbp_fmod_bases.py` plus a `--machine` run (ids 65, 69, 70, 71, 72, 79, 85, 86), and a dry
+run of the lift step over the
+recovered ELFs (8 plugins re-lifted at their recorded bases; the emitted
+`fmod_register.c` and a generated TU compile cleanly with clang). NOT run: a real game
+run, so no gate decision has ever been made on the bytes the game really loads and no
+`[FMODLIFT]` line has been produced by the game.

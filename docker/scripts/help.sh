@@ -59,6 +59,12 @@ Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
                             patched tree (built by `make patch-check`) with
                             CI=1; prints `N pass, M fail, K skip` (0 tests =
                             FAIL). No docker.
+  make fmod-gate-test       Compile and run the synthetic FMOD plugin gate test
+                            (tools/fmod_gate_test.c) against the patched tree:
+                            byte-equality gate decisions, knob-off inertness, the
+                            confirmed-base rule, the allowlist and the cap. Seven passes
+                            (knob unset, 0, 1, +ONLY=65, +MAX=1, +CONFIRM=0, +HEARTBEAT=5).
+                            No docker, no game data, no game run.
 
 Build knobs (see docker/README.md):
   LBP_TMPFS=1               (default) build in a tmpfs work tree at /tmp
