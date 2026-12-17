@@ -182,12 +182,17 @@ rem   PS3_SETWAITFLIP=legacy|pump|block: cellGcmSetWaitFlip wait strategy.
 rem   legacy = today's 64 x Sleep(1) wait forcing DONE; pump = the same bounded
 rem   wait but calls ppu_gcm_pump() each iteration and exits as soon as the flip
 rem   is DONE; block = blocking wait on a flip-done event (100 ms safety timeout,
-rem   no polling). PS3_VBLANK_HZ=<30..240>: vblank beat rate (default 60); when
-rem   set the ticker schedules on QPC instead of the 15.6 ms GetTickCount64
-rem   lattice. PS3_FLIP_IMMEDIATE=1: flip status becomes DONE at request time
-rem   (experiment only). PS3_USLEEP0_NAP_US=<10..5000>: override the 50 us
-rem   usleep(0) streak nap (only with PS3_USLEEP0_YIELD=1; default 50). The
-rem   active settings are printed once at startup in a "[PACE] knobs ..." line.
+rem   no polling; the timeout is longer than the legacy 64 ms so another guest
+rem   thread's HLE pump can deliver a pending flip before DONE is forced).
+rem   PS3_VBLANK_HZ=<30..240>: vblank beat rate; legacy default is 16 ms
+rem   (~62.5 Hz, the old "60 Hz"); when set the ticker schedules on QPC instead
+rem   of the 15.6 ms GetTickCount64 lattice. Garbage/negative values warn once
+rem   and keep the legacy beat. PS3_FLIP_IMMEDIATE=1: flip status becomes DONE
+rem   at request time (experiment only; skipped when GCM_FLIPCB_ONTICK=1 so the
+rem   on-tick flip callback is not lost). PS3_USLEEP0_NAP_US=<10..5000>: override
+rem   the 50 us usleep(0) streak nap (only with PS3_USLEEP0_YIELD=1; default 50).
+rem   The active settings are printed once at startup in a "[PACE] knobs ..."
+rem   line only when a knob is non-default or PS3_PACE_STATS is on.
 rem   Examples (one per run; remove "rem " or type them before launching):
 rem set "PS3_SETWAITFLIP=pump"
 rem set "PS3_VBLANK_HZ=120"

@@ -1,20 +1,18 @@
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 5350169..02eb370 100644
+index 5350169..b514b36 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
-@@ -74,7 +74,65 @@ static u64 get_timestamp_ns(void)
- 
- static int  s_gcm_initialized = 0;
+@@ -76,6 +76,86 @@ static int  s_gcm_initialized = 0;
  static u32  s_flip_mode   = CELL_GCM_DISPLAY_VSYNC;
--static u32  s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
-+static volatile u32 s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
-+
+ static u32  s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+ 
 +/* ps3recomp-lbp-paceknobs experiment knobs (all default legacy/off):
 + *   PS3_SETWAITFLIP=legacy|pump|block  -- cellGcmSetWaitFlip wait strategy
 + *   PS3_FLIP_IMMEDIATE=1               -- flip status DONE at request time
 + *   PS3_VBLANK_HZ=<30..240>            -- ticker beat rate (boot_main.cpp)
 + *   PS3_USLEEP0_NAP_US=<us>            -- usleep(0) streak nap (sys_timer.c)
-+ * Parsed once per process; the active settings are printed once at startup. */
++ * Parsed once per process; active settings are printed once at startup only
++ * when at least one is non-default (or PS3_PACE_STATS is on). */
 +int cellGcm_pace_setwaitflip_mode(void)
 +{
 +    static int mode = -1;
@@ -42,6 +40,20 @@ index 5350169..02eb370 100644
 +    return on;
 +}
 +
++/* Atomic accessors for s_flip_status: the flip status is read and written by
++ * several guest/host threads and paired with the block-mode event. Release on
++ * store (before SetEvent) and acquire on load (after ResetEvent) keep the
++ * handshake correct on weak-memory ports (aarch64), not just x86. */
++static u32 gcm_flip_status_load(void)
++{
++    return __atomic_load_n(&s_flip_status, __ATOMIC_ACQUIRE);
++}
++
++static void gcm_flip_status_store(u32 st)
++{
++    __atomic_store_n(&s_flip_status, st, __ATOMIC_RELEASE);
++}
++
 +/* Block-mode SetWaitFlip completion event: one manual-reset event, created
 + * lazily on the first block-mode wait (no per-call allocation). Signalled
 + * whenever s_flip_status becomes DONE. */
@@ -57,7 +69,7 @@ index 5350169..02eb370 100644
 +    if (__atomic_compare_exchange_n(&s_flip_done_event, &prev, nw, 0,
 +                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 +        return nw;
-+    CloseHandle(nw);
++    CloseHandle(nw);   /* lost the first-use race: close the duplicate */
 +    return prev;
 +}
 +
@@ -66,18 +78,28 @@ index 5350169..02eb370 100644
 +    HANDLE ev = __atomic_load_n(&s_flip_done_event, __ATOMIC_ACQUIRE);
 +    if (ev) SetEvent(ev);
 +}
- 
++
++/* Block-mode safety timeout. The legacy loop polls 64 x Sleep(1) (~64 ms); the
++ * block wait has no polls and only counts as forced when this timeout expires,
++ * so it is set above the legacy bound to give a pending flip delivered by
++ * another guest thread's HLE pump time to land before forcing DONE. `forced`
++ * in the [PACE] waitflip_forced/s counter includes these timeouts. */
++#define GCM_WAITFLIP_BLOCK_TIMEOUT_MS 100u
++
  /* Count of guest flip requests (SetFlipCommand / SetPrepareFlip). The present
   * loop uses this as the frame boundary: presenting only when a flip arrived
-@@ -473,6 +531,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+  * keeps partially-drained frames off screen (the ticker otherwise presents on
+@@ -472,7 +552,8 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+     s_user_handler = NULL;
      s_second_v_handler = NULL;
      s_last_flip_time = get_timestamp_ns();
-     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+-    s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++    gcm_flip_status_store(CELL_GCM_FLIP_STATUS_DONE);
 +    gcm_flip_done_signal();
      s_flip_mode = CELL_GCM_DISPLAY_VSYNC;
      s_debug_level = CELL_GCM_DEBUG_LEVEL0;
      s_vblank_count = 0;
-@@ -612,6 +671,7 @@ void cellGcmSetFlipMode(u32 mode)
+@@ -612,6 +693,7 @@ void cellGcmSetFlipMode(u32 mode)
  
  /* NID: 0xC44D8F34 */
  extern unsigned long long ps3_qpc_us(void);
@@ -85,62 +107,94 @@ index 5350169..02eb370 100644
  void cellGcmSetWaitFlip(void)
  {
      /* Block until the pending flip completes (the present thread marks it done
-@@ -623,9 +683,43 @@ void cellGcmSetWaitFlip(void)
+@@ -623,10 +705,45 @@ void cellGcmSetWaitFlip(void)
  #endif  /* elsewhere: runtime/platform/win32_compat.h */
      const int pace = pace_stats_enabled();
      const unsigned long long t0 = pace ? ps3_qpc_us() : 0;
 -    for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++)
 -        Sleep(1);
 -    const int forced = (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING);
+-    s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
 +    const int mode = cellGcm_pace_setwaitflip_mode();   /* cached; 0 legacy */
 +    int forced = 0;
 +    if (mode == 1) {
 +        /* pump: same bounded wait, but run ppu_gcm_pump each iteration so a
 +         * pending flip completes here and the wait exits as soon as it is DONE.
 +         * ppu_gcm_pump's re-entry guard makes the call safe from guest code. */
-+        for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++) {
++        for (int i = 0; i < 64 && gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING; i++) {
 +            ppu_gcm_pump();
-+            if (s_flip_status != CELL_GCM_FLIP_STATUS_WAITING) break;
++            if (gcm_flip_status_load() != CELL_GCM_FLIP_STATUS_WAITING) break;
 +            Sleep(1);
 +        }
-+        forced = (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING);
++        forced = (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING);
 +    } else if (mode == 2) {
-+        /* block: one blocking wait on the flip-done event, 100 ms safety
-+         * timeout, no polling. */
-+        if (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING) {
++        /* block: one blocking wait on the flip-done event, safety timeout above
++         * (no polling). */
++        if (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING) {
 +            HANDLE ev = gcm_flip_done_event();
 +            if (ev) {
 +                ResetEvent(ev);
-+                if (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING) {
++                if (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING) {
 +                    ppu_gcm_pump();
-+                    if (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING &&
-+                        WaitForSingleObject(ev, 100) != WAIT_OBJECT_0)
++                    if (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING &&
++                        WaitForSingleObject(ev, GCM_WAITFLIP_BLOCK_TIMEOUT_MS) != WAIT_OBJECT_0)
 +                        forced = 1;
 +                }
 +            } else {
 +                /* Event creation failed: bounded legacy-style fallback. */
-+                for (int i = 0; i < 100 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++)
++                for (int i = 0; i < (int)GCM_WAITFLIP_BLOCK_TIMEOUT_MS &&
++                                    gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING; i++)
 +                    Sleep(1);
-+                forced = (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING);
++                forced = (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING);
 +            }
 +        }
 +    } else {
-+        for (int i = 0; i < 64 && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING; i++)
++        for (int i = 0; i < 64 && gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING; i++)
 +            Sleep(1);
-+        forced = (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING);
++        forced = (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING);
 +    }
-     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++    gcm_flip_status_store(CELL_GCM_FLIP_STATUS_DONE);
      if (pace) pace_stats_waitflip(ps3_qpc_us() - t0, forced);
  }
-@@ -769,6 +863,7 @@ void ppu_gcm_pump(void)
+ 
+@@ -642,7 +759,7 @@ void cellGcmResetFlipStatus(void)
+       if (getenv("FLIP_DBG") && n++ < 12)
+           fprintf(stderr, "[FLIP] ResetFlipStatus%c", 10); }
+     if (pace_stats_enabled()) pace_stats_add(PACE_RESETFLIP, 1);
+-    s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
++    gcm_flip_status_store(CELL_GCM_FLIP_STATUS_WAITING);
+ }
+ 
+ /* NID: 0xE315A0B2 */
+@@ -655,7 +772,7 @@ u32 cellGcmGetFlipStatus(void)
+      * beat) completes pending flips. The old self-completing version made
+      * every wait-for-flip loop exit on its first poll, so titles ran
+      * completely unpaced (wave: 95 fps with a fixed-dt simulation). */
+-    const u32 st = s_flip_status;
++    const u32 st = gcm_flip_status_load();
+     if (pace_stats_enabled()) {
+         pace_stats_add(PACE_FLIPSTATUS_POLLS, 1);
+         pace_stats_add(st == CELL_GCM_FLIP_STATUS_DONE ? PACE_FLIPSTATUS_DONE
+@@ -768,7 +885,8 @@ void ppu_gcm_pump(void)
+                            0, 0, 0, 0, 0, 0, 0);
      }
      if (p & 2) {
-         s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+-        s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++        gcm_flip_status_store(CELL_GCM_FLIP_STATUS_DONE);
 +        gcm_flip_done_signal();   /* wake a block-mode SetWaitFlip waiter */
          if (pace_stats_enabled()) pace_stats_add(PACE_FLIP_DONE, 1);
          if (s_flip_handler_opd && g_ps3_guest_caller) {
              ydkj_restore_handler_opd(s_flip_handler_opd, s_flip_handler_code);
-@@ -2477,8 +2572,17 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+@@ -805,7 +923,7 @@ void cellGcmTickVBlank(void)
+ void cellGcmTickFlip(void)
+ {
+     if (pace_stats_enabled()) pace_stats_add(PACE_TICKFLIP, 1);
+-    if (s_flip_status == CELL_GCM_FLIP_STATUS_WAITING)
++    if (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING)
+         GCM_PENDING_SET(2);
+ }
+ 
+@@ -2477,8 +2595,19 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
          s_flip_request_count++;
      }
      /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
@@ -149,43 +203,51 @@ index 5350169..02eb370 100644
 +     * until the present thread's cellGcmTickFlip marks it done (vsync).
 +     * PS3_FLIP_IMMEDIATE=1 completes the flip at request time instead (an
 +     * experiment knob; cellGcmTickFlip still gates on WAITING, so no pending
-+     * flip bits accumulate). */
-+    if (cellGcm_pace_flip_immediate()) {
-+        s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++     * flip bits accumulate). GCM_FLIPCB_ONTICK=1 titles receive their flip
++     * callback only from cellGcmTickFlip's pending bit 2, which a DONE flip
++     * never sets, so immediate mode is skipped for them to keep the callback. */
++    if (cellGcm_pace_flip_immediate() && !gcm_flipcb_on_tick_only()) {
++        gcm_flip_status_store(CELL_GCM_FLIP_STATUS_DONE);
 +        gcm_flip_done_signal();
 +        if (pace_stats_enabled()) pace_stats_add(PACE_FLIP_DONE, 1);
 +    } else {
-+        s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
++        gcm_flip_status_store(CELL_GCM_FLIP_STATUS_WAITING);
 +    }
      s_last_flip_time = get_timestamp_ns();
  
      /* Invoke via OPD resolution, not a raw call into guest code.
-@@ -2588,6 +2692,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
+@@ -2587,7 +2716,8 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
+     printf("[cellGcmSys] SetPrepareFlip(bufferId=%u)\n", bufferId);
  
      gcm_set_current_display_buffer(bufferId);
-     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+-    s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++    gcm_flip_status_store(CELL_GCM_FLIP_STATUS_DONE);
 +    gcm_flip_done_signal();
      s_flip_request_count++;
      s_last_flip_time = get_timestamp_ns();
  
-@@ -3362,6 +3467,7 @@ void cellGcmTerminate(void)
+@@ -3361,7 +3491,8 @@ void cellGcmTerminate(void)
+ 
      s_gcm_initialized = 0;
      s_flip_mode   = CELL_GCM_DISPLAY_VSYNC;
-     s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
+-    s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++    gcm_flip_status_store(CELL_GCM_FLIP_STATUS_DONE);
 +    gcm_flip_done_signal();
      s_debug_level = CELL_GCM_DEBUG_LEVEL0;
      s_vblank_count = 0;
      s_io_map_reserved = 0;
-@@ -3550,6 +3656,7 @@ s32 cellGcmSetFlipImmediate(u32 bufferId)
+@@ -3549,7 +3680,8 @@ s32 cellGcmSetFlipImmediate(u32 bufferId)
+ /* Set flip status directly */
  void cellGcmSetFlipStatus(u32 status)
  {
-     s_flip_status = status;
+-    s_flip_status = status;
++    gcm_flip_status_store(status);
 +    if (status == CELL_GCM_FLIP_STATUS_DONE) gcm_flip_done_signal();
  }
  
  /* Store graphics handler callback */
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index 77d39a6..f4ef6fe 100644
+index 77d39a6..4fdfd6d 100644
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
 @@ -53,6 +53,13 @@
@@ -202,66 +264,99 @@ index 77d39a6..f4ef6fe 100644
  uint32_t ppu_load_elf(const char* path);
  void     ppu_recomp_register(void);
  void     ppu_hle_init(void);
-@@ -1116,6 +1123,27 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+@@ -1116,6 +1123,62 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
  
  extern "C" const char* cellGame_get_title(void);   /* PARAM.SFO TITLE, for the caption */
  
 +/* ps3recomp-lbp-paceknobs: PS3_VBLANK_HZ=<30..240>. Unset/empty/0 returns 0
-+ * and keeps the legacy 60 Hz schedule on GetTickCount64 (next_tick += 16,
-+ * 15.6 ms lattice). A set value returns the clamped rate and switches the
-+ * ticker to a QPC-microsecond deadline (1000000/hz us). Cached once. */
++ * and keeps the legacy schedule on GetTickCount64 (next_tick += 16, 15.6 ms
++ * lattice ~62.5 Hz). A positive integer is clamped to 30..240 and switches the
++ * ticker to a QPC-microsecond deadline (1000000/hz us); garbage/negative
++ * values warn once and fall back to legacy. Cached once. */
 +static int pace_vblank_hz(void)
 +{
 +    static int read = 0;
 +    static int hz = 0;
 +    if (!read) {
 +        const char* e = getenv("PS3_VBLANK_HZ");
-+        if (e && *e && *e != '0') {
-+            long v = strtol(e, NULL, 10);
-+            if (v < 30)  v = 30;
-+            if (v > 240) v = 240;
-+            hz = (int)v;
++        if (e && *e) {
++            if (e[0] == '0' && e[1] == '\0') {
++                hz = 0;   /* explicit 0 = legacy */
++            } else {
++                char* end = NULL;
++                long v = strtol(e, &end, 10);
++                if (end == e || *end != '\0' || v <= 0) {
++                    ps3_log_errf("[PACE] PS3_VBLANK_HZ='%s' is not a positive integer;"
++                                 " keeping the legacy 16 ms (~62.5 Hz) beat\n", e);
++                } else {
++                    if (v < 30)  v = 30;
++                    if (v > 240) v = 240;
++                    hz = (int)v;
++                }
++            }
 +        }
 +        read = 1;
 +    }
 +    return hz;
 +}
 +
++/* QPC beat interval in microseconds for a positive PS3_VBLANK_HZ, else 0. */
++static unsigned long long pace_vblank_interval_us(int hz)
++{
++    return hz > 0 ? (1000000ULL / (unsigned long long)hz) : 0ULL;
++}
++
++/* One ticker beat check/advance: returns 1 when a beat is due at (now_t,
++ * now_us) for the selected clock (qpc 0 = legacy GetTickCount64 ms, 1 = QPC
++ * us), advancing the deadline by one interval. Callers bound the catch-up. */
++static int pace_vblank_next_due(int qpc, ULONGLONG now_t,
++                                unsigned long long now_us,
++                                ULONGLONG* next_t, unsigned long long* next_us,
++                                unsigned long long interval_us)
++{
++    if (qpc) {
++        if ((long long)(now_us - *next_us) < 0) return 0;
++        *next_us += interval_us;
++        return 1;
++    }
++    if ((long long)(now_t - *next_t) < 0) return 0;
++    *next_t += 16;                 /* legacy ~60 Hz (15.6 ms GetTickCount64) */
++    return 1;
++}
++
  static DWORD WINAPI vblank_ticker(LPVOID)
  {
      ps3_thread_claim("vblank/draw", 0);
-@@ -1172,7 +1200,12 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+@@ -1172,7 +1235,11 @@ static DWORD WINAPI vblank_ticker(LPVOID)
       * window DXGI Present throttles hard, which previously stalled these ticks and
       * paced the game's main loop to ~0.5fps. Drive the ticks off REAL elapsed time
       * and catch up in a bounded burst so present latency never slows the game. */
 +    const int vblank_hz = pace_vblank_hz();
 +    const int vblank_qpc = (vblank_hz > 0);
-+    const unsigned long long vblank_interval_us =
-+        vblank_qpc ? (1000000ULL / (unsigned long long)vblank_hz) : 0ULL;
++    const unsigned long long vblank_interval_us = pace_vblank_interval_us(vblank_hz);
      ULONGLONG next_tick = GetTickCount64();
 +    unsigned long long next_tick_us = vblank_qpc ? ps3_qpc_us() : 0ULL;
      for (;;) {
          /* Was Sleep(4). The FIFO kick event existed, was signalled on a dry
           * fence queue, and had no waiter -- so a guest starved for `get` or a
-@@ -1181,8 +1214,10 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+@@ -1181,8 +1248,11 @@ static DWORD WINAPI vblank_ticker(LPVOID)
           * does. */
          cellGcm_fifo_kick_wait(4);
          ULONGLONG now = GetTickCount64();
 +        const unsigned long long now_us = vblank_qpc ? ps3_qpc_us() : 0ULL;
          int fired = 0;
 -        while ((long long)(now - next_tick) >= 0 && fired < 240) {
-+        while ((vblank_qpc ? ((long long)(now_us - next_tick_us) >= 0)
-+                           : ((long long)(now - next_tick) >= 0)) && fired < 240) {
++        while (fired < 240 &&
++               pace_vblank_next_due(vblank_qpc, now, now_us,
++                                    &next_tick, &next_tick_us, vblank_interval_us)) {
              cellGcmTickVBlank();
              cellGcmTickFlip();
              if (pace_stats_enabled()) pace_stats_add(PACE_BEATS, 1);
-@@ -1202,10 +1237,14 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+@@ -1202,10 +1272,12 @@ static DWORD WINAPI vblank_ticker(LPVOID)
               * Doing it here (not after present) keeps those fences advancing at 60Hz
               * even when present() throttles on a hidden/occluded window. */
              if (rsx_ok) cellGcm_rsx_process_fifo();
 -            next_tick += 16;                 /* ~60 Hz */
-+            if (vblank_qpc) next_tick_us += vblank_interval_us;
-+            else            next_tick += 16;                 /* ~60 Hz */
              fired++;
          }
 -        if (fired >= 240) next_tick = now;   /* fell too far behind -> resync */
@@ -272,35 +367,43 @@ index 77d39a6..f4ef6fe 100644
          /* Drain at the outer ~4ms cadence too (not just the 16ms tick):
           * titles fence EVERY render pass on an RSX label the drain writes;
           * at 16ms per fence wave's six passes paced the guest to ~7 fps.
-@@ -1889,6 +1928,17 @@ int main(int argc, char** argv)
+@@ -1889,6 +1961,24 @@ int main(int argc, char** argv)
      ps3_log_configure_stdio(s_log_stdout_buf, sizeof s_log_stdout_buf);
      ps3_log_async_start();   /* PS3RECOMP_LOG_ASYNC (default on): batched stderr */
      (void)ps3_log_level();
 +    /* ps3recomp-lbp-paceknobs: print the active frame-pacing experiment knob
-+     * settings once at startup (all default to the legacy behaviour). */
++     * settings once at startup, but ONLY when at least one knob is non-default
++     * or PS3_PACE_STATS is on, so a run with nothing set keeps the exact old
++     * output (byte-identical default path). */
 +    {
 +        const int vhz = pace_vblank_hz();
-+        ps3_log_errf("[PACE] knobs setwaitflip=%s vblank_hz=%d vblank_sched=%s"
-+                     " flip_immediate=%d usleep0_nap_us=%llu\n",
-+                     cellGcm_pace_setwaitflip_name(),
-+                     vhz > 0 ? vhz : 60, vhz > 0 ? "qpc" : "legacy",
-+                     cellGcm_pace_flip_immediate(),
-+                     ps3_usleep0_nap_us());
++        const int swf = cellGcm_pace_setwaitflip_mode();
++        const int fi  = cellGcm_pace_flip_immediate();
++        const unsigned long long nap = ps3_usleep0_nap_us();
++        if (swf != 0 || vhz > 0 || fi != 0 || nap != 50ULL ||
++            ps3_env_flag_on("PS3_PACE_STATS")) {
++            ps3_log_errf("[PACE] knobs setwaitflip=%s vblank_hz=%d vblank_sched=%s"
++                         " flip_immediate=%d usleep0_nap_us=%llu\n",
++                         cellGcm_pace_setwaitflip_name(),
++                         vhz > 0 ? vhz : 60, vhz > 0 ? "qpc" : "legacy",
++                         fi, nap);
++        }
 +    }
  
      /* <PPU ELF> [--username NAME] [--psnr host[:port]], flags in any order. */
      const char* elf = NULL;
 diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
-index dc37ed1..5ed38b1 100644
+index dc37ed1..bd0fddd 100644
 --- a/runtime/syscalls/sys_timer.c
 +++ b/runtime/syscalls/sys_timer.c
-@@ -445,6 +445,29 @@ static void uh_print_window(void)
+@@ -445,6 +445,30 @@ static void uh_print_window(void)
  #define U0_YIELD_STREAK_N   2000u   /* consecutive usec==0 calls on one thread */
  #define U0_STREAK_SLEEP_US  50ULL   /* bounded nap at the end of a long streak */
  
 +/* ps3recomp-lbp-paceknobs: PS3_USLEEP0_NAP_US=<us> overrides the streak nap
-+ * above (default/unset/0 = 50, clamped 10..5000). Parsed once; only has an
-+ * effect when PS3_USLEEP0_YIELD is on (u0_zero_call is its only caller). */
++ * above (default/unset/0 = 50, clamped 10..5000; parse failures keep 50).
++ * Parsed once; only has an effect when PS3_USLEEP0_YIELD is on (u0_zero_call
++ * is its only caller). */
 +unsigned long long ps3_usleep0_nap_us(void)
 +{
 +    static int read = 0;
@@ -310,7 +413,7 @@ index dc37ed1..5ed38b1 100644
 +        if (e && *e) {
 +            char* end = NULL;
 +            long v = strtol(e, &end, 10);
-+            if (end != e && v > 0) {
++            if (end != e && *end == '\0' && v > 0) {
 +                nap = (unsigned long long)v;
 +                if (nap < 10ULL)   nap = 10ULL;
 +                if (nap > 5000ULL) nap = 5000ULL;
@@ -324,7 +427,7 @@ index dc37ed1..5ed38b1 100644
  static int s_u0_read = 0;
  static int s_u0_on   = 0;
  
-@@ -494,7 +517,7 @@ static void u0_real_sleep(uint64_t usec)
+@@ -494,7 +518,7 @@ static void u0_real_sleep(uint64_t usec)
  static void u0_zero_call(void)
  {
      if (++s_u0_streak >= U0_YIELD_STREAK_N) {
@@ -335,24 +438,30 @@ index dc37ed1..5ed38b1 100644
          u0_host_yield();
 diff --git a/tools/test_paceknobs.py b/tools/test_paceknobs.py
 new file mode 100644
-index 0000000..a6780e8
+index 0000000..f4528cd
 --- /dev/null
 +++ b/tools/test_paceknobs.py
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,409 @@
 +#!/usr/bin/env python3
 +"""Synthetic checks for the ps3recomp-lbp-paceknobs helpers (no game data).
 +
-+Extracts the real knob parsers + SetWaitFlip wait strategies from
++Extracts the real knob parsers, flip-status/event helpers, SetWaitFlip wait
++strategies and the vblank ticker schedule helpers from
 +libs/video/cellGcmSys.c, runtime/syscalls/sys_timer.c and
 +runtime/ppu/tests/boot_main.cpp into a small host program and drives them:
 +  * parsing/clamping/defaults of PS3_SETWAITFLIP, PS3_FLIP_IMMEDIATE,
-+    PS3_VBLANK_HZ and PS3_USLEEP0_NAP_US;
++    PS3_VBLANK_HZ (incl. garbage -> legacy + one-time warning) and
++    PS3_USLEEP0_NAP_US;
 +  * PS3_SETWAITFLIP legacy (64 x Sleep(1), forced DONE), pump (calls
 +    ppu_gcm_pump each iteration, exits early on DONE) and block (one blocking
-+    event wait with a 100 ms timeout, event created lazily once).
-+Also asserts the source carries the four knob names and the startup banner.
++    event wait with a 100 ms timeout, event created lazily once, plus a
++    pump -> signal -> block-wake path);
++  * QPC vblank interval and the legacy/QPC beat due/advance schedule.
++Also asserts the source carries the four knob names, the gated startup banner
++and the atomic/ONTICK guards.
 +"""
 +import os
++import re
 +import subprocess
 +import tempfile
 +from pathlib import Path
@@ -370,12 +479,20 @@ index 0000000..a6780e8
 +                   ('PS3_USLEEP0_NAP_US', timer_src), ('PS3_VBLANK_HZ', boot_src)):
 +    assert knob in text, f'{knob} missing from its source'
 +assert '[PACE] knobs' in boot_src, 'startup [PACE] knobs banner missing from boot_main.cpp'
-+assert 'cellGcm_pace_flip_immediate()' in gcm_src, 'flip-immediate not wired in gcm_flip_request'
++assert 'ps3_env_flag_on("PS3_PACE_STATS")' in boot_src, \
++    'startup banner is not gated on a non-default knob or PS3_PACE_STATS'
++assert 'cellGcm_pace_flip_immediate() && !gcm_flipcb_on_tick_only()' in gcm_src, \
++    'flip-immediate is not wired/guarded in gcm_flip_request'
++assert 'GCM_WAITFLIP_BLOCK_TIMEOUT_MS' in gcm_src, \
++    'block-mode safety timeout constant missing'
++assert 'gcm_flip_status_load' in gcm_src and 'gcm_flip_status_store' in gcm_src, \
++    'atomic flip-status accessors missing'
++assert 'pace_vblank_next_due' in boot_src and 'pace_vblank_interval_us' in boot_src, \
++    'vblank schedule helpers missing'
 +
 +
 +def extract(src, signature):
 +    i = src.index(signature)
-+    # start at the opening brace after the signature
 +    b = src.index('{', i)
 +    depth = 0
 +    j = b
@@ -390,15 +507,22 @@ index 0000000..a6780e8
 +        j += 1
 +
 +
++timeout_def = re.search(r'#define GCM_WAITFLIP_BLOCK_TIMEOUT_MS[^\n]*', gcm_src)
++assert timeout_def, 'block-mode timeout macro definition missing'
 +parts = [
++    timeout_def.group(0),
 +    extract(gcm_src, 'int cellGcm_pace_setwaitflip_mode(void)'),
 +    extract(gcm_src, 'const char* cellGcm_pace_setwaitflip_name(void)'),
 +    extract(gcm_src, 'int cellGcm_pace_flip_immediate(void)'),
++    extract(gcm_src, 'static u32 gcm_flip_status_load(void)'),
++    extract(gcm_src, 'static void gcm_flip_status_store(u32 st)'),
 +    extract(gcm_src, 'static HANDLE gcm_flip_done_event(void)'),
 +    extract(gcm_src, 'static void gcm_flip_done_signal(void)'),
 +    extract(gcm_src, 'void cellGcmSetWaitFlip(void)'),
 +    extract(timer_src, 'unsigned long long ps3_usleep0_nap_us(void)'),
 +    extract(boot_src, 'static int pace_vblank_hz(void)'),
++    extract(boot_src, 'static unsigned long long pace_vblank_interval_us(int hz)'),
++    extract(boot_src, 'static int pace_vblank_next_due('),
 +]
 +
 +HARNESS = r'''
@@ -418,6 +542,10 @@ index 0000000..a6780e8
 +typedef void* HANDLE;
 +typedef unsigned char BOOL;
 +typedef uint32_t u32;
++typedef uint64_t ULONGLONG;
++
++static int g_log_warn;
++static void ps3_log_errf(const char* fmt, ...) { (void)fmt; g_log_warn++; }
 +
 +static inline int ps3_env_flag_on(const char* name)
 +{
@@ -425,13 +553,14 @@ index 0000000..a6780e8
 +    return e && *e && *e != '0';
 +}
 +
-+static volatile u32 s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
++static u32 s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
 +static HANDLE s_flip_done_event;
 +
 +/* event stubs (manual-reset event support only) */
 +typedef struct TestEv { int manual, signaled, refs; } TestEv;
 +static int g_event_creates, g_set_calls, g_reset_calls, g_close_calls;
 +static int g_wait_calls, g_wait_ms, g_wait_result = WAIT_OBJECT_0;
++static int g_wait_pump_on_wait;
 +static HANDLE g_last_ev;
 +
 +static HANDLE CreateEventA(void* sa, BOOL manual, BOOL initial, const char* name)
@@ -453,10 +582,11 @@ index 0000000..a6780e8
 +    ((TestEv*)h)->signaled = 0; g_reset_calls++; return TRUE;
 +}
 +static BOOL CloseHandle(HANDLE h) { (void)h; g_close_calls++; return TRUE; }
++
++static int g_sleep_calls;
 +static unsigned g_now_us;
 +static unsigned long long ps3_qpc_us(void) { return ++g_now_us; }
 +static void Sleep(unsigned long ms) { (void)ms; g_sleep_calls++; }
-+static int g_sleep_calls;
 +
 +/* pace_stats stubs */
 +static int g_pace = 1, g_swf_calls, g_swf_forced;
@@ -467,28 +597,32 @@ index 0000000..a6780e8
 +    g_swf_calls++; g_swf_us = dur_us; g_swf_forced = forced;
 +}
 +
-+/* pump stub: completes the flip after N calls when N > 0 */
++/* pump stub: completes the flip (atomic store + signal) after N calls when N > 0 */
 +static int g_pump_calls, g_pump_done_after;
++static void gcm_flip_done_signal(void);
 +static void ppu_gcm_pump(void)
 +{
 +    g_pump_calls++;
-+    if (g_pump_done_after > 0 && g_pump_calls >= g_pump_done_after)
-+        s_flip_status = CELL_GCM_FLIP_STATUS_DONE;
++    if (g_pump_done_after > 0 && g_pump_calls >= g_pump_done_after) {
++        __atomic_store_n(&s_flip_status, CELL_GCM_FLIP_STATUS_DONE, __ATOMIC_RELEASE);
++        gcm_flip_done_signal();
++    }
 +}
 +
-+static DWORD_WAIT_STUB
++static unsigned long WaitForSingleObject(HANDLE h, unsigned long ms)
++{
++    g_wait_calls++; g_wait_ms = (int)ms;
++    if (g_wait_pump_on_wait) {
++        /* simulate another thread's HLE pump delivering the flip during wait */
++        g_pump_done_after = 1;
++        ppu_gcm_pump();
++        if (h && ((TestEv*)h)->signaled) return WAIT_OBJECT_0;
++    }
++    return (unsigned long)g_wait_result;
++}
 +'''
 +
-+# fix Sleep prototype ordering: declare before extracted SetWaitFlip body
-+HARNESS = HARNESS.replace('static unsigned g_now_us;',
-+                          'static int g_sleep_calls;\nstatic unsigned g_now_us;')
-+HARNESS = HARNESS.replace('static void Sleep(unsigned long ms) { (void)ms; g_sleep_calls++; }\nstatic int g_sleep_calls;',
-+                          'static void Sleep(unsigned long ms) { (void)ms; g_sleep_calls++; }')
-+HARNESS = HARNESS.replace('static DWORD_WAIT_STUB\n',
-+                          'static unsigned long WaitForSingleObject(HANDLE h, unsigned long ms)\n'
-+                          '{\n    (void)h; g_wait_calls++; g_wait_ms = (int)ms; return (unsigned long)g_wait_result;\n}\n\n'
-+                          '/* --- extracted production code --- */\n' +
-+                          '\n\n'.join(parts) + r'''
++HARNESS += '\n/* --- extracted production code --- */\n' + '\n\n'.join(parts) + r'''
 +
 +static int check_mode(int expected_mode, const char* expected_name)
 +{
@@ -505,7 +639,6 @@ index 0000000..a6780e8
 +
 +int main(int argc, char** argv)
 +{
-+    (void)gcm_flip_done_signal;
 +    if (argc < 2) return 2;
 +    const char* what = argv[1];
 +    if (!strcmp(what, "swf"))
@@ -518,8 +651,60 @@ index 0000000..a6780e8
 +        if (got != want) { fprintf(stderr, "nap=%llu want %llu\n", got, want); return 1; }
 +        return 0;
 +    }
-+    if (!strcmp(what, "vhz"))
-+        return pace_vblank_hz() == atoi(argv[2]) ? 0 : 1;
++    if (!strcmp(what, "vhz")) {
++        int got = pace_vblank_hz();
++        if (got != atoi(argv[2]) || g_log_warn != 0) {
++            fprintf(stderr, "vhz=%d warn=%d want %d/0\n", got, g_log_warn, atoi(argv[2]));
++            return 1;
++        }
++        return 0;
++    }
++    if (!strcmp(what, "vhz-warn")) {
++        int want_hz = atoi(argv[2]), want_warn = atoi(argv[3]);
++        int got = pace_vblank_hz();
++        int got2 = pace_vblank_hz();   /* cached: the warning must not repeat */
++        if (got != want_hz || got2 != want_hz || g_log_warn != want_warn) {
++            fprintf(stderr, "vhz=%d/%d warn=%d want %d/%d\n",
++                    got, got2, g_log_warn, want_hz, want_warn);
++            return 1;
++        }
++        return 0;
++    }
++    if (!strcmp(what, "vint")) {
++        static const int hzs[] = { 0, 30, 60, 120, 240 };
++        static const unsigned long long want[] = { 0, 33333, 16666, 8333, 4166 };
++        for (unsigned i = 0; i < sizeof hzs / sizeof hzs[0]; i++) {
++            unsigned long long got = pace_vblank_interval_us(hzs[i]);
++            if (got != want[i]) {
++                fprintf(stderr, "interval hz=%d got=%llu want=%llu\n", hzs[i], got, want[i]);
++                return 1;
++            }
++        }
++        return 0;
++    }
++    if (!strcmp(what, "vdue")) {
++        ULONGLONG nt = 1000;
++        unsigned long long nu = 100000;
++        int r;
++        r = pace_vblank_next_due(0, 999, 0, &nt, &nu, 0);
++        if (r != 0 || nt != 1000) return 1;
++        r = pace_vblank_next_due(0, 1000, 0, &nt, &nu, 0);
++        if (r != 1 || nt != 1016) return 1;
++        r = pace_vblank_next_due(0, 1032, 0, &nt, &nu, 0);
++        if (r != 1 || nt != 1032) return 1;
++        r = pace_vblank_next_due(0, 1032, 0, &nt, &nu, 0);
++        if (r != 1 || nt != 1048) return 1;
++        nt = 1000; nu = 100000;
++        r = pace_vblank_next_due(1, 0, 99999, &nt, &nu, 8333);
++        if (r != 0 || nu != 100000) return 1;
++        r = pace_vblank_next_due(1, 0, 100000, &nt, &nu, 8333);
++        if (r != 1 || nu != 108333) return 1;
++        r = pace_vblank_next_due(1, 0, 108332, &nt, &nu, 8333);
++        if (r != 0 || nu != 108333) return 1;
++        r = pace_vblank_next_due(1, 0, 108333, &nt, &nu, 8333);
++        if (r != 1 || nu != 116666) return 1;
++        return 0;
++    }
 +
 +    if (!strcmp(what, "legacy")) {
 +        s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
@@ -569,7 +754,26 @@ index 0000000..a6780e8
 +        }
 +        return 0;
 +    }
++    if (!strcmp(what, "block-wake")) {
++        /* pump -> gcm_flip_done_signal -> SetEvent -> Wait returns WAIT_OBJECT_0 */
++        g_wait_pump_on_wait = 1;
++        g_wait_result = WAIT_TIMEOUT;   /* wait only succeeds if the event is set */
++        g_pump_done_after = 0;
++        s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
++        cellGcmSetWaitFlip();
++        if (g_pump_calls != 2 || g_wait_calls != 1 || g_wait_ms != 100 ||
++            g_set_calls < 1 || g_swf_forced != 0 ||
++            s_flip_status != CELL_GCM_FLIP_STATUS_DONE ||
++            !((TestEv*)g_last_ev)->signaled) {
++            fprintf(stderr, "block-wake pump=%d wait=%d ms=%d set=%d forced=%d st=%u\n",
++                    g_pump_calls, g_wait_calls, g_wait_ms, g_set_calls,
++                    g_swf_forced, s_flip_status);
++            return 1;
++        }
++        return 0;
++    }
 +    if (!strcmp(what, "block-timeout")) {
++        g_wait_pump_on_wait = 0;
 +        g_wait_result = WAIT_TIMEOUT;
 +        g_pump_done_after = 0;
 +        s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
@@ -585,7 +789,7 @@ index 0000000..a6780e8
 +    fprintf(stderr, "unknown case %s\n", what);
 +    return 2;
 +}
-+''')
++'''
 +
 +CASES = [
 +    ('swf legacy', {'PS3_SETWAITFLIP': 'legacy'}, ['swf', '0', 'legacy']),
@@ -603,6 +807,7 @@ index 0000000..a6780e8
 +    ('nap empty', {'PS3_USLEEP0_NAP_US': ''}, ['nap', '50']),
 +    ('nap 0', {'PS3_USLEEP0_NAP_US': '0'}, ['nap', '50']),
 +    ('nap abc', {'PS3_USLEEP0_NAP_US': 'abc'}, ['nap', '50']),
++    ('nap trailing', {'PS3_USLEEP0_NAP_US': '500x'}, ['nap', '50']),
 +    ('nap clamp low', {'PS3_USLEEP0_NAP_US': '5'}, ['nap', '10']),
 +    ('nap 500', {'PS3_USLEEP0_NAP_US': '500'}, ['nap', '500']),
 +    ('nap clamp high', {'PS3_USLEEP0_NAP_US': '99999'}, ['nap', '5000']),
@@ -612,6 +817,12 @@ index 0000000..a6780e8
 +    ('vhz 120', {'PS3_VBLANK_HZ': '120'}, ['vhz', '120']),
 +    ('vhz clamp low', {'PS3_VBLANK_HZ': '10'}, ['vhz', '30']),
 +    ('vhz clamp high', {'PS3_VBLANK_HZ': '999'}, ['vhz', '240']),
++    ('vhz garbage', {'PS3_VBLANK_HZ': 'abc'}, ['vhz-warn', '0', '1']),
++    ('vhz negative', {'PS3_VBLANK_HZ': '-1'}, ['vhz-warn', '0', '1']),
++    ('vhz trailing', {'PS3_VBLANK_HZ': '120x'}, ['vhz-warn', '0', '1']),
++    ('vhz double zero', {'PS3_VBLANK_HZ': '00'}, ['vhz-warn', '0', '1']),
++    ('vint', {}, ['vint']),
++    ('vdue', {}, ['vdue']),
 +]
 +
 +with tempfile.TemporaryDirectory(prefix='paceknobs-') as tmpdir:
@@ -637,5 +848,6 @@ index 0000000..a6780e8
 +    run({'PS3_SETWAITFLIP': 'legacy'}, ['legacy'])
 +    run({'PS3_SETWAITFLIP': 'pump'}, ['pump'])
 +    run({'PS3_SETWAITFLIP': 'block'}, ['block-signal'])
++    run({'PS3_SETWAITFLIP': 'block'}, ['block-wake'])
 +    run({'PS3_SETWAITFLIP': 'block'}, ['block-timeout'])
 +print('PASS: paceknobs synthetic checks')
