@@ -95,7 +95,8 @@ patchstack_verify_sentinels() {
            runtime/diag/pace_stats.c \
            runtime/platform/ps3_thread_prof.c \
            runtime/spu/spu_job_prof.c \
-           runtime/diag/hostprof.c; do
+           runtime/diag/hostprof.c \
+           tools/test_spu_interp_fast.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -123,7 +124,9 @@ patchstack_verify_sentinels() {
              "hostprof_hostinfo_line:runtime/ppu/tests/boot_main.cpp" \
              "hostprof_interp_done:runtime/spu/spu_interp.c" \
              "hostprof_job_begin:libs/spurs/cellSpurs.c" \
-             "cellAudio_hostprof_read:libs/audio/cellAudio.c"; do
+             "cellAudio_hostprof_read:libs/audio/cellAudio.c" \
+             "PS3_SPU_INTERP_FAST:runtime/spu/spu_interp.c" \
+             "spu_interp_run_fast:runtime/spu/spu_interp.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

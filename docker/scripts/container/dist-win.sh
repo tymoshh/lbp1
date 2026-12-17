@@ -175,7 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -348,6 +348,16 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiointerp.patch"
 # Runtime-only, all backends (changes no lifter or lifted-output tooling), so
 # it must NOT enter the lift PATCH_HASH (nor VK_PATCH_HASH, like 25/27).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-hostprof.patch"
+# Fast SPU interpreter behind PS3_SPU_INTERP_FAST (default OFF in the runtime;
+# the Windows launcher turns it on): predecoded per-LS-address decode cache,
+# cached rejoin lookup with an epoch, inlined threaded-dispatch execute switch,
+# fast LS quadword accessors. Legacy loop unchanged and byte-identical when
+# off (diagnostics/LS probes force it). Runtime-only, all backends; slot 29
+# after hostprof (28). It changes no lifter or lift-output tooling, so it must
+# NOT enter the lift PATCH_HASH (nor VK_PATCH_HASH, like 23/25-28). It only
+# modifies runtime/spu/spu_interp.c and adds tools/test_spu_interp_fast.py
+# (extends tools/test_spu_interpreter_handoff.py); no fixture source lists change.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuinterpfast.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \

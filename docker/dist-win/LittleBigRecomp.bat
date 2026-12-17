@@ -94,6 +94,16 @@ rem "... unlifted LS ...: interpreting (runtime-loaded code)"). Set it to 0
 rem before launching for the old loud stop ("... ending the job
 rem (SPU_INTERP_UNLIFTED=0)"). See ps3recomp-lbp-audiointerp.
 if not defined SPU_INTERP_UNLIFTED set "SPU_INTERP_UNLIFTED=1"
+rem PS3_SPU_INTERP_FAST: fast SPU interpreter (ps3recomp-lbp-spuinterpfast).
+rem   The runtime default is OFF (the unchanged legacy loop); this launcher
+rem   turns on the predecoded fast interpreter: per-LS-address decode cache
+rem   (self-modifying code / DMA visible every step), cached rejoin probe with
+rem   an epoch, inlined threaded-dispatch execute switch and fast LS quadword
+rem   accessors. Bit-exact with the legacy loop (same helpers, same state
+rem   transitions); diagnostics/LS probes/stepcap force the legacy loop.
+rem   Set to 0 (or any value starting with 0, or empty) before launching to
+rem   compare against the legacy interpreter.
+if not defined PS3_SPU_INTERP_FAST set "PS3_SPU_INTERP_FAST=1"
 rem LBP runs single-player as a local network session over loopback sockets.
 if not defined PS3_NET_SOCKETS set "PS3_NET_SOCKETS=1"
 
