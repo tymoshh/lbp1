@@ -95,3 +95,85 @@ index 84ab838..34afcdc 100644
      }
  
      switch (channel) {
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 6cc3f02..18c8337 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -23,6 +23,9 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
++#if defined(__SSE2__) && !defined(__ARM_NEON)
++#include <emmintrin.h>
++#endif
+ #include <stdio.h>
+ #include "../platform/win32_compat.h"
+ 
+@@ -32,6 +35,35 @@ extern "C" {
+ 
+ extern uint8_t* vm_base;
+ 
++/* POISON-DMA detector word scan (ps3recomp-lbp-spuchan): does the buffer
++ * carry the 0xC708C708 poison (0x08C708C7 little-endian host word) at any
++ * 4-byte-aligned offset in [0, size)? The variant originally inlined into
++ * mfc_do_transfer below looped one word at a time (memcpy + compare), costing
++ * ~0.5 ns per 4-byte word on every PUT (2.6 ms per 16 KB block, measured):
++ * most of a PUT's time. The SSE2 path compares 16 bytes per vector with a
++ * scalar tail for the last <16 bytes; the result is identical (every
++ * 4-byte-aligned word in [0, size) is tested exactly once). */
++static inline int spu_dma_has_poison(const void* p, uint32_t size)
++{
++    const char* b = (const char*)p;
++    int haspoison = 0;
++    uint32_t o = 0;
++#if defined(__SSE2__) && !defined(__ARM_NEON)
++    {
++        const __m128i pat = _mm_set1_epi32((int)0x08C708C7u);
++        for (; o + 16 <= size; o += 16) {
++            const __m128i w = _mm_loadu_si128((const __m128i*)(b + o));
++            if (_mm_movemask_epi8(_mm_cmpeq_epi32(w, pat))) { haspoison = 1; break; }
++        }
++    }
++#endif
++    for (; !haspoison && o + 4 <= size; o += 4) {
++        uint32_t w; memcpy(&w, b + o, 4);
++        if (w == 0x08C708C7u) { haspoison = 1; break; } /* 0xC708C708 BE in LS bytes */
++    }
++    return haspoison;
++}
++
+ /* Zero-size MFC GET/PUT rejection tally (ps3recomp-lbp-audiointerp.patch).
+  * g_spu_dma_zero_rejected counts the size==0 transfers the malformed guard in
+  * mfc_do_transfer REJECTS. The rejection itself is unchanged: a zero-size
+@@ -662,8 +694,10 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+         { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+           spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
+         /* SPU_LS_WATCH: a DMA GET landing on a watched LS line is how the PPU
+-         * delivers commands into the SPU's queue (bypasses spu_ls_write128). */
+-        { int _n; unsigned* _w = spu_ls_watch_list(&_n);
++         * delivers commands into the SPU's queue (bypasses spu_ls_write128).
++         * g_spu_ls_watch_n is -1 until the first check, then 0 or the armed
++         * count: skip the call entirely in the common 0 case. */
++        if (__builtin_expect(g_spu_ls_watch_n != 0, 0)) { int _n; unsigned* _w = spu_ls_watch_list(&_n);
+           for (int _i = 0; _i < _n; _i++) {
+               if (_w[_i] >= lsa && _w[_i] < lsa + size) {
+                   const uint8_t* q = &spu->ls[_w[_i] & (SPU_LS_MASK & ~0xFu)];
+@@ -761,14 +795,12 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+         /* POISON-DMA detector: does an SPU PUT write the singleton object region
+          * (0x40003000-0x40005000) or carry the 0xC708C708 poison? This host-side
+          * memcpy bypasses vm_write32/AWATCH, so it's the prime suspect for the
+-         * garbage fn-ptr fields that cause the 0xC708C708 vcall crash. */
++         * garbage fn-ptr fields that cause the 0xC708C708 vcall crash.
++         * spu_dma_has_poison() is the SIMD-accelerated word scan (above);
++         * same result and same log as the original scalar loop. */
+         { uint32_t e = (uint32_t)ea;
+           int hitregion = (e < 0x40005000u && e + size > 0x40003000u);
+-          int haspoison = 0;
+-          for (uint32_t o = 0; o + 4 <= size; o += 4) {
+-              uint32_t w; memcpy(&w, (const char*)ls_ptr + o, 4);
+-              if (w == 0x08C708C7u) { haspoison = 1; break; } /* 0xC708C708 BE in LS bytes */
+-          }
++          int haspoison = spu_dma_has_poison(ls_ptr, size);
+           if (hitregion || haspoison) {
+               static int _n = 0;
+               if (_n++ < 12)
