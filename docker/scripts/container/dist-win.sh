@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-fmodlift2.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-fmodlift2.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -415,9 +415,25 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-lsnoprobe.patch"
 # for the SPU runtime C TUs on Windows/clang-cl. All backends; runtime-only,
 # so NOT in PATCH_HASH or VK_PATCH_HASH (no relift).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufast.patch"
+# SLOT 36: ps3recomp-lbp-spufp -- x86 SSE4.1/SSE2 vector fast paths (four
+# lanes at once) for the SPU single-precision FP helpers in
+# runtime/spu/spu_helpers.h (fa/fs/fm/fma/fms/fnms fast path + scalar lane
+# fix-up, fceq/fcgt/fcmeq/fcmgt, cflts/cfltu/csflt/cuflt, fi,
+# frest/frsqest), guarded by __SSE4_1__ with the scalar helpers as fallback
+# (NEON path untouched), kill switch -DSPU_NO_X86_FP_SIMD, plus host test
+# tools/test_spu_fp_simd.py + runtime/spu/tests/test_spu_fp_simd.c.
+# Header-inline only: no lifted-output change, no compile-flag change (the
+# lifted SPU TUs already get -msse4.1 from slot 31 spusimd), so NOT in
+# PATCH_HASH or VK_PATCH_HASH and the lift cache stays valid. Slot 36,
+# applied after slot 35 spufast. Patch 34 fmodlift2 applies after 36 (authoritative order 33 -> 35 ->
+# 36 -> 34); order is disjoint because patch 36 touches only
+# runtime/spu/spu_helpers.h + new tests.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp.patch"
 # SLOT 34: ps3recomp-lbp-fmodlift2 -- corrected FMOD DSP plugin lift
-# (APPLY ORDER: after slot 35 spufast; patch numbers are labels, apply order is
-# 33 lsnoprobe -> 35 spufast -> 34 fmodlift2; 34 is rebased on 35's context/drain) (replaces
+# (APPLY ORDER: after slot 36 spufp; patch numbers are labels, apply order is
+# 33 lsnoprobe -> 35 spufast -> 36 spufp -> 34 fmodlift2; 34 is rebased on 35's
+# context/drain; slot 36 only touches spu_helpers.h + its own tests, so no
+# source overlap) (replaces
 # the body of patch 23's spu_fmod_lift.c/.h): natural-base base-relative lift
 # (spu_lifter.py --plugin-base-rel + ctx->ls_base; plugin-only heqi halt
 # helper for pc/stop_code parity, main lifted tree unchanged), content-signature
@@ -444,7 +460,6 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufast.patch"
 # LBP_DIST_REUSE=1 tree from before this patch must relift (registration and
 # halt-helper ABI changed).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift2.patch"
-
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \
