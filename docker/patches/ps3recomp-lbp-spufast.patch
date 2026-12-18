@@ -1,0 +1,1337 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 46e4413..8a0c302 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -474,6 +474,24 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+     if(PS3RECOMP_HAS_MSSE41)
+         target_compile_options(ps3recomp_runtime PRIVATE -msse4.1)
+     endif()
++    # ps3recomp-lbp-spufast (slot 35): same Windows-only -fno-ms-tls-guards for
++    # the SPU runtime C TUs (spu_channels.c expands SPU_DRAIN and touches
++    # g_spu_trampoline_fn/g_spu_pch_n/g_spu_pch per hop: 29 guards / 27
++    # on-demand calls dropped to 0 in the measured object). All TLS variables
++    # in these C TUs are POD with constant/zero initializers (C has no dynamic
++    # thread_local init), so the on-demand guard is redundant in this static-CRT
++    # exe. Applied per-file to C sources only (C++ TUs elsewhere in the glob
++    # keep their guards). Probe-free, no lift output change, no relift.
++    if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++        set_source_files_properties(
++            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu/spu_channels.c"
++            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu/spu_drain.c"
++            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu/spu_job_prof.c"
++            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu/spu_lockstep.c"
++            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/spu/spurs_policy.c"
++            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/diag/hostprof.c"
++            PROPERTIES COMPILE_OPTIONS "/clang:-fno-ms-tls-guards")
++    endif()
+ elseif(MSVC)
+     # Real cl.exe -- clang-cl reports its id as Clang and is handled above.
+     #
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 25a3f06..2fe68e0 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -270,6 +270,7 @@ void spu_stop(spu_context* ctx)
+ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+ {
+     int halted = 0;
++    spu_drain_flags_init();   /* ps3recomp-lbp-spufast: lazy env flags before hooks */
+     spu_pmwait_run_enter(ctx->policy_mode != 0);
+     /* PS3_SPUJOB_PROF=1: one clock pair + relaxed atomics per run; off = one
+      * cached test, no clock read. TLS depth tells an outermost run (busy) from
+@@ -395,7 +396,24 @@ typedef struct spu_mfc_slot {
+ static spu_mfc_slot* s_mfc_slots;
+ static SRWLOCK s_mfc_claim_lock = SRWLOCK_INIT;
+ 
++/* Per-context cache of the private MFC engine (ctx->mfc_cache). A live
++ * spu_context has exactly ONE execution owner (its SPU host thread) at a time,
++ * so the plain pointer load/store is race-free for that owner; the registry
++ * SRW lock still serialises slot lookup/admission/removal across different
++ * contexts. spu_mfc_release() clears the cache before the slot can be freed,
++ * so a reused context address never sees the old engine; spu_context_init()
++ * memsets the whole struct (mfc_cache = 0). spu_mfc_forget_range() only
++ * retires slots of abandoned contexts (pointer comparisons only, never reads
++ * the dead ctx) whose addresses cannot be reused without a fresh init. */
++static mfc_engine* mfc_for_slow(spu_context* ctx);
+ static mfc_engine* mfc_for(spu_context* ctx)
++{
++    if (ctx->mfc_cache) return (mfc_engine*)ctx->mfc_cache;
++    mfc_engine* m = mfc_for_slow(ctx);
++    ctx->mfc_cache = m;
++    return m;
++}
++static mfc_engine* mfc_for_slow(spu_context* ctx)
+ {
+     AcquireSRWLockShared(&s_mfc_claim_lock);
+     for (spu_mfc_slot* slot = s_mfc_slots; slot; slot = slot->next) {
+@@ -432,6 +450,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
+ void spu_mfc_release(spu_context* ctx)
+ {
+     if (!ctx) return;
++    ctx->mfc_cache = 0;   /* drop the cached engine before the slot can be freed */
+     AcquireSRWLockExclusive(&s_mfc_claim_lock);
+     for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
+         if ((*link)->ctx != ctx) continue;
+@@ -845,7 +864,7 @@ static int spu_mfc_atomic_hp(spu_context* ctx, uint32_t cmd, int hp_on)
+         ctx->resv_valid = 0;                           /* reservation consumed */
+         spu_lockline_unlock();
+         if (ctx->atomic_stat == 0) {
+-            const int _pmw_on = spu_pmwait_selected();
++            const int _pmw_on = g_spu_pmwait_sites_on && spu_pmwait_selected();
+             const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
+             spu_taskset_line_committed(ea & ~127u);
+             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
+@@ -868,7 +887,7 @@ static int spu_mfc_atomic_hp(spu_context* ctx, uint32_t cmd, int hp_on)
+         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
+         spu_lockline_unlock();
+         {
+-            const int _pmw_on = spu_pmwait_selected();
++            const int _pmw_on = g_spu_pmwait_sites_on && spu_pmwait_selected();
+             const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
+             spu_taskset_line_committed(ea & ~127u);
+             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
+@@ -927,18 +946,17 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
+     const int _hp_on = hostprof_is_on();
+     spu_hp_channel_tick(ctx, _hp_on);
+-    spu_pmwait_note_wrch(channel);
++    if (__builtin_expect(g_spu_pmwait_on, 0)) spu_pmwait_note_wrch(channel);
+ 
+     if (channel_is_mfc(channel)) {
+         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
+          * not the plain GET/PUT the DMA engine would do. */
+-        const int _pmw_on = (channel == MFC_Cmd) && spu_pmwait_selected();
++        const int _pmw_cnt = (channel == MFC_Cmd) && g_spu_pmwait_on && spu_pmwait_selected();
++        const int _pmw_on = _pmw_cnt && g_spu_pmwait_sites_on;
+         const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
+         if (channel == MFC_Cmd && spu_mfc_atomic_hp(ctx, v, _hp_on)) {
+-            if (_pmw_on) {
+-                spu_pmwait_note_atomic(v, ctx->atomic_stat);
+-                spu_pmwait_site_add(PMW_SITE_ATOMIC, _pmw_t0);
+-            }
++            if (_pmw_cnt) spu_pmwait_note_atomic(v, ctx->atomic_stat);
++            if (_pmw_on) spu_pmwait_site_add(PMW_SITE_ATOMIC, _pmw_t0);
+             return;
+         }
+         mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+@@ -956,10 +974,8 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+                 hostprof_spu_event(HP_SPU_EV_DMA_PUT_BYTES, (uint64_t)ctx->mfc_size);
+             }
+         }
+-        if (_pmw_on) {
+-            spu_pmwait_note_dma(v, ctx->mfc_size);
+-            spu_pmwait_site_add(PMW_SITE_DMA, _pmw_t0);
+-        }
++        if (_pmw_cnt) spu_pmwait_note_dma(v, ctx->mfc_size);
++        if (_pmw_on) spu_pmwait_site_add(PMW_SITE_DMA, _pmw_t0);
+         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
+          * DMA completes synchronously, so the instant the program arms tag
+          * notification (MFC_WrTagUpdate with a non-zero mode = any/all), the
+@@ -1137,7 +1153,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+         /* PS3_PMWAIT_PROF=1: count blocking-style reads that would have parked
+          * on hardware but return immediately in the default non-blocking mode.
+          * PS3_HOSTPROF=1 (spumon): [SPUTASK] channel waits/s. */
+-        const int _pmw_sel = spu_pmwait_selected();
++        const int _pmw_sel = g_spu_pmwait_on && spu_pmwait_selected();
+         if ((_pmw_sel || _hp_on) && !spu_ch_ready(ctx, channel)) {
+             if (_pmw_sel) spu_pmwait_note_block(channel, 0);
+             if (_hp_on) {
+@@ -1160,9 +1176,11 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+                 ctx->event_status, ctx->event_mask); }
+ 
+     ctx->status = SPU_STATUS_WAITING_CHANNEL;
+-    const int _pmw_on = spu_pmwait_selected();
++    const int _pmw_sel = g_spu_pmwait_on && spu_pmwait_selected();
++    const int _pmw_on = _pmw_sel && g_spu_pmwait_sites_on;
+     uint64_t _pmw_t0 = 0;
+-    if (_pmw_on) { _pmw_t0 = spu_pmwait_now_ns(); spu_pmwait_note_block(channel, 1); }
++    if (_pmw_sel) spu_pmwait_note_block(channel, 1);
++    if (_pmw_on) _pmw_t0 = spu_pmwait_now_ns();
+     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
+     {
+         unsigned long long start = GetTickCount64(), next_hb = 2000;
+@@ -1200,7 +1218,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+               for (int i = 0; i < 128; i++) if (r[i])
+                   fprintf(stderr, "   rdch ch%-3d %llu%c", i, r[i], 10); } } }
+     spu_hp_channel_tick(ctx, hostprof_is_on());
+-    spu_pmwait_note_rdch(channel);
++    if (__builtin_expect(g_spu_pmwait_on, 0)) spu_pmwait_note_rdch(channel);
+     /* Block (never fabricate) on an empty producer-fed read channel (opt-in
+      * SPU_CH_BLOCK). RdEventStat now has a producer (the MFC tag-status event
+      * raise above), but only block it when the SPU has actually enabled events
+@@ -1423,7 +1441,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+                   (unsigned long long)s_cnt[3],(unsigned long long)s_cnt[4],(unsigned long long)s_cnt[5],
+                   (unsigned long long)s_cnt[6],(unsigned long long)s_cnt[7], channel); } }
+     spu_hp_channel_tick(ctx, hostprof_is_on());
+-    spu_pmwait_note_rchcnt(channel);
++    if (__builtin_expect(g_spu_pmwait_on, 0)) spu_pmwait_note_rchcnt(channel);
+     switch (channel) {
+     case SPU_RdInMbox:
+         /* Synchronous persistent-worker park: after its handshake the SPU polls
+@@ -1775,6 +1793,9 @@ void spu_register_stack_reset_entry(uint32_t entry, int image_id)
+     if (s_stack_reset_count < 16) {
+         s_stack_reset[s_stack_reset_count].entry = entry & SPU_LS_MASK;
+         s_stack_reset[s_stack_reset_count++].image_id = image_id;
++        /* ps3recomp-lbp-spufast: enable the check in the SPU_DRAIN fast path
++         * (with none registered the inline gate skips the hook entirely). */
++        __atomic_store_n(&g_spu_stack_reset_on, 1, __ATOMIC_RELEASE);
+     }
+ }
+ 
+@@ -2907,9 +2928,10 @@ void spu_indirect_branch(spu_context* ctx)
+      * image and calls it). Interpret the live LS bytes; on success the next
+      * branch re-enters lifted code via the trampoline. */
+     {
+-        const int _pmw_on = spu_pmwait_selected();
++        const int _pmw_sel = g_spu_pmwait_on && spu_pmwait_selected();
++        const int _pmw_on = _pmw_sel && g_spu_pmwait_sites_on;
+         const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
+-        if (_pmw_on) spu_pmwait_note_smc();
++        if (_pmw_sel) spu_pmwait_note_smc();
+         const int _smc_rc = spu_smc_microstep(ctx);
+         if (_pmw_on) spu_pmwait_site_add(PMW_SITE_SMC, _pmw_t0);
+         if (_smc_rc)
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 4639866..cbca6c2 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -50,7 +50,8 @@ static volatile long g_lockline = 0;
+  * is a timing hint. */
+ void spu_lockline_lock(void)
+ {
+-    const int _pmw_on = spu_pmwait_selected();
++    const int _pmw_sel = g_spu_pmwait_on && spu_pmwait_selected();
++    const int _pmw_on = _pmw_sel && g_spu_pmwait_sites_on;
+     const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
+     const unsigned limit = spu_pmwait_lockline_spin();
+     unsigned spins = 0, backoff = 1;
+@@ -64,7 +65,7 @@ void spu_lockline_lock(void)
+             if (backoff < 64) backoff <<= 1;
+             if (spins >= limit) {
+                 spins = 0; backoff = 1;
+-                if (_pmw_on) spu_pmwait_note_yield();
++                if (_pmw_sel) spu_pmwait_note_yield();
+                 SwitchToThread();
+             }
+         } while (g_lockline);
+@@ -92,7 +93,8 @@ static atomic_int g_lockline = 0;
+ #endif
+ void spu_lockline_lock(void)
+ {
+-    const int _pmw_on = spu_pmwait_selected();
++    const int _pmw_sel = g_spu_pmwait_on && spu_pmwait_selected();
++    const int _pmw_on = _pmw_sel && g_spu_pmwait_sites_on;
+     const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
+     const unsigned limit = spu_pmwait_lockline_spin();
+     unsigned spins = 0, backoff = 1;
+@@ -106,7 +108,7 @@ void spu_lockline_lock(void)
+             if (backoff < 64) backoff <<= 1;
+             if (spins >= limit) {
+                 spins = 0; backoff = 1;
+-                if (_pmw_on) spu_pmwait_note_yield();
++                if (_pmw_sel) spu_pmwait_note_yield();
+                 sched_yield();
+             }
+         } while (atomic_load_explicit(&g_lockline, memory_order_relaxed));
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 43eaa06..af1abf7 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -15,6 +15,7 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include "../diag/hostprof.h"  /* ps3recomp-lbp-spufast: inline hostprof PC gate */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -415,6 +416,10 @@ typedef struct spu_context {
+      * manager then ran its buffer loop a second time on the job's registers
+      * and died in its own assert (the song-freeze). */
+     uint32_t drain_ret_pc;
++    /* ps3recomp-lbp-spufast: cached private mfc_engine* (mfc_for in
++     * spu_channels.c). Single execution owner per ctx; cleared in
++     * spu_mfc_release; spu_context_init() memsets it to 0. */
++    void*    mfc_cache;
+ } spu_context;
+ 
+ /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
+@@ -821,6 +826,18 @@ extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+ extern SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
+ extern SPU_THREAD_LOCAL unsigned g_spu_pch_n;
+ 
++/* ps3recomp-lbp-spufast: hook fast-path state (definitions in spu_drain.c /
++ * spu_lockstep.c). spu_drain_flags_init() parses the drain env knobs once;
++ * the inline SPU_DRAIN / spu_drain_call gates below are exactly the predicates
++ * of the out-of-line hooks, and call the hook whenever it has work to do. */
++extern uint32_t g_spu_depth_limit;   /* SPU_HOST_DEPTH_MAX or 2000           */
++extern int g_spu_tailret_on;         /* SPU_TAILRET=1                        */
++extern int g_spu_drain_diag;         /* SPU_EXITTRACE/STEPTRACE/JOBDRAIN/... */
++extern int g_spu_drain_flags_ready;
++extern int g_spu_stack_reset_on;     /* set by spu_register_stack_reset_entry */
++extern volatile int g_yz_lockstep_on; /* -1 unarmed, 0 off, 1 on              */
++void spu_drain_flags_init(void);
++
+ /* Central per-transfer hooks (stubbed in spu_drain.c until their milestones). */
+ void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate */
+ void spu_task_launch_check(spu_context* ctx, void* fn); /* SPURS task-launch    */
+@@ -894,9 +911,20 @@ static inline void spu_pchist_tick(const spu_context* ctx)
+ }
+ 
+ /* Drain the pending trampoline chain: run each queued transfer target until
+- * none remain. The one central hook site for the faithful execution model. */
++ * none remain. The one central hook site for the faithful execution model.
++ *
++ * ps3recomp-lbp-spufast (part C): each gate is the same predicate the
++ * out-of-line hook tests, evaluated inline. Whenever a hook has functional or
++ * diagnostic work (host_depth >= limit, SPU_TAILRET=1, lockstep armed, a drain
++ * diagnostic env knob, a registered stack reset with a live host frame, the
++ * LS-0 job-end rule, or hostprof on) the original helper runs unchanged;
++ * otherwise the hop skips the call and does the identical ctx->steps++ and
++ * inline hostprof PC publish itself. */
+ #define SPU_DRAIN(ctx) do {                                    \
+-        spu_depth_guard(ctx);                                  \
++        if (__builtin_expect(!__atomic_load_n(&g_spu_drain_flags_ready, __ATOMIC_ACQUIRE), 0)) \
++            spu_drain_flags_init();                            \
++        if (__builtin_expect((ctx)->host_depth >= g_spu_depth_limit, 0)) \
++            spu_depth_guard(ctx);                              \
+         while (g_spu_trampoline_fn) {                           \
+             /* SPU_TAILRET=1: a pending transfer whose target equals the   \
+              * link register IS a return. SPU_RET only recognises `bi $r0`;\
+@@ -905,7 +933,8 @@ static inline void spu_pchist_tick(const spu_context* ctx)
+              * matching brsl/bisl never pops and a poll loop nests a frame \
+              * per iteration until the host stack dies. Off by default --  \
+              * this changes core dispatch for every title. */              \
+-            if (spu_tailret_enabled() && (ctx)->host_depth > 0 &&          \
++            if (__builtin_expect(g_spu_tailret_on, 0) &&                   \
++                (ctx)->host_depth > 0 &&                                   \
+                 (((uint32_t)(ctx)->pc & SPU_LS_MASK) ==                    \
+                  ((ctx)->gpr[0]._u32[0] & SPU_LS_MASK))) {                 \
+                 g_spu_trampoline_fn = 0;                                   \
+@@ -913,8 +942,22 @@ static inline void spu_pchist_tick(const spu_context* ctx)
+             }                                                              \
+             void (*_tf)(spu_context*) = g_spu_trampoline_fn;    \
+             g_spu_trampoline_fn = 0;                            \
+-            yz_lockstep_tick(ctx);                             \
+-            spu_task_launch_check((ctx), (void*)_tf);          \
++            if (g_yz_lockstep_on) yz_lockstep_tick(ctx);        \
++            {                                                   \
++                const uint32_t _pc = (uint32_t)(ctx)->pc & SPU_LS_MASK; \
++                const uint32_t _st = (ctx)->steps;              \
++                if (__builtin_expect(g_spu_drain_diag ||        \
++                    (__atomic_load_n(&g_spu_stack_reset_on, __ATOMIC_RELAXED) && \
++                     (ctx)->host_depth && !(ctx)->policy_mode) ||   \
++                    (_st && _pc == 0u && !(ctx)->policy_mode &&     \
++                     (ctx)->image_id > 0), 0)) {                    \
++                    spu_task_launch_check((ctx), (void*)_tf);   \
++                } else {                                        \
++                    if (hostprof_is_on())                       \
++                        hostprof_spu_set_pc(_pc);               \
++                    (ctx)->steps = _st + 1;                     \
++                }                                               \
++            }                                                   \
+             if ((ctx)->int_enable &&                            \
+                 ((ctx)->event_status & (ctx)->event_mask))      \
+                 _tf = spu_take_interrupt((ctx), _tf);          \
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index eb65b14..316f994 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -59,6 +59,42 @@ unsigned spu_recent_pcs(uint32_t* out, unsigned max)
+     return k;
+ }
+ 
++/* ps3recomp-lbp-spufast: hook fast-path state. spu_drain_flags_init() reads
++ * the drain env knobs once (called from spu_run_with_halt, spu_drain_call and
++ * lazily from SPU_DRAIN); the inline gates in spu_context.h/spu_drain_call
++ * use these flags and still call the original out-of-line hooks whenever the
++ * hook has functional or diagnostic work. Only the diagnostic bookkeeping
++ * that lived at the top of spu_depth_guard/spu_task_launch_check (the depth
++ * ring and t_recent ring) is skipped on the fast path; the helpers keep it
++ * when called (depth >= limit / any drain diagnostic env set). */
++uint32_t g_spu_depth_limit = 2000;
++int g_spu_tailret_on = 0;
++int g_spu_drain_diag = 0;
++int g_spu_drain_flags_ready = 0;
++int g_spu_stack_reset_on = 0;
++
++void spu_drain_flags_init(void)
++{
++    if (__atomic_load_n(&g_spu_drain_flags_ready, __ATOMIC_ACQUIRE)) return;
++    {
++        const char* e = getenv("SPU_HOST_DEPTH_MAX");
++        const uint32_t lim = e ? (uint32_t)strtoul(e, 0, 0) : 2000u;
++        const char* tr = getenv("SPU_TAILRET");
++        const int tailret = (tr && tr[0] == 0x31) ? 1 : 0;
++        /* Any env knob whose hook does diagnostic/functional work forces the
++         * full spu_task_launch_check path (SPU_NO_LS0_END also disables the
++         * steps++ side effect inside it, so it must never take the fast path). */
++        const int diag = (getenv("SPU_EXITTRACE") || getenv("SPU_STEPTRACE") ||
++                          getenv("SPU_STEPTRACE_FROM") || getenv("SPU_JOBDRAIN") ||
++                          getenv("SPURS_PM_FLOW") || getenv("SPURS_PM_FLOW_ALL") ||
++                          getenv("SPU_NO_LS0_END")) ? 1 : 0;
++        __atomic_store_n(&g_spu_depth_limit, lim, __ATOMIC_RELAXED);
++        __atomic_store_n(&g_spu_tailret_on, tailret, __ATOMIC_RELAXED);
++        __atomic_store_n(&g_spu_drain_diag, diag, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&g_spu_drain_flags_ready, 1, __ATOMIC_RELEASE);
++}
++
+ void spu_task_launch_check(spu_context* ctx, void* fn)
+ {
+     /* spumon: this is the one hook every lifted tail/indirect transfer passes
+@@ -409,9 +445,12 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+     /* spumon: called after every lifted brsl/bisl call bracket with ctx->pc =
+      * the continuation PC; sample it for [GPROF2] SPU PC attribution (one
+      * inline cached-flag test; spumon B2). */
++    if (__builtin_expect(!__atomic_load_n(&g_spu_drain_flags_ready, __ATOMIC_ACQUIRE), 0))
++        spu_drain_flags_init();
+     if (hostprof_is_on())
+         hostprof_spu_set_pc((uint32_t)ctx->pc & SPU_LS_MASK);
+-    spu_depth_guard(ctx);
++    if (__builtin_expect(ctx->host_depth >= g_spu_depth_limit, 0))
++        spu_depth_guard(ctx);
+     /* The frame an interrupt taken in THIS loop returns to. It stays armed
+      * after the handler's first host function returns -- the handler keeps
+      * running as trampolines of this loop -- until its iret fires or the
+@@ -430,8 +469,20 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+             void (*fn)(spu_context*) = g_spu_trampoline_fn;
+             g_spu_trampoline_fn = 0;
+             ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
+-            yz_lockstep_tick(ctx);
+-            spu_task_launch_check(ctx, (void*)fn);
++            if (g_yz_lockstep_on) yz_lockstep_tick(ctx);
++            {
++                const uint32_t _pc = (uint32_t)ctx->pc & SPU_LS_MASK;
++                const uint32_t _st = ctx->steps;
++                if (__builtin_expect(g_spu_drain_diag ||
++                    (__atomic_load_n(&g_spu_stack_reset_on, __ATOMIC_RELAXED) &&
++                     ctx->host_depth && !ctx->policy_mode) ||
++                    (_st && _pc == 0u && !ctx->policy_mode && ctx->image_id > 0), 0)) {
++                    spu_task_launch_check(ctx, (void*)fn);
++                } else {
++                    if (hostprof_is_on()) hostprof_spu_set_pc(_pc);
++                    ctx->steps = _st + 1;
++                }
++            }
+             if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
+                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
+                 if (!ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */
+diff --git a/runtime/spu/spu_job_prof.c b/runtime/spu/spu_job_prof.c
+index b7b48f4..094b900 100644
+--- a/runtime/spu/spu_job_prof.c
++++ b/runtime/spu/spu_job_prof.c
+@@ -404,13 +404,22 @@ static int spu_pmwait_cpu_available(void)
+ #endif
+ }
+ 
++int g_spu_pmwait_on = 0;
++int g_spu_pmwait_sites_on = 0;
++
+ int spu_pmwait_enabled(void)
+ {
+     static int on = -1;
+     int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+     if (v < 0) {
+         const char* e = getenv("PS3_PMWAIT_PROF");
++        const char* es = getenv("PS3_PMWAIT_SITES");
+         v = (e && *e && *e != '0') ? 1 : 0;
++        /* Published before the release store of `on`: a thread that sees the
++         * knob enabled also sees the site-clock flag and the inline gate. */
++        __atomic_store_n(&g_spu_pmwait_sites_on,
++                         (es && *es && *es != '0') ? 1 : 0, __ATOMIC_RELAXED);
++        __atomic_store_n(&g_spu_pmwait_on, v, __ATOMIC_RELAXED);
+ #ifdef _WIN32
+         if (v) spu_pmwait_calibrate();
+ #endif
+@@ -667,7 +676,8 @@ void spu_pmwait_run_exit(void)
+ 
+ void spu_pmwait_site_add(int site, uint64_t t0_ns)
+ {
+-    if (!spu_pmwait_selected() || site < 0 || site >= PMW_SITE_MAX) return;
++    if (!spu_pmwait_selected() || !g_spu_pmwait_sites_on ||
++        site < 0 || site >= PMW_SITE_MAX) return;
+     {
+         const uint64_t dt = spu_pmwait_now_ns() - t0_ns;
+         s_pmw_tls.site_calls[site]++;
+diff --git a/runtime/spu/spu_pmwait.h b/runtime/spu/spu_pmwait.h
+index 8930ba7..09f61d7 100644
+--- a/runtime/spu/spu_pmwait.h
++++ b/runtime/spu/spu_pmwait.h
+@@ -75,6 +75,17 @@ int spu_pmwait_enabled(void);
+  * Every hook calls this first: one cached-int + TLS-byte test when off. */
+ int spu_pmwait_selected(void);
+ 
++/* Cached PS3_PMWAIT_PROF enabled flag (set in spu_pmwait_enabled): inline
++ * gate for the channel note hooks with the knob off. */
++extern int g_spu_pmwait_on;
++
++/* PS3_PMWAIT_SITES=1: also time each per-op site (atomic/DMA/linehook/
++ * chanwait/smc and the per-lock/per-dispatch lockline/polslot/polrel sites:
++ * 2 clock reads per timed op). Default OFF even with PS3_PMWAIT_PROF=1: keeps
++ * the per-op counters and the per-run wall/CPU split, without the ~43 ns/
++ * atomic clock cost. */
++extern int g_spu_pmwait_sites_on;
++
+ /* Portable monotonic ns (QPC on Windows, CLOCK_MONOTONIC on POSIX). */
+ uint64_t spu_pmwait_now_ns(void);
+ 
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 3ce08a2..2b45db0 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -333,7 +333,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     if (wid >= SPURS_PM_MAX_WKL || spu_num >= 6) return -1;
+     struct PmSlot* resident;
+     spu_pmwait_dispatch_enter();
+-    if (spu_pmwait_selected()) {
++    if (g_spu_pmwait_sites_on && spu_pmwait_selected()) {
+         const uint64_t _pmw_t0 = spu_pmwait_now_ns();
+         resident = policy_slot(spurs_ea, wid, spu_num);
+         spu_pmwait_site_add(PMW_SITE_POLSLOT, _pmw_t0);
+@@ -697,7 +697,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     }
+ 
+     int result = g_spurs_pm_exited ? 0 : -2;
+-    if (spu_pmwait_selected()) {
++    if (g_spu_pmwait_sites_on && spu_pmwait_selected()) {
+         const uint64_t _pmw_t0 = spu_pmwait_now_ns();
+         policy_slot_release(resident);
+         spu_pmwait_site_add(PMW_SITE_POLREL, _pmw_t0);
+diff --git a/runtime/spu/tests/test_spu_coherency.c b/runtime/spu/tests/test_spu_coherency.c
+index 10f63b9..3c11b08 100644
+--- a/runtime/spu/tests/test_spu_coherency.c
++++ b/runtime/spu/tests/test_spu_coherency.c
+@@ -58,10 +58,16 @@ void spu_ch_wake(spu_context* ctx) { (void)ctx; g_wakes++; }
+  * PS3_LOCKLINE_BACKOFF getter (ps3recomp-lbp-pmwait); this fixture compiles
+  * it standalone, so the hooks are inert stubs here (the default 4096-spin
+  * budget keeps the lockline paths identical to the pre-patch timing). */
+-int spu_pmwait_selected(void) { return 0; }
++int g_spu_pmwait_on = 0;
++int g_spu_pmwait_sites_on = 0;
++static int s_pmw_selected;
++static int s_pmw_sites;
++static int s_pmw_yields;
++int spu_pmwait_selected(void) { return s_pmw_selected; }
+ uint64_t spu_pmwait_now_ns(void) { return 0; }
+-void spu_pmwait_note_yield(void) { }
+-void spu_pmwait_site_add(int site, uint64_t t0_ns) { (void)site; (void)t0_ns; }
++void spu_pmwait_note_yield(void) { s_pmw_yields++; }
++void spu_pmwait_site_add(int site, uint64_t t0_ns)
++{ (void)site; (void)t0_ns; s_pmw_sites++; }
+ unsigned spu_pmwait_lockline_spin(void) { return 4096u; }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -429,6 +435,24 @@ static void test_many_contexts(void)
+     spu_coh_unregister(&g_spu_a);
+ }
+ 
++/* ps3recomp-lbp-spufast: the lock-line site clock follows g_spu_pmwait_sites_on
++ * (default off) while the yield counter follows selection/knob. */
++static void test_pmwait_gates(void)
++{
++    TEST("lockline site timer gated by PS3_PMWAIT_SITES while yield counter stays");
++    s_pmw_sites = 0; s_pmw_yields = 0;
++    g_spu_pmwait_on = 0; g_spu_pmwait_sites_on = 0; s_pmw_selected = 1;
++    spu_lockline_lock(); spu_lockline_unlock();
++    CHECK(s_pmw_sites == 0 && s_pmw_yields == 0);
++    g_spu_pmwait_on = 1; g_spu_pmwait_sites_on = 0; s_pmw_selected = 1;
++    spu_lockline_lock(); spu_lockline_unlock();
++    CHECK(s_pmw_sites == 0 && s_pmw_yields == 0);
++    g_spu_pmwait_on = 1; g_spu_pmwait_sites_on = 1; s_pmw_selected = 1;
++    spu_lockline_lock(); spu_lockline_unlock();
++    CHECK(s_pmw_sites == 1 && s_pmw_yields == 0);
++    g_spu_pmwait_on = 0; g_spu_pmwait_sites_on = 0; s_pmw_selected = 0;
++}
++
+ /* ===========================================================================
+  * main: run all and report
+  * ===========================================================================*/
+@@ -443,6 +467,7 @@ int main(void)
+     spu_coh_unregister(&g_spu_a);
+     spu_coh_unregister(&g_spu_b);
+     test_many_contexts();
++    test_pmwait_gates();
+ 
+     printf("\nSPU lock-line coherence tests: %d passed, %d failed\n",
+            g_pass, g_fail);
+diff --git a/runtime/spu/tests/test_spufast.c b/runtime/spu/tests/test_spufast.c
+new file mode 100644
+index 0000000..32e47d5
+--- /dev/null
++++ b/runtime/spu/tests/test_spufast.c
+@@ -0,0 +1,439 @@
++/* ps3recomp-lbp-spufast synthetic tests (no game data, no SPU image):
++ *
++ *  1. mfc_cache lifecycle: mfc_for caches ctx->mfc_cache, spu_mfc_release
++ *     clears it before the slot can be freed, a reused context address gets a
++ *     freshly initialised engine, spu_mfc_forget_range retires dead owners
++ *     without reading their memory, and two threads owning distinct contexts
++ *     never alias or invalidate each other's cached engine.
++ *  2. Hop fast-path equivalence: the inline SPU_DRAIN / spu_drain_call gates
++ *     must produce exactly the observable sequence/state of the original
++ *     hooks: stop_code/steps/pc/lr, tail-return break, LS-0 job-end rule
++ *     (including the first-hop rule and SPU_NO_LS0_END), stack reset, lockstep
++ *     tick accounting, PMWAIT counters and hostprof SPU PC publication, and
++ *     the diagnostic env knobs must still run the full hook path.
++ *
++ * Compiled with the ordinary runtime sources (see tools/test_spufast.py);
++ * this file includes spu_channels.c directly so it can inspect the static
++ * mfc_for and exercise SPU_DRAIN (the macro is expanded in that TU). */
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* Guest memory for the channel/DMA cases. */
++static uint8_t guest_memory[1u << 20];
++uint8_t* vm_base = guest_memory;
++uint32_t ppu_vm_size = 0;
++
++/* The real channel/registry/MFC unit under test. */
++#include "../spu_channels.c"
++
++/* ---------------------------------------------------------------------------
++ * Harness
++ * -----------------------------------------------------------------------*/
++static int g_pass, g_fail;
++static void check(int ok, const char* what)
++{
++    if (ok) { g_pass++; return; }
++    g_fail++;
++    printf("  FAIL: %s\n", what);
++}
++#define CHECK(cond) check((cond), #cond)
++
++/* ---------------------------------------------------------------------------
++ * 1. mfc_cache lifecycle
++ * -----------------------------------------------------------------------*/
++static _Atomic(mfc_engine*) g_thread_engine[2];
++struct cache_thread_arg {
++    int id;
++    int fails;
++    atomic_int* barrier;
++};
++static void* cache_thread(void* p)
++{
++    struct cache_thread_arg* a = p;
++    spu_context* ctx = (spu_context*)calloc(1, sizeof *ctx);
++    if (!ctx) { a->fails++; return NULL; }
++    spu_context_init(ctx, (uint32_t)a->id);
++    mfc_engine* e = mfc_for(ctx);
++    if (!e || ctx->mfc_cache != e) a->fails++;
++    /* Trigger the cache through the public channel path too. */
++    spu_wrch(ctx, MFC_LSA, spu_make_preferred_u32(0x1000u + (uint32_t)a->id * 16u));
++    if (ctx->mfc_cache != e) a->fails++;
++    if (e->tag_completed != 0xFFFFFFFFu || e->queue_count != 0) a->fails++;
++    e->tag_completed = 0x5A5A0000u | (uint32_t)a->id;
++    e->queue_count = (uint32_t)a->id + 3u;
++    atomic_store(&g_thread_engine[a->id], e);
++    atomic_fetch_add(a->barrier, 1);
++    while (atomic_load(a->barrier) < 2) { }
++    /* both owners are live: the peer has a distinct cached engine and this
++     * thread's own cache still points at its engine and holds its state. */
++    if (atomic_load(&g_thread_engine[a->id ^ 1]) == e) a->fails++;
++    if (mfc_for(ctx) != e || ctx->mfc_cache != e) a->fails++;
++    if (e->tag_completed != (0x5A5A0000u | (uint32_t)a->id)) a->fails++;
++    spu_mfc_release(ctx);
++    if (ctx->mfc_cache != NULL) a->fails++;
++    if (mfc_for(ctx) == NULL) a->fails++;
++    if (ctx->mfc_cache == NULL) a->fails++;
++    e = (mfc_engine*)ctx->mfc_cache;
++    if (e->tag_completed != 0xFFFFFFFFu || e->queue_count != 0) a->fails++;
++    spu_mfc_release(ctx);
++    free(ctx);
++    return NULL;
++}
++
++static void test_mfc_cache(void)
++{
++    static spu_context a, b;
++    spu_context_init(&a, 1);
++    spu_context_init(&b, 2);
++    CHECK(a.mfc_cache == NULL && b.mfc_cache == NULL);
++
++    mfc_engine* ea = mfc_for(&a);
++    mfc_engine* eb = mfc_for(&b);
++    CHECK(ea != NULL && eb != NULL && ea != eb);
++    CHECK(a.mfc_cache == ea && b.mfc_cache == eb);
++    CHECK(mfc_for(&a) == ea && mfc_for(&b) == eb);   /* hit, same pointer */
++
++    /* public channel operation routes through the same cache */
++    spu_wrch(&a, MFC_LSA, spu_make_preferred_u32(0x1234));
++    CHECK(a.mfc_cache == ea && a.mfc_lsa == 0x1234);
++
++    /* release clears the cache; reusing the same address is fresh */
++    ea->tag_completed = 0x11112222u;
++    ea->queue_count = 9;
++    spu_mfc_release(&a);
++    CHECK(a.mfc_cache == NULL);
++    CHECK(b.mfc_cache == eb);                        /* peer untouched */
++    spu_mfc_release(&a);                             /* idempotent */
++    spu_context_init(&a, 1);                         /* memset clears any old field */
++    CHECK(a.mfc_cache == NULL);
++    ea = mfc_for(&a);
++    CHECK(a.mfc_cache == ea);
++    CHECK(ea->tag_completed == 0xFFFFFFFFu && ea->queue_count == 0);
++
++    /* forget_range retires an abandoned owner's slot without touching ctx;
++     * a recycled address after a fresh init gets clean engine state. */
++    spu_context* pair = (spu_context*)calloc(2, sizeof *pair);
++    CHECK(pair != NULL);
++    spu_context_init(&pair[0], 3);
++    mfc_engine* ep = mfc_for(&pair[0]);
++    ep->tag_completed = 0;
++    ep->queue_count = 5;
++    spu_mfc_forget_range((uintptr_t)pair, (uintptr_t)(pair + 2));
++    spu_context_init(&pair[0], 3);
++    ep = mfc_for(&pair[0]);
++    CHECK(ep != NULL && ep->tag_completed == 0xFFFFFFFFu && ep->queue_count == 0);
++    spu_mfc_release(&pair[0]);
++    free(pair);
++
++    /* two threads: independent cached engines, no aliasing/invalidation */
++    atomic_int barrier = 0;
++    struct cache_thread_arg args[2] = { { 0, 0, &barrier }, { 1, 0, &barrier } };
++    pthread_t th[2];
++    for (int i = 0; i < 2; i++)
++        CHECK(pthread_create(&th[i], NULL, cache_thread, &args[i]) == 0);
++    for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
++    CHECK(args[0].fails == 0 && args[1].fails == 0);
++
++    /* callers of spu_wrch on an MFC register keep their own engines; two
++     * live contexts at once still map to distinct engines (checked in-thread
++     * above via barrier; here check pointer identity is stable across ops) */
++    spu_context_init(&a, 1); spu_context_init(&b, 2);
++    mfc_engine* e1 = mfc_for(&a);
++    spu_wrch(&a, MFC_LSA, spu_make_preferred_u32(1));
++    spu_wrch(&b, MFC_LSA, spu_make_preferred_u32(2));
++    CHECK(a.mfc_cache == e1 && b.mfc_cache != NULL && b.mfc_cache != e1);
++    spu_mfc_release(&a); spu_mfc_release(&b);
++    CHECK(a.mfc_cache == NULL && b.mfc_cache == NULL);
++}
++
++/* ---------------------------------------------------------------------------
++ * 2. Hop fast-path equivalence scenarios (one process per env variant)
++ * -----------------------------------------------------------------------*/
++static int g_hops;
++static int g_target_pc;
++static int g_limit_hops;
++static int g_finish_with_ls0;
++static int g_terminate_at_zero;
++static int g_reset_runs, g_reset_depth;
++static uint32_t g_hop_pcs[64];
++static unsigned g_hop_n;
++
++static void hop_handler(spu_context* ctx)
++{
++    const uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
++    g_hops++;
++    if (g_hop_n < 64) g_hop_pcs[g_hop_n++] = pc;
++    if (g_reset_runs) { /* not used here */ }
++    uint32_t rpc = 0; int rimg = 0;
++    if (hostprof_is_on() && hostprof_spu_read(hostprof_thread_id(), &rpc, &rimg))
++        printf("HOP %d pc=%05X rpc=%05X rimg=%d steps=%u depth=%u\n",
++               g_hops, pc, rpc, rimg, ctx->steps, ctx->host_depth);
++    else
++        printf("HOP %d pc=%05X steps=%u depth=%u\n",
++               g_hops, pc, ctx->steps, ctx->host_depth);
++
++    if (g_terminate_at_zero && pc == 0) { g_spu_trampoline_fn = 0; return; }
++    /* end the chain once the requested hop count was reached */
++    if (g_hops >= g_limit_hops) {
++        if (g_finish_with_ls0) { ctx->pc = 0; g_spu_trampoline_fn = hop_handler; }
++        else g_spu_trampoline_fn = 0;
++        return;
++    }
++    ctx->pc = (uint32_t)(g_target_pc + g_hops * 4);
++    g_spu_trampoline_fn = hop_handler;
++}
++
++static void chain_entry(spu_context* ctx)
++{
++    g_hops = 0;
++    ctx->pc = (uint32_t)g_target_pc;
++    if (ctx->image_id == 5 && getenv("SPU_LEVELDEPTH")) {
++        /* scenario hook for depth limit */
++    }
++    if (getenv("SPU_SET_DEPTH_ENTRY"))
++        ctx->host_depth = (uint32_t)atoi(getenv("SPU_SET_DEPTH_ENTRY"));
++    if (getenv("SPU_SET_LR"))
++        ctx->gpr[0]._u32[0] = (uint32_t)strtoul(getenv("SPU_SET_LR"), 0, 0);
++    if (getenv("SPU_SET_ENTRY_PC"))
++        ctx->pc = (uint32_t)strtoul(getenv("SPU_SET_ENTRY_PC"), 0, 0);
++    g_spu_trampoline_fn = hop_handler;
++}
++
++/* Stack reset target: registered at LS 0x838 under image 87. */
++static void reset_target(spu_context* ctx)
++{
++    g_reset_runs++;
++    g_reset_depth = (int)ctx->host_depth;
++    ctx->status = SPU_STATUS_STOPPED_BY_STOP;
++    spu_halt(ctx);
++}
++
++static void stack_reset_entry(spu_context* ctx)
++{
++    g_hops = 0;
++    ctx->image_id = 87;
++    ctx->host_depth = 1;
++    ctx->pc = 0x838;
++    g_spu_trampoline_fn = reset_target;
++}
++
++/* Policy-mode chain used for PMWAIT counters: exercises real channels. */
++static void policy_hop(spu_context* ctx)
++{
++    g_hops++;
++    if (g_hops > g_limit_hops) { g_spu_trampoline_fn = 0; return; }
++    ctx->mfc_lsa = 0x1000;
++    ctx->mfc_eal = 0x20000;
++    ctx->mfc_eah = 0;
++    ctx->mfc_size = 128;
++    ctx->mfc_tag = 1;
++    /* real channel paths: wrch MFC_LSA/MFC_Cmd GETLLAR, rdch TagStat, rchcnt */
++    spu_wrch(ctx, MFC_LSA, spu_make_preferred_u32(0x1000));
++    spu_rdch(ctx, MFC_RdTagStat);
++    spu_rchcnt(ctx, SPU_RdEventStat);
++    spu_wrch(ctx, SPU_WrEventAck, spu_make_preferred_u32(0));
++    ctx->mfc_lsa = 0x1000; ctx->mfc_eal = 0x20000; ctx->mfc_eah = 0;
++    ctx->mfc_size = 128; ctx->mfc_tag = 1;
++    spu_wrch(ctx, MFC_Cmd, spu_make_preferred_u32(MFC_GETLLAR_CMD));
++    ctx->pc = (uint32_t)(g_target_pc + g_hops * 4);
++    g_spu_trampoline_fn = policy_hop;
++}
++static void policy_entry(spu_context* ctx)
++{
++    g_hops = 0;
++    ctx->policy_mode = 1;
++    ctx->image_id = 5;
++    ctx->status = SPU_STATUS_RUNNING;
++    ctx->pc = (uint32_t)g_target_pc;
++    g_spu_trampoline_fn = policy_hop;
++}
++
++static void print_ctx_state(const char* tag, spu_context* ctx, int halted)
++{
++    uint32_t lr = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++    uint32_t pc = (uint32_t)ctx->pc & SPU_LS_MASK;
++    printf("%s halted=%d status=0x%X stop_code=0x%X pc=0x%05X lr=0x%05X steps=%u hops=%d reset=%d reset_depth=%d lockq=%llu\n",
++           tag, halted, ctx->status, ctx->stop_code, pc, lr, ctx->steps,
++           g_hops, g_reset_runs, g_reset_depth,
++           (unsigned long long)ctx->lockstep_quantum_ctr);
++}
++
++static int run_simple_mode(const char* tag, int image_id, int policy,
++                           uint32_t target_pc, int finish_ls0,
++                           int terminate_zero, int limit)
++{
++    spu_context ctx;
++    spu_context_init(&ctx, 0);
++    ctx.image_id = image_id;
++    ctx.policy_mode = policy;
++    ctx.status = SPU_STATUS_RUNNING;
++    g_target_pc = (int)target_pc;
++    g_limit_hops = limit;
++    g_finish_with_ls0 = finish_ls0;
++    g_terminate_at_zero = terminate_zero;
++    g_hops = 0; g_hop_n = 0; g_reset_runs = 0; g_reset_depth = -1;
++    int halted = spu_run_with_halt(chain_entry, &ctx);
++    print_ctx_state(tag, &ctx, halted);
++    return 0;
++}
++
++static int run_pmwait_mode(void)
++{
++    /* read-only snapshot print of the fields the counters drive */
++    spu_context ctx;
++    spu_context_init(&ctx, 0);
++    ctx.image_id = 5;
++    ctx.status = SPU_STATUS_RUNNING;
++    ctx.policy_mode = 1;
++    ctx.mfc_lsa = 0x1000; ctx.mfc_eal = 0x20000; ctx.mfc_size = 128; ctx.mfc_tag = 1;
++    g_target_pc = 0x4000; g_limit_hops = 3;
++    g_finish_with_ls0 = 0; g_terminate_at_zero = 0;
++    g_hops = 0; g_hop_n = 0;
++    int halted = spu_run_with_halt(chain_entry, &ctx);
++    spu_pmwait_snap s;
++    spu_pmwait_read(&s);
++    printf("PMWAIT halted=%d runs=%llu disp=%llu wall=%llu cpu_valid=%llu "
++           "rdch=%llu rchcnt=%llu wrch=%llu atomic=%llu pmsite=%llu\n",
++           halted, (unsigned long long)s.runs, (unsigned long long)s.disp_runs,
++           (unsigned long long)0, (unsigned long long)s.cpu_valid,
++           (unsigned long long)s.cnt[PMW_CNT_RDCH],
++           (unsigned long long)s.cnt[PMW_CNT_RCHCNT],
++           (unsigned long long)s.cnt[PMW_CNT_WRCH],
++           (unsigned long long)s.cnt[PMW_CNT_GETLLAR],
++           (unsigned long long)s.site_calls[PMW_SITE_LOCKLINE]);
++    for (int i = 0; i < PMW_SITE_MAX; i++)
++        printf("SITE %d calls=%llu\n", i, (unsigned long long)s.site_calls[i]);
++    return 0;
++}
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "mfc";
++    if (!strcmp(mode, "mfc")) {
++        test_mfc_cache();
++        printf("test_spufast mfc: %d passed, %d failed\n", g_pass, g_fail);
++        return g_fail ? 1 : 0;
++    }
++    if (!strcmp(mode, "ls0")) {
++        /* image>0, non-policy: 4 normal hops then target LS 0 -> halt before
++         * the handler sees it; steps counts every hop including the LS0 one */
++        return run_simple_mode("LS0", 5, 0, 0x4000, 1, 1, 4);
++    }
++    if (!strcmp(mode, "ls0-policy")) {
++        return run_simple_mode("LS0POL", 5, 1, 0x4000, 1, 1, 4);
++    }
++    if (!strcmp(mode, "ls0-img0")) {
++        return run_simple_mode("LS0IMG0", 0, 0, 0x4000, 1, 1, 4);
++    }
++    if (!strcmp(mode, "ls0-first")) {
++        return run_simple_mode("LS0FIRST", 5, 0, 0, 0, 1, 1);
++    }
++    if (!strcmp(mode, "tailret")) {
++        spu_context ctx;
++        spu_context_init(&ctx, 0);
++        ctx.image_id = 5; ctx.status = SPU_STATUS_RUNNING;
++        g_target_pc = 0x4000; g_limit_hops = 1; g_finish_with_ls0 = 0;
++        g_terminate_at_zero = 0; g_hops = 0; g_hop_n = 0;
++        g_reset_runs = 0; g_reset_depth = -1;
++        /* host_depth > 0 and target pc == r0: SPU_TAILRET=1 breaks */
++        ctx.host_depth = 1;
++        ctx.gpr[0]._u32[0] = 0x900;
++        putenv("SPU_SET_ENTRY_PC=0x900");
++        putenv("SPU_SET_LR=0x900");
++        putenv("SPU_SET_DEPTH_ENTRY=1");
++        int halted = spu_run_with_halt(chain_entry, &ctx);
++        print_ctx_state("TAILRET-MATCH", &ctx, halted);
++
++        /* Same env, target != r0: normal hop runs and steps increments. */
++        spu_context_init(&ctx, 0);
++        ctx.image_id = 5; ctx.status = SPU_STATUS_RUNNING;
++        g_hops = 0; g_hop_n = 0; g_limit_hops = 1;
++        ctx.host_depth = 1;
++        ctx.gpr[0]._u32[0] = 0x904;
++        putenv("SPU_SET_ENTRY_PC=0x900");
++        putenv("SPU_SET_LR=0x904");
++        putenv("SPU_SET_DEPTH_ENTRY=1");
++        halted = spu_run_with_halt(chain_entry, &ctx);
++        print_ctx_state("TAILRET-NOMATCH", &ctx, halted);
++        return 0;
++    }
++    if (!strcmp(mode, "stackreset")) {
++        spu_context* ctx = (spu_context*)calloc(1, sizeof *ctx);
++        if (!ctx) return 2;
++        spu_context_init(ctx, 0);
++        spu_begin_image(87);
++        spu_register_function(0x838, reset_target);
++        spu_begin_image(0);
++        spu_register_stack_reset_entry(0x838, 87);
++        ctx->status = SPU_STATUS_RUNNING;
++        g_reset_runs = 0; g_reset_depth = -1; g_hops = 0; g_hop_n = 0;
++        int halted = spu_run_with_halt(stack_reset_entry, ctx);
++        print_ctx_state("STACKRESET", ctx, halted);
++        free(ctx);
++        return 0;
++    }
++    if (!strcmp(mode, "depth")) {
++        return run_simple_mode("DEPTH", 5, 0, 0x4000, 1, 1, 4);
++    }
++    if (!strcmp(mode, "pmwait")) {
++        return run_pmwait_mode();
++    }
++    if (!strcmp(mode, "pmwait-policy")) {
++        /* real channel ops inside a policy-mode run for PMWAIT counters */
++        spu_context ctx;
++        spu_context_init(&ctx, 0);
++        ctx.image_id = 5; ctx.status = SPU_STATUS_RUNNING;
++        ctx.policy_mode = 1;
++        g_target_pc = 0x4000; g_limit_hops = 3;
++        g_hops = 0; g_hop_n = 0;
++        int halted = spu_run_with_halt(policy_entry, &ctx);
++        spu_pmwait_snap s;
++        spu_pmwait_read(&s);
++        printf("PMWAITPOL halted=%d runs=%llu disp=%llu rdch=%llu rchcnt=%llu wrch=%llu wrch_evack=%llu atomic=%llu dma=%llu lock=%llu linehook=%llu\n",
++               halted, (unsigned long long)s.runs, (unsigned long long)s.disp_runs,
++               (unsigned long long)s.cnt[PMW_CNT_RDCH],
++               (unsigned long long)s.cnt[PMW_CNT_RCHCNT],
++               (unsigned long long)s.cnt[PMW_CNT_WRCH],
++               (unsigned long long)s.cnt[PMW_CNT_WRCH_EVACK],
++               (unsigned long long)s.cnt[PMW_CNT_GETLLAR],
++               (unsigned long long)s.cnt[PMW_CNT_DMA_CMD_GET],
++               (unsigned long long)s.site_calls[PMW_SITE_LOCKLINE],
++               (unsigned long long)s.site_calls[PMW_SITE_LINEHOOK]);
++        printf("SITEATOMIC calls=%llu LOCK calls=%llu LINEHOOK calls=%llu\n",
++               (unsigned long long)s.site_calls[PMW_SITE_ATOMIC],
++               (unsigned long long)s.site_calls[PMW_SITE_LOCKLINE],
++               (unsigned long long)s.site_calls[PMW_SITE_LINEHOOK]);
++        return 0;
++    }
++    fprintf(stderr, "unknown mode %s\n", mode);
++    return 2;
++}
++
++/* Link-only boundaries needed by the common runtime TUs (see
++ * test_spu_mfc_slots.c / test_spu_interpreter_handoff.c). */
++void ppu_resv_break_store(uint64_t ea)                 { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w)
++{
++    (void)a; (void)v; (void)w;
++}
++unsigned long long ps3_ms_now(void)                    { return 0; }
++uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi = 0;
++int      g_resv_store_active = 0;
++uint32_t g_barrier_sync_watch = 0;
++void (*g_spurs_kernel_hook)(uint32_t) = 0;
++uint32_t g_ydkj_spurs_ctx_ea = 0;
++uint32_t g_ydkj_real_spurs_ea = 0;
++uint32_t g_ydkj_real_taskset_ea = 0;
++uint32_t g_ydkj_real_taskid = 0;
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; }
++void ydkj_wake_all_event_flags(void)                   { }
++void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d)
++{
++    (void)c; (void)a; (void)b; (void)d;
++}
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++void spu_thread_publish_ctx(uint32_t tid, void* ctx) { (void)tid; (void)ctx; }
+diff --git a/tools/test_pmwait.py b/tools/test_pmwait.py
+index d495570..d32e05c 100644
+--- a/tools/test_pmwait.py
++++ b/tools/test_pmwait.py
+@@ -123,7 +123,10 @@ static void check_on(void)
+     spu_pmwait_dispatch_enter();
+     CHECK(spu_pmwait_selected() == 1);
+ 
+-    /* per-site accounting: two lockline samples with synthetic 1us/2us ages */
++    /* per-site accounting: two lockline samples with synthetic 1us/2us ages.
++     * PS3_PMWAIT_SITES defaults OFF even with PROF=1 (site clocks are the
++     * expensive part); direct site_add must stay a no-op then. */
++    const int sites_on = g_spu_pmwait_sites_on != 0;
+     t = spu_pmwait_now_ns();
+     spu_pmwait_site_add(PMW_SITE_LOCKLINE, t - 1000u);
+     spu_pmwait_site_add(PMW_SITE_LOCKLINE, t - 2000u);
+@@ -180,12 +183,20 @@ static void check_on(void)
+ #if defined(CLOCK_THREAD_CPUTIME_ID)
+     CHECK(s.cpu_valid == 2u);                      /* one run + one dispatch */
+ #endif
+-    CHECK(s.site_calls[PMW_SITE_LOCKLINE] == 2u);
+-    CHECK(s.site_ns[PMW_SITE_LOCKLINE] >= 3000u);
+-    CHECK(s.site_max[PMW_SITE_LOCKLINE] >= 2000u);
+-    CHECK(s.site_calls[PMW_SITE_POLSLOT] == 1u);
+-    CHECK(s.site_calls[PMW_SITE_ATOMIC] == 1u);
+-    CHECK(s.site_ns[PMW_SITE_ATOMIC] >= 500u);
++    if (sites_on) {
++        CHECK(s.site_calls[PMW_SITE_LOCKLINE] == 2u);
++        CHECK(s.site_ns[PMW_SITE_LOCKLINE] >= 3000u);
++        CHECK(s.site_max[PMW_SITE_LOCKLINE] >= 2000u);
++        CHECK(s.site_calls[PMW_SITE_POLSLOT] == 1u);
++        CHECK(s.site_calls[PMW_SITE_ATOMIC] == 1u);
++        CHECK(s.site_ns[PMW_SITE_ATOMIC] >= 500u);
++    } else {
++        for (int i = 0; i < PMW_SITE_MAX; i++) {
++            CHECK(s.site_calls[i] == 0u);
++            CHECK(s.site_ns[i] == 0u);
++            CHECK(s.site_max[i] == 0u);
++        }
++    }
+     CHECK(s.cnt[PMW_CNT_RDCH] == 8u);
+     CHECK(s.cnt[PMW_CNT_RDCH_INMBOX] == 1u);
+     CHECK(s.cnt[PMW_CNT_RDCH_EVSTAT] == 1u);
+@@ -264,8 +275,8 @@ def build(tmp: Path) -> Path:
+     return binp
+ 
+ 
+-CLEAN_ENV_KEYS = ('PS3_PMWAIT_PROF', 'PS3_PM_NOWAKE_GUARD', 'PS3_PM_SLOTCACHE',
+-                  'PS3_LOCKLINE_BACKOFF')
++CLEAN_ENV_KEYS = ('PS3_PMWAIT_PROF', 'PS3_PMWAIT_SITES', 'PS3_PM_NOWAKE_GUARD',
++                  'PS3_PM_SLOTCACHE', 'PS3_LOCKLINE_BACKOFF')
+ 
+ 
+ def run(binp: Path, mode: str, env_extra=None, timeout=10):
+@@ -292,24 +303,41 @@ with tempfile.TemporaryDirectory(prefix='pmwait-') as tmpdir:
+     assert '[PMWAIT]' not in r.stderr, r.stderr
+     print('pmwait off: PASS')
+ 
+-    # knob ON: accounting + histogram + report block
++    # knob ON, site clocks OFF (default): run split + counters/report, no site= lines
+     r = run(binp, 'run', {'PS3_PMWAIT_PROF': '1'})
+-    assert 'PASS' in r.stdout
++    assert 'PASS' in r.stdout, r.stdout
+     err = r.stderr
+     for needle in ('[PMWAIT] win=', 'qpc=', 'tick_ms=', 'pm_runs=',
+                    'disp_runs=', 'disp_pct=', 'cpu_ok=',
+-                   '[PMWAIT] site=lockline', '[PMWAIT] site=polslot',
+-                   '[PMWAIT] site=atomic',
+                    '[PMWAIT] cnt rdch/s=', 'rch_evstat=', 'rch_tagupd=',
+                    'wrch_tagupd=', 'ch_skip/s=', 'yields/s=', 'smc/s='):
+         assert needle in err, f'missing {needle!r} in report:\n{err}'
++    assert '[PMWAIT] site=' not in err, f'default site clocks not gated:\n{err}'
+     cnt_lines = [l for l in err.splitlines() if l.startswith('[PMWAIT] cnt ')]
+     assert cnt_lines, err
+     cnt = cnt_lines[0]
+     assert cnt.count(' evstat=') == 1, cnt
+     assert cnt.count(' tagupd=') <= 1, cnt
+     assert 'dup' not in cnt
+-    print('pmwait on: PASS')
++    print('pmwait on (sites off default): PASS')
++
++    # PS3_PMWAIT_SITES=1 opts into the per-op site clocks (and site= lines)
++    r = run(binp, 'run', {'PS3_PMWAIT_PROF': '1', 'PS3_PMWAIT_SITES': '1'})
++    assert 'PASS' in r.stdout
++    err = r.stderr
++    for needle in ('[PMWAIT] win=', 'qpc=', 'tick_ms=', 'pm_runs=',
++                   'disp_runs=', 'disp_pct=', 'cpu_ok=',
++                   '[PMWAIT] site=lockline', '[PMWAIT] site=polslot',
++                   '[PMWAIT] site=atomic',
++                   '[PMWAIT] cnt rdch/s=', 'rch_evstat=', 'rch_tagupd=',
++                   'wrch_tagupd=', 'ch_skip/s=', 'yields/s=', 'smc/s='):
++        assert needle in err, f'missing {needle!r} in report:\n{err}'
++    print('pmwait on (sites on): PASS')
++
++    # PS3_PMWAIT_SITES alone does not enable PMWAIT_PROF
++    r = run(binp, 'run', {'PS3_PMWAIT_SITES': '1'})
++    assert 'PASS' in r.stdout and '[PMWAIT]' not in r.stderr, r.stderr
++    print('pmwait sites without prof: PASS')
+ 
+     # A/B knob getters: defaults, enable, invalid, clamp, one-time print
+     cases = [
+diff --git a/tools/test_spufast.py b/tools/test_spufast.py
+new file mode 100755
+index 0000000..3a3f53c
+--- /dev/null
++++ b/tools/test_spufast.py
+@@ -0,0 +1,205 @@
++#!/usr/bin/env python3
++"""Synthetic checks for ps3recomp-lbp-spufast (runtime hooks + cache).
++
++Compiles the real runtime/spu/spu_channels.c (included by the fixture so it can
++inspect the static mfc_for), spu_drain.c, spu_lockstep.c, spu_coherency.c and
++the other common SPU TUs into a small host program (no game data, no WWS/SPU
++image) and drives:
++  * mfc_cache lifecycle: create/cached/release/reuse across contexts, fresh
++    engine at a recycled address, forget_range, two threads owning contexts;
++  * hop fast-path equivalence: both the inline SPU_DRAIN/spu_drain_call gates
++    and the full hook path produce the same stop_code/steps/pc/lr, LS-0 halt
++    (incl. first-hop rule and SPU_NO_LS0_END), tail-return break, stack reset,
++    depth guard, lockstep tick accounting, hostprof PC publication, PMWAIT
++    counters/site gating, and diagnostic env knobs still take the full path.
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic spufast fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++SPU = ROOT / 'runtime' / 'spu'
++CC = os.environ.get('CC')
++if not CC:
++    for cand in ('cc', 'gcc', 'clang'):
++        found = shutil.which(cand)
++        if found:
++            CC = found
++            break
++if not CC:
++    print('SKIP: no C compiler')
++    raise SystemExit(0)
++
++UNITS = [
++    'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
++    'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
++    'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c',
++    'spu_job_prof.c',
++    '../platform/ps3_thread_prof.c', '../diag/hostprof.c',
++]
++
++CLEAN_PREFIXES = ('SPU_', 'SPURS_', 'PS3_PMWAIT', 'PS3_PM_', 'PS3_LOCKLINE',
++                  'PS3_HOSTPROF', 'PS3_SPUJOB', 'PS3_THREAD', 'YDKJ_', 'LBP_',
++                  'GH3_')
++
++
++def clean_env(extra=None):
++    env = {k: v for k, v in os.environ.items()
++           if not k.startswith(CLEAN_PREFIXES)}
++    if extra:
++        env.update(extra)
++    return env
++
++
++def run(binp, mode, extra=None, want_rc=0, timeout=10):
++    r = subprocess.run([str(binp), mode], capture_output=True, text=True,
++                       timeout=timeout, env=clean_env(extra))
++    if r.returncode != want_rc:
++        sys.stderr.write(f'--- mode={mode} env={extra} rc={r.returncode}\n')
++        sys.stderr.write(r.stdout + r.stderr)
++        raise SystemExit(f'FAIL: test_spufast {mode} rc={r.returncode}')
++    return r
++
++
++def find_line(out, prefix):
++    for line in out.splitlines():
++        if line.startswith(prefix):
++            return line
++    raise AssertionError(f'missing line starting {prefix!r} in:\n{out}')
++
++
++with tempfile.TemporaryDirectory(prefix='spufast-') as tmp:
++    binp = Path(tmp) / 'test_spufast'
++    cmd = [CC, '-std=gnu17', '-O1', '-UNDEBUG', '-w',
++           '-I', str(ROOT / 'include'), '-I', str(SPU),
++           '-I', str(ROOT / 'runtime' / 'platform'),
++           '-I', str(ROOT / 'runtime' / 'diag'), '-pthread',
++           str(SPU / 'tests' / 'test_spufast.c'),
++           *[str(SPU / u) for u in UNITS],
++           str(ROOT / 'runtime' / 'ps3_log.c'),
++           str(ROOT / 'runtime' / 'platform' / 'win32_compat.c'),
++           '-lm', '-o', str(binp)]
++    subprocess.run(cmd, check=True)
++
++    # ---- mfc_cache lifecycle ------------------------------------------------
++    r = run(binp, 'mfc')
++    assert '0 failed' in r.stdout, r.stdout
++    print('mfc_cache lifecycle: PASS')
++
++    # ---- hop fast-path equivalence scenarios --------------------------------
++    r = run(binp, 'ls0')
++    line = find_line(r.stdout, 'LS0 ')
++    assert 'halted=1' in line and 'steps=5' in line and 'hops=4' in line, line
++    assert '[spurs-job]' in r.stderr, r.stderr
++    print('hop ls0 bookkeeping: PASS')
++
++    r = run(binp, 'ls0-policy')
++    line = find_line(r.stdout, 'LS0POL ')
++    assert 'halted=0' in line and 'steps=5' in line and 'hops=5' in line, line
++    print('hop ls0 policy-mode skip: PASS')
++
++    r = run(binp, 'ls0-img0')
++    line = find_line(r.stdout, 'LS0IMG0 ')
++    assert 'halted=0' in line and 'steps=5' in line and 'hops=5' in line, line
++    print('hop ls0 image-0 skip: PASS')
++
++    r = run(binp, 'ls0-first')
++    line = find_line(r.stdout, 'LS0FIRST ')
++    assert 'halted=0' in line and 'steps=1' in line and 'hops=1' in line, line
++    assert 'HOP 1 pc=00000 steps=1' in r.stdout, r.stdout
++    print('hop ls0 first-hop rule: PASS')
++
++    r = run(binp, 'stackreset')
++    line = find_line(r.stdout, 'STACKRESET ')
++    assert 'halted=1' in line and 'status=0x2' in line, line
++    assert 'steps=0' in line and 'reset=1' in line and 'reset_depth=0' in line, line
++    print('hop stack-reset gate: PASS')
++
++    r = run(binp, 'depth',
++            {'SPU_HOST_DEPTH_MAX': '2', 'SPU_SET_DEPTH_ENTRY': '3'})
++    line = find_line(r.stdout, 'DEPTH ')
++    assert 'halted=1' in line and 'steps=0' in line and 'hops=0' in line, line
++    assert '[spu-depth]' in r.stderr, r.stderr
++    print('hop depth-limit gate: PASS')
++
++    r = run(binp, 'tailret', {'SPU_TAILRET': '1'})
++    line = find_line(r.stdout, 'TAILRET-MATCH ')
++    assert 'halted=0' in line and 'hops=0' in line and 'steps=0' in line, line
++    line = find_line(r.stdout, 'TAILRET-NOMATCH ')
++    assert 'hops=1' in line and 'steps=1' in line, line
++    assert 'HOP 1 pc=00900 steps=1 depth=1' in r.stdout, r.stdout
++    print('hop tail-return gate: PASS')
++
++    r = run(binp, 'ls0', {'SPU_NO_LS0_END': '1'})
++    line = find_line(r.stdout, 'LS0 ')
++    assert 'halted=0' in line and 'hops=5' in line and 'steps=0' in line, line
++    assert 'HOP 1 pc=04000 steps=0' in r.stdout, r.stdout
++    print('hop SPU_NO_LS0_END full path: PASS')
++
++    r = run(binp, 'ls0', {'SPU_STEPTRACE': '5'})
++    line = find_line(r.stdout, 'LS0 ')
++    assert 'halted=1' in line and 'steps=5' in line and 'hops=4' in line, line
++    assert '[step] pc=0x04000' in r.stderr, r.stderr
++    print('hop STEPTRACE full path: PASS')
++
++    r = run(binp, 'ls0', {'SPU_EXITTRACE': '5'})
++    line = find_line(r.stdout, 'LS0 ')
++    assert 'halted=1' in line and 'steps=5' in line, line
++    assert '[spu-exit]' in r.stderr, r.stderr
++    print('hop EXITTRACE full path: PASS')
++
++    r = run(binp, 'ls0', {'SPU_LOCKSTEP': '1'})
++    line = find_line(r.stdout, 'LS0 ')
++    assert 'halted=1' in line and 'steps=5' in line and 'lockq=5' in line, line
++    assert '[lockstep] ARMED' in r.stderr, r.stderr
++    print('hop lockstep tick gate: PASS')
++
++    r = run(binp, 'ls0', {'PS3_HOSTPROF': '1'})
++    line = find_line(r.stdout, 'LS0 ')
++    assert 'halted=1' in line and 'steps=5' in line and 'hops=4' in line, line
++    assert 'HOP 1 pc=04000 rpc=04000 rimg=5 steps=1' in r.stdout, r.stdout
++    assert 'HOP 4 pc=0400C rpc=0400C rimg=5 steps=4' in r.stdout, r.stdout
++    print('hop hostprof PC publish: PASS')
++
++    # ---- PMWAIT counters / PS3_PMWAIT_SITES gating on real channels ---------
++    r = run(binp, 'pmwait-policy')
++    line = find_line(r.stdout, 'PMWAITPOL ')
++    assert 'runs=0' in line and 'rdch=0' in line and 'wrch=0' in line, line
++    assert 'SITEATOMIC calls=0 LOCK calls=0 LINEHOOK calls=0' in r.stdout, r.stdout
++    print('pmwait off: PASS')
++
++    r = run(binp, 'pmwait-policy', {'PS3_PMWAIT_PROF': '1'})
++    line = find_line(r.stdout, 'PMWAITPOL ')
++    for tok in ('runs=1', 'rdch=3', 'rchcnt=3', 'wrch=9', 'wrch_evack=3',
++                'atomic=3', 'lock=0', 'linehook=0'):
++        assert tok in line, (tok, line)
++    assert 'SITEATOMIC calls=0 LOCK calls=0 LINEHOOK calls=0' in r.stdout, r.stdout
++    assert '[PMWAIT] site=' not in r.stderr, r.stderr   # run < 1 s likely no report
++    print('pmwait counters with site clocks off (default): PASS')
++
++    r = run(binp, 'pmwait-policy',
++            {'PS3_PMWAIT_PROF': '1', 'PS3_PMWAIT_SITES': '1'})
++    line = find_line(r.stdout, 'PMWAITPOL ')
++    for tok in ('runs=1', 'rdch=3', 'rchcnt=3', 'wrch=9', 'wrch_evack=3',
++                'atomic=3'):
++        assert tok in line, (tok, line)
++    sa = find_line(r.stdout, 'SITEATOMIC ')
++    assert 'calls=3' in sa, sa
++    assert 'LOCK calls=6' in sa or 'LOCK calls=3' in sa, sa
++    assert 'LINEHOOK calls=0' in sa, sa
++    print('pmwait site clocks with PS3_PMWAIT_SITES=1: PASS')
++
++    r = run(binp, 'pmwait-policy', {'PS3_PMWAIT_SITES': '1'})
++    line = find_line(r.stdout, 'PMWAITPOL ')
++    assert 'runs=0' in line and 'rdch=0' in line, line
++    assert 'SITEATOMIC calls=0' in r.stdout, r.stdout
++    print('pmwait sites without PROF: PASS')
++
++print('PASS: spufast synthetic checks')
+diff --git a/tools/test_spurs_scheduler.py b/tools/test_spurs_scheduler.py
+index fdbe7a6..4f21c35 100644
+--- a/tools/test_spurs_scheduler.py
++++ b/tools/test_spurs_scheduler.py
+@@ -24,4 +24,17 @@ with tempfile.TemporaryDirectory(prefix='spurs-scheduler-') as tmp:
+         str(r/'tests/test_spurs_scheduler.c'),
+         *[str(r/'runtime/spu'/f'{u}.c') for u in units],
+         str(r/'runtime/ps3_log.c'), str(r/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(out)],check=True)
+-    subprocess.run([str(out)],check=True,timeout=15)
++    # Run the same scheduling scenario with the launcher-style diagnostics
++    # on (ps3recomp-lbp-spufast): PMWAIT counters with per-op site clocks off
++    # (default) and opt-in on, and hostprof on; behaviour must be identical.
++    base_env = {k: v for k, v in os.environ.items()
++                if not k.startswith(('PS3_PM', 'PS3_HOSTPROF', 'PS3_SPUJOB_PROF'))}
++    variants = [
++        ('default', {}),
++        ('pmwait-sites-off', {'PS3_PMWAIT_PROF': '1'}),
++        ('pmwait-sites-on', {'PS3_PMWAIT_PROF': '1', 'PS3_PMWAIT_SITES': '1'}),
++        ('hostprof', {'PS3_HOSTPROF': '1'}),
++    ]
++    for label, extra in variants:
++        env = dict(base_env); env.update(extra)
++        subprocess.run([str(out)],check=True,timeout=20,env=env)

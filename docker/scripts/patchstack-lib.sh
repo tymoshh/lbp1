@@ -103,7 +103,9 @@ patchstack_verify_sentinels() {
            tools/test_pmwait.py \
            tools/test_spumon.py \
            tools/test_spu_simd.py \
-           tools/test_spu_fmod_lift.py; do
+           tools/test_spu_fmod_lift.py \
+           tools/test_spufast.py \
+           runtime/spu/tests/test_spufast.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -157,6 +159,12 @@ patchstack_verify_sentinels() {
              "SPU_LS_NO_PROBES:runtime/spu/spu_context.h" \
              "SPU_LIFTED_NO_PROBES:runtime/spu/spu_channels.c" \
              "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c" \
+             "PS3_PMWAIT_SITES:runtime/spu/spu_pmwait.h" \
+             "g_spu_pmwait_sites_on:runtime/spu/spu_pmwait.h" \
+             "mfc_cache:runtime/spu/spu_context.h" \
+             "spu_drain_flags_init:runtime/spu/spu_drain.c" \
+             "g_spu_stack_reset_on:runtime/spu/spu_channels.c" \
+             "hostprof_is_on:runtime/spu/spu_context.h" \
              "spu_fmod_signature_fp:runtime/spu/spu_fmod_lift.c" \
              "PS3_FMOD_LIFT_VERIFY:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_dispatch:runtime/spu/spu_channels.c" \

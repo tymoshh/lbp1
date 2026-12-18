@@ -259,12 +259,17 @@ rem   (ps3recomp-lbp-pmwait). The runtime default is OFF (PS3_PMWAIT_PROF unset)
 rem   this launcher turns PS3_PMWAIT_PROF=1 on. Once per second stderr gets a
 rem   [PMWAIT] block: wall-vs-thread-CPU split for PM runs and dispatches (QPC /
 rem   CLOCK_MONOTONIC wall, QueryThreadCycleTime calibrated vs QPC on Windows,
-rem   CLOCK_THREAD_CPUTIME_ID on POSIX; cpu_ok=0 if unavailable), one site line
-rem   per active wait/yield/lock site (lockline, atomic, linehook, dma, chanwait,
-rem   polslot, polrel, smc) and one cnt line of channel/atomic/DMA/block counts.
-rem   Cost when on: a few clock reads + relaxed atomics per site, one block/s,
-rem   no new thread. Set PS3_PMWAIT_PROF=0 before launching to turn it off.
+rem   CLOCK_THREAD_CPUTIME_ID on POSIX; cpu_ok=0 if unavailable) and one cnt
+rem   line of channel/atomic/DMA/block counts. Per-op site clocks (site= lines:
+rem   lockline, atomic, linehook, dma, chanwait, polslot, polrel, smc) are OFF
+rem   by default under PS3_PMWAIT_PROF=1: they cost ~43 ns per MFC_Cmd atomic
+rem   (+~1 ns/channel) and are opt-in with PS3_PMWAIT_SITES=1 (ps3recomp-lbp-
+rem   spufast). Cost when left as set here: wall/CPU split + relaxed counters
+rem   only, one block/s, no new thread. Set PS3_PMWAIT_PROF=0 to turn it off.
+rem PS3_PMWAIT_SITES: set to 1 in the cmd window to add the per-op site clocks
+rem   and [PMWAIT] site= lines (diagnostic A/B only; it slows the PM hot path).
 if not defined PS3_PMWAIT_PROF set "PS3_PMWAIT_PROF=1"
+if not defined PS3_PMWAIT_SITES set "PS3_PMWAIT_SITES=0"
 rem The three A/B knobs stay at their LEGACY default here (nothing set) so they
 rem can be tried one at a time in the cmd window; each prints one [PMWAIT] knob
 rem line when set: PS3_PM_NOWAKE_GUARD=1 (skip spu_ch_wake while channel

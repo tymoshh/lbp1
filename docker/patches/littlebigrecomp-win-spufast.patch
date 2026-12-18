@@ -1,0 +1,24 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fc358e6..c5d9e81 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -115,6 +115,19 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+         list(APPEND LBP_SPU_COMPILE_OPTIONS -msse4.1)
+     endif()
+ endif()
++# ps3recomp-lbp-spufast (slot 35): clang-cl emits an on-demand TLS init
++# guard (__tls_guard compare + branch to __dyn_tls_on_demand_init, plus an SEH
++# frame in leaf functions) on every __declspec(thread) access in a TU that
++# references a TLS variable defined in another TU (the lifted SPU TUs touch
++# g_spu_trampoline_fn / g_spu_pch, defined in spu_drain.c). The guard exists
++# for dynamically loaded DLLs' TLS init; this is a static-CRT exe whose TLS
++# callbacks run before any SPU thread executes. Windows/clang-cl only (probed:
++# guards 266->0, on-demand calls 208->0, callq 1640->1432 in lifted pm_wws;
++# bare -fno-ms-tls-guards is silently ignored by clang-cl, /clang: is needed);
++# no effect on other platforms. Flags only, no lifted-output change.
++if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++    list(APPEND LBP_SPU_COMPILE_OPTIONS /clang:-fno-ms-tls-guards)
++endif()
+ if(SPU_SOURCES)
+     set_source_files_properties(${SPU_SOURCES} PROPERTIES
+         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu;${PS3RECOMP_DIR}/include"
