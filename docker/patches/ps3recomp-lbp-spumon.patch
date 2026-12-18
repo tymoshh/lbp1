@@ -1,0 +1,2391 @@
+diff --git a/runtime/diag/hostprof.c b/runtime/diag/hostprof.c
+index 551d222..ed6826e 100644
+--- a/runtime/diag/hostprof.c
++++ b/runtime/diag/hostprof.c
+@@ -7,6 +7,7 @@
+  * POSIX fallback), so the standalone SPU fixtures can add this TU directly.
+  */
+ #include "hostprof.h"
++#include "../platform/ps3_thread_prof.h"  /* spumon: per-thread CPU clock seam */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -19,6 +20,7 @@
+ #  include <windows.h>
+ #else
+ #  include <pthread.h>
++#  include <sched.h>
+ #  include <unistd.h>
+ #  include <sys/utsname.h>
+ #  if defined(__linux__)
+@@ -28,22 +30,32 @@
+ 
+ #if defined(_MSC_VER)
+ #  define HP_TLS __declspec(thread)
++#  define HP_ALIGN64 __declspec(align(64))
+ #else
+ #  define HP_TLS __thread
++#  define HP_ALIGN64 __attribute__((aligned(64)))
+ #endif
+ 
+ /* ---- knobs ---------------------------------------------------------------- */
+ 
+ /* PS3_HOSTPROF=1: on for any non-empty value that does not start with '0'.
+- * Read once; every hook pays one cached integer test when the knob is off. */
++ * Cached once per process into g_hostprof_on (-1 uninit, 0 off, 1 on) with an
++ * atomic CAS (spumon A7); hot hooks test it inline via hostprof_is_on(). */
++int g_hostprof_on = -1;
+ int hostprof_enabled(void)
+ {
+-    static int on = -1;
+-    if (on < 0) {
++    int v = __atomic_load_n(&g_hostprof_on, __ATOMIC_ACQUIRE);
++    if (v >= 0) return v;
++    {
+         const char* e = getenv("PS3_HOSTPROF");
+-        on = (e && *e && *e != '0') ? 1 : 0;
++        v = (e && *e && *e != '0') ? 1 : 0;
++        {
++            int expected = -1;
++            __atomic_compare_exchange_n(&g_hostprof_on, &expected, v, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++        }
++        return __atomic_load_n(&g_hostprof_on, __ATOMIC_ACQUIRE);
+     }
+-    return on;
+ }
+ 
+ /* PS3_GPROF_HZ=<50..2000>: sampling rate of the [GPROF2] reporter. Default
+@@ -90,8 +102,12 @@ uint64_t hostprof_now_ns(void)
+ #endif
+ }
+ 
+-/* Same namespace as runtime/platform/win32_compat.h GetCurrentThreadId() and
+- * therefore the [THREADS] registry's htid. */
++/* Same namespace and width as runtime/platform/win32_compat.h
++ * GetCurrentThreadId() and therefore the [THREADS] registry's htid: a 32-bit
++ * thread id on every platform (the registry stores it in unsigned long).
++ * Truncating Apple/generic-POSIX ids identically fixes the 32-vs-64-bit
++ * mismatch that made hostprof_job_active_for_thread / hostprof_spu_counters
++ * never match on those hosts (spumon B1). */
+ unsigned long hostprof_thread_id(void)
+ {
+ #ifdef _WIN32
+@@ -100,15 +116,20 @@ unsigned long hostprof_thread_id(void)
+     {
+         uint64_t tid = 0;
+         pthread_threadid_np(NULL, &tid);
+-        return (unsigned long)tid;
++        return (unsigned long)(uint32_t)tid;
+     }
+ #elif defined(__linux__)
+-    return (unsigned long)syscall(SYS_gettid);
++    return (unsigned long)(uint32_t)syscall(SYS_gettid);
+ #else
+-    return (unsigned long)pthread_self();
++    return (unsigned long)(uint32_t)(uintptr_t)pthread_self();
+ #endif
+ }
+ 
++/* thread CPU time is read via runtime/platform/ps3_thread_prof.c's portable
++ * ps3_thread_cpu_id seam (spumon B1/B4): captured at run begin without a
++ * handle, read only at the 1 Hz reporter tick, cpu_ok=0 on platforms without
++ * a per-thread CPU clock (Apple/generic POSIX). */
++
+ /* ---- [GPROF2] histogram (single-threaded: the 1 Hz reporter thread only) -- */
+ 
+ #define HP_HIST_SLOTS 2048
+@@ -226,11 +247,14 @@ unsigned hostprof_hist_buckets(void) { return s_hist_used; }
+ #define HP_SPU_SLOTS 32
+ #define HP_SPU_STACK 8
+ 
+-typedef struct hp_spu_slot {
+-    volatile unsigned long htid;
+-    volatile uint32_t pc;
+-    volatile int image_id;
+-    volatile int state;       /* 0 free, 1 claiming, 2 ready */
++typedef struct HP_ALIGN64 hp_spu_slot {
++    unsigned long htid;
++    uint32_t pc;
++    int image_id;
++    int state;                /* 0 free, 1 claiming, 2 ready (atomic) */
++    uint64_t ev[HP_SPU_EV_MAX];  /* [SPUTASK] cumulative events (owner-written,
++                                  * reporter read relaxed; slot is cache-line
++                                  * padded to 64 B to avoid false sharing) */
+ } hp_spu_slot;
+ 
+ static hp_spu_slot s_spu[HP_SPU_SLOTS];
+@@ -238,6 +262,27 @@ static HP_TLS int s_spu_slot = -1;
+ static HP_TLS int s_spu_depth = 0;
+ static HP_TLS uint32_t s_spu_prev_pc[HP_SPU_STACK];
+ static HP_TLS int s_spu_prev_img[HP_SPU_STACK];
++/* spumon B4: per-thread local event deltas, folded into the slot only on an
++ * explicit flush (64-op channel boundary / channel wait / publish/pop). No
++ * atomics or locks on the per-DMA/per-lockline path. */
++static HP_TLS uint64_t s_spu_local_ev[HP_SPU_EV_MAX];
++
++void hostprof_spu_flush(void)
++{
++    if (s_spu_slot < 0) return;
++    {
++        hp_spu_slot* sl = &s_spu[s_spu_slot];
++        for (int e = 0; e < HP_SPU_EV_MAX; e++) {
++            const uint64_t d = s_spu_local_ev[e];
++            if (!d) continue;
++            s_spu_local_ev[e] = 0;
++            /* Owner-only write: non-locked relaxed load/store (the slot belongs
++             * to this host thread); the reporter reads ev[] with relaxed loads. */
++            const uint64_t cur = __atomic_load_n(&sl->ev[e], __ATOMIC_RELAXED);
++            __atomic_store_n(&sl->ev[e], cur + d, __ATOMIC_RELAXED);
++        }
++    }
++}
+ 
+ void hostprof_spu_publish(uint32_t pc, int image_id)
+ {
+@@ -254,48 +299,71 @@ void hostprof_spu_publish(uint32_t pc, int image_id)
+             }
+         }
+         if (s < 0) return;
+-        s_spu[s].htid = ht;
+-        s_spu[s].pc = pc;
+-        s_spu[s].image_id = image_id;
++        for (int e = 0; e < HP_SPU_EV_MAX; e++) {
++            s_spu_local_ev[e] = 0;
++            __atomic_store_n(&s_spu[s].ev[e], 0ull, __ATOMIC_RELAXED);
++        }
++        __atomic_store_n(&s_spu[s].htid, ht, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_spu[s].pc, pc, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_spu[s].image_id, image_id, __ATOMIC_RELAXED);
+         __atomic_store_n(&s_spu[s].state, 2, __ATOMIC_RELEASE);
+         s_spu_slot = s;
+         s_spu_depth = 1;
+         return;
+     }
++    hostprof_spu_flush();
+     if (s_spu_depth >= HP_SPU_STACK) {
+         /* unreachable in practice (depth <= 8): refresh in place without
+          * drifting the pop pairing. */
+-        s_spu[s_spu_slot].pc = pc;
+-        s_spu[s_spu_slot].image_id = image_id;
++        __atomic_store_n(&s_spu[s_spu_slot].pc, pc, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_spu[s_spu_slot].image_id, image_id, __ATOMIC_RELAXED);
+         return;
+     }
+-    s_spu_prev_pc[s_spu_depth]  = s_spu[s_spu_slot].pc;
+-    s_spu_prev_img[s_spu_depth] = s_spu[s_spu_slot].image_id;
++    s_spu_prev_pc[s_spu_depth]  = __atomic_load_n(&s_spu[s_spu_slot].pc, __ATOMIC_RELAXED);
++    s_spu_prev_img[s_spu_depth] = __atomic_load_n(&s_spu[s_spu_slot].image_id, __ATOMIC_RELAXED);
+     s_spu_depth++;
+-    s_spu[s_spu_slot].pc = pc;
+-    s_spu[s_spu_slot].image_id = image_id;
++    __atomic_store_n(&s_spu[s_spu_slot].pc, pc, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_spu[s_spu_slot].image_id, image_id, __ATOMIC_RELAXED);
+ }
+ 
+ void hostprof_spu_set_pc(uint32_t pc)
+ {
+-    if (!hostprof_enabled() || s_spu_slot < 0) return;
+-    s_spu[s_spu_slot].pc = pc;
++    /* Callers check hostprof_is_on() once; no second knob check here. The
++     * thread-local slot is -1 when off, so a stray call is still a no-op. */
++    if (s_spu_slot < 0) return;
++    /* One relaxed store: the 1 Hz reporter only reads the value (best-effort
++     * sample; a torn/stale pc is just one sample). */
++    __atomic_store_n(&s_spu[s_spu_slot].pc, pc, __ATOMIC_RELAXED);
+ }
+ 
+ void hostprof_spu_pop(void)
+ {
+-    if (!hostprof_enabled() || s_spu_slot < 0) return;
++    if (s_spu_slot < 0) return;
+     if (s_spu_depth > 1) {
++        hostprof_spu_flush();
+         s_spu_depth--;
+-        s_spu[s_spu_slot].pc = s_spu_prev_pc[s_spu_depth];
+-        s_spu[s_spu_slot].image_id = s_spu_prev_img[s_spu_depth];
++        __atomic_store_n(&s_spu[s_spu_slot].pc, s_spu_prev_pc[s_spu_depth], __ATOMIC_RELAXED);
++        __atomic_store_n(&s_spu[s_spu_slot].image_id, s_spu_prev_img[s_spu_depth], __ATOMIC_RELAXED);
+         return;
+     }
+     s_spu_depth = 0;
++    /* Drop the thread's pending local deltas together with the slot: it is
++     * being freed and a fresh publish zeroes ev[] anyway. */
++    for (int e = 0; e < HP_SPU_EV_MAX; e++) s_spu_local_ev[e] = 0;
++    /* Slot claiming/teardown protocol (spumon round 2 blocker 2):
++     *   claim:   CAS state 0 -> 1 (ACQ_REL; acquire orders against the prior
++     *            owner's release), write htid/pc/image_id/ev, publish state 2
++     *            with RELEASE;
++     *   teardown: clear htid/pc/image_id FIRST, then store state 0 with
++     *            RELEASE. A claimant's successful 0->1 CAS acquires that
++     *            release, so it happens-after every teardown write and the
++     *            old owner never writes to the slot after publishing state 0.
++     *            (Releasing state before the clears let a new owner's fields
++     *            be zeroed after it published state 2.) */
++    __atomic_store_n(&s_spu[s_spu_slot].htid, 0ul, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_spu[s_spu_slot].pc, 0u, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_spu[s_spu_slot].image_id, 0, __ATOMIC_RELAXED);
+     __atomic_store_n(&s_spu[s_spu_slot].state, 0, __ATOMIC_RELEASE);
+-    s_spu[s_spu_slot].htid = 0;
+-    s_spu[s_spu_slot].pc = 0;
+-    s_spu[s_spu_slot].image_id = 0;
+     s_spu_slot = -1;
+ }
+ 
+@@ -304,9 +372,34 @@ int hostprof_spu_read(unsigned long htid, uint32_t* pc, int* image_id)
+     if (!hostprof_enabled() || !htid) return 0;
+     for (int i = 0; i < HP_SPU_SLOTS; i++) {
+         if (__atomic_load_n(&s_spu[i].state, __ATOMIC_ACQUIRE) != 2) continue;
+-        if (s_spu[i].htid != htid) continue;
+-        if (pc) *pc = s_spu[i].pc;
+-        if (image_id) *image_id = s_spu[i].image_id;
++        if (__atomic_load_n(&s_spu[i].htid, __ATOMIC_RELAXED) != htid) continue;
++        if (pc) *pc = __atomic_load_n(&s_spu[i].pc, __ATOMIC_RELAXED);
++        if (image_id) *image_id = __atomic_load_n(&s_spu[i].image_id, __ATOMIC_RELAXED);
++        return 1;
++    }
++    return 0;
++}
++
++void hostprof_spu_event(int ev, uint64_t n)
++{
++    /* Callers check hostprof_is_on(); thread-local increment only. */
++    if (s_spu_slot < 0) return;
++    if (ev < 0 || ev >= HP_SPU_EV_MAX) return;
++    s_spu_local_ev[ev] += n;
++}
++
++int hostprof_spu_counters(unsigned long htid, uint64_t* out, unsigned n)
++{
++    if (out && n) memset(out, 0, n * sizeof *out);
++    if (!hostprof_enabled() || !htid) return 0;
++    for (int i = 0; i < HP_SPU_SLOTS; i++) {
++        if (__atomic_load_n(&s_spu[i].state, __ATOMIC_ACQUIRE) != 2) continue;
++        if (__atomic_load_n(&s_spu[i].htid, __ATOMIC_RELAXED) != htid) continue;
++        if (out) {
++            unsigned k = n < HP_SPU_EV_MAX ? n : (unsigned)HP_SPU_EV_MAX;
++            for (unsigned e = 0; e < k; e++)
++                out[e] = __atomic_load_n(&s_spu[i].ev[e], __ATOMIC_RELAXED);
++        }
+         return 1;
+     }
+     return 0;
+@@ -326,6 +419,7 @@ typedef struct hp_job_slot {
+     uint64_t stage_ns;
+     uint64_t compute_ns;
+     uint64_t wait_ns;
++    uint64_t cpu_ns;          /* spumon: thread CPU time (completed + active ticks) */
+ } hp_job_slot;
+ 
+ static hp_job_slot s_jobs[HOSTPROF_JOB_SLOTS];
+@@ -342,10 +436,97 @@ typedef struct hp_job_cur {
+     uint64_t stage_ns;
+     uint64_t compute_ns;
+     uint64_t wait_ns;
++    int slot;                 /* spumon active-run slot, -1 when none */
+ } hp_job_cur;
+ 
+ static HP_TLS hp_job_cur s_jc;
+ 
++/* spumon: registry of jobs that are STILL RUNNING, so the 1 Hz reporter tick
++ * can credit their wall/CPU time to the per-binary table before they return
++ * (a persistent img=1 spu-task never reaches hostprof_job_end). */
++#define HP_ACTIVE_SLOTS 64
++typedef struct hp_active {
++    volatile int state;       /* 0 free, 1 filling, 2 active, 3 tick-busy */
++    int kind;
++    int image_id;
++    uint32_t bin_addr;
++    uint32_t bin_size;
++    unsigned long htid;
++    uint64_t t0_ns;
++    uint64_t last_wall_ns;
++    uint64_t tick_wall_ns;
++    ps3_thread_cpu_id cpu_id; /* captured cheaply at begin; read at 1 Hz tick */
++    int cpu_base_set;         /* first tick establishes the CPU baseline */
++    uint64_t last_cpu_ns;
++} hp_active;
++
++static hp_active s_active[HP_ACTIVE_SLOTS];
++
++static void hp_yield(void)
++{
++#ifdef _WIN32
++    SwitchToThread();
++#else
++    sched_yield();
++#endif
++}
++
++static int hp_active_claim(int kind, int image_id, uint32_t bin_addr,
++                           uint32_t bin_size, uint64_t now_ns)
++{
++    const unsigned long ht = hostprof_thread_id();
++    const unsigned hint = (unsigned)((uint32_t)ht * 2654435761u) &
++                          (HP_ACTIVE_SLOTS - 1u);
++    for (unsigned n = 0; n < HP_ACTIVE_SLOTS; n++) {
++        hp_active* a = &s_active[(hint + n) & (HP_ACTIVE_SLOTS - 1u)];
++        int zero = 0;
++        if (!__atomic_compare_exchange_n(&a->state, &zero, 1, 0,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++            continue;
++        __atomic_store_n(&a->kind, kind, __ATOMIC_RELAXED);
++        __atomic_store_n(&a->image_id, image_id, __ATOMIC_RELAXED);
++        __atomic_store_n(&a->bin_addr, bin_addr, __ATOMIC_RELAXED);
++        __atomic_store_n(&a->bin_size, bin_size, __ATOMIC_RELAXED);
++        __atomic_store_n(&a->htid, ht, __ATOMIC_RELAXED);
++        a->t0_ns = now_ns;
++        a->last_wall_ns = now_ns;
++        a->tick_wall_ns = 0;
++        ps3_thread_cpu_id_self(&a->cpu_id);
++        a->cpu_base_set = 0;
++        a->last_cpu_ns = 0;
++        __atomic_store_n(&a->state, 2, __ATOMIC_RELEASE);
++        return (int)(a - s_active);
++    }
++    return -1;
++}
++
++/* Retire an active slot; returns the wall ns already credited by ticks (the
++ * caller adds only the remaining dt_ns - ticked wall, so total == full run
++ * duration). Thread CPU time is accounted by the 1 Hz tick for active jobs
++ * only; no end-of-run CPU read / handle work. */
++static void hp_active_release(int idx, uint64_t* wall_tick)
++{
++    if (wall_tick) *wall_tick = 0;
++    if (idx < 0 || idx >= HP_ACTIVE_SLOTS) return;
++    hp_active* a = &s_active[idx];
++    for (;;) {
++        int st = __atomic_load_n(&a->state, __ATOMIC_ACQUIRE);
++        if (st == 0) return;
++        if (st == 2) {
++            int exp = 2;
++            if (__atomic_compare_exchange_n(&a->state, &exp, 3, 0,
++                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++                break;
++        } else {
++            hp_yield();
++        }
++    }
++    if (wall_tick) *wall_tick = a->tick_wall_ns;
++    ps3_thread_cpu_id_release(&a->cpu_id);
++    a->cpu_base_set = 0;
++    __atomic_store_n(&a->state, 0, __ATOMIC_RELEASE);
++}
++
+ static unsigned hp_job_hash(int kind, int image_id, uint32_t addr, uint32_t size)
+ {
+     uint64_t h = 1469598103934665603ull;
+@@ -413,6 +594,7 @@ void hostprof_job_begin(int kind, int image_id, uint32_t bin_addr, uint32_t bin_
+     s_jc.stage_ns = 0;
+     s_jc.compute_ns = 0;
+     s_jc.wait_ns = 0;
++    s_jc.slot = hp_active_claim(kind, image_id, bin_addr, bin_size, s_jc.t0);
+ }
+ 
+ int hostprof_job_active(void)
+@@ -422,12 +604,20 @@ int hostprof_job_active(void)
+ 
+ void hostprof_job_set_image(int image_id)
+ {
+-    if (s_jc.active) s_jc.image_id = image_id;
++    if (!s_jc.active) return;
++    s_jc.image_id = image_id;
++    if (s_jc.slot >= 0)
++        __atomic_store_n(&s_active[s_jc.slot].image_id, image_id, __ATOMIC_RELAXED);
+ }
+ 
+ void hostprof_job_set_bin(uint32_t bin_addr, uint32_t bin_size)
+ {
+-    if (s_jc.active) { s_jc.bin_addr = bin_addr; s_jc.bin_size = bin_size; }
++    if (!s_jc.active) return;
++    s_jc.bin_addr = bin_addr; s_jc.bin_size = bin_size;
++    if (s_jc.slot >= 0) {
++        __atomic_store_n(&s_active[s_jc.slot].bin_addr, bin_addr, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_active[s_jc.slot].bin_size, bin_size, __ATOMIC_RELAXED);
++    }
+ }
+ 
+ void hostprof_job_add_stage(uint64_t ns)
+@@ -450,6 +640,9 @@ void hostprof_job_end(void)
+     if (!s_jc.active) return;
+     if (s_jc.depth > 0) { s_jc.depth--; return; }
+     const uint64_t total = hostprof_now_ns() - s_jc.t0;
++    uint64_t tick_wall = 0;
++    if (s_jc.slot >= 0) hp_active_release(s_jc.slot, &tick_wall);
++    const uint64_t wall_add = total > tick_wall ? total - tick_wall : 0;
+     uint64_t wait = s_jc.wait_ns;
+     const uint64_t acc = s_jc.stage_ns + s_jc.compute_ns + wait;
+     if (total > acc) wait += total - acc;   /* unaccounted wall = wait/overhead */
+@@ -457,7 +650,7 @@ void hostprof_job_end(void)
+                                       s_jc.bin_addr, s_jc.bin_size);
+     if (sl) {
+         __atomic_fetch_add(&sl->runs, 1u, __ATOMIC_RELAXED);
+-        __atomic_fetch_add(&sl->ns_sum, total, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&sl->ns_sum, wall_add, __ATOMIC_RELAXED);
+         hp_max_u64(&sl->ns_max, total);
+         __atomic_fetch_add(&sl->stage_ns, s_jc.stage_ns, __ATOMIC_RELAXED);
+         __atomic_fetch_add(&sl->compute_ns, s_jc.compute_ns, __ATOMIC_RELAXED);
+@@ -465,6 +658,84 @@ void hostprof_job_end(void)
+     }
+     s_jc.active = 0;
+     s_jc.depth = 0;
++    s_jc.slot = -1;
++}
++
++unsigned hostprof_jobs_tick(void)
++{
++    if (!hostprof_enabled()) return 0;
++    const uint64_t now = hostprof_now_ns();
++    unsigned n = 0;
++    for (int i = 0; i < HP_ACTIVE_SLOTS; i++) {
++        hp_active* a = &s_active[i];
++        if (__atomic_load_n(&a->state, __ATOMIC_ACQUIRE) != 2) continue;
++        int exp = 2;
++        if (!__atomic_compare_exchange_n(&a->state, &exp, 3, 0,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++            continue;
++        const int kind = __atomic_load_n(&a->kind, __ATOMIC_RELAXED);
++        const int img = __atomic_load_n(&a->image_id, __ATOMIC_RELAXED);
++        const uint32_t ba = __atomic_load_n(&a->bin_addr, __ATOMIC_RELAXED);
++        const uint32_t bs = __atomic_load_n(&a->bin_size, __ATOMIC_RELAXED);
++        /* A JOB record starts with image -1 until spu_workload resolves the
++         * binary, then bin 0 until spurs_job sets the real code address
++         * (spumon A2). If the tick lands in that window, leave the slot
++         * untouched so the next tick credits the whole interval to the right
++         * key instead of creating a stray (-1 or bin=0) table row. */
++        if (kind == HP_JOB_JOB && (img < 0 || ba == 0)) {
++            __atomic_store_n(&a->state, 2, __ATOMIC_RELEASE);
++            continue;
++        }
++        uint64_t dw = 0, dc = 0;
++        if (now > a->last_wall_ns) {
++            dw = now - a->last_wall_ns;
++            a->last_wall_ns = now;
++            a->tick_wall_ns += dw;
++        }
++        /* Thread CPU time is read only here, once per second per active job
++         * (spumon B4): the first tick establishes the baseline, later ticks
++         * credit the delta. No per-run handle open / end-of-run read. */
++        if (a->cpu_id.ok) {
++            uint64_t c = 0;
++            if (ps3_thread_cpu_id_read(&a->cpu_id, &c)) {
++                if (!a->cpu_base_set) {
++                    a->last_cpu_ns = c;
++                    a->cpu_base_set = 1;
++                } else if (c > a->last_cpu_ns) {
++                    dc = c - a->last_cpu_ns;
++                    a->last_cpu_ns = c;
++                }
++            }
++        }
++        if (dw || dc) {
++            hp_job_slot* sl = hp_job_slot_for(kind, img, ba, bs);
++            if (sl) {
++                if (dw) __atomic_fetch_add(&sl->ns_sum, dw, __ATOMIC_RELAXED);
++                if (dc) __atomic_fetch_add(&sl->cpu_ns, dc, __ATOMIC_RELAXED);
++            }
++        }
++        __atomic_store_n(&a->state, 2, __ATOMIC_RELEASE);
++        n++;
++    }
++    return n;
++}
++
++int hostprof_job_active_for_thread(unsigned long htid, int* kind,
++                                   int* image_id, uint32_t* bin_addr,
++                                   uint32_t* bin_size)
++{
++    if (!hostprof_enabled() || !htid) return 0;
++    for (int i = 0; i < HP_ACTIVE_SLOTS; i++) {
++        hp_active* a = &s_active[i];
++        if (__atomic_load_n(&a->state, __ATOMIC_ACQUIRE) != 2) continue;
++        if (__atomic_load_n(&a->htid, __ATOMIC_RELAXED) != htid) continue;
++        if (kind) *kind = __atomic_load_n(&a->kind, __ATOMIC_RELAXED);
++        if (image_id) *image_id = __atomic_load_n(&a->image_id, __ATOMIC_RELAXED);
++        if (bin_addr) *bin_addr = __atomic_load_n(&a->bin_addr, __ATOMIC_RELAXED);
++        if (bin_size) *bin_size = __atomic_load_n(&a->bin_size, __ATOMIC_RELAXED);
++        return 1;
++    }
++    return 0;
+ }
+ 
+ unsigned hostprof_job_read(unsigned idx, hostprof_job_snap* out)
+@@ -484,6 +755,19 @@ unsigned hostprof_job_read(unsigned idx, hostprof_job_snap* out)
+     out->stage_ns   = __atomic_load_n(&sl->stage_ns, __ATOMIC_RELAXED);
+     out->compute_ns = __atomic_load_n(&sl->compute_ns, __ATOMIC_RELAXED);
+     out->wait_ns    = __atomic_load_n(&sl->wait_ns, __ATOMIC_RELAXED);
++    out->cpu_ns     = __atomic_load_n(&sl->cpu_ns, __ATOMIC_RELAXED);
++    out->active     = 0;
++    for (int i = 0; i < HP_ACTIVE_SLOTS; i++) {
++        hp_active* a = &s_active[i];
++        if (__atomic_load_n(&a->state, __ATOMIC_ACQUIRE) != 2) continue;
++        if (__atomic_load_n(&a->kind, __ATOMIC_RELAXED) == sl->kind &&
++            __atomic_load_n(&a->image_id, __ATOMIC_RELAXED) == sl->image_id &&
++            __atomic_load_n(&a->bin_addr, __ATOMIC_RELAXED) == sl->bin_addr &&
++            __atomic_load_n(&a->bin_size, __ATOMIC_RELAXED) == sl->bin_size) {
++            out->active = 1;
++            break;
++        }
++    }
+     return 1;
+ }
+ 
+diff --git a/runtime/diag/hostprof.h b/runtime/diag/hostprof.h
+index 8d0f8a1..80bbbaa 100644
+--- a/runtime/diag/hostprof.h
++++ b/runtime/diag/hostprof.h
+@@ -21,8 +21,14 @@
+  *              guest code between syscalls is invisible;
+  *   [SPUJOBS]  per-job-binary rows (`jobbin`, key kind+img+bin=0xADDR+SIZE or
+  *              PM image id): runs/s avg_ms win_max_ms busy_ms/s split into
+- *              stage/compute/wait (top 8 by busy time per second); distinct
+- *              from patch 25's per-image rows by the `jobbin` token;
++ *              stage/compute/wait (top 8 by busy time per second) plus
++ *              active=0/1 and cpu_ms/s; distinct from patch 25's per-image
++ *              rows by the `jobbin` token; runs still active at the 1 Hz tick
++ *              (spumon) add their window wall + thread CPU time so a
++ *              never-returning task (img=1 binkspu) is visible;
++ *   [SPUTASK]  (spumon) one line per live `spu-task` host thread with an
++ *              active job at the tick: img, thread cpu%, DMA get/put bytes
++ *              and count per second, channel waits/s, lockline ops/s;
+  *   [AUDIO]    cellAudio health (samples produced/consumed both in stereo
+  *              frames, device fill min/max, underruns/overruns) + top-5 SPU
+  *              interpreter entry buckets (image + entry PC) with entries/s and
+@@ -48,8 +54,19 @@ extern "C" {
+ #endif
+ 
+ /* Master knob PS3_HOSTPROF: 1 when set to a non-empty value not starting with
+- * '0'. Cached once per process. */
++ * '0'. Cached once per process (atomic CAS; spumon A7) into g_hostprof_on
++ * (-1 = not read yet, 0 = off, 1 = on).
++ * Host-path hooks must use hostprof_is_on() below: one inline relaxed load +
++ * branch when off (spumon B2), instead of an out-of-line call per channel op
++ * / lifted call bracket / trampoline hop. boot_main calls hostprof_enabled()
++ * once at startup before worker threads start; spu_run_with_halt also calls it
++ * at every run entry so g_hostprof_on is initialised before any inner hook. */
++extern int g_hostprof_on;
+ int hostprof_enabled(void);
++static inline int hostprof_is_on(void)
++{
++    return __atomic_load_n(&g_hostprof_on, __ATOMIC_RELAXED) > 0;
++}
+ /* PS3_GPROF_HZ sampling rate for [GPROF2]: unset/empty = 500, clamped to
+  * 50..2000; garbage/negative warns once and falls back to 500. Cached. */
+ int hostprof_gprof_hz(void);
+@@ -83,12 +100,41 @@ unsigned hostprof_hist_buckets(void);
+  * A host thread running SPU code publishes its current pc/image_id as VALUES
+  * (not pointers, so the reporter can never dereference a retired stack ctx);
+  * publish/pop stack so a nested run restores the outer stamp, and set_pc
+- * refreshes the live PC at indirect branches. Best-effort diagnostic only. */
++ * refreshes the live PC at indirect branches, trampoline hops (function
++ * entries) and every Nth channel op / channel wait. Callers check
++ * hostprof_is_on() once; set_pc itself only requires a published slot and is
++ * one relaxed store (no second knob check, zero stores when off).
++ * The same per-thread slot also carries the [SPUTASK] event counters. */
+ void hostprof_spu_publish(uint32_t pc, int image_id);
+ void hostprof_spu_set_pc(uint32_t pc);
+ void hostprof_spu_pop(void);
+ int  hostprof_spu_read(unsigned long htid, uint32_t* pc, int* image_id);
+ 
++/* ---- [SPUTASK] per-SPU-thread event counters (spumon) --------------------- */
++enum {
++    HP_SPU_EV_DMA_GET = 0,      /* non-atomic MFC_Cmd GET count (opcode class) */
++    HP_SPU_EV_DMA_PUT,          /* non-atomic MFC_Cmd PUT count (opcode class) */
++    HP_SPU_EV_DMA_GET_BYTES,    /* non-atomic MFC_Cmd GET bytes */
++    HP_SPU_EV_DMA_PUT_BYTES,    /* non-atomic MFC_Cmd PUT bytes */
++    HP_SPU_EV_CHWAIT,           /* spu_ch_wait found the channel not ready */
++    HP_SPU_EV_LOCKLINE,         /* atomic lockline op (GETLLAR/PUTLLC/PUTLLUC) */
++    HP_SPU_EV_MAX
++};
++/* Add `n` to counter `ev` on the calling host thread's SPU stamp slot. This
++ * only increments a thread-local counter (no atomic, no lock, no false
++ * sharing: spumon B4); hostprof_spu_flush() folds the local deltas into the
++ * published slot. Callers check hostprof_is_on(); a thread without a
++ * published slot is a no-op. */
++void hostprof_spu_event(int ev, uint64_t n);
++/* Fold the calling thread's pending local event deltas into its published
++ * SPU stamp slot (owner-only non-locked writes through relaxed stores; the
++ * reporter reads them relaxed). Called at the 64-op channel boundary, channel
++ * waits and stamp publish/pop so the per-op cost stays local. */
++void hostprof_spu_flush(void);
++/* Copy the cumulative counters of the SPU slot owned by host thread `htid`
++ * into out[0..n) (zero-filled for unavailable entries); returns 1 if found. */
++int  hostprof_spu_counters(unsigned long htid, uint64_t* out, unsigned n);
++
+ /* ---- [SPUJOBS] per-job-binary table (lock-free) -------------------------- */
+ enum {
+     HP_JOB_THREAD = 0,   /* spu_run_with_halt on a plain SPU thread / task */
+@@ -108,6 +154,23 @@ void hostprof_job_add_compute(uint64_t ns);
+ void hostprof_job_add_wait(uint64_t ns);
+ void hostprof_job_end(void);
+ 
++/* spumon: once per second (reporter tick) credit the currently active
++ * (still-running) job's wall time and thread CPU time consumed since the
++ * previous tick to its per-job-binary table slot, so a never-returning task
++ * (img=1 binkspu) shows up in the [SPUJOBS] jobbin table with active=1. The
++ * final remainder at hostprof_job_end() makes the wall total equal the full
++ * run duration (no double counting). Thread CPU time is sampled ONLY at this
++ * 1 Hz tick for active jobs (Windows tid -> OpenThread/GetThreadTimes per
++ * tick; Linux clockid -> clock_gettime; unavailable elsewhere -> 0), with no
++ * per-run handle open or end-of-run CPU read (spumon B4). Returns the number
++ * of active jobs ticked. */
++unsigned hostprof_jobs_tick(void);
++/* Find the active job owned by host thread `htid` (state active at the tick);
++ * returns 1 and fills the out pointers (any may be NULL) when found. */
++int hostprof_job_active_for_thread(unsigned long htid, int* kind,
++                                   int* image_id, uint32_t* bin_addr,
++                                   uint32_t* bin_size);
++
+ #define HOSTPROF_JOB_SLOTS 128
+ typedef struct hostprof_job_snap {
+     int      kind;
+@@ -120,6 +183,9 @@ typedef struct hostprof_job_snap {
+     uint64_t stage_ns;    /* cumulative hash/copy/alloc time */
+     uint64_t compute_ns;  /* cumulative time inside spu_run_with_halt */
+     uint64_t wait_ns;     /* cumulative wait (admit->wake + unaccounted) */
++    uint64_t cpu_ns;      /* thread CPU sampled at 1 Hz ticks for active runs
++                           * (spumon; 0 when unavailable / short un-ticked runs) */
++    int      active;      /* 1 = a run with this key is running right now */
+ } hostprof_job_snap;
+ 
+ /* Read slot idx; returns 1 when the slot is in use. ns_max is exchanged to 0
+diff --git a/runtime/platform/ps3_thread_prof.c b/runtime/platform/ps3_thread_prof.c
+index c967676..8d925f7 100644
+--- a/runtime/platform/ps3_thread_prof.c
++++ b/runtime/platform/ps3_thread_prof.c
+@@ -4,8 +4,12 @@
+  */
+ #include "ps3_thread_prof.h"
+ #include "win32_compat.h"
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifndef _WIN32
++#include <time.h>
++#endif
+ 
+ #if defined(_MSC_VER)
+ #  define TPROF_TLS __declspec(thread)
+@@ -26,18 +30,32 @@ typedef struct tprof_entry {
+  * thread registry for its [GPROF2]/[FRAMEBRK] data without turning on the
+  * [THREADS] printer, which stays gated on PS3_THREAD_PROF in boot_main.cpp):
+  * the whole registry is opt-in. Off (default) = the claim/rename/get accessors
+- * are cached integer tests and never take a handle. */
+-static int ps3_thread_prof_on(void)
++ * are cached integer tests and never take a handle. The lazy init is an atomic
++ * CAS (spumon A7) so concurrent first callers from the reporter and workers
++ * do not race on the cached static. */
++int ps3_thread_prof_enabled(void)
+ {
+     static int on = -1;
+-    if (on < 0) {
++    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++    if (v >= 0) return v;
++    {
+         const char* e = getenv("PS3_THREAD_PROF");
+         const char* h = getenv("PS3_HOSTPROF");
+         const int a = (e && *e && *e != '0') ? 1 : 0;
+         const int b = (h && *h && *h != '0') ? 1 : 0;
+-        on = (a || b) ? 1 : 0;
++        v = (a || b) ? 1 : 0;
++        {
++            int expected = -1;
++            __atomic_compare_exchange_n(&on, &expected, v, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++        }
++        return __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+     }
+-    return on;
++}
++
++static int ps3_thread_prof_on(void)
++{
++    return ps3_thread_prof_enabled();
+ }
+ 
+ static tprof_entry s_entries[PS3_THREAD_PROF_MAX];
+@@ -143,3 +161,135 @@ void* ps3_thread_handle_for_guest_tid(uint32_t tid)
+     }
+     return NULL;
+ }
++
++/* ---- [THREADS] row cap knob + selection (ps3recomp-lbp-spumon) ----------- */
++
++unsigned ps3_threads_max_rows(void)
++{
++    static int cached = -1;
++    if (cached >= 0) return (unsigned)cached;
++    unsigned v = 48u;
++    const char* e = getenv("PS3_THREADS_MAX");
++    if (e && *e) {
++        char* end = NULL;
++        long x = strtol(e, &end, 10);
++        if (end == e || *end != '\0' || x <= 0) {
++            fprintf(stderr, "[THREADS] PS3_THREADS_MAX='%s' is not a positive"
++                            " integer; using 48\n", e);
++        } else {
++            if (x > (long)PS3_THREAD_PROF_MAX) x = (long)PS3_THREAD_PROF_MAX;
++            v = (unsigned)x;
++        }
++    }
++    cached = (int)v;
++    return v;
++}
++
++static int trow_cmp(const void* pa, const void* pb)
++{
++    const ps3_thread_row_cpu* a = (const ps3_thread_row_cpu*)pa;
++    const ps3_thread_row_cpu* b = (const ps3_thread_row_cpu*)pb;
++    if (a->cpu_ok != b->cpu_ok) return a->cpu_ok ? -1 : 1;   /* known first */
++    if (a->cpu_ok) {
++        if (a->cpu_pct > b->cpu_pct) return -1;
++        if (a->cpu_pct < b->cpu_pct) return 1;
++    }
++    if (a->guest_tid != b->guest_tid) {
++        if (a->guest_tid == 0) return 1;                     /* host after guest */
++        if (b->guest_tid == 0) return -1;
++        return a->guest_tid < b->guest_tid ? -1 : 1;
++    }
++    {
++        int c = strcmp(a->name, b->name);
++        if (c) return c;
++    }
++    if (a->htid != b->htid) return a->htid < b->htid ? -1 : 1;
++    return 0;
++}
++
++void ps3_threads_select_rows(ps3_thread_row_cpu* rows, unsigned n, unsigned max,
++                             unsigned* order_out, unsigned* n_out)
++{
++    if (n_out) *n_out = 0;
++    if (!rows || !order_out || !n || !max) return;
++    if (max > n) max = n;
++    if (n > 1) qsort(rows, n, sizeof *rows, trow_cmp);
++    unsigned main_idx = n;                 /* n = none */
++    for (unsigned i = 0; i < n; i++)
++        if (rows[i].guest_tid == 1) { main_idx = i; break; }
++    unsigned k = 0;
++    if (main_idx == n || main_idx < max) {
++        for (unsigned i = 0; i < max; i++) order_out[k++] = i;
++    } else {
++        /* main is outside the top `max`: reserve its last slot. The remaining
++         * max-1 are the top CPU rows (sorted order maintained; main appends
++         * last since its rank is lower). */
++        for (unsigned i = 0; i + 1 < max; i++) order_out[k++] = i;
++        order_out[k++] = main_idx;
++    }
++    if (n_out) *n_out = k;
++}
++
++/* ---- platform-seam per-thread CPU clock identity (spumon) ----------------- */
++
++void ps3_thread_cpu_id_self(ps3_thread_cpu_id* out)
++{
++    if (!out) return;
++    out->id = 0;
++    out->ok = 0;
++#ifdef _WIN32
++    /* Just the tid: the handle is opened only when a 1 Hz tick actually reads
++     * an active task, never on every job begin/end. */
++    out->id = (unsigned long long)GetCurrentThreadId();
++    out->ok = 1;
++#elif defined(__linux__)
++    {
++        clockid_t clk;
++        if (pthread_getcpuclockid(pthread_self(), &clk) == 0) {
++            out->id = (unsigned long long)(long long)clk;
++            out->ok = 1;
++        }
++    }
++#else
++    /* macOS / generic POSIX / other: no pthread_getcpuclockid in this seam;
++     * callers treat CPU time as unknown (cpu_ok=0). */
++#endif
++}
++
++int ps3_thread_cpu_id_read(const ps3_thread_cpu_id* id, uint64_t* out_ns)
++{
++    if (!id || !out_ns || !id->ok) return 0;
++#ifdef _WIN32
++    {
++        HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, (DWORD)id->id);
++        FILETIME c, e, k, u;
++        int ok = 0;
++        if (!h) return 0;
++        if (GetThreadTimes(h, &c, &e, &k, &u)) {
++            ULARGE_INTEGER ku, uu;
++            ku.LowPart = k.dwLowDateTime; ku.HighPart = k.dwHighDateTime;
++            uu.LowPart = u.dwLowDateTime; uu.HighPart = u.dwHighDateTime;
++            *out_ns = (ku.QuadPart + uu.QuadPart) * 100ull; /* 100 ns -> ns */
++            ok = 1;
++        }
++        CloseHandle(h);
++        return ok;
++    }
++#elif defined(__linux__)
++    {
++        struct timespec ts;
++        if (clock_gettime((clockid_t)(long long)id->id, &ts) != 0) return 0;
++        *out_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++        return 1;
++    }
++#else
++    return 0;
++#endif
++}
++
++void ps3_thread_cpu_id_release(ps3_thread_cpu_id* id)
++{
++    if (!id) return;
++    id->id = 0;
++    id->ok = 0;
++}
+diff --git a/runtime/platform/ps3_thread_prof.h b/runtime/platform/ps3_thread_prof.h
+index c8e407d..9f9ae38 100644
+--- a/runtime/platform/ps3_thread_prof.h
++++ b/runtime/platform/ps3_thread_prof.h
+@@ -4,7 +4,8 @@
+  *
+  * On by PS3_THREAD_PROF=1, or implied by PS3_HOSTPROF=1 (the second-wave
+  * profiler needs the table/handles for [GPROF2]/[FRAMEBRK] without enabling
+- * the [THREADS] printer). A fixed 64-entry table, claimed once per host thread
++ * the [THREADS] printer). A fixed 128-entry table (PS3_THREAD_PROF_MAX),
++ * claimed once per host thread
+  * through a TLS slot; no malloc, no lock on read. Each entry keeps a
+  * duplicated handle to its thread
+  * (DuplicateHandle(GetCurrentThread()) at claim) so the 1 Hz printer can read
+@@ -21,7 +22,12 @@
+ extern "C" {
+ #endif
+ 
+-#define PS3_THREAD_PROF_MAX 64
++#define PS3_THREAD_PROF_MAX 128
++
++/* 1 when the registry is on (PS3_THREAD_PROF=1 or PS3_HOSTPROF=1). Cached
++ * once per process; callers with a per-dispatch name (spu_workload.c) gate the
++ * formatting on it. */
++int ps3_thread_prof_enabled(void);
+ 
+ /* Claim the calling host thread (first call only; later calls are no-ops).
+  * guest_tid is the guest PPU thread id (0 for a host-only thread). name is
+@@ -30,6 +36,53 @@ void ps3_thread_claim(const char* name, uint32_t guest_tid);
+ /* Rename the calling host thread's entry; claims it first if not yet claimed. */
+ void ps3_thread_here(const char* name);
+ 
++/* Platform-seam identity of a host thread's CPU clock (spumon): allows the
++ * 1 Hz reporter tick to read the CPU time of a still-running (possibly
++ * never-returning) SPU task. The identity is captured by the task's own
++ * thread at run begin (cheap; no handle is opened then) and read cross-thread
++ * only at the tick:
++ *   Windows: tid -> OpenThread + GetThreadTimes + CloseHandle per read
++ *            (100 ns units, ~15.6 ms kernel tick granularity);
++ *   Linux:   pthread_getcpuclockid(CLOCK_THREAD_CPUTIME_ID) clock id ->
++ *            clock_gettime (usable from another thread);
++ *   other POSIX/embedded (incl. macOS): ok = 0 (compile-safe, no
++ *            pthread_getcpuclockid reference); callers report CPU unknown.
++ * No handle/clock is held between calls, so there is nothing to close at
++ * thread exit; ps3_thread_cpu_id_release only clears the id. */
++typedef struct ps3_thread_cpu_id {
++    unsigned long long id;   /* Windows tid or POSIX clockid_t */
++    int ok;                  /* 1 = per-thread CPU clock available */
++} ps3_thread_cpu_id;
++
++void ps3_thread_cpu_id_self(ps3_thread_cpu_id* out);
++/* Read that thread's cumulative CPU time in ns; returns 0 when unavailable. */
++int  ps3_thread_cpu_id_read(const ps3_thread_cpu_id* id, uint64_t* out_ns);
++void ps3_thread_cpu_id_release(ps3_thread_cpu_id* id);
++
++/* ps3recomp-lbp-spumon: [THREADS] row cap / selection.
++ * PS3_THREADS_MAX=<1..128> is the maximum number of rows printed per second
++ * (default 48; garbage/negative/trailing junk warns once and uses 48; values
++ * above 128 are clamped). All live rows are still collected (up to
++ * PS3_THREAD_PROF_MAX) and cpu_total is summed over ALL of them. */
++unsigned ps3_threads_max_rows(void);
++
++typedef struct ps3_thread_row_cpu {
++    char name[32];
++    uint32_t guest_tid;      /* 1 = main */
++    unsigned long htid;
++    int cpu_ok;              /* 0 = cpu_pct unknown (prints "-") */
++    double cpu_pct;
++    unsigned src;            /* caller's original row index (opaque) */
++} ps3_thread_row_cpu;
++
++/* Sort rows[0..n) in place by cpu_pct descending (cpu_ok=0 last; deterministic
++ * tie-break: guest_tid, name, htid) and choose up to `max` row indices to
++ * print, written to order_out[0..*n_out) (indices into the sorted rows array).
++ * The row with guest_tid == 1 (main) is ALWAYS selected when present: when it
++ * is outside the top `max`, it takes the last slot. No output when max == 0. */
++void ps3_threads_select_rows(ps3_thread_row_cpu* rows, unsigned n, unsigned max,
++                             unsigned* order_out, unsigned* n_out);
++
+ typedef struct ps3_thread_view {
+     char name[32];
+     uint32_t guest_tid;      /* 0 = host thread without a guest tid */
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 4b4867d..253aaa6 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -1093,11 +1093,17 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+               pace_frames = fr;
+             }
+             if (th_on) {
+-              /* [THREADS]: one summary + one line per live registered thread
+-               * (<= 32 lines). CPU% from GetThreadTimes on the registry handle;
+-               * blocked/poll from the tid-tagged trow rows of the same host
+-               * thread; in= from the in-flight arrays; cur= the guest PC
+-               * breadcrumb (tid 1 served by s_prof_main_pc). No locks held. */
++              /* [THREADS]: one summary + up to PS3_THREADS_MAX rows (default
++               * 48, clamped 1..128; spumon). ALL live registered threads are
++               * collected (hard cap PS3_THREAD_PROF_MAX = 128, previously the
++               * printer broke at 32 and hid the img=1 spu-task and other
++               * guests) and cpu_total sums every one of them. Rows are sorted
++               * by CPU% descending (unknown last); main (guest tid=1) is always
++               * shown, taking the last slot when its CPU is not in the top N.
++               * CPU% from GetThreadTimes on the registry handle; blocked/poll
++               * from the tid-tagged trow rows of the same host thread; in= from
++               * the in-flight arrays; cur= the guest PC breadcrumb (tid 1
++               * served by s_prof_main_pc). No locks held. */
+               struct Row {
+                   char name[32];
+                   unsigned tid;
+@@ -1172,12 +1178,26 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       if (ppu_prof_snapshot((int)v.guest_tid - 1, &ptid, &pcia, &pn) && pcia)
+                           snprintf(r->cur, sizeof r->cur, "0x%08X", pcia);
+                   }
+-                  if (nrows >= 32) break;
+               }
+-              fprintf(stderr, "[THREADS] t=%.0fs win=%.0fms cpu_total=%.1f%% rows=%u\n",
+-                      t_sec, win_ms, cpu_total, ps3_trow_rows());
++              static ps3_thread_row_cpu th_cpu[PS3_THREAD_PROF_MAX];
++              static unsigned th_show[PS3_THREAD_PROF_MAX];
++              unsigned nshow = 0;
+               for (unsigned i = 0; i < nrows; i++) {
+-                  Row* r = &rows[i];
++                  snprintf(th_cpu[i].name, sizeof th_cpu[i].name, "%s", rows[i].name);
++                  th_cpu[i].guest_tid = rows[i].tid;
++                  th_cpu[i].htid = rows[i].htid;
++                  th_cpu[i].cpu_ok = rows[i].cpu_ok;
++                  th_cpu[i].cpu_pct = rows[i].cpu_pct;
++                  th_cpu[i].src = i;
++              }
++              ps3_threads_select_rows(th_cpu, nrows, ps3_threads_max_rows(),
++                                      th_show, &nshow);
++              fprintf(stderr, "[THREADS] t=%.0fs win=%.0fms cpu_total=%.1f%%"
++                              " rows=%u shown=%u hidden=%u\n",
++                      t_sec, win_ms, cpu_total, ps3_trow_rows(), nshow,
++                      nrows - nshow);
++              for (unsigned k = 0; k < nshow; k++) {
++                  Row* r = &rows[th_cpu[th_show[k]].src];
+                   char tidb[16], cpub[16], waitb[16];
+                   if (r->tid) snprintf(tidb, sizeof tidb, "%u", r->tid);
+                   else snprintf(tidb, sizeof tidb, "-");
+@@ -1200,7 +1220,11 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                * global SPURS summary; runs/busy/stage/interp are window deltas,
+                * avg_ms is the window average, max_ms is the largest single run
+                * since boot (cumulative), active_max and the summary *_max
+-               * fields are per-window maxima consumed by the read. */
++               * fields are per-window maxima consumed by the read.
++               * spumon: runs still active at this tick (persistent tasks such
++               * as the img=1 Bink decoder) contribute their elapsed wall and
++               * thread CPU time in the window; active=1 marks them. */
++              spu_job_prof_active_tick();
+               for (unsigned i = 0; i < SPU_JOB_PROF_IMAGES; i++) {
+                   spu_job_image_snap cur;
+                   spu_job_prof_image_read(i, &cur);
+@@ -1211,7 +1235,8 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                   const uint64_t dbusy = cur.busy_ns - pr->busy_ns;
+                   const uint64_t die = cur.interp_entries - pr->interp_entries;
+                   const uint64_t dis = cur.interp_steps - pr->interp_steps;
+-                  if (dr || dns || dstage || die || dis) {
++                  const uint64_t dcpu = cur.cpu_ns - pr->cpu_ns;
++                  if (dr || dns || dstage || die || dis || dcpu || cur.active) {
+                       const char* kind = (cur.kind_mask & (1u << SPU_JOB_KIND_PM)) ? "PM"
+                                        : (cur.kind_mask & (1u << SPU_JOB_KIND_JOB)) ? "JOB"
+                                                                                     : "THREAD";
+@@ -1219,13 +1244,15 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       fprintf(stderr,
+                               "[SPUJOBS] t=%.0fs img=%u kind=%s runs=%llu/s avg_ms=%.3f"
+                               " max_ms=%.3f busy_ms/s=%.1f stage_ms/s=%.1f active_max=%llu"
+-                              " interp_entries/s=%.0f interp_steps/s=%.0f\n",
++                              " active=%llu cpu_ms/s=%.1f interp_entries/s=%.0f interp_steps/s=%.0f\n",
+                               t_sec, i, kind,
+                               (unsigned long long)((double)dr / win_s + 0.5),
+                               avg_ms, (double)cur.ns_max / 1e6,
+                               (double)dbusy / 1e6 / win_s,
+                               (double)dstage / 1e6 / win_s,
+                               (unsigned long long)cur.active_max,
++                              (unsigned long long)cur.active,
++                              (double)dcpu / 1e6 / win_s,
+                               (double)die / win_s, (double)dis / win_s);
+                   }
+                   *pr = cur;
+@@ -1361,11 +1388,16 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+               }
+               /* [SPUJOBS] per-job-binary table: top 8 by busy time in the
+                * window. key = kind + img + bin=0xADDR+SIZE (PM runs key on
+-               * the PM image id, bin_addr 0). */
++               * the PM image id, bin_addr 0). spumon: tick active (still
++               * running) jobs before reading so a never-returning task such as
++               * the img=1 Bink decoder contributes its window wall + thread
++               * CPU time (runs=0/s, active=1). */
+               {
++                  hostprof_jobs_tick();
+                   struct HpJRow {
+                       int kind, image_id; uint32_t addr, size;
+-                      double runs_s, avg_ms, max_ms, busy, stage, compute, wait;
++                      double runs_s, avg_ms, max_ms, busy, stage, compute, wait, cpu;
++                      int active;
+                   };
+                   static HpJRow rows[HOSTPROF_JOB_SLOTS];
+                   unsigned nrows = 0;
+@@ -1378,23 +1410,27 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       const uint64_t dst = cur.stage_ns - pr->stage_ns;
+                       const uint64_t dcp = cur.compute_ns - pr->compute_ns;
+                       const uint64_t dwt = cur.wait_ns - pr->wait_ns;
+-                      if (dr) {
++                      const uint64_t dcpuc = cur.cpu_ns - pr->cpu_ns;
++                      if (dr || cur.active) {
+                           HpJRow* r = &rows[nrows++];
+                           r->kind = cur.kind; r->image_id = cur.image_id;
+                           r->addr = cur.bin_addr; r->size = cur.bin_size;
+-                          r->runs_s = (double)dr / win_s;
+-                          r->avg_ms = (double)dns / (double)dr / 1e6;
++                          r->runs_s = dr ? (double)dr / win_s : 0.0;
++                          r->avg_ms = dr ? (double)dns / (double)dr / 1e6 : 0.0;
+                           r->max_ms = (double)cur.ns_max / 1e6;
+                           r->busy = (double)dns / 1e6 / win_s;
+                           r->stage = (double)dst / 1e6 / win_s;
+                           r->compute = (double)dcp / 1e6 / win_s;
+                           r->wait = (double)dwt / 1e6 / win_s;
++                          r->cpu = (double)dcpuc / 1e6 / win_s;
++                          r->active = cur.active;
+                       }
+                       hp_jprev[i].runs = cur.runs;
+                       hp_jprev[i].ns_sum = cur.ns_sum;
+                       hp_jprev[i].stage_ns = cur.stage_ns;
+                       hp_jprev[i].compute_ns = cur.compute_ns;
+                       hp_jprev[i].wait_ns = cur.wait_ns;
++                      hp_jprev[i].cpu_ns = cur.cpu_ns;
+                   }
+                   int done[HOSTPROF_JOB_SLOTS];
+                   memset(done, 0, sizeof done);
+@@ -1417,10 +1453,11 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       fprintf(stderr,
+                               "[SPUJOBS] jobbin t=%.0fs kind=%s img=%d bin=0x%08X+%u"
+                               " runs=%.1f/s avg_ms=%.3f win_max_ms=%.3f busy_ms/s=%.1f"
+-                              " stage_ms/s=%.1f compute_ms/s=%.1f wait_ms/s=%.1f\n",
++                              " stage_ms/s=%.1f compute_ms/s=%.1f wait_ms/s=%.1f"
++                              " active=%d cpu_ms/s=%.1f\n",
+                               t_sec, kind, r->image_id, r->addr, r->size,
+                               r->runs_s, r->avg_ms, r->max_ms, r->busy,
+-                              r->stage, r->compute, r->wait);
++                              r->stage, r->compute, r->wait, r->active, r->cpu);
+                   }
+                   const uint64_t jd = hostprof_job_dropped();
+                   if (jd != hp_jdrop_prev) {
+@@ -1431,6 +1468,74 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       hp_jdrop_prev = jd;
+                   }
+               }
++              /* [SPUTASK] (spumon): per-second line for each live persistent
++               * spu-task (thread named "spu-task img=<id>" with an active
++               * hostprof THREAD job at this tick): image id, thread cpu%,
++               * DMA get/put bytes+commands, channel waits and lockline ops
++               * per second from the per-thread counters in hostprof.c. */
++              {
++                  static uint64_t st_prev_cpu[PS3_THREAD_PROF_MAX];
++                  static uint64_t st_prev_ev[PS3_THREAD_PROF_MAX][HP_SPU_EV_MAX];
++                  static int st_prev_ok[PS3_THREAD_PROF_MAX];
++                  const double win_us = win_ms * 1000.0;
++                  const unsigned nreg = ps3_thread_count();
++                  for (unsigned i = 0; i < nreg && i < PS3_THREAD_PROF_MAX; i++) {
++                      int printed = 0;
++                      ps3_thread_view v;
++                      if (ps3_thread_get(i, &v) && v.alive &&
++                          hp_starts_ci(v.name, "spu-task")) {
++                          int jkind = -1, jimg = -1;
++                          uint32_t jba = 0, jbs = 0;
++                          if (hostprof_job_active_for_thread(v.htid, &jkind, &jimg,
++                                                             &jba, &jbs) &&
++                              jkind == HP_JOB_THREAD) {
++                              printed = 1;
++                              const int have_prev = st_prev_ok[i] != 0;
++                              uint64_t cu = 0;
++                              const int cu_ok = ps3_thread_cpu_us(v.handle, &cu);
++                              double cpu_pct = -1.0;
++                              if (cu_ok) {
++                                  if (have_prev && cu >= st_prev_cpu[i])
++                                      cpu_pct = win_us > 0.0
++                                              ? 100.0 * (double)(cu - st_prev_cpu[i]) / win_us
++                                              : 0.0;
++                                  st_prev_cpu[i] = cu;
++                                  if (cpu_pct > 100.0) cpu_pct = 100.0;
++                              }
++                              uint64_t ev[HP_SPU_EV_MAX];
++                              hostprof_spu_counters(v.htid, ev, HP_SPU_EV_MAX);
++                              uint64_t dev[HP_SPU_EV_MAX];
++                              for (int e = 0; e < HP_SPU_EV_MAX; e++) {
++                                  dev[e] = (have_prev && ev[e] >= st_prev_ev[i][e])
++                                         ? ev[e] - st_prev_ev[i][e] : 0;
++                                  st_prev_ev[i][e] = ev[e];
++                              }
++                              st_prev_ok[i] = 1;
++                              char cpub[16];
++                              if (cu_ok && have_prev)
++                                  snprintf(cpub, sizeof cpub, "%.1f%%", cpu_pct);
++                              else
++                                  snprintf(cpub, sizeof cpub, "-");
++                              fprintf(stderr,
++                                      "[SPUTASK] t=%.0fs img=%d htid=0x%lX cpu=%s"
++                                      " dma_get_MB/s=%.2f dma_put_MB/s=%.2f"
++                                      " dma_get/s=%.0f dma_put/s=%.0f"
++                                      " ch_waits/s=%.0f lockline/s=%.0f\n",
++                                      t_sec, jimg, v.htid, cpub,
++                                      (double)dev[HP_SPU_EV_DMA_GET_BYTES] / 1048576.0 / win_s,
++                                      (double)dev[HP_SPU_EV_DMA_PUT_BYTES] / 1048576.0 / win_s,
++                                      (double)dev[HP_SPU_EV_DMA_GET] / win_s,
++                                      (double)dev[HP_SPU_EV_DMA_PUT] / win_s,
++                                      (double)dev[HP_SPU_EV_CHWAIT] / win_s,
++                                      (double)dev[HP_SPU_EV_LOCKLINE] / win_s);
++                          }
++                      }
++                      /* spumon A1: drop the baseline while the task is not
++                       * printed so a later reactivation restarts at "-"/0
++                       * instead of dividing an idle gap into one window. */
++                      if (!printed) st_prev_ok[i] = 0;
++                  }
++              }
+               /* [AUDIO]: cellAudio health line (prod/cons both STEREO FRAMES;
+                * ring fill = device queue frames; underruns = mixer saw the
+                * device buffer empty; overruns = dropped frames) + top-5 SPU
+@@ -2369,6 +2474,9 @@ int main(int argc, char** argv)
+     ps3_log_configure_stdio(s_log_stdout_buf, sizeof s_log_stdout_buf);
+     ps3_log_async_start();   /* PS3RECOMP_LOG_ASYNC (default on): batched stderr */
+     (void)ps3_log_level();
++    /* spumon B2: initialise the cached PS3_HOSTPROF flag once at startup
++     * before any worker thread tests it inline via hostprof_is_on(). */
++    (void)hostprof_enabled();
+     /* ps3recomp-lbp-paceknobs: print the active frame-pacing experiment knob
+      * settings once at startup, but ONLY when at least one knob is non-default
+      * or PS3_PACE_STATS is on, so a run with nothing set keeps the exact old
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 2470d93..e7ec1ff 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -108,6 +108,32 @@ void spu_dma_zero_check(void)
+ #else
+ #  define SPU_TLS __thread
+ #endif
++
++/* ps3recomp-lbp-spumon: PS3_HOSTPROF=1 SPU PC sampling + [SPUTASK] counters.
++ * The sampled LS PC is refreshed at trampoline hops (spu_drain.c), indirect
++ * branches, every 64th channel op and on a channel wait, so [GPROF2] names
++ * SPU-side hotspots (e.g. the img=1 Bink decoder) instead of showing a stale
++ * run-entry PC. Off cost: callers read the cached hostprof_is_on() flag once
++ * (one inline relaxed load + branch, spumon B2); no out-of-line call and no
++ * TLS access when off. On: one relaxed PC store and a TLS event-counter fold
++ * every 64 ops, and on channel waits (spumon B4: per-op event counters are
++ * thread-local, folded into the cache-line-padded slot on flush; no locked
++ * RMW on the DMA/lockline path). */
++#define SPU_HP_PC_EVERY 64u
++static SPU_TLS uint32_t s_hp_chan_n;
++static inline void spu_hp_channel_tick(spu_context* ctx, int hp_on)
++{
++    if (__builtin_expect(!hp_on, 1)) return;
++    if ((++s_hp_chan_n & (SPU_HP_PC_EVERY - 1u)) == 0) {
++        hostprof_spu_set_pc((uint32_t)ctx->pc & SPU_LS_MASK);
++        hostprof_spu_flush();
++    }
++}
++static inline void spu_hp_wait_sample(spu_context* ctx)
++{
++    hostprof_spu_set_pc((uint32_t)ctx->pc & SPU_LS_MASK);
++    hostprof_spu_flush();
++}
+ /* Called after an SPU atomic commits a 128-byte line, with the lock-line lock
+  * released. cellSpurs sets it so a PPU blocked in cellSpursEventFlagWait wakes
+  * when a task sets the flag, instead of on its next 2 ms poll. */
+@@ -472,8 +498,9 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
+  * completion. Chosen above the context/descriptor we park near the top of LS. */
+ #define SPU_JOB_RETURN_LS   0x3FF00u
+ 
+-/* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
+-static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
++/* Returns 1 if `cmd` is an atomic line op and was handled here, else 0.
++ * hp_on is the caller's single cached hostprof_is_on() read (spumon B2). */
++static int spu_mfc_atomic_hp(spu_context* ctx, uint32_t cmd, int hp_on)
+ {
+     /* Classify FIRST. Every MFC_Cmd write lands here, and only the switch at
+      * the bottom used to filter -- so the uncommitted-EA guard below reported
+@@ -483,6 +510,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+     if (cmd != MFC_GETLLAR_CMD && cmd != MFC_PUTLLC_CMD &&
+         cmd != MFC_PUTLLUC_CMD && cmd != MFC_PUTQLLUC_CMD)
+         return 0;
++    if (hp_on) hostprof_spu_event(HP_SPU_EV_LOCKLINE, 1);
+ 
+     uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
+     uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
+@@ -853,6 +881,20 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+     }
+ }
+ 
++/* Test/fixture entry point (runtime/spu/tests/test_spu_sdcrz.c includes this
++ * file and calls the 2-arg form); spu_wrch passes its already-cached flag to
++ * spu_mfc_atomic_hp so the hot path has no extra knob test. Marked unused in
++ * the production TU so -Wall stays silent (round-2 advisory). */
++#if defined(__GNUC__) || defined(__clang__)
++#  define SPU_MAYBE_UNUSED __attribute__((unused))
++#else
++#  define SPU_MAYBE_UNUSED
++#endif
++static inline SPU_MAYBE_UNUSED int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
++{
++    return spu_mfc_atomic_hp(ctx, cmd, hostprof_is_on());
++}
++
+ static int channel_is_mfc(uint32_t ch)
+ {
+     switch (ch) {
+@@ -883,6 +925,8 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+               for (int i = 0; i < 128; i++) if (w[i])
+                   fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
+     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
++    const int _hp_on = hostprof_is_on();
++    spu_hp_channel_tick(ctx, _hp_on);
+     spu_pmwait_note_wrch(channel);
+ 
+     if (channel_is_mfc(channel)) {
+@@ -890,7 +934,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+          * not the plain GET/PUT the DMA engine would do. */
+         const int _pmw_on = (channel == MFC_Cmd) && spu_pmwait_selected();
+         const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
+-        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v)) {
++        if (channel == MFC_Cmd && spu_mfc_atomic_hp(ctx, v, _hp_on)) {
+             if (_pmw_on) {
+                 spu_pmwait_note_atomic(v, ctx->atomic_stat);
+                 spu_pmwait_site_add(PMW_SITE_ATOMIC, _pmw_t0);
+@@ -898,6 +942,20 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+             return;
+         }
+         mfc_channel_write(mfc_for(ctx), ctx, channel, v);
++        if (channel == MFC_Cmd && _hp_on) {
++            /* Exact Cell MFC GET/PUT opcode classes only (spumon B3): barriers
++             * (0xC0), eieio (0xC8), sync (0xCC), sndsig (0xA0), sdcrz (0x89)
++             * and other non-DMA commands count nothing (and their stale
++             * ctx->mfc_size must never enter the byte totals). */
++            const int _dma = spu_mfc_dma_class(v);
++            if (_dma == 1) {
++                hostprof_spu_event(HP_SPU_EV_DMA_GET, 1);
++                hostprof_spu_event(HP_SPU_EV_DMA_GET_BYTES, (uint64_t)ctx->mfc_size);
++            } else if (_dma == 2) {
++                hostprof_spu_event(HP_SPU_EV_DMA_PUT, 1);
++                hostprof_spu_event(HP_SPU_EV_DMA_PUT_BYTES, (uint64_t)ctx->mfc_size);
++            }
++        }
+         if (_pmw_on) {
+             spu_pmwait_note_dma(v, ctx->mfc_size);
+             spu_pmwait_site_add(PMW_SITE_DMA, _pmw_t0);
+@@ -1074,14 +1132,26 @@ void spu_ch_wake(spu_context* ctx)
+ /* Block the calling SPU host thread until `channel` is readable. */
+ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+ {
++    const int _hp_on = hostprof_is_on();   /* single inline cached-flag read */
+     if (!yz_ch_block()) {
+         /* PS3_PMWAIT_PROF=1: count blocking-style reads that would have parked
+-         * on hardware but return immediately in the default non-blocking mode. */
+-        if (spu_pmwait_selected() && !spu_ch_ready(ctx, channel))
+-            spu_pmwait_note_block(channel, 0);
++         * on hardware but return immediately in the default non-blocking mode.
++         * PS3_HOSTPROF=1 (spumon): [SPUTASK] channel waits/s. */
++        const int _pmw_sel = spu_pmwait_selected();
++        if ((_pmw_sel || _hp_on) && !spu_ch_ready(ctx, channel)) {
++            if (_pmw_sel) spu_pmwait_note_block(channel, 0);
++            if (_hp_on) {
++                hostprof_spu_event(HP_SPU_EV_CHWAIT, 1);
++                spu_hp_wait_sample(ctx);
++            }
++        }
+         return;
+     }
+     if (spu_ch_ready(ctx, channel)) return;
++    if (_hp_on) {
++        hostprof_spu_event(HP_SPU_EV_CHWAIT, 1);
++        spu_hp_wait_sample(ctx);
++    }
+ 
+     { static unsigned long bn = 0; unsigned long n = ++bn;
+       if (n <= 50 || (n % 512) == 0)
+@@ -1129,6 +1199,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+           if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chr] %llu reads:%c", n, 10);
+               for (int i = 0; i < 128; i++) if (r[i])
+                   fprintf(stderr, "   rdch ch%-3d %llu%c", i, r[i], 10); } } }
++    spu_hp_channel_tick(ctx, hostprof_is_on());
+     spu_pmwait_note_rdch(channel);
+     /* Block (never fabricate) on an empty producer-fed read channel (opt-in
+      * SPU_CH_BLOCK). RdEventStat now has a producer (the MFC tag-status event
+@@ -1351,6 +1422,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+                   (unsigned long long)s_cnt[0],(unsigned long long)s_cnt[1],(unsigned long long)s_cnt[2],
+                   (unsigned long long)s_cnt[3],(unsigned long long)s_cnt[4],(unsigned long long)s_cnt[5],
+                   (unsigned long long)s_cnt[6],(unsigned long long)s_cnt[7], channel); } }
++    spu_hp_channel_tick(ctx, hostprof_is_on());
+     spu_pmwait_note_rchcnt(channel);
+     switch (channel) {
+     case SPU_RdInMbox:
+@@ -2246,7 +2318,7 @@ void spu_indirect_branch(spu_context* ctx)
+     ctx->pc &= SPU_LS_MASK;
+     /* PS3_HOSTPROF=1: refresh this host thread's SPU PC sample (value, not a
+      * pointer) so [GPROF2] follows the run across indirect branches. */
+-    if (hostprof_enabled()) hostprof_spu_set_pc(ctx->pc);
++    if (hostprof_is_on()) hostprof_spu_set_pc(ctx->pc);
+     /* Interrupt-return register restore (see spu_drain.c spu_irq_regs_save):
+      * the WWS handler's save/restore shim lives at unlifted top-of-LS, so we
+      * enforce the preserve-all-registers hardware contract here -- the first
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index fa88c3f..461353c 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -123,6 +123,25 @@ static inline void spu_ls_watch_hit(uint32_t lsa, int is_write, const uint8_t* p
+ #define MFC_PUTQLLUC_CMD    0xB8   /* queued store unconditional              */
+ #define MFC_ATOMIC_LINE     128
+ 
++/* DMA opcode class for diagnostics ([SPUTASK] DMA rates): 0 = NOT a DMA
++ * transfer (SNDSIG 0xA0, SDCRZ 0x80..0x8F, BARRIER/EIEIO/SYNC 0xC0..0xCF,
++ * the atomic line ops 0xB0..0xBF / 0xD0 and every unknown command),
++ * 1 = GET family (0x40..0x5F incl. getb/getf/getl and the proxy `s` variants),
++ * 2 = PUT family (0x20..0x3F incl. putb/putf/putl AND the result-hint
++ * putr/putrb/putrf/putrl/putrlb/putrlf 0x30..0x36 plus the `s` variants).
++ * The MFC command encoding puts the family in bits 7..5 (0xE0 mask): 010 GET,
++ * 001 PUT/PUTR, so 0xE0 keeps every valid transfer and rejects the
++ * control/atomic families. The old `cmd & 0xF8` mask dropped the valid PUTR
++ * opcodes (review round 2 blocker 1); the even older `cmd & 0x40` test counted
++ * barriers/sync as GET/PUT and added stale mfc_size bytes (round 1 B3). */
++static inline int spu_mfc_dma_class(uint32_t cmd)
++{
++    const uint32_t cls = cmd & 0xE0u;
++    if (cls == 0x40u) return 1;
++    if (cls == 0x20u) return 2;
++    return 0;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Channel state
+  * -----------------------------------------------------------------------*/
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index f90c753..eb65b14 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -7,6 +7,7 @@
+  * place -- later milestones only replace the bodies. */
+ #include "spu_context.h"
+ #include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
++#include "../diag/hostprof.h"  /* PS3_HOSTPROF=1 SPU PC sampling (spumon) */
+ #include <setjmp.h>
+ 
+ /* See spu_context.h `irq_frame`. */
+@@ -60,6 +61,12 @@ unsigned spu_recent_pcs(uint32_t* out, unsigned max)
+ 
+ void spu_task_launch_check(spu_context* ctx, void* fn)
+ {
++    /* spumon: this is the one hook every lifted tail/indirect transfer passes
++     * with ctx->pc = the target function's LS entry. Refresh the [GPROF2] SPU
++     * PC sample here (one inline cached-flag test off, one relaxed store on;
++     * spumon B2). */
++    if (hostprof_is_on())
++        hostprof_spu_set_pc((uint32_t)ctx->pc & SPU_LS_MASK);
+     t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+     extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
+     spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
+@@ -399,6 +406,11 @@ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
+ 
+ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+ {
++    /* spumon: called after every lifted brsl/bisl call bracket with ctx->pc =
++     * the continuation PC; sample it for [GPROF2] SPU PC attribution (one
++     * inline cached-flag test; spumon B2). */
++    if (hostprof_is_on())
++        hostprof_spu_set_pc((uint32_t)ctx->pc & SPU_LS_MASK);
+     spu_depth_guard(ctx);
+     /* The frame an interrupt taken in THIS loop returns to. It stays armed
+      * after the handler's first host function returns -- the handler keeps
+diff --git a/runtime/spu/spu_job_prof.c b/runtime/spu/spu_job_prof.c
+index 31ed6dd..b7b48f4 100644
+--- a/runtime/spu/spu_job_prof.c
++++ b/runtime/spu/spu_job_prof.c
+@@ -5,6 +5,7 @@
+  */
+ #include "spu_job_prof.h"
+ #include "spu_pmwait.h"
++#include "../platform/ps3_thread_prof.h"  /* spumon: per-thread CPU clock seam */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -18,11 +19,18 @@
+ int spu_job_prof_enabled(void)
+ {
+     static int on = -1;
+-    if (on < 0) {
++    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++    if (v >= 0) return v;
++    {
+         const char* e = getenv("PS3_SPUJOB_PROF");
+-        on = (e && *e && *e != '0') ? 1 : 0;
++        v = (e && *e && *e != '0') ? 1 : 0;
++        {
++            int expected = -1;
++            __atomic_compare_exchange_n(&on, &expected, v, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++        }
++        return __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+     }
+-    return on;
+ }
+ 
+ typedef struct jp_image {
+@@ -36,10 +44,16 @@ typedef struct jp_image {
+     uint64_t active;
+     uint64_t active_max;
+     unsigned kind_mask;
++    uint64_t cpu_ns;          /* spumon: thread CPU time (ticks + completed) */
+ } jp_image;
+ 
+ static jp_image s_img[SPU_JOB_PROF_IMAGES];
+ 
++/* spumon active-run accounting (implemented at the bottom of this file so the
++ * platform clocks live next to the pmwait ones). Looked up by run_begin/end. */
++static void     jp_active_begin(int image_id, int is_pm);
++static uint64_t jp_active_end(uint64_t dt_ns, int outer);
++
+ typedef struct jp_global {
+     uint64_t walkers_started;
+     uint64_t walkers_live;
+@@ -91,6 +105,7 @@ void spu_job_prof_run_begin(int image_id, int is_pm)
+         uint64_t busy = __atomic_add_fetch(&s_g.pm_busy, 1u, __ATOMIC_RELAXED);
+         jp_max(&s_g.pm_busy_max, busy);
+     }
++    jp_active_begin(image_id, is_pm);
+ }
+ 
+ void spu_job_prof_run_end(int image_id, int kind, int is_pm, uint64_t dt_ns, int outer)
+@@ -106,9 +121,10 @@ void spu_job_prof_run_end(int image_id, int kind, int is_pm, uint64_t dt_ns, int
+                                                        __ATOMIC_RELAXED,
+                                                        __ATOMIC_RELAXED)) { }
+     }
++    const uint64_t wall_rem = jp_active_end(dt_ns, outer);
+     jp_add(&im->runs, 1u);
+-    jp_add(&im->ns_sum, dt_ns);
+-    jp_add(&im->busy_ns, outer ? dt_ns : 0u);
++    jp_add(&im->ns_sum, wall_rem);
++    jp_add(&im->busy_ns, outer ? wall_rem : 0u);
+     jp_max(&im->ns_max, dt_ns);
+     __atomic_fetch_or(&im->kind_mask, 1u << (unsigned)(kind & 3), __ATOMIC_RELAXED);
+ }
+@@ -214,6 +230,7 @@ void spu_job_prof_image_read(unsigned idx, spu_job_image_snap* out)
+     out->active         = __atomic_load_n(&im->active, __ATOMIC_RELAXED);
+     out->active_max     = __atomic_exchange_n(&im->active_max, 0u, __ATOMIC_RELAXED);
+     out->kind_mask      = __atomic_load_n(&im->kind_mask, __ATOMIC_RELAXED);
++    out->cpu_ns         = __atomic_load_n(&im->cpu_ns, __ATOMIC_RELAXED);
+ }
+ 
+ void spu_job_prof_global_read(spu_job_global_snap* out)
+@@ -254,6 +271,7 @@ void spu_job_prof_global_read(spu_job_global_snap* out)
+ #  include <windows.h>
+ #else
+ #  include <time.h>
++#  include <sched.h>
+ #endif
+ 
+ #if defined(_MSC_VER)
+@@ -866,3 +884,173 @@ unsigned spu_pmwait_lockline_spin(void)
+     }
+     return __atomic_load_n(&value, __ATOMIC_RELAXED);
+ }
++
++/* ===========================================================================
++ * spumon: active-run accounting for long-running/persistent SPU tasks
++ * (PS3_SPUJOB_PROF=1). ps3recomp-lbp-spumon.
++ *
++ * A persistent SPU task (the img=1 Bink decoder host thread) never reaches
++ * spu_job_prof_run_end, so before this it showed nothing in the per-image
++ * [SPUJOBS] table. Each run_begin claims a small active-run slot with its wall
++ * start stamp and a cheap thread CPU identity (ps3_thread_cpu_id_self, no
++ * handle opened); the 1 Hz reporter calls spu_job_prof_active_tick() to credit
++ * the wall time and (at the tick only, spumon B4) thread CPU time consumed
++ * since the previous tick into the image row (ns_sum / busy_ns / cpu_ns), and
++ * the end-of-run remainder adds dt_ns minus what ticks already credited -- so
++ * ticks + remainder equals the full run duration exactly (no double counting).
++ * Thread CPU time uses the portable runtime/platform/ps3_thread_prof seam
++ * (Windows OpenThread+GetThreadTimes once per tick per active run; Linux
++ * clock_gettime on the thread clock id; unavailable elsewhere -> cpu 0).
++ * Default OFF (all of this is behind spu_job_prof_enabled()).
++ * ===========================================================================*/
++#define JP_ACTIVE_MAX   64
++#define JP_ACTIVE_STACK 16
++
++typedef struct jp_active {
++    volatile int state;      /* 0 free, 1 filling, 2 active, 3 tick-busy */
++    int image_id;
++    unsigned idx;            /* jp_idx(image_id) */
++    int outer;
++    uint64_t t0_ns;
++    uint64_t last_wall_ns;
++    uint64_t tick_wall_ns;
++    ps3_thread_cpu_id cpu_id;
++    int cpu_base_set;        /* first tick establishes the CPU baseline */
++    uint64_t last_cpu_ns;
++} jp_active;
++
++static jp_active s_jp_active[JP_ACTIVE_MAX];
++static JP_TLS int s_jp_slot_stack[JP_ACTIVE_STACK];
++static JP_TLS int s_jp_slot_depth;
++static JP_TLS int s_jp_outer_depth;
++static JP_TLS unsigned s_jp_slot_hint;
++
++static void jp_yield(void)
++{
++#ifdef _WIN32
++    SwitchToThread();
++#else
++    sched_yield();
++#endif
++}
++
++static void jp_active_begin(int image_id, int is_pm)
++{
++    (void)is_pm;
++    const int outer = (s_jp_outer_depth == 0);
++    s_jp_outer_depth++;
++    const uint64_t now = spu_pmwait_now_ns();
++    int slot = -1;
++    /* Deeper than JP_ACTIVE_STACK: leave the run unaccounted instead of
++     * claiming a slot that cannot be popped by index (which would leak the
++     * slot to the tick forever; round-2 advisory). */
++    if (s_jp_slot_depth < JP_ACTIVE_STACK) {
++        for (unsigned n = 0; n < JP_ACTIVE_MAX; n++) {
++            const unsigned i = (s_jp_slot_hint + n) & (JP_ACTIVE_MAX - 1u);
++            jp_active* a = &s_jp_active[i];
++            int zero = 0;
++            if (!__atomic_compare_exchange_n(&a->state, &zero, 1, 0,
++                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++                continue;
++            a->image_id = image_id;
++            a->idx = jp_idx(image_id);
++            a->outer = outer;
++            a->t0_ns = now;
++            a->last_wall_ns = now;
++            a->tick_wall_ns = 0;
++            ps3_thread_cpu_id_self(&a->cpu_id);
++            a->cpu_base_set = 0;
++            a->last_cpu_ns = 0;
++            __atomic_store_n(&a->state, 2, __ATOMIC_RELEASE);
++            slot = (int)i;
++            s_jp_slot_hint = (i + 1u) & (JP_ACTIVE_MAX - 1u);
++            break;
++        }
++    }
++    if (s_jp_slot_depth < JP_ACTIVE_STACK)
++        s_jp_slot_stack[s_jp_slot_depth] = slot;
++    s_jp_slot_depth++;
++}
++
++static uint64_t jp_active_end(uint64_t dt_ns, int outer)
++{
++    (void)outer;
++    if (s_jp_outer_depth > 0) s_jp_outer_depth--;
++    int slot = -1;
++    if (s_jp_slot_depth > 0) {
++        s_jp_slot_depth--;
++        if (s_jp_slot_depth < JP_ACTIVE_STACK)
++            slot = s_jp_slot_stack[s_jp_slot_depth];
++    }
++    uint64_t tick_wall = 0;
++    if (slot >= 0) {
++        jp_active* a = &s_jp_active[slot];
++        int taken = 0;
++        for (;;) {
++            int st = __atomic_load_n(&a->state, __ATOMIC_ACQUIRE);
++            if (st == 0) break;
++            if (st == 2) {
++                int exp = 2;
++                if (__atomic_compare_exchange_n(&a->state, &exp, 3, 0,
++                                                __ATOMIC_ACQ_REL,
++                                                __ATOMIC_RELAXED)) { taken = 1; break; }
++            } else {
++                jp_yield();
++            }
++        }
++        if (taken) {
++            tick_wall = a->tick_wall_ns;
++            ps3_thread_cpu_id_release(&a->cpu_id);
++            a->cpu_base_set = 0;
++            __atomic_store_n(&a->state, 0, __ATOMIC_RELEASE);
++        }
++    }
++    return dt_ns > tick_wall ? dt_ns - tick_wall : 0;
++}
++
++unsigned spu_job_prof_active_tick(void)
++{
++    if (!spu_job_prof_enabled()) return 0;
++    const uint64_t now = spu_pmwait_now_ns();
++    unsigned n = 0;
++    for (int i = 0; i < JP_ACTIVE_MAX; i++) {
++        jp_active* a = &s_jp_active[i];
++        if (__atomic_load_n(&a->state, __ATOMIC_ACQUIRE) != 2) continue;
++        int exp = 2;
++        if (!__atomic_compare_exchange_n(&a->state, &exp, 3, 0,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++            continue;
++        uint64_t dw = 0, dc = 0;
++        if (now > a->last_wall_ns) {
++            dw = now - a->last_wall_ns;
++            a->last_wall_ns = now;
++            a->tick_wall_ns += dw;
++        }
++        /* Thread CPU time is read only here (1 Hz tick per active run, spumon
++         * B4); the first tick establishes the baseline, later ticks credit the
++         * delta. No per-run handle open / end-of-run CPU read. */
++        if (a->cpu_id.ok) {
++            uint64_t c = 0;
++            if (ps3_thread_cpu_id_read(&a->cpu_id, &c)) {
++                if (!a->cpu_base_set) {
++                    a->last_cpu_ns = c;
++                    a->cpu_base_set = 1;
++                } else if (c > a->last_cpu_ns) {
++                    dc = c - a->last_cpu_ns;
++                    a->last_cpu_ns = c;
++                }
++            }
++        }
++        if (dw || dc) {
++            jp_image* im = &s_img[a->idx];
++            if (dw) {
++                jp_add(&im->ns_sum, dw);
++                if (a->outer) jp_add(&im->busy_ns, dw);
++            }
++            if (dc) jp_add(&im->cpu_ns, dc);
++        }
++        __atomic_store_n(&a->state, 2, __ATOMIC_RELEASE);
++        n++;
++    }
++    return n;
++}
+diff --git a/runtime/spu/spu_job_prof.h b/runtime/spu/spu_job_prof.h
+index 55c7f08..c1f88bd 100644
+--- a/runtime/spu/spu_job_prof.h
++++ b/runtime/spu/spu_job_prof.h
+@@ -64,10 +64,19 @@ typedef struct spu_job_image_snap {
+     uint64_t active;          /* currently running */
+     uint64_t active_max;      /* window max; consumed by the read */
+     unsigned kind_mask;       /* 1 << SPU_JOB_KIND_* */
++    uint64_t cpu_ns;          /* thread CPU time of runs (spumon, active ticks
++                               * + completed runs; 0 when unavailable) */
+ } spu_job_image_snap;
+ 
+ void spu_job_prof_image_read(unsigned idx, spu_job_image_snap* out);
+ 
++/* spumon: once per second (reporter tick) credit the wall + thread CPU time
++ * consumed in the window by runs that are STILL ACTIVE (a persistent spu-task
++ * such as the img=1 Bink decoder never reaches run_end) into their image row
++ * (ns_sum / busy_ns / cpu_ns). The end-of-run remainder keeps the totals exact
++ * (no double counting). Returns the number of active runs ticked. */
++unsigned spu_job_prof_active_tick(void);
++
+ typedef struct spu_job_global_snap {
+     uint64_t walkers_started;
+     uint64_t walkers_live;
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index 3e45c96..548abb6 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -456,7 +456,16 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+ 
+ static void spu_async_run(spu_async_job* j)
+ {
+-    ps3_thread_claim("spu-task", 0);   /* PS3_THREAD_PROF: name the worker thread */
++    /* PS3_THREAD_PROF: name the worker thread with its SPU image id so the
++     * [THREADS]/[GPROF2]/[SPUTASK] rows identify the persistent task (e.g. the
++     * img=1 Bink decoder) instead of nine anonymous "spu-task" lines. Gate the
++     * formatting on the cached knob: the claim itself is a no-op when off
++     * (spumon A3). */
++    if (ps3_thread_prof_enabled()) {
++        char nm[32];
++        snprintf(nm, sizeof nm, "spu-task img=%d", j->image_id);
++        ps3_thread_claim(nm, 0);
++    }
+     spu_taskset_mark(j->taskset_ea, j->taskid, 1);
+     /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
+      * back to a fresh per-dispatch LS when disabled / no taskset. */
+diff --git a/tests/test_spu_fnms_zero_extended.c b/tests/test_spu_fnms_zero_extended.c
+index 3edfbfe..4ccb605 100644
+--- a/tests/test_spu_fnms_zero_extended.c
++++ b/tests/test_spu_fnms_zero_extended.c
+@@ -10,9 +10,6 @@ int g_spu_ls_watch_n,g_spu_ls_probe,g_wws_read_probe,g_wws_code_probe,g_spu_smc_
+ spu_lifted_fn spu_lifted_lookup(const spu_context*c,uint32_t a){(void)c;(void)a;return NULL;}
+ void spu_spurs_taskset_syscall(spu_context*c){(void)c;abort();}
+ void spu_ls_watch_slow(uint32_t l,int w,const uint8_t*p,uint32_t pc,uint32_t lr){(void)l;(void)w;(void)p;(void)pc;(void)lr;abort();}
+-DWORD GetFileAttributesA(const char*p){(void)p;abort();}
+-DWORD GetLastError(void){return 0;}
+-void SetLastError(DWORD e){(void)e;}
+ 
+ /* Zero times an SPU extended-range finite number is zero, even though the
+  * same bits encode an IEEE NaN/Infinity. FNMS then preserves its addend.
+diff --git a/tests/test_spu_fnms_zero_extended.py b/tests/test_spu_fnms_zero_extended.py
+index b0679c5..e08a9ca 100644
+--- a/tests/test_spu_fnms_zero_extended.py
++++ b/tests/test_spu_fnms_zero_extended.py
+@@ -32,7 +32,10 @@ def main():
+         cmd += [str(ROOT/"tests/test_spu_fnms_zero_extended.c"),str(ROOT/"runtime/spu/spu_interp.c"),
+                 str(ROOT/"runtime/spu/spu_job_prof.c"),  # ps3recomp-lbp-diagcounters
+                 str(ROOT/"runtime/diag/hostprof.c"),     # ps3recomp-lbp-hostprof
+-                "-lm","-o",str(temp/"fixture")]
++                # ps3recomp-lbp-spumon: thread CPU clock seam (+ POSIX Win32 shims).
++                str(ROOT/"runtime/platform/ps3_thread_prof.c"),
++                str(ROOT/"runtime/platform/win32_compat.c"),
++                "-pthread","-lm","-o",str(temp/"fixture")]
+         subprocess.run(cmd,env=env,check=True,timeout=60)
+         return subprocess.run([str(temp/"fixture")],env=env,timeout=15).returncode
+ if __name__=="__main__":
+diff --git a/tools/test_hostprof.py b/tools/test_hostprof.py
+index ec79b9d..3f86915 100644
+--- a/tools/test_hostprof.py
++++ b/tools/test_hostprof.py
+@@ -264,8 +264,13 @@ def main():
+         src.write_text(HARNESS)
+         base = ['cc', '-std=gnu17', '-O1', '-UNDEBUG',
+                 '-I' + str(ROOT / 'runtime/diag'),
++                '-I' + str(ROOT / 'runtime/platform'),
+                 str(src), str(ROOT / 'runtime/diag/hostprof.c'),
+-                '-pthread']
++                # ps3recomp-lbp-spumon: hostprof.c now uses the platform-seam
++                # thread CPU clock helper (ps3_thread_prof.c + win32_compat.c).
++                str(ROOT / 'runtime/platform/ps3_thread_prof.c'),
++                str(ROOT / 'runtime/platform/win32_compat.c'),
++                '-pthread', '-lm']
+         off = tmp / 'off'
+         on = tmp / 'on'
+         env_off = {k: v for k, v in os.environ.items() if not k.startswith('PS3_')}
+diff --git a/tools/test_pmwait.py b/tools/test_pmwait.py
+index aa7c353..d495570 100644
+--- a/tools/test_pmwait.py
++++ b/tools/test_pmwait.py
+@@ -252,8 +252,13 @@ def build(tmp: Path) -> Path:
+         '-Wall', '-Wextra',
+         '-I' + str(ROOT / 'include'),
+         '-I' + str(ROOT / 'runtime/spu'),
++        '-I' + str(ROOT / 'runtime/platform'),
+         str(src), str(ROOT / 'runtime/spu/spu_job_prof.c'),
+-        '-lm', '-o', str(binp),
++        # ps3recomp-lbp-spumon: spu_job_prof.c uses the platform-seam thread
++        # CPU clock helper (ps3_thread_prof.c + win32_compat.c).
++        str(ROOT / 'runtime/platform/ps3_thread_prof.c'),
++        str(ROOT / 'runtime/platform/win32_compat.c'),
++        '-pthread', '-lm', '-o', str(binp),
+     ]
+     subprocess.run(cmd, check=True)
+     return binp
+diff --git a/tools/test_spu_interpreter_ilh.py b/tools/test_spu_interpreter_ilh.py
+index 43dd8bb..1c7cc6b 100644
+--- a/tools/test_spu_interpreter_ilh.py
++++ b/tools/test_spu_interpreter_ilh.py
+@@ -17,8 +17,12 @@ with tempfile.TemporaryDirectory(prefix='spu-ilh-') as tmp:
+         binary = Path(tmp) / name
+         subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
+                         '-I'+str(root/'include'), '-I'+str(spu),
++                        '-I'+str(root/'runtime/platform'),
+                         str(spu/'tests'/f'{name}.c'), str(spu/'spu_interp.c'),
+                         str(spu/'spu_job_prof.c'),  # ps3recomp-lbp-diagcounters
+                         str(spu/'../diag/hostprof.c'),  # ps3recomp-lbp-hostprof
+-                        '-lm', '-o', str(binary)], check=True)
++                        # ps3recomp-lbp-spumon: thread CPU clock seam helper.
++                        str(spu/'../platform/ps3_thread_prof.c'),
++                        str(spu/'../platform/win32_compat.c'),
++                        '-pthread', '-lm', '-o', str(binary)], check=True)
+         subprocess.run([str(binary)], check=True, timeout=5, env=env, cwd=tmp)
+diff --git a/tools/test_spumon.py b/tools/test_spumon.py
+new file mode 100644
+index 0000000..91b08db
+--- /dev/null
++++ b/tools/test_spumon.py
+@@ -0,0 +1,580 @@
++#!/usr/bin/env python3
++"""Synthetic checks for ps3recomp-lbp-spumon (no game data).
++
++Compiles the real runtime/platform/ps3_thread_prof.c, runtime/diag/hostprof.c
++and runtime/spu/spu_job_prof.c into a small host program and drives them:
++  * [THREADS] row cap / selection: PS3_THREADS_MAX parsing/clamps/warning,
++    sorting by cpu% descending (unknown last, deterministic ties), main
++    (guest_tid=1) always included, hard row cap 128, max 0/over-n;
++  * SPU stamp / set_pc publication: publish -> read, set_pc updates the pc,
++    nested publish/pop restores, events counters (hostprof_spu_event /
++    hostprof_spu_counters) per SPU thread slot;
++  * active-run accounting:
++      - spu_job_prof: a still-active run contributes window wall/CPU time on
++        spu_job_prof_active_tick(), active=1, and run_end's final remainder
++        makes ns_sum exactly the passed dt (no double counting);
++      - hostprof jobbin: hostprof_jobs_tick() credits a still-active job's
++        wall/CPU time, read reports active=1, active_for_thread finds it, and
++        hostprof_job_end() totals the full run duration (no double counting);
++  * static source guards: spu-task thread naming carries the image id,
++    boot_main calls the active ticks and prints [SPUTASK], the drain/channel
++    paths publish hostprof_spu_set_pc, and the knobs are present.
++"""
++import os
++import re
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic spumon fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++
++HARNESS = r'''
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "hostprof.h"
++#include "spu_job_prof.h"
++#include "spu_context.h"      /* spu_mfc_dma_class (spumon B3) */
++#include "ps3_thread_prof.h"
++
++static int fails;
++#define CHECK(cond) do { if (!(cond)) { \
++    fprintf(stderr, "FAIL: %s (line %d)\n", #cond, __LINE__); fails++; } } while (0)
++
++static void spin_ms(int ms)
++{
++    const uint64_t t0 = hostprof_now_ns();
++    volatile uint64_t x = 0;
++    while (hostprof_now_ns() - t0 < (uint64_t)ms * 1000000ull) x++;
++}
++
++/* Independent reference for the MFC DMA opcode class, from CBEA Table 7-2 /
++ * v1.02 7.6.5: the command family is bits 7..5:
++ *   000 (0x00..0x1F) reserved/no transfer
++ *   001 (0x20..0x3F) PUT family incl. putr list/result variants
++ *   010 (0x40..0x5F) GET family incl. getb/getf/getl and proxy `s` variants
++ *   011 (0x60..0x7F) both direction bits set/undefined
++ *   100 (0x80..0x9F) SDCR family
++ *   101 (0xA0..0xBF) SNDSIG and atomic line commands
++ *   110 (0xC0..0xDF) barrier/eieio/sync and GETLLAR
++ *   111 (0xE0..0xFF) reserved
++ * Only families 001/010 are DMA transfers. */
++static int ref_mfc_dma_class(uint32_t cmd)
++{
++    const unsigned family = (cmd >> 5) & 7u;
++    if (family == 2u) return 1;   /* GET family: 0x40..0x5F */
++    if (family == 1u) return 2;   /* PUT/PUTR family: 0x20..0x3F */
++    return 0;
++}
++
++static void test_mfc_class(void)
++{
++    /* Exact GET/PUT/PUTR opcode classes only (spumon round-1 B3 + round-2
++     * blocker 1: the 0xE0 family mask keeps valid putr 0x30..0x36 and the
++     * start/s modifier variants while excluding control/atomic commands). */
++    CHECK(spu_mfc_dma_class(MFC_GET_CMD) == 1);
++    CHECK(spu_mfc_dma_class(MFC_GETB_CMD) == 1);
++    CHECK(spu_mfc_dma_class(MFC_GETF_CMD) == 1);
++    CHECK(spu_mfc_dma_class(MFC_GETL_CMD) == 1);
++    CHECK(spu_mfc_dma_class(MFC_GETLB_CMD) == 1);
++    CHECK(spu_mfc_dma_class(MFC_GETLF_CMD) == 1);
++    CHECK(spu_mfc_dma_class(MFC_PUT_CMD) == 2);
++    CHECK(spu_mfc_dma_class(MFC_PUTB_CMD) == 2);
++    CHECK(spu_mfc_dma_class(MFC_PUTF_CMD) == 2);
++    CHECK(spu_mfc_dma_class(MFC_PUTL_CMD) == 2);
++    CHECK(spu_mfc_dma_class(MFC_PUTLB_CMD) == 2);
++    CHECK(spu_mfc_dma_class(MFC_PUTLF_CMD) == 2);
++    /* putr/putrb/putrf/putrl/putrlb/putrlf = 0x30..0x32, 0x34..0x36 */
++    CHECK(spu_mfc_dma_class(0x30u) == 2);
++    CHECK(spu_mfc_dma_class(0x31u) == 2);
++    CHECK(spu_mfc_dma_class(0x32u) == 2);
++    CHECK(spu_mfc_dma_class(0x34u) == 2);
++    CHECK(spu_mfc_dma_class(0x35u) == 2);
++    CHECK(spu_mfc_dma_class(0x36u) == 2);
++    /* proxy start-bit variants + barrier+fence combos */
++    CHECK(spu_mfc_dma_class(0x28u) == 2);
++    CHECK(spu_mfc_dma_class(0x48u) == 1);
++    CHECK(spu_mfc_dma_class(0x49u) == 1);
++    CHECK(spu_mfc_dma_class(0x23u) == 2);
++    CHECK(spu_mfc_dma_class(0x43u) == 1);
++    /* non-DMA control / atomic commands stay unclassified */
++    CHECK(spu_mfc_dma_class(MFC_SNDSIG_CMD) == 0);
++    CHECK(spu_mfc_dma_class(0xA1u) == 0);
++    CHECK(spu_mfc_dma_class(0xA2u) == 0);
++    CHECK(spu_mfc_dma_class(MFC_SDCRZ_CMD) == 0);
++    CHECK(spu_mfc_dma_class(0x80u) == 0);
++    CHECK(spu_mfc_dma_class(0x8Fu) == 0);
++    CHECK(spu_mfc_dma_class(MFC_BARRIER_CMD) == 0);
++    CHECK(spu_mfc_dma_class(MFC_EIEIO_CMD) == 0);
++    CHECK(spu_mfc_dma_class(MFC_SYNC_CMD) == 0);
++    CHECK(spu_mfc_dma_class(MFC_GETLLAR_CMD) == 0);
++    CHECK(spu_mfc_dma_class(MFC_PUTLLC_CMD) == 0);
++    CHECK(spu_mfc_dma_class(MFC_PUTLLUC_CMD) == 0);
++    CHECK(spu_mfc_dma_class(MFC_PUTQLLUC_CMD) == 0);
++    CHECK(spu_mfc_dma_class(0x00u) == 0);
++    CHECK(spu_mfc_dma_class(0xFFu) == 0);
++    /* exhaustive 0..255 table against the independent family reference */
++    for (uint32_t cmd = 0; cmd < 256u; cmd++) {
++        const int want = ref_mfc_dma_class(cmd);
++        CHECK(spu_mfc_dma_class(cmd) == want);
++        if (cmd >= 0x20u && cmd <= 0x3Fu) CHECK(want == 2);
++        else if (cmd >= 0x40u && cmd <= 0x5Fu) CHECK(want == 1);
++        else CHECK(want == 0);
++    }
++}
++
++static void test_select_rows(void)
++{
++    CHECK(PS3_THREAD_PROF_MAX == 128);
++    ps3_thread_row_cpu rows[128];
++    unsigned order[128];
++    unsigned nout = 0;
++
++    /* 60 rows: cpu 0..59, row 0 is main (guest_tid 1) and far outside top 48. */
++    memset(rows, 0, sizeof rows);
++    for (unsigned i = 0; i < 60; i++) {
++        snprintf(rows[i].name, sizeof rows[i].name, "t%02u", i);
++        rows[i].guest_tid = (i == 0) ? 1u : (100u + i);
++        rows[i].htid = 0x1000ul + i;
++        rows[i].cpu_ok = 1;
++        rows[i].cpu_pct = (double)i;
++        rows[i].src = i;
++    }
++    ps3_threads_select_rows(rows, 60, 48, order, &nout);
++    CHECK(nout == 48);
++    CHECK(rows[order[0]].cpu_pct == 59.0);
++    int saw_main = 0, saw_cpu12 = 0;
++    double prev = 1e9;
++    for (unsigned k = 0; k < nout; k++) {
++        const ps3_thread_row_cpu* r = &rows[order[k]];
++        if (r->guest_tid == 1) {
++            saw_main = 1;
++            CHECK(r->src == 0);
++        } else {
++            CHECK(r->cpu_pct <= prev);
++            prev = r->cpu_pct;
++            if (r->cpu_pct == 12.0) saw_cpu12 = 1;
++        }
++    }
++    CHECK(saw_main);
++    CHECK(!saw_cpu12);               /* lowest non-main slot was evicted for main */
++    CHECK(rows[order[47]].guest_tid == 1);   /* main appended last (lowest CPU) */
++    CHECK(rows[order[46]].cpu_pct == 13.0);
++
++    /* Main already in the top N: selected normally, no duplicate. */
++    memset(rows, 0, sizeof rows);
++    for (unsigned i = 0; i < 10; i++) {
++        snprintf(rows[i].name, sizeof rows[i].name, "m%u", i);
++        rows[i].guest_tid = (i == 0) ? 1u : (10u + i);
++        rows[i].cpu_ok = 1;
++        rows[i].cpu_pct = (i == 0) ? 100.0 : (double)i;
++        rows[i].src = i;
++    }
++    ps3_threads_select_rows(rows, 10, 3, order, &nout);
++    CHECK(nout == 3);
++    CHECK(rows[order[0]].guest_tid == 1 && rows[order[0]].cpu_pct == 100.0);
++    CHECK(rows[order[1]].cpu_pct == 9.0 && rows[order[2]].cpu_pct == 8.0);
++
++    /* Unknown cpu sorted last; main always kept when present. */
++    memset(rows, 0, sizeof rows);
++    snprintf(rows[0].name, sizeof rows[0].name, "a");
++    rows[0].guest_tid = 11; rows[0].cpu_ok = 1; rows[0].cpu_pct = 10.0;
++    snprintf(rows[1].name, sizeof rows[1].name, "b");
++    rows[1].guest_tid = 12; rows[1].cpu_ok = 1; rows[1].cpu_pct = 50.0;
++    snprintf(rows[2].name, sizeof rows[2].name, "c");
++    rows[2].guest_tid = 13; rows[2].cpu_ok = 0; rows[2].cpu_pct = 99.0;
++    snprintf(rows[3].name, sizeof rows[3].name, "d");
++    rows[3].guest_tid = 14; rows[3].cpu_ok = 1; rows[3].cpu_pct = 30.0;
++    snprintf(rows[4].name, sizeof rows[4].name, "main");
++    rows[4].guest_tid = 1; rows[4].cpu_ok = 1; rows[4].cpu_pct = 1.0;
++    for (unsigned i = 0; i < 5; i++) rows[i].src = i;
++    ps3_threads_select_rows(rows, 5, 3, order, &nout);
++    CHECK(nout == 3);
++    CHECK(rows[order[0]].guest_tid == 12);
++    CHECK(rows[order[1]].guest_tid == 14);
++    CHECK(rows[order[2]].guest_tid == 1);       /* main replaced cpu 10 row */
++    for (unsigned k = 0; k < 3; k++) CHECK(rows[order[k]].cpu_ok == 1);
++
++    /* max > n returns all; max 0 returns none; equal cpu tie-break is stable. */
++    ps3_threads_select_rows(rows, 5, 99, order, &nout);
++    CHECK(nout == 5);
++    ps3_threads_select_rows(rows, 5, 0, order, &nout);
++    CHECK(nout == 0);
++    memset(rows, 0, sizeof rows);
++    for (unsigned i = 0; i < 4; i++) {
++        snprintf(rows[i].name, sizeof rows[i].name, "x%u", i);
++        rows[i].guest_tid = 20u + i;
++        rows[i].cpu_ok = 1;
++        rows[i].cpu_pct = 5.0;
++        rows[i].src = i;
++    }
++    ps3_threads_select_rows(rows, 4, 4, order, &nout);
++    CHECK(nout == 4);
++    for (unsigned k = 1; k < 4; k++)
++        CHECK(rows[order[k - 1]].guest_tid < rows[order[k]].guest_tid);
++}
++
++#ifdef MODE_ON
++static int find_job_slot(int kind, int img, hostprof_job_snap* out)
++{
++    for (unsigned i = 0; i < HOSTPROF_JOB_SLOTS; i++) {
++        hostprof_job_snap s;
++        if (!hostprof_job_read(i, &s)) continue;
++        if (s.kind == kind && s.image_id == img) {
++            if (out) *out = s;
++            return 1;
++        }
++    }
++    return 0;
++}
++#endif
++
++int main(int argc, char** argv)
++{
++    if (argc > 1 && strcmp(argv[1], "max") == 0) {
++        printf("%u\n", ps3_threads_max_rows());
++        return 0;
++    }
++    test_select_rows();
++    test_mfc_class();
++#ifdef MODE_ON
++    CHECK(hostprof_enabled() == 1);
++    CHECK(spu_job_prof_enabled() == 1);
++
++    /* ---- SPU stamp: set_pc publication + nested publish/pop + events ---- */
++    {
++        uint32_t rpc = 0; int rimg = 0;
++        const unsigned long me = hostprof_thread_id();
++        hostprof_spu_publish(0x1000, 1);
++        CHECK(hostprof_spu_read(me, &rpc, &rimg) == 1);
++        CHECK(rpc == 0x1000 && rimg == 1);
++        hostprof_spu_set_pc(0x3040);
++        CHECK(hostprof_spu_read(me, &rpc, &rimg) == 1);
++        CHECK(rpc == 0x3040 && rimg == 1);
++        /* spumon counters on this thread's slot */
++        uint64_t ev[HP_SPU_EV_MAX];
++        hostprof_spu_event(HP_SPU_EV_DMA_GET, 2);
++        hostprof_spu_event(HP_SPU_EV_DMA_GET_BYTES, 8192);
++        hostprof_spu_event(HP_SPU_EV_DMA_PUT, 1);
++        hostprof_spu_event(HP_SPU_EV_DMA_PUT_BYTES, 4096);
++        hostprof_spu_event(HP_SPU_EV_CHWAIT, 3);
++        hostprof_spu_event(HP_SPU_EV_LOCKLINE, 4);
++        hostprof_spu_event(HP_SPU_EV_MAX, 99);     /* invalid: ignored */
++        hostprof_spu_event(-1, 99);                /* invalid: ignored */
++        /* spumon B4: per-op events are thread-local and only become visible in
++         * the published slot after hostprof_spu_flush() (no locked RMW). */
++        CHECK(hostprof_spu_counters(me, ev, HP_SPU_EV_MAX) == 1);
++        for (int e = 0; e < HP_SPU_EV_MAX; e++) CHECK(ev[e] == 0);
++        hostprof_spu_flush();
++        CHECK(hostprof_spu_counters(me, ev, HP_SPU_EV_MAX) == 1);
++        CHECK(ev[HP_SPU_EV_DMA_GET] == 2 && ev[HP_SPU_EV_DMA_GET_BYTES] == 8192);
++        CHECK(ev[HP_SPU_EV_DMA_PUT] == 1 && ev[HP_SPU_EV_DMA_PUT_BYTES] == 4096);
++        CHECK(ev[HP_SPU_EV_CHWAIT] == 3 && ev[HP_SPU_EV_LOCKLINE] == 4);
++        hostprof_spu_event(HP_SPU_EV_LOCKLINE, 1);
++        hostprof_spu_flush();
++        CHECK(hostprof_spu_counters(me, ev, HP_SPU_EV_MAX) == 1);
++        CHECK(ev[HP_SPU_EV_LOCKLINE] == 5);
++        CHECK(hostprof_spu_counters(me ^ 0x10000000ul, ev, HP_SPU_EV_MAX) == 0);
++        for (int e = 0; e < HP_SPU_EV_MAX; e++) CHECK(ev[e] == 0);
++        /* nested publish: set_pc updates inner, pop restores outer pc/img */
++        hostprof_spu_publish(0x2000, 4);
++        CHECK(hostprof_spu_read(me, &rpc, &rimg) == 1);
++        CHECK(rpc == 0x2000 && rimg == 4);
++        hostprof_spu_set_pc(0x2004);
++        CHECK(hostprof_spu_read(me, &rpc, &rimg) == 1);
++        CHECK(rpc == 0x2004 && rimg == 4);
++        hostprof_spu_pop();
++        CHECK(hostprof_spu_read(me, &rpc, &rimg) == 1);
++        CHECK(rpc == 0x3040 && rimg == 1);
++        hostprof_spu_pop();
++        CHECK(hostprof_spu_read(me, &rpc, &rimg) == 0);
++        hostprof_spu_set_pc(0x9999);               /* no slot: no-op */
++        CHECK(hostprof_spu_read(me, &rpc, &rimg) == 0);
++        CHECK(hostprof_spu_counters(me, ev, HP_SPU_EV_MAX) == 0);
++    }
++
++    /* ---- per-image [SPUJOBS] active-run accounting ---- */
++    {
++        spu_job_image_snap s;
++        spu_job_prof_image_read(7, &s);
++        CHECK(s.runs == 0 && s.ns_sum == 0 && s.active == 0 && s.cpu_ns == 0);
++        spu_job_prof_run_begin(7, 0);
++        spu_job_prof_image_read(7, &s);
++        CHECK(s.active == 1 && s.active_max == 1 && s.runs == 0);
++        spin_ms(15);
++        CHECK(spu_job_prof_active_tick() >= 1);    /* wall + CPU baseline */
++        spu_job_prof_image_read(7, &s);
++        CHECK(s.runs == 0);
++        CHECK(s.active == 1);
++        CHECK(s.ns_sum >= 5000000ull);             /* >= 5 ms credited by tick */
++        CHECK(s.busy_ns >= 5000000ull);
++        CHECK(s.cpu_ns == 0);                      /* first tick is the baseline */
++        spin_ms(15);
++        CHECK(spu_job_prof_active_tick() >= 1);    /* CPU delta credited now */
++        spu_job_prof_image_read(7, &s);
++        CHECK(s.ns_sum >= 10000000ull);
++        CHECK(s.busy_ns >= 10000000ull);
++        CHECK(s.cpu_ns > 0);                       /* thread CPU credited if available */
++        const uint64_t ticked = s.ns_sum;
++        /* end with a dt larger than the ticked wall: remainder = dt - ticked,
++         * so ns_sum must equal dt exactly (no double counting). */
++        const uint64_t dt = 1000000000ull;
++        spu_job_prof_run_end(7, SPU_JOB_KIND_THREAD, 0, dt, 1);
++        spu_job_prof_image_read(7, &s);
++        CHECK(s.runs == 1);
++        CHECK(s.active == 0);
++        CHECK(s.ns_sum == dt);
++        CHECK(s.busy_ns == dt);
++        CHECK(s.ns_max == dt);
++        CHECK(s.cpu_ns > 0 && s.cpu_ns >= 1);
++        CHECK(ticked < dt);
++
++        /* nested runs on one thread keep their own active slots */
++        spu_job_prof_run_begin(20, 0);
++        spu_job_prof_run_begin(21, 0);
++        spin_ms(5);
++        CHECK(spu_job_prof_active_tick() >= 1);
++        spu_job_prof_run_end(21, SPU_JOB_KIND_THREAD, 0, 20000000ull, 0);
++        spu_job_prof_run_end(20, SPU_JOB_KIND_THREAD, 0, 30000000ull, 1);
++        spu_job_image_snap a, b;
++        spu_job_prof_image_read(20, &a);
++        spu_job_prof_image_read(21, &b);
++        CHECK(a.runs == 1 && b.runs == 1);
++        CHECK(a.ns_sum == 30000000ull && b.ns_sum == 20000000ull);
++        CHECK(a.busy_ns == 30000000ull && b.busy_ns == 0);
++    }
++
++    /* ---- per-binary [SPUJOBS] jobbin active-run accounting ---- */
++    {
++        const unsigned long me = hostprof_thread_id();
++        const uint64_t t_start = hostprof_now_ns();
++        hostprof_job_begin(HP_JOB_THREAD, 9, 0, 0);
++        CHECK(hostprof_job_active() == 1);
++        spin_ms(15);
++        CHECK(hostprof_jobs_tick() >= 1);          /* wall + CPU baseline */
++        hostprof_job_snap s;
++        CHECK(find_job_slot(HP_JOB_THREAD, 9, &s) == 1);
++        CHECK(s.runs == 0 && s.active == 1);
++        CHECK(s.ns_sum >= 5000000ull);             /* >= 5 ms credited by tick */
++        CHECK(s.cpu_ns == 0);                      /* first tick is the baseline */
++        int jk = -1, ji = -1; uint32_t jba = 0, jbs = 0;
++        CHECK(hostprof_job_active_for_thread(me, &jk, &ji, &jba, &jbs) == 1);
++        CHECK(jk == HP_JOB_THREAD && ji == 9);
++        CHECK(hostprof_job_active_for_thread(me ^ 0x10000000ul, &jk, &ji,
++                                             &jba, &jbs) == 0);
++        spin_ms(15);
++        CHECK(hostprof_jobs_tick() >= 1);          /* CPU delta credited now */
++        CHECK(find_job_slot(HP_JOB_THREAD, 9, &s) == 1);
++        CHECK(s.cpu_ns > 0);
++        spin_ms(10);
++        hostprof_job_end();
++        const uint64_t elapsed = hostprof_now_ns() - t_start;
++        CHECK(hostprof_job_active() == 0);
++        CHECK(find_job_slot(HP_JOB_THREAD, 9, &s) == 1);
++        CHECK(s.runs == 1 && s.active == 0);
++        /* tick + end remainder == full run duration; a double-counting bug
++         * would add the ~15 ms ticked part again. */
++        CHECK(s.ns_sum > 10000000ull);
++        CHECK(s.ns_sum <= elapsed + 5000000ull);
++        CHECK(s.cpu_ns > 0);
++        /* nested begin is still ignored */
++        hostprof_job_begin(HP_JOB_THREAD, 10, 0, 0);
++        hostprof_job_begin(HP_JOB_PM, 11, 0, 0);
++        hostprof_job_end();
++        CHECK(hostprof_job_active() == 1);
++        spin_ms(2);
++        hostprof_job_end();
++        CHECK(hostprof_job_active() == 0);
++        hostprof_job_snap s10;
++        CHECK(find_job_slot(HP_JOB_THREAD, 10, &s10) == 1);
++        CHECK(s10.runs == 1 && s10.active == 0);
++    }
++#else
++    CHECK(hostprof_enabled() == 0);
++    CHECK(spu_job_prof_enabled() == 0);
++    CHECK(ps3_thread_count() == 0);
++    {
++        uint32_t rpc = 0; int rimg = 0;
++        uint64_t ev[HP_SPU_EV_MAX];
++        const unsigned long me = hostprof_thread_id();
++        hostprof_spu_publish(0x1000, 1);
++        hostprof_spu_set_pc(0x2000);
++        hostprof_spu_event(HP_SPU_EV_LOCKLINE, 5);
++        CHECK(hostprof_spu_read(me, &rpc, &rimg) == 0);
++        CHECK(hostprof_spu_counters(me, ev, HP_SPU_EV_MAX) == 0);
++        for (int e = 0; e < HP_SPU_EV_MAX; e++) CHECK(ev[e] == 0);
++        hostprof_spu_pop();
++
++        spu_job_prof_run_begin(7, 0);
++        CHECK(spu_job_prof_active_tick() == 0);
++        spu_job_prof_run_end(7, SPU_JOB_KIND_THREAD, 0, 12345, 1);
++        spu_job_image_snap s;
++        spu_job_prof_image_read(7, &s);
++        CHECK(s.runs == 0 && s.ns_sum == 0 && s.active == 0 &&
++              s.busy_ns == 0 && s.cpu_ns == 0);
++
++        hostprof_job_begin(HP_JOB_THREAD, 9, 0, 0);
++        CHECK(hostprof_job_active() == 0);
++        CHECK(hostprof_jobs_tick() == 0);
++        int jk, ji;
++        CHECK(hostprof_job_active_for_thread(me, &jk, &ji, NULL, NULL) == 0);
++        hostprof_job_end();
++        for (unsigned i = 0; i < HOSTPROF_JOB_SLOTS; i++) {
++            hostprof_job_snap hs;
++            CHECK(hostprof_job_read(i, &hs) == 0);
++        }
++    }
++#endif
++    if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
++    printf("OK\n");
++    return 0;
++}
++'''
++
++def check_sources():
++    w = (ROOT / 'runtime/spu/spu_workload.c').read_text()
++    assert 'spu-task img=%d' in w, 'spu-task thread name lacks image id'
++    assert 'ps3_thread_claim(nm, 0)' in w
++    assert 'ps3_thread_prof_enabled()' in w, 'A3: name formatting not gated'
++    b = (ROOT / 'runtime/ppu/tests/boot_main.cpp').read_text()
++    for s in ('ps3_threads_max_rows()', 'ps3_threads_select_rows(',
++              'spu_job_prof_active_tick();', 'hostprof_jobs_tick();',
++              '[SPUTASK]', 'hostprof_job_active_for_thread(',
++              '(void)hostprof_enabled();'):
++        assert s in b, 'boot_main.cpp missing ' + s
++    d = (ROOT / 'runtime/spu/spu_drain.c').read_text()
++    assert d.count('hostprof_spu_set_pc(') >= 2, 'drain path set_pc hooks missing'
++    assert d.count('hostprof_is_on()') >= 2, 'drain hooks must use inline flag'
++    assert 'hostprof_enabled()' not in d, 'drain hook does out-of-line call'
++    def strip_comments(text):
++        return re.sub(r'/\*.*?\*/', '', text, flags=re.S)
++
++    c_raw = (ROOT / 'runtime/spu/spu_channels.c').read_text()
++    c = strip_comments(c_raw)
++    assert 'SPU_HP_PC_EVERY' in c and 'hostprof_spu_set_pc(' in c
++    assert 'hostprof_spu_flush()' in c
++    assert 'HP_SPU_EV_DMA_GET' in c and 'HP_SPU_EV_CHWAIT' in c
++    assert 'HP_SPU_EV_LOCKLINE' in c
++    assert 'spu_mfc_dma_class(v)' in c, 'B3 classifier not used'
++    assert '(v & 0x40u)' not in c, 'B3 stale GET/PUT bit test still present'
++    assert 'SPU_MAYBE_UNUSED' in c, 'unused fixture wrapper not marked'
++    assert 'hostprof_is_on()' in c
++    ctx_clean = strip_comments((ROOT / 'runtime/spu/spu_context.h').read_text())
++    assert 'const uint32_t cls = cmd & 0xE0u;' in ctx_clean, \
++        'round 2 B3: MFC class mask must be 0xE0 (keeps PUT/PUTR family)'
++    assert 'cmd & 0xF8u' not in ctx_clean, 'round 2 B3: stale 0xF8 mask'
++    # B2: hot hooks must not call the out-of-line hostprof_enabled()
++    for hot in ('static inline void spu_hp_channel_tick',
++                'static inline void spu_hp_wait_sample',
++                'static int spu_mfc_atomic',
++                'static void spu_ch_wait'):
++        pos = c.index(hot)
++        nxt = c.find('\n}\n', pos)
++        body = c[pos:nxt if nxt >= 0 else pos + 1500]
++        assert 'hostprof_enabled' not in body, hot + ' calls hostprof_enabled'
++    p = (ROOT / 'runtime/platform/ps3_thread_prof.c').read_text()
++    assert 'PS3_THREADS_MAX' in p and 'ps3_thread_cpu_id_self' in p
++    assert 'pthread_getcpuclockid' in p
++    assert '#elif defined(__linux__)' in p, 'B1 pthread_getcpuclockid not Linux-guarded'
++    h_raw = (ROOT / 'runtime/diag/hostprof.c').read_text()
++    h = strip_comments(h_raw)
++    assert 'hostprof_jobs_tick' in h and '__ATOMIC_RELAXED' in h
++    assert 'pthread_getcpuclockid' not in h, 'B1: direct posix clock call in hostprof.c'
++    assert 'ps3_thread_cpu_id' in h and 'ps3_thread_cpu_id_self' in h
++    assert 'int g_hostprof_on' in h
++    assert 's_spu_local_ev' in h and 'HP_ALIGN64' in h
++    assert '__atomic_fetch_add(&s_spu' not in h, 'B4 locked RMW in SPU counters'
++    # set_pc must not re-check the knob (single branch at the caller)
++    pos = h.index('void hostprof_spu_set_pc')
++    body = h[pos:h.index('\n}\n', pos)]
++    assert 'hostprof_enabled' not in body and 'hostprof_is_on' not in body, \
++        'B2: hostprof_spu_set_pc re-checks the knob'
++    pos = h.index('void hostprof_spu_event')
++    body = h[pos:h.index('\n}\n', pos)]
++    assert 'hostprof_enabled' not in body and 'hostprof_is_on' not in body, \
++        'B2: hostprof_spu_event re-checks the knob'
++    # round 2 blocker 2: teardown clears htid/pc/image_id BEFORE releasing state
++    pos = h.index('void hostprof_spu_pop')
++    body = h[pos:h.index('\n}\n', pos)]
++    assert body.index('htid, 0ul') < body.index('state, 0,'), \
++        'round 2: hostprof_spu_pop releases state before clearing htid'
++    assert body.index('image_id, 0') < body.index('state, 0,'), \
++        'round 2: hostprof_spu_pop releases state before clearing image_id'
++    hh = (ROOT / 'runtime/diag/hostprof.h').read_text()
++    assert 'extern int g_hostprof_on' in hh and 'hostprof_is_on' in hh
++    j = (ROOT / 'runtime/spu/spu_job_prof.c').read_text()
++    assert 'spu_job_prof_active_tick' in j
++    assert 'pthread_getcpuclockid' not in j, 'B1: direct posix clock call in spu_job_prof.c'
++    assert 'ps3_thread_cpu_id_self' in j and 'ps3_thread_cpu_id_read' in j
++    # [THREADS] no longer breaks at 32 rows; cap is PS3_THREAD_PROF_MAX (128)
++    assert 'if (nrows >= 32) break;' not in b
++    assert '#define PS3_THREAD_PROF_MAX 128' in (ROOT / 'runtime/platform/ps3_thread_prof.h').read_text()
++
++def main():
++    check_sources()
++    with tempfile.TemporaryDirectory(prefix='spumon-test-') as tmp:
++        tmp = Path(tmp)
++        src = tmp / 'harness.c'
++        src.write_text(HARNESS)
++        base = [os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
++                '-I' + str(ROOT / 'include'),
++                '-I' + str(ROOT / 'runtime/diag'),
++                '-I' + str(ROOT / 'runtime/spu'),
++                '-I' + str(ROOT / 'runtime/platform'),
++                str(src),
++                str(ROOT / 'runtime/diag/hostprof.c'),
++                str(ROOT / 'runtime/spu/spu_job_prof.c'),
++                str(ROOT / 'runtime/platform/ps3_thread_prof.c'),
++                str(ROOT / 'runtime/platform/win32_compat.c'),
++                '-pthread', '-lm']
++        off = tmp / 'off'
++        on = tmp / 'on'
++        subprocess.run(base + ['-o', str(off)], check=True)
++        subprocess.run(base + ['-DMODE_ON', '-o', str(on)], check=True)
++        env_off = {k: v for k, v in os.environ.items() if not k.startswith('PS3_')}
++        r = subprocess.run([str(off)], capture_output=True, text=True,
++                           env=env_off, timeout=30)
++        assert r.returncode == 0, r.stderr
++        assert 'OK' in r.stdout, r.stdout
++        env_on = dict(env_off)
++        env_on.update(PS3_HOSTPROF='1', PS3_SPUJOB_PROF='1', PS3_THREAD_PROF='1')
++        r = subprocess.run([str(on)], capture_output=True, text=True,
++                           env=env_on, timeout=30)
++        assert r.returncode == 0, r.stderr
++        assert 'OK' in r.stdout, r.stdout
++        # PS3_THREADS_MAX parsing / clamps / warning in fresh processes (cached).
++        cases = [
++            (None, 48, False),
++            ('1', 1, False),
++            ('48', 48, False),
++            ('128', 128, False),
++            ('999', 128, False),
++            ('0', 48, True),
++            ('-3', 48, True),
++            ('abc', 48, True),
++            ('250ms', 48, True),
++        ]
++        for val, expected, warn in cases:
++            env = dict(env_off)
++            if val is not None:
++                env['PS3_THREADS_MAX'] = val
++            r = subprocess.run([str(off), 'max'], capture_output=True, text=True,
++                               env=env, timeout=10)
++            assert r.returncode == 0, r.stderr
++            got = int(r.stdout.strip())
++            assert got == expected, (val, got, expected)
++            if warn:
++                assert 'not a positive integer' in r.stderr, (val, r.stderr)
++            else:
++                assert 'not a positive integer' not in r.stderr, (val, r.stderr)
++        print('OK spumon: row cap/sorting (48/128, main included), set_pc+nested '
++              'publish, event counters, active-run accounting (image+jobbin, no '
++              'double count), PS3_THREADS_MAX parsing, source guards (off+on)')
++
++if __name__ == '__main__':
++    main()

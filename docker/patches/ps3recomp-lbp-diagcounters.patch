@@ -2374,3 +2374,31 @@ index 6dd2c1b..5386e46 100644
 +        str(ROOT/'runtime/spu/spu_job_prof.c'),str(ROOT/'runtime/platform/ps3_thread_prof.c'),
          *linker,'-pthread','-lm','-o',str(binary)],check=True)
      subprocess.run([str(binary)],check=True,timeout=10,cwd=tmp)
+diff --git a/tests/sync_stress/CMakeLists.txt b/tests/sync_stress/CMakeLists.txt
+index 7220563..a7db767 100644
+--- a/tests/sync_stress/CMakeLists.txt
++++ b/tests/sync_stress/CMakeLists.txt
+@@ -59,6 +59,8 @@ add_executable(sync_stress
+     "${RUNTIME_SYNC_DIR}/sys_event.c"
+     "${RUNTIME_SYNC_DIR}/sys_rwlock.c"
+     "${PS3RECOMP_TREE_ROOT}/runtime/ps3_log.c"
++    # ps3recomp-lbp-diagcounters: sys_event.c calls the pace counters.
++    "${PS3RECOMP_TREE_ROOT}/runtime/diag/pace_stats.c"
+ )
+ if(NOT WIN32)
+     # The Win32 handle, wait and thread API the harness drives.
+diff --git a/tests/test_spu_fnms_zero_extended.py b/tests/test_spu_fnms_zero_extended.py
+index 16352cd..e4adb35 100644
+--- a/tests/test_spu_fnms_zero_extended.py
++++ b/tests/test_spu_fnms_zero_extended.py
+@@ -29,7 +29,9 @@ def main():
+         env={k:v for k,v in os.environ.items() if not k.startswith(("SPU_","SPURS_","YDKJ_"))}
+         cmd=[os.environ.get("CC","cc"),"-std=gnu17","-O2","-fsanitize=undefined","-fno-sanitize-recover=all","-UNDEBUG"]
+         cmd += ["-I"+str(x) for x in (temp,ROOT/"runtime",ROOT/"include",ROOT/"runtime/spu")]
+-        cmd += [str(ROOT/"tests/test_spu_fnms_zero_extended.c"),str(ROOT/"runtime/spu/spu_interp.c"),"-lm","-o",str(temp/"fixture")]
++        cmd += [str(ROOT/"tests/test_spu_fnms_zero_extended.c"),str(ROOT/"runtime/spu/spu_interp.c"),
++                str(ROOT/"runtime/spu/spu_job_prof.c"),  # ps3recomp-lbp-diagcounters
++                "-lm","-o",str(temp/"fixture")]
+         subprocess.run(cmd,env=env,check=True,timeout=60)
+         return subprocess.run([str(temp/"fixture")],env=env,timeout=15).returncode
+ if __name__=="__main__":

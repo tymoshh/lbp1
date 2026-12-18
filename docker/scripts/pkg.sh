@@ -3,7 +3,7 @@
 # OUT/pkg (OUT=out/pkg-build by default) + OUT/logs, in the RAM (tmpfs) build
 # tree with the memory guard. Never writes dist/ (that stays `make dist-win`).
 #
-# Usage: make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=8]
+# Usage: make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=8] [LBP_SPU_PROBES=1]
 #   REUSE=1  reuse a previous lift from OUT/logs (same stage dir); NOT
 #            reproducible, developer opt-in only (default 0 = fresh lift).
 # LBP_DRY_RUN=1 prints the exact docker command and runs nothing.
@@ -53,6 +53,7 @@ build_container_run win-builder-vk \
   -e "BUILD_JOBS=$BUILD_JOBS" \
   -e "LBP_TMPFS=$LBP_TMPFS" \
   -e "LBP_TMPFS_SIZE=$LBP_TMPFS_SIZE" \
+  -e "LBP_SPU_PROBES=${LBP_SPU_PROBES:-0}" \
   -- bash /work/docker/scripts/container/dist-win.sh
 
 if [ "${LBP_DRY_RUN:-0}" = "1" ]; then

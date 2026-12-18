@@ -87,10 +87,8 @@ patchstack_patch_targets() {
 # patchstack_verify_sentinels <ps3-tree-dir>: assert markers that only the
 # FULL patch stack can produce, so a silent no-op apply can never pass.
 # Prints one SENTINEL FAIL line per missing marker; returns non-zero if any.
-# Reserved slots 32 (spumon) and 33 (lsnoprobe) have no sentinels on this
-# branch; their branches add their own between the patch 31 and patch 34 ones
-# (NSBuild resolves the ordering at merge). Slot 34 is tools/test_spu_fmod_lift.py
-# plus the spu_fmod_lift.c/context/interp/lifter patterns below.
+# Slot 34 is tools/test_spu_fmod_lift.py plus the spu_fmod_lift.c/context/
+# interp/lifter patterns below (after the patch 32 spumon / 33 lsnoprobe ones).
 patchstack_verify_sentinels() {
   local base="$1" fail=0 f fpath pat
   for f in libs/video/rsx_shader_cache.c \
@@ -103,6 +101,7 @@ patchstack_verify_sentinels() {
            tools/test_spu_interp_fast.py \
            runtime/spu/spu_pmwait.h \
            tools/test_pmwait.py \
+           tools/test_spumon.py \
            tools/test_spu_simd.py \
            tools/test_spu_fmod_lift.py; do
     if [ ! -f "$base/$f" ]; then
@@ -142,11 +141,22 @@ patchstack_verify_sentinels() {
              "PS3_PM_SLOTCACHE:runtime/spu/spurs_policy.c" \
              "spu_pmwait_lockline_spin:runtime/spu/spu_coherency.c" \
              "spu_pmwait_note_interrupt:runtime/spu/spu_drain.c" \
+             "PS3_THREADS_MAX:runtime/platform/ps3_thread_prof.c" \
+             "ps3_threads_select_rows:runtime/platform/ps3_thread_prof.c" \
+             "spu-task img=%d:runtime/spu/spu_workload.c" \
+             "spu_job_prof_active_tick:runtime/spu/spu_job_prof.c" \
+             "hostprof_jobs_tick:runtime/diag/hostprof.c" \
+             "hostprof_spu_event:runtime/spu/spu_channels.c" \
+             "hostprof_spu_set_pc:runtime/spu/spu_drain.c" \
+             "SPUTASK:runtime/ppu/tests/boot_main.cpp" \
              "SPU_X86_SIMD:runtime/spu/spu_helpers.h" \
              "SPU_NO_X86_SIMD:runtime/spu/spu_helpers.h" \
              "spu__x86_perm:runtime/spu/spu_helpers.h" \
              "spu__x86_rot_idx:runtime/spu/spu_helpers.h" \
              "spu__x86_shl_idx:runtime/spu/spu_helpers.h" \
+             "SPU_LS_NO_PROBES:runtime/spu/spu_context.h" \
+             "SPU_LIFTED_NO_PROBES:runtime/spu/spu_channels.c" \
+             "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c" \
              "spu_fmod_signature_fp:runtime/spu/spu_fmod_lift.c" \
              "PS3_FMOD_LIFT_VERIFY:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_dispatch:runtime/spu/spu_channels.c" \

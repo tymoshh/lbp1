@@ -107,8 +107,6 @@ rem   LS probes/stepcap force the legacy loop.
 rem   Set to 0 (or any value starting with 0, or empty) before launching to
 rem   compare against the legacy interpreter.
 if not defined PS3_SPU_INTERP_FAST set "PS3_SPU_INTERP_FAST=1"
-rem [reserved slot 32: spumon knobs -- leave these lines in place at merge]
-rem [reserved slot 33: lsnoprobe knobs -- leave these lines in place at merge]
 rem PS3_FMOD_LIFT / PS3_FMOD_LIFT_VERIFY: opt-in FMOD DSP plugin lift
 rem   (ps3recomp-lbp-fmodlift2, patch 34). The runtime default is OFF; this
 rem   launcher turns the lift on: every plugin is lifted once at natural ELF
@@ -200,6 +198,25 @@ rem   to 0 before launching to turn it off (e.g. set "PS3_THREAD_PROF=0").
 if not defined PS3_PACE_STATS set "PS3_PACE_STATS=1"
 if not defined PS3_THREAD_PROF set "PS3_THREAD_PROF=1"
 if not defined PS3_SPUJOB_PROF set "PS3_SPUJOB_PROF=1"
+rem PS3_THREADS_MAX / spumon (ps3recomp-lbp-spumon): [THREADS] now collects all
+rem   live threads (up to 128, PS3_THREAD_PROF_MAX) and sorts them by cpu%
+rem   descending instead of stopping at 32 rows; it always shows main and the
+rem   top CPU threads, prints shown=/hidden= and sums cpu_total over ALL
+rem   threads. PS3_THREADS_MAX caps the printed rows (default 48, clamped
+rem   1..128; set 128 to show every row). spu-task threads are named
+rem   "spu-task img=<id>" (e.g. spu-task img=1 for the Bink decoder). With
+rem   PS3_SPUJOB_PROF / PS3_HOSTPROF on, [SPUJOBS] per-image and jobbin rows
+rem   also account still-running tasks each second (wall_ms/s + cpu_ms/s,
+rem   active=1, runs=0/s) so a never-returning spu-task is visible, and
+rem   [GPROF2] samples the SPU LS PC at trampoline hops and every 64th channel
+rem   op / channel wait (one relaxed store while on, zero when off). New
+rem   [SPUTASK] lines print per persistent spu-task: img, thread cpu%, DMA
+rem   get/put MB/s and count/s, channel waits/s and lockline ops/s.
+rem   Thread CPU for active [SPUJOBS] runs is sampled once per second at the
+rem   reporter tick (Windows GetThreadTimes: 100 ns units, ~15.6 ms kernel
+rem   tick granularity; Linux thread CPU clock; 0 when no per-thread CPU clock
+rem   is available, e.g. macOS).
+if not defined PS3_THREADS_MAX set "PS3_THREADS_MAX=48"
 rem PS3_HOSTPROF / PS3_GPROF_HZ: second-wave host profiling
 rem   (ps3recomp-lbp-hostprof). The runtime defaults are OFF (PS3_HOSTPROF unset);
 rem   this launcher turns PS3_HOSTPROF=1 on at PS3_GPROF_HZ=500 (samples/s).
@@ -225,7 +242,9 @@ rem   [FRAMEBRK] per-frame mean ms split (main sys:141 wait, other syscall waits
 rem     sampled HLE wall-time share clamped to main CPU ms, main CPU time from
 rem     GetThreadTimes, remainder clamped at 0); [HOSTINFO] one startup line
 rem     (logical CPUs, priority class, timer resolution, power throttling, OS
-rem     version). Cost when on: <1% of a core at 500 Hz; set PS3_HOSTPROF=0
+rem     version); [SPUTASK] per persistent spu-task (img, cpu%, DMA get/put
+rem     MB/s and count/s, channel waits/s, lockline ops/s; spumon).
+rem     Cost when on: <1% of a core at 500 Hz; set PS3_HOSTPROF=0
 rem     before launching to turn all of it off.
 if not defined PS3_HOSTPROF set "PS3_HOSTPROF=1"
 if not defined PS3_GPROF_HZ set "PS3_GPROF_HZ=500"
@@ -374,7 +393,7 @@ rem report it as stats/diagnostics instead of an error log. findstr /v prints li
 rem containing the literal prefix; errorlevel 1 = none = stats-only.
 set "STATS_ONLY="
 if exist "%ERRLOG%" (
-  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" /c:"[PMWAIT]" "%ERRLOG%" >nul 2>&1
+  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" /c:"[PMWAIT]" /c:"[SPUTASK]" "%ERRLOG%" >nul 2>&1
   if errorlevel 1 set "STATS_ONLY=1"
 )
 
