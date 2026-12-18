@@ -1,0 +1,140 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 2470d93..3b21400 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1473,8 +1473,34 @@ static inline uint32_t spu_fn_hash(uint32_t addr)
+ static int s_reg_image = 0;
+ void spu_begin_image(int image_id) { s_reg_image = image_id; }
+ 
++#if defined(SPU_LIFTED_NO_PROBES)
++/* ps3recomp-lbp-lsnoprobe: the lifted SPU TUs are compiled with
++ * SPU_LS_NO_PROBES, so the per-LS-access probe hooks in spu_ls_read128/
++ * spu_ls_write128 (SPU_LS_WATCH / SPU_LS_LOWREAD / SPU_SMC_WATCH and the
++ * policy WWS buffer probes) compile to nothing there. The runtime TUs (this
++ * file, the interpreter, the DMA path) keep the real diagnostics and env
++ * knobs, so a knob still covers interpreter/unlifted-LS/DMA accesses; say
++ * so once at startup instead of letting it look silently ignored. */
++static void spu_ls_probes_startup_warn(void)
++{
++    static int done = 0;
++    if (done) return;
++    done = 1;
++    static const char* const knobs[] = {
++        "SPU_LS_WATCH", "SPU_LS_LOWREAD", "SPU_SMC_WATCH"
++    };
++    for (unsigned i = 0; i < sizeof(knobs) / sizeof(knobs[0]); i++)
++        if (getenv(knobs[i]))
++            fprintf(stderr, "[SPU] %s requested but probes are compiled out "
++                    "(build with LBP_SPU_PROBES=1)\n", knobs[i]);
++}
++#endif
++
+ void spu_register_function(uint32_t addr, spu_fn fn)
+ {
++#if defined(SPU_LIFTED_NO_PROBES)
++    spu_ls_probes_startup_warn();
++#endif
+     if (s_registry_count >= SPU_FN_REGISTRY_MAX) {
+         /* Silent truncation here dropped whole late-registered SPU images and
+          * cost a multi-round hunt (the branch-to-0 looked like a lifter/overlay
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index fa88c3f..e8815fd 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -47,8 +47,13 @@ void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc
+ unsigned* spu_ls_watch_list(int* out_n);   /* the armed lines (n may be 0) */
+ static inline void spu_ls_watch_hit2(uint32_t lsa, int is_write, const uint8_t* p,
+                                      uint32_t pc, uint32_t lr) {
++#ifdef SPU_LS_NO_PROBES
++    /* ps3recomp-lbp-lsnoprobe: lifted SPU TUs compile the diagnostics out. */
++    (void)lsa; (void)is_write; (void)p; (void)pc; (void)lr;
++#else
+     if (__builtin_expect(g_spu_ls_watch_n == 0, 1)) return;
+     spu_ls_watch_slow(lsa, is_write, p, pc, lr);
++#endif
+ }
+ static inline void spu_ls_watch_hit(uint32_t lsa, int is_write, const uint8_t* p) {
+     spu_ls_watch_hit2(lsa, is_write, p, 0, 0);
+@@ -481,6 +486,12 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+ #define SPU_LS_FAST 1
+ #endif
+ 
++/* ps3recomp-lbp-lsnoprobe: when SPU_LS_NO_PROBES is defined (the lifted SPU
++ * TUs only; the runtime interpreter/channels/DMA never define it) the
++ * per-LS-access SPU_LS_LOWREAD / SPU_LS_WATCH / SPU_SMC_WATCH / WWS policy
++ * diagnostic probes below compile to nothing: no gate loads, no cold calls,
++ * no probe globals in the object. Build with -DLBP_SPU_PROBES=ON to keep
++ * them in lifted code. */
+ /* Debug probes of spu_ls_read128, out of line: inlined they kept every LS
+  * load a real call (~10% of GH3's FMOD mixer task). g_spu_ls_probe is -1
+  * until the first call reads SPU_LS_LOWREAD, then 0/1. */
+@@ -489,6 +500,7 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+  * in spu_channels.c, as one merged definition per program (selectany / weak),
+  * so every target that includes this header links whether or not it builds
+  * spu_channels.c -- the SPU unit tests and sync_stress do not. */
++#ifndef SPU_LS_NO_PROBES
+ #if defined(_MSC_VER)
+ #  define SPU_GATE __declspec(selectany)
+ #else
+@@ -535,16 +547,21 @@ static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context*
+         }
+     }
+ }
++#endif /* !SPU_LS_NO_PROBES */
+ 
+ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+ {
+     u128 v;
++#ifndef SPU_LS_NO_PROBES
+     if (__builtin_expect(g_spu_ls_probe != 0, 0) || (ctx->image_id == 2 && ctx->policy_mode))
+         spu_ls_read_probe(ctx, lsa);
++#endif
+     lsa &= SPU_LS_MASK & ~0xFu;
+     const uint8_t* p = &ctx->ls[lsa];
++#ifndef SPU_LS_NO_PROBES
+     spu_ls_watch_hit2(lsa, 0, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+                       ctx->gpr[0]._u32[0] & SPU_LS_MASK);
++#endif
+ #if SPU_LS_FAST
+     uint32_t w0, w1, w2, w3;
+     memcpy(&w0, p,      4); memcpy(&w1, p + 4,  4);
+@@ -562,6 +579,7 @@ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+     return v;
+ }
+ 
++#ifndef SPU_LS_NO_PROBES
+ static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
+ {
+     if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode) {
+@@ -614,6 +632,7 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context*
+                       p[0], p[1], p[2], p[3]);
+       } }
+ }
++#endif /* !SPU_LS_NO_PROBES */
+ 
+ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+ {
+@@ -625,8 +644,10 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+      * why it resolves to an empty buffer: the resolved address, the whole
+      * bufferSetArray (0xDF0), and the live loadCommands (0xC00) whose RunJob
+      * command (commandNum==5) names the code buffer set. */
++#ifndef SPU_LS_NO_PROBES
+     if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode)
+         spu_ls_write_probe_pre(ctx, lsa, val);
++#endif
+ #if SPU_LS_FAST
+     uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
+     uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);
+@@ -641,10 +662,12 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+         p[i*4 + 3] = (uint8_t)w;
+     }
+ #endif
++#ifndef SPU_LS_NO_PROBES
+     spu_ls_watch_hit2(lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+                       ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+     if (__builtin_expect(g_spu_smc_watch != 0, 0))
+         spu_ls_write_probe_smc(ctx, lsa, p);
++#endif
+ }
+ 
+ /* ---------------------------------------------------------------------------

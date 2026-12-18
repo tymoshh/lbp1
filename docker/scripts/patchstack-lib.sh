@@ -141,7 +141,10 @@ patchstack_verify_sentinels() {
              "SPU_NO_X86_SIMD:runtime/spu/spu_helpers.h" \
              "spu__x86_perm:runtime/spu/spu_helpers.h" \
              "spu__x86_rot_idx:runtime/spu/spu_helpers.h" \
-             "spu__x86_shl_idx:runtime/spu/spu_helpers.h"; do
+             "spu__x86_shl_idx:runtime/spu/spu_helpers.h" \
+             "SPU_LS_NO_PROBES:runtime/spu/spu_context.h" \
+             "SPU_LIFTED_NO_PROBES:runtime/spu/spu_channels.c" \
+             "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

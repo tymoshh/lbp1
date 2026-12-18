@@ -1,0 +1,27 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a0cf985..17cdfa5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -108 +108,22 @@ if(SPU_SOURCES)
+ endif()
++
++# ps3recomp-lbp-lsnoprobe (slot 33): compile the per-LS-access diagnostic
++# probe/watch hooks in runtime/spu/spu_context.h OUT of the lifted SPU TUs
++# only. Default OFF (= probes compiled out): every spu_ls_read128/write128
++# in lifted code drops the SPU_LS_WATCH gate, the SPU_LS_LOWREAD/WWS
++# probe call and the SPU_SMC_WATCH gate; runtime TUs (spu_interp.c,
++# spu_channels.c, spu_dma.h) keep the full diagnostics and env knobs.
++# SPU_LIFTED_NO_PROBES tells spu_channels.c to print one startup line
++# when LBP_SPU_PROBES=1 was not used and a compiled-out knob is set.
++# Re-enable the lifted-TU probes with `make dist-win LBP_SPU_PROBES=1`
++# (cmake -DLBP_SPU_PROBES=ON). This block is placed after the existing
++# SPU_SOURCES set_source_files_properties (which sets COMPILE_DEFINITIONS
++# SPU_USE_DISPATCH_MT) so the APPEND extends it instead of being replaced,
++# and is independent of patch 31's COMPILE_OPTIONS hunk.
++option(LBP_SPU_PROBES "Keep per-LS-access SPU diagnostics/probes in lifted SPU TUs" OFF)
++if(SPU_SOURCES AND NOT LBP_SPU_PROBES)
++    set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SPU_LS_NO_PROBES)
++    if(TARGET ps3recomp_runtime)
++        target_compile_definitions(ps3recomp_runtime PRIVATE SPU_LIFTED_NO_PROBES)
++    endif()
++endif()
