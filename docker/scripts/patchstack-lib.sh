@@ -205,7 +205,13 @@ patchstack_verify_sentinels() {
              "spu_fmod_verify_note_rdch:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_verify_note_rdch:runtime/spu/spu_fmod_lift.h" \
              "spu_fmod_verify_note_rdch:runtime/spu/spu_channels.c" \
+             "spu_fmod_verify_note_event_wrch:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_event_wrch:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_verify_note_event_wrch:runtime/spu/spu_channels.c" \
+             "pre_event_status:runtime/spu/spu_fmod_lift.c" \
              "rdch_count:runtime/spu/spu_fmod_lift.c" \
+             "rdch_state:runtime/spu/spu_fmod_lift.c" \
+             "evw_count:runtime/spu/spu_fmod_lift.c" \
              "bad_reg < 0:runtime/spu/spu_fmod_lift.c" \
              "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"

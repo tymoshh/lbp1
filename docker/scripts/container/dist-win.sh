@@ -484,7 +484,10 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-negrejoin.patch"
 # bytes the reference interpreter pass read post-transfer (incl. GETLLAR
 # lines) + the reference GETLLAR/PUTLLC atomic outcome, and records/replays
 # spu_rdch SPU_RdDec + SPU_RdEventStat time/host-state inputs with a
-# channel-sequence pairing guard (rdch_count / rdch@i mismatches). Proven
+# channel-sequence pairing guard (rdch_count / rdch@i mismatches), with
+# EventStat pre-read event/reservation state compared against the reference
+# plus WrEventAck/WrEventMask wrch log compare (evw_count/evw@i/rdch_state)
+# so a wrong ack cannot be erased by the post-state replay. Proven
 # case: image 65 GET bounce buffer (ls@0x258FD); image 70 is an SPU_RdDec
 # time-accumulator divergence (ls@0x2D101); image 86 (ls@0x27035, no DMA,
 # lifted==interp in random differentials) remains unexplained - the dump

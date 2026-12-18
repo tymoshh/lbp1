@@ -81,7 +81,8 @@ static int s_ref_no_mutate;        /* adversarial guard tests: leave live guest 
 static uint32_t s_ref_get_lsa, s_ref_get_ea, s_ref_get_size;
 static uint32_t s_get2_lsa[2], s_get2_ea[2];
 static uint32_t s_ref_dec_value = 0x12345678u;
-static uint32_t s_ref_evstat_value = 0x00000401u;
+static uint32_t s_ref_event_init = 0x00000401u;   /* bit 10 + bit 0 pending */
+static uint32_t s_ref_evstat_value = 0x00000001u; /* after legitimate 0x400 ack */
 static void shadow_mfc_stage(spu_context* ctx, uint32_t lsa, uint32_t eal,
                              uint32_t size, uint32_t tag, uint32_t cmd);
 #define REPLAY_GET_OFF   0x200u
@@ -124,13 +125,31 @@ static void ref_sim_two_gets(spu_context* ctx)
 }
 
 /* Reference time/host-state reads: RdDec is host-clock derived and EventStat
- * snapshots the post-poll event/reservation state; the shadow must replay both. */
+ * snapshots both pre- and post-read event/reservation state; the shadow must
+ * replay both and must match the pre-read state before applying the post. */
+static void ref_sim_event_wrch(spu_context* ctx, uint32_t channel, uint32_t value)
+{
+    spu_fmod_verify_note_event_wrch(ctx, channel, value);
+    if (channel == SPU_WrEventAck) ctx->event_status &= ~value;
+    else if (channel == SPU_WrEventMask) ctx->event_mask = value;
+}
+
 static void ref_sim_time_reads(spu_context* ctx)
 {
-    spu_fmod_verify_note_rdch(ctx, SPU_RdDec, s_ref_dec_value);
-    ctx->event_status = s_ref_evstat_value;
-    ctx->resv_valid = 0;
-    spu_fmod_verify_note_rdch(ctx, SPU_RdEventStat, s_ref_evstat_value);
+    spu_fmod_verify_note_rdch(ctx, SPU_RdDec, s_ref_dec_value,
+                              ctx->event_status, ctx->resv_valid ? 1u : 0u);
+    /* legitimate ack of bit 10 (the 0x400 event), leaving bit 0 pending */
+    ref_sim_event_wrch(ctx, SPU_WrEventAck, 0x400u);
+    spu_fmod_verify_note_rdch(ctx, SPU_RdEventStat, ctx->event_status,
+                              ctx->event_status, ctx->resv_valid ? 1u : 0u);
+}
+
+/* Reference EventStat-only read (no ack): reviewer wrong-WrEventAck probe. */
+static void ref_sim_event_plain(spu_context* ctx)
+{
+    uint32_t pre = ctx->event_status;
+    uint32_t prv = ctx->resv_valid ? 1u : 0u;
+    spu_fmod_verify_note_rdch(ctx, SPU_RdEventStat, pre, pre, prv);
 }
 
 static void adv_finish(spu_context* ctx)
@@ -212,9 +231,12 @@ uint32_t spu_interp_run_until_budget(spu_context* ctx, uint32_t start_lsa,
     else if (s_ref_sim == 2) ref_sim_atomic_ops(ctx);
     else if (s_ref_sim == 3) ref_sim_time_reads(ctx);
     else if (s_ref_sim == 4) ref_sim_two_gets(ctx);
+    else if (s_ref_sim == 5) ref_sim_event_plain(ctx);
     if (s_ref_sim == 3) {
         ctx->gpr[3]._u32[0] = s_ref_dec_value;
-        ctx->gpr[4]._u32[0] = s_ref_evstat_value;
+        ctx->gpr[4]._u32[0] = ctx->event_status;
+    } else if (s_ref_sim == 5) {
+        ctx->gpr[3]._u32[0] = ctx->event_status;
     } else {
         ctx->gpr[3]._u32[0] = s_interp_gpr3;
     }
@@ -287,12 +309,21 @@ static uint32_t shadow_rdch_u32(spu_context* ctx, uint32_t channel)
     u128 v = spu_fmod_shadow_rdch(ctx, channel);
     return v._u32[0];
 }
+static void shadow_event_wrch(spu_context* ctx, uint32_t channel, uint32_t value)
+{
+    u128 v;
+    memset(&v, 0, sizeof v);
+    v._u32[0] = value;
+    spu_fmod_shadow_wrch(ctx, channel, v);
+}
 
-/* Good time-input consumer: reads SPU_RdDec and SPU_RdEventStat; replay must
- * return the reference pass's host-clock/event values and mirror its state. */
+/* Good time-input consumer: reads SPU_RdDec, performs the same legitimate
+ * WrEventAck(0x400) as the reference, then reads SPU_RdEventStat; replay must
+ * return the reference's host-clock/event values and mirror its state. */
 static void lifted_time_good(spu_context* ctx)
 {
     ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdDec);
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x400u);
     ctx->gpr[4]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
     ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
 }
@@ -302,6 +333,7 @@ static void lifted_time_good(spu_context* ctx)
 static void lifted_time_extra(spu_context* ctx)
 {
     ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdDec);
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x400u);
     ctx->gpr[4]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
     (void)shadow_rdch_u32(ctx, SPU_RdDec);
     ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
@@ -311,10 +343,22 @@ static void lifted_time_extra(spu_context* ctx)
  * per-index channel pairing guard (rdch@i). */
 static void lifted_time_reorder(spu_context* ctx)
 {
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x400u);
     uint32_t ev = shadow_rdch_u32(ctx, SPU_RdEventStat);
     uint32_t dec = shadow_rdch_u32(ctx, SPU_RdDec);
     ctx->gpr[3]._u32[0] = dec;
     ctx->gpr[4]._u32[0] = ev;
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Reviewer round-2 probe: a corrupted lifted function acks bit 0 (which the
+ * reference did not ack) and then reads EventStat. Without the pre-read state
+ * check/wrch log, the post-state replay would erase the wrong ack and this
+ * would verify OK; it must MISMATCH and disable the plugin. */
+static void lifted_wrong_ack(spu_context* ctx)
+{
+    shadow_event_wrch(ctx, SPU_WrEventAck, 1u);   /* wrong: reference acks nothing */
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
     ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
 }
 
@@ -401,6 +445,7 @@ int main(void)
     reg_plugin(79, s_codeH[7], sizeof s_codeH[7], ENTRY_NAT, lifted_time_good, "time_good");
     reg_plugin(80, s_codeH[8], sizeof s_codeH[8], ENTRY_NAT, lifted_time_extra, "time_extra");
     reg_plugin(81, s_codeH[9], sizeof s_codeH[9], ENTRY_NAT, lifted_time_reorder, "time_reorder");
+    reg_plugin(82, s_codeH[10], sizeof s_codeH[10], ENTRY_NAT, lifted_wrong_ack, "wrong_ack");
 
     if (!spu_fmod_lift_on()) {
         /* Pass 1/2: knob unset or 0 -> every hook must be inert. */
@@ -836,24 +881,27 @@ int main(void)
             }
         }
 
-        /* Patch 39 blocker-1: SPU_RdDec / SPU_RdEventStat replay via channel-
-         * sequence pairing (value/state replayed; extra/reordered reads fail). */
+        /* Patch 39: SPU_RdDec / SPU_RdEventStat replay via channel-sequence
+         * pairing (value/state replayed; extra/reordered reads fail), with a
+         * legitimate WrEventAck positive and the wrong-WrEventAck probe
+         * negative (round-2 blocker: pre-read state + wrch-log guard). */
         {
-            struct { int id; const char* name; int expect_ok; } tcases[] = {
-                { 79, "RdDec+EventStat replay", 1 },
-                { 80, "extra RdDec read", 0 },
-                { 81, "reordered RdDec/EventStat", 0 },
+            struct { int id; const char* name; int mode; int expect_ok; } tcases[] = {
+                { 79, "legit WrEventAck + RdDec/EventStat replay", 3, 1 },
+                { 80, "extra RdDec read", 3, 0 },
+                { 81, "reordered RdDec/EventStat", 3, 0 },
+                { 82, "wrong WrEventAck(1) then RdEventStat", 5, 0 },
             };
             for (unsigned ci = 0; ci < sizeof tcases / sizeof tcases[0]; ci++) {
                 uint32_t rbase = 0x34000 + (uint32_t)ci * 0x800u;
                 spu_context_init(&ctx, 0);
                 ctx.image_id = 4; ctx.status = SPU_STATUS_RUNNING;
                 ctx.gpr[0]._u32[0] = gpr0;
-                ctx.event_status = 0;
+                ctx.event_status = s_ref_event_init;
                 ctx.resv_valid = 0;
                 stage(&ctx, tcases[ci].id, s_codeH[7 + ci],
                       sizeof s_codeH[0], rbase, 1);
-                s_ref_sim = 3;
+                s_ref_sim = tcases[ci].mode;
                 s_interp_gpr3 = 0x1111;
                 ctx.gpr[3]._u32[0] = 0xDEAD;
                 ctx.gpr[4]._u32[0] = 0xBEEF;
@@ -867,16 +915,17 @@ int main(void)
                        spu_fmod_counter(2) == m0 && spu_fmod_counter(3) - v0 == 1 &&
                        spu_fmod_plugin_disabled(tcases[ci].id) == 0 &&
                        ctx.event_status == s_ref_evstat_value,
-                       "RdDec replay: reference host-clock/EventStat values reused (no false mismatch)");
+                       "RdDec/EventStat replay: legitimate ack + reference values reused (no false mismatch)");
                 } else {
-                    char what[128];
+                    uint32_t want_g3 = tcases[ci].mode == 3 ? s_ref_dec_value : s_ref_event_init;
+                    char what[160];
                     snprintf(what, sizeof what,
-                             "RdDec replay negative control (%s): MISMATCH detected/disabled",
+                             "RdDec/EventStat negative control (%s): MISMATCH detected/disabled",
                              tcases[ci].name);
                     ck(rr == 2 && spu_fmod_counter(2) - m0 == 1 &&
                        spu_fmod_counter(3) == v0 &&
                        spu_fmod_plugin_disabled(tcases[ci].id) == 1 &&
-                       ctx.gpr[3]._u32[0] == s_ref_dec_value, what);
+                       ctx.gpr[3]._u32[0] == want_g3, what);
                 }
             }
         }

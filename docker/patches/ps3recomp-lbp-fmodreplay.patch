@@ -1,8 +1,18 @@
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 84ab838..b29fe3f 100644
+index 84ab838..20ddb79 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
-@@ -991,6 +991,14 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -966,6 +966,9 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+         }
+         if (channel == MFC_Cmd && spu_fmod_verify_capture_ctx(ctx))
+             spu_fmod_verify_capture_cmd(ctx, value._u32[0]);
++        if ((channel == SPU_WrEventAck || channel == SPU_WrEventMask) &&
++            spu_fmod_verify_capture_ctx(ctx))
++            spu_fmod_verify_note_event_wrch(ctx, channel, value._u32[0]);
+     }
+     /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
+      * worker that never issues an MFC command is either not being handed its
+@@ -991,6 +994,14 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
          if (channel == MFC_Cmd && spu_mfc_atomic_hp(ctx, v, _hp_on)) {
              if (_pmw_cnt) spu_pmwait_note_atomic(v, ctx->atomic_stat);
              if (_pmw_on) spu_pmwait_site_add(PMW_SITE_ATOMIC, _pmw_t0);
@@ -17,17 +27,31 @@ index 84ab838..b29fe3f 100644
              return;
          }
          mfc_channel_write(mfc_for(ctx), ctx, channel, v);
-@@ -1281,6 +1289,9 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -1247,6 +1258,12 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+ {
+     if (__builtin_expect(g_spu_fmod_verify_active != 0, 0) && spu_fmod_shadow_ctx(ctx))
+         return spu_fmod_shadow_rdch(ctx, channel);
++    /* Pre-read event/reservation state for the self-check EventStat guard:
++     * captures the state BEFORE spu_resv_lost_poll can mutate it, so the
++     * shadow can verify its own pre-read state against the reference's before
++     * replaying the post-read snapshot. */
++    const uint32_t _pre_event_status = ctx->event_status;
++    const uint32_t _pre_resv_valid = ctx->resv_valid ? 1u : 0u;
+     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
+       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
+           r[channel & 127]++;
+@@ -1281,6 +1298,10 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  
      if (channel_is_mfc(channel)) {
          v = mfc_channel_read(mfc_for(ctx), ctx, channel);
 +        if (__builtin_expect(g_spu_fmod_verify_active != 0, 0) &&
 +            spu_fmod_verify_capture_ctx(ctx))
-+            spu_fmod_verify_note_rdch(ctx, channel, v);
++            spu_fmod_verify_note_rdch(ctx, channel, v,
++                                      _pre_event_status, _pre_resv_valid);
          return spu_make_preferred_u32(v);
      }
  
-@@ -1333,6 +1344,13 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -1333,6 +1354,14 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
          v = 0;
          break;
      }
@@ -37,7 +61,8 @@ index 84ab838..b29fe3f 100644
 +     * guard (channel sequence/value mismatch is reported as rdch_count/rdch@i). */
 +    if (__builtin_expect(g_spu_fmod_verify_active != 0, 0) &&
 +        spu_fmod_verify_capture_ctx(ctx))
-+        spu_fmod_verify_note_rdch(ctx, channel, v);
++        spu_fmod_verify_note_rdch(ctx, channel, v,
++                                  _pre_event_status, _pre_resv_valid);
      return spu_make_preferred_u32(v);
  }
  
@@ -72,10 +97,10 @@ index 6cc3f02..7ca88f3 100644
           * dword = the completion-word EA arriving in a job buffer. */
          { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
 diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
-index d7a6d6d..cf5fbcf 100644
+index d7a6d6d..4705024 100644
 --- a/runtime/spu/spu_fmod_lift.c
 +++ b/runtime/spu/spu_fmod_lift.c
-@@ -88,6 +88,16 @@ FMOD_TLS uint32_t g_spu_interp_shadow_evt[3];
+@@ -88,6 +88,17 @@ FMOD_TLS uint32_t g_spu_interp_shadow_evt[3];
  #define FMOD_VERIFY_SHADOW_HOPS 2000000ull   /* generous trampoline/rejoin hop budget */
  #define FMOD_LOG_CAP    96
  #define FMOD_MFC_LOG_MAX 512
@@ -88,11 +113,12 @@ index d7a6d6d..cf5fbcf 100644
 + * Overflow is inconclusive (never a mismatch); a sequence/value difference is
 + * reported as rdch_count / rdch@i. */
 +#define FMOD_CH_LOG_MAX 256
++#define FMOD_EVW_LOG_MAX 64
 +#define FMOD_LIFT_DUMP_DEFAULT 16
  
  typedef struct {
      uint32_t   addr;         /* natural ELF address (lsa - instance base) */
-@@ -125,9 +135,23 @@ typedef struct {
+@@ -125,9 +136,32 @@ typedef struct {
      uint64_t ea;
      uint64_t src_hash;       /* PUT source-byte digest, 0 for non-PUT */
      uint32_t rc;
@@ -110,14 +136,23 @@ index d7a6d6d..cf5fbcf 100644
 +    uint32_t channel;
 +    uint32_t value;
 +    uint32_t state_valid;
++    uint32_t pre_event_status;
++    uint32_t pre_resv_valid;
 +    uint32_t event_status;
 +    uint32_t resv_valid;
 +} fmod_ch_op;
 +
++/* Event-affecting wrch writes (SPU_WrEventAck / SPU_WrEventMask), logged in
++ * sequence order on both passes. */
++typedef struct {
++    uint32_t channel;
++    uint32_t value;
++} fmod_evw_op;
++
  typedef struct {
      spu_context* real;
      spu_context* shadow;
-@@ -141,6 +165,15 @@ typedef struct {
+@@ -141,6 +175,20 @@ typedef struct {
      fmod_mfc_op  sh[FMOD_MFC_LOG_MAX];
      uint32_t     ref_n, ref_ovf;
      uint32_t     sh_n, sh_ovf;
@@ -129,11 +164,16 @@ index d7a6d6d..cf5fbcf 100644
 +    fmod_ch_op   sh_ch[FMOD_CH_LOG_MAX];
 +    uint32_t     ref_ch_n, sh_ch_n;
 +    int          ch_ovf;            /* channel-read log overflow: inconclusive */
++    int          rdch_state_bad;    /* shadow pre-RdEventStat state != reference pre */
++    fmod_evw_op  ref_evw[FMOD_EVW_LOG_MAX];
++    fmod_evw_op  sh_evw[FMOD_EVW_LOG_MAX];
++    uint32_t     ref_evw_n, sh_evw_n;
++    int          evw_ovf;           /* event-wrch log overflow: inconclusive */
 +    uint8_t      replay[FMOD_VERIFY_REPLAY_MAX]; /* GET inputs captured from the reference pass */
  } fmod_verify_run;
  
  static fmod_plugin   s_plugins[FMOD_PLUGIN_MAX];
-@@ -790,7 +823,11 @@ static void verify_record_cmd(spu_context* ctx, uint32_t cmd)
+@@ -790,7 +838,11 @@ static void verify_record_cmd(spu_context* ctx, uint32_t cmd)
      op->tag = ctx->mfc_tag & 0x1Fu;
      op->ea = ((uint64_t)ctx->mfc_eah << 32) | ctx->mfc_eal;
      op->rc = 0;
@@ -146,7 +186,7 @@ index d7a6d6d..cf5fbcf 100644
      op->src_hash = 0;
      if (cmd == MFC_PUTLLC_CMD || cmd == MFC_PUTLLUC_CMD || cmd == MFC_PUTQLLUC_CMD) {
          if (ctx->ls && lsa + 128u <= SPU_LS_SIZE)
-@@ -810,8 +847,94 @@ static void verify_record_cmd(spu_context* ctx, uint32_t cmd)
+@@ -810,8 +862,108 @@ static void verify_record_cmd(spu_context* ctx, uint32_t cmd)
  
  void spu_fmod_verify_capture_cmd(spu_context* ctx, uint32_t cmd)
  {
@@ -223,7 +263,8 @@ index d7a6d6d..cf5fbcf 100644
 + * replayed into the shadow (time/host-state inputs), and EventStat snapshots
 + * the post-poll event/reservation state so the shadow does not poll live
 + * guest memory. */
-+void spu_fmod_verify_note_rdch(spu_context* ctx, uint32_t channel, uint32_t value)
++void spu_fmod_verify_note_rdch(spu_context* ctx, uint32_t channel, uint32_t value,
++                               uint32_t pre_event_status, uint32_t pre_resv_valid)
 +{
 +    fmod_verify_run* r = s_vrun;
 +    if (!r || r->mode != 1 || ctx != r->real) return;
@@ -233,6 +274,8 @@ index d7a6d6d..cf5fbcf 100644
 +    op->channel = channel;
 +    op->value = value;
 +    op->state_valid = 0;
++    op->pre_event_status = pre_event_status;
++    op->pre_resv_valid = pre_resv_valid ? 1u : 0u;
 +    op->event_status = 0;
 +    op->resv_valid = 0;
 +    if (channel == SPU_RdEventStat) {
@@ -240,10 +283,21 @@ index d7a6d6d..cf5fbcf 100644
 +        op->event_status = ctx->event_status;
 +        op->resv_valid = ctx->resv_valid ? 1u : 0u;
 +    }
++}
++
++void spu_fmod_verify_note_event_wrch(spu_context* ctx, uint32_t channel, uint32_t value)
++{
++    fmod_verify_run* r = s_vrun;
++    if (!r || r->mode != 1 || ctx != r->real) return;
++    if (r->evw_ovf) return;
++    if (r->ref_evw_n >= FMOD_EVW_LOG_MAX) { r->evw_ovf = 1; return; }
++    fmod_evw_op* op = &r->ref_evw[r->ref_evw_n++];
++    op->channel = channel;
++    op->value = value;
  }
  
  /* ---- shadow channel / MFC execution (side-effect isolated) --------------- */
-@@ -892,15 +1015,37 @@ static int shadow_malformed(uint32_t cmd, uint32_t lsa, uint64_t ea, uint32_t si
+@@ -892,15 +1044,37 @@ static int shadow_malformed(uint32_t cmd, uint32_t lsa, uint64_t ea, uint32_t si
          || (((cmd & 0x20u) && !(cmd & 0x40u)) && (uint32_t)ea < 0x10000u);
  }
  
@@ -284,7 +338,7 @@ index d7a6d6d..cf5fbcf 100644
          static int s_skip = -1;
          if (s_skip < 0) s_skip = getenv("LBP_SKIP_NULL_DMA") ? 1 : 0;
          if (s_skip && (uint32_t)ea < 0x10000u) {
-@@ -915,11 +1060,25 @@ static int shadow_do_transfer(spu_context* ctx, uint32_t lsa, uint64_t ea,
+@@ -915,11 +1089,25 @@ static int shadow_do_transfer(spu_context* ctx, uint32_t lsa, uint64_t ea,
      return 0;
  }
  
@@ -311,7 +365,7 @@ index d7a6d6d..cf5fbcf 100644
          if (!shadow_ea_readable(ea, MFC_ATOMIC_LINE) ||
              (uint64_t)lsa + MFC_ATOMIC_LINE > SPU_LS_SIZE) {
              if ((uint64_t)lsa + MFC_ATOMIC_LINE <= SPU_LS_SIZE)
-@@ -937,10 +1096,18 @@ static void shadow_atomic_op(spu_context* ctx, uint32_t cmd)
+@@ -937,10 +1125,18 @@ static void shadow_atomic_op(spu_context* ctx, uint32_t cmd)
          ctx->dbg_getllar++;
          return;
      }
@@ -332,7 +386,7 @@ index d7a6d6d..cf5fbcf 100644
          return;
      }
      if (cmd == MFC_PUTLLC_CMD) {
-@@ -961,9 +1128,10 @@ static void shadow_atomic_op(spu_context* ctx, uint32_t cmd)
+@@ -961,9 +1157,10 @@ static void shadow_atomic_op(spu_context* ctx, uint32_t cmd)
      ctx->atomic_stat = 2;
  }
  
@@ -346,7 +400,7 @@ index d7a6d6d..cf5fbcf 100644
  {
      for (uint32_t i = 0; i < num_elements; i++) {
          uint32_t el = (list_lsa + i * 8u) & SPU_LS_MASK;
-@@ -974,7 +1142,7 @@ static int shadow_do_list(spu_context* ctx, uint32_t list_lsa, uint64_t ea_base,
+@@ -974,7 +1171,7 @@ static int shadow_do_list(spu_context* ctx, uint32_t list_lsa, uint64_t ea_base,
          uint64_t ea = (ea_base & 0xFFFFFFFF00000000ull) | eal;
          if (xfer) {
              uint32_t tl = (dest_lsa & ~15u) | (eal & 15u);
@@ -355,7 +409,7 @@ index d7a6d6d..cf5fbcf 100644
              if (rc != 0) return rc;
              dest_lsa = (dest_lsa & ~15u) + ((xfer + 15u) & ~15u);
          }
-@@ -994,13 +1162,15 @@ static int shadow_do_list(spu_context* ctx, uint32_t list_lsa, uint64_t ea_base,
+@@ -994,13 +1191,15 @@ static int shadow_do_list(spu_context* ctx, uint32_t list_lsa, uint64_t ea_base,
      return 0;
  }
  
@@ -372,7 +426,7 @@ index d7a6d6d..cf5fbcf 100644
  
      if (cmd == MFC_BARRIER_CMD || cmd == MFC_EIEIO_CMD || cmd == MFC_SYNC_CMD) {
          mfc->tag_completed |= (1u << tag);
-@@ -1017,17 +1187,23 @@ static void shadow_mfc_submit(fmod_verify_run* r, spu_context* ctx, uint32_t cmd
+@@ -1017,17 +1216,23 @@ static void shadow_mfc_submit(fmod_verify_run* r, spu_context* ctx, uint32_t cmd
              rc = 0;                        /* guest memory zero suppressed */
      } else if (cmd == MFC_GETLLAR_CMD || cmd == MFC_PUTLLC_CMD ||
                 cmd == MFC_PUTLLUC_CMD || cmd == MFC_PUTQLLUC_CMD) {
@@ -400,7 +454,7 @@ index d7a6d6d..cf5fbcf 100644
  }
  
  static void shadow_list_ack(fmod_verify_run* r, spu_context* ctx, uint32_t value)
-@@ -1036,7 +1212,8 @@ static void shadow_list_ack(fmod_verify_run* r, spu_context* ctx, uint32_t value
+@@ -1036,7 +1241,8 @@ static void shadow_list_ack(fmod_verify_run* r, spu_context* ctx, uint32_t value
      mfc_engine* mfc = &r->shadow_mfc;
      if (!(ctx->list_stall_mask & (1u << t))) return;
      ctx->list_stall_mask &= ~(1u << t);
@@ -410,7 +464,22 @@ index d7a6d6d..cf5fbcf 100644
                              ctx->list_stall_ea_base[t], ctx->list_stall_remaining[t],
                              ctx->list_stall_dest_lsa[t], ctx->list_stall_cmd[t], t);
      if (!(ctx->list_stall_mask & (1u << t)) && rc == 0)
-@@ -1052,7 +1229,21 @@ void spu_fmod_shadow_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -1048,11 +1254,36 @@ void spu_fmod_shadow_wrch(spu_context* ctx, uint32_t channel, u128 value)
+     fmod_verify_run* r = s_vrun;
+     if (!r || r->mode != 2 || ctx != r->shadow) return;
+     uint32_t v = value._u32[0];
++    if (channel == SPU_WrEventAck || channel == SPU_WrEventMask) {
++        if (!r->evw_ovf) {
++            if (r->sh_evw_n < FMOD_EVW_LOG_MAX) {
++                fmod_evw_op* op = &r->sh_evw[r->sh_evw_n++];
++                op->channel = channel;
++                op->value = v;
++            } else {
++                r->evw_ovf = 1;
++            }
++        }
++    }
+ 
      if (shadow_chan_is_mfc(channel)) {
          if (channel == MFC_Cmd) {
              verify_record_cmd(ctx, v);
@@ -433,7 +502,7 @@ index d7a6d6d..cf5fbcf 100644
              return;
          }
          switch (channel) {
-@@ -1104,6 +1295,28 @@ void spu_fmod_shadow_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -1104,6 +1335,30 @@ void spu_fmod_shadow_wrch(spu_context* ctx, uint32_t channel, u128 value)
      }
  }
  
@@ -455,6 +524,8 @@ index d7a6d6d..cf5fbcf 100644
 +    op->channel = channel;
 +    op->value = value;
 +    op->state_valid = 0;
++    op->pre_event_status = 0;
++    op->pre_resv_valid = 0;
 +    op->event_status = 0;
 +    op->resv_valid = 0;
 +}
@@ -462,7 +533,7 @@ index d7a6d6d..cf5fbcf 100644
  u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel)
  {
      fmod_verify_run* r = s_vrun;
-@@ -1122,6 +1335,7 @@ u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel)
+@@ -1122,6 +1377,7 @@ u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel)
          case MFC_RdAtomicStat:   v = ctx->atomic_stat; break;
          default:                 v = 0; break;
          }
@@ -470,7 +541,7 @@ index d7a6d6d..cf5fbcf 100644
          return spu_make_preferred_u32(v);
      }
  
-@@ -1137,6 +1351,8 @@ u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel)
+@@ -1137,6 +1393,8 @@ u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel)
      case SPU_RdSigNotify1: v = shadow_chan_read(&ctx->ch_sig_notify[0]); break;
      case SPU_RdSigNotify2: v = shadow_chan_read(&ctx->ch_sig_notify[1]); break;
      case SPU_RdDec: {
@@ -479,7 +550,7 @@ index d7a6d6d..cf5fbcf 100644
          if (!ctx->dec_base_ns) ctx->dec_base_ns = mono_ns();
          uint64_t elapsed = (uint64_t)mono_ns() - ctx->dec_base_ns;
          const uint64_t secs = elapsed / 1000000000ull, rem = elapsed % 1000000000ull;
-@@ -1146,11 +1362,25 @@ u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel)
+@@ -1146,11 +1404,34 @@ u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel)
          break;
      }
      case SPU_RdEventMask: v = ctx->event_mask; break;
@@ -487,6 +558,15 @@ index d7a6d6d..cf5fbcf 100644
 +    case SPU_RdEventStat: {
 +        const fmod_ch_op* rop = shadow_rdch_peer(r, channel);
 +        if (rop && rop->state_valid) {
++            /* Require the shadow's pre-read event/reservation state to match
++             * the reference's pre-read state BEFORE applying the post-read
++             * snapshot. Otherwise a corrupted lifted function that writes a
++             * wrong WrEventAck/EventMask (or otherwise diverges) and then
++             * reads EventStat would have its wrong state overwritten and
++             * verify OK. */
++            if (ctx->event_status != rop->pre_event_status ||
++                (ctx->resv_valid ? 1u : 0u) != rop->pre_resv_valid)
++                r->rdch_state_bad = 1;
 +            /* replay the reference's event read and its post-poll state
 +             * (never poll live guest memory in the shadow) */
 +            ctx->event_status = rop->event_status;
@@ -506,7 +586,7 @@ index d7a6d6d..cf5fbcf 100644
      return spu_make_preferred_u32(v);
  }
  
-@@ -1331,6 +1561,24 @@ static const char* ctx_state_diff(const spu_context* a, const spu_context* b)
+@@ -1331,6 +1612,24 @@ static const char* ctx_state_diff(const spu_context* a, const spu_context* b)
      return NULL;
  }
  
@@ -531,7 +611,7 @@ index d7a6d6d..cf5fbcf 100644
  static int claim_verify(fmod_fn_entry* fe)
  {
      unsigned v = __atomic_load_n(&fe->verify_left, __ATOMIC_RELAXED);
-@@ -1357,6 +1605,9 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+@@ -1357,6 +1656,9 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
      fmod_fn_entry* fe = &s_funcs[h->fn_index];
      uint32_t stop = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
      uint8_t* real_ls = ctx->ls;
@@ -541,23 +621,25 @@ index d7a6d6d..cf5fbcf 100644
      if (s_vrun) return 0;              /* nested verify on this thread: fall back */
  
      void* block = malloc(sizeof(spu_context) + sizeof(fmod_verify_run));
-@@ -1455,7 +1706,8 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+@@ -1455,7 +1757,8 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
      g_spu_interp_shadow_evt[0] = prev_ev[0];
      g_spu_interp_shadow_evt[1] = prev_ev[1];
      g_spu_interp_shadow_evt[2] = prev_ev[2];
 -    int inconclusive = run->shadow_inconclusive;
 +    int inconclusive = run->shadow_inconclusive || run->replay_ovf ||
-+                       run->replay_unavailable || run->ch_ovf;
++                       run->replay_unavailable || run->ch_ovf || run->evw_ovf;
      run->mode = 0;
      s_vrun = 0;
      __atomic_sub_fetch(&g_spu_fmod_verify_active, 1, __ATOMIC_RELAXED);
-@@ -1487,9 +1739,16 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+@@ -1487,9 +1790,18 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
      const char* chan_diff = ctx_state_diff(ctx, shadow);
      char mfc_diff[48];
      mfc_diff[0] = 0;
 -    if (!bad_reg && bad_ls < 0 && !bad_pc && !bad_st && !bad_sc && !chan_diff) {
 +    char rdch_diff[32];
 +    rdch_diff[0] = 0;
++    char evw_diff[32];
++    evw_diff[0] = 0;
 +    /* bad_reg is -1 when no GPR differs: test < 0 (the old !bad_reg was
 +     * false for -1, hiding every mfc/rdch log difference on a clean GPR
 +     * compare; found by the block-2 extra-GET pairing-guard negative). */
@@ -569,12 +651,28 @@ index d7a6d6d..cf5fbcf 100644
          } else if (run->ref_n != run->sh_n) {
              snprintf(mfc_diff, sizeof mfc_diff, "mfc_count");
          } else {
-@@ -1507,9 +1766,23 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+@@ -1507,9 +1819,39 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
                  }
              }
          }
 +        if (!mfc_diff[0]) {
-+            if (run->ref_ch_n != run->sh_ch_n) {
++            if (run->ref_evw_n != run->sh_evw_n) {
++                snprintf(evw_diff, sizeof evw_diff, "evw_count");
++            } else {
++                for (uint32_t i = 0; i < run->ref_evw_n; i++) {
++                    const fmod_evw_op* a = &run->ref_evw[i];
++                    const fmod_evw_op* b = &run->sh_evw[i];
++                    if (a->channel != b->channel || a->value != b->value) {
++                        snprintf(evw_diff, sizeof evw_diff, "evw@%u", i);
++                        break;
++                    }
++                }
++            }
++        }
++        if (!mfc_diff[0] && !evw_diff[0]) {
++            if (run->rdch_state_bad) {
++                snprintf(rdch_diff, sizeof rdch_diff, "rdch_state");
++            } else if (run->ref_ch_n != run->sh_ch_n) {
 +                snprintf(rdch_diff, sizeof rdch_diff, "rdch_count");
 +            } else {
 +                for (uint32_t i = 0; i < run->ref_ch_n; i++) {
@@ -590,21 +688,22 @@ index d7a6d6d..cf5fbcf 100644
      }
      if (bad_reg >= 0 || bad_ls >= 0 || bad_pc || bad_st || bad_sc ||
 -        chan_diff || mfc_diff[0]) {
-+        chan_diff || mfc_diff[0] || rdch_diff[0]) {
++        chan_diff || mfc_diff[0] || evw_diff[0] || rdch_diff[0]) {
          char diff[64];
          if (bad_ls >= 0) snprintf(diff, sizeof diff, "ls@0x%05X", (unsigned)bad_ls);
          else if (bad_reg >= 0) snprintf(diff, sizeof diff, "gpr[%d]", bad_reg);
-@@ -1517,7 +1790,8 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+@@ -1517,7 +1859,9 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
          else if (bad_st) snprintf(diff, sizeof diff, "status");
          else if (bad_sc) snprintf(diff, sizeof diff, "stop_code");
          else if (chan_diff) snprintf(diff, sizeof diff, "%s", chan_diff);
 -        else snprintf(diff, sizeof diff, "%s", mfc_diff);
 +        else if (mfc_diff[0]) snprintf(diff, sizeof diff, "%s", mfc_diff);
++        else if (evw_diff[0]) snprintf(diff, sizeof diff, "%s", evw_diff);
 +        else snprintf(diff, sizeof diff, "%s", rdch_diff);
          disable_plugin(h->plugin);
          __atomic_fetch_add(&s_mismatch, 1ull, __ATOMIC_RELAXED);
          __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
-@@ -1528,6 +1802,31 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+@@ -1528,6 +1872,31 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
                      "first_diff=%s\n", p->image_id, lsa, diff);
              fflush(stderr);
          }
@@ -637,10 +736,10 @@ index d7a6d6d..cf5fbcf 100644
          print_window();
          return 1;
 diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
-index 3c4c086..b67c3e4 100644
+index 3c4c086..945b9a3 100644
 --- a/runtime/spu/spu_fmod_lift.h
 +++ b/runtime/spu/spu_fmod_lift.h
-@@ -150,6 +150,19 @@ uint32_t spu_fmod_shadow_rchcnt(spu_context* ctx, uint32_t channel);
+@@ -150,6 +150,24 @@ uint32_t spu_fmod_shadow_rchcnt(spu_context* ctx, uint32_t channel);
  void spu_fmod_shadow_indirect(spu_context* ctx);
  void spu_fmod_shadow_drain(spu_context* ctx, uint32_t return_pc);
  void spu_fmod_verify_capture_cmd(spu_context* ctx, uint32_t cmd);
@@ -656,7 +755,12 @@ index 3c4c086..b67c3e4 100644
 + * result is logged for sequence/value compare; SPU_RdDec (host-timer derived)
 + * and SPU_RdEventStat (event/reservation timing) are replayed into the shadow
 + * so both passes see the same time-derived/host-state inputs. */
-+void spu_fmod_verify_note_rdch(spu_context* ctx, uint32_t channel, uint32_t value);
++void spu_fmod_verify_note_rdch(spu_context* ctx, uint32_t channel, uint32_t value,
++                               uint32_t pre_event_status, uint32_t pre_resv_valid);
++/* Reference-pass event-state wrch capture (SPU_WrEventAck / SPU_WrEventMask):
++ * compared in sequence with shadow wrch so a wrong ack/mask cannot be hidden
++ * by the RdEventStat post-state replay. */
++void spu_fmod_verify_note_event_wrch(spu_context* ctx, uint32_t channel, uint32_t value);
  
  /* Plugin-lift abort/halt helper (patch 34): sets pc to the halt instruction
   * and stop_code=0x1000 exactly like the interpreter, then calls spu_halt.
