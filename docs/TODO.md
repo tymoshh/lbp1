@@ -57,3 +57,25 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 ## FMOD lift: real-game MISMATCHES found (2026-12-18 09:00; investigated 2026-12-18)
 - Wine run of win-v17 with PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_VERIFY=64: the VERIFY self-check caught 3 mismatches in the running game and disabled those plugins: image 86 entry 0x252F8 (first_diff ls@0x27035), image 65 entry 0x25370 (ls@0x258FD), image 70 entry 0x2A968 (ls@0x2D101). Log: .tmp/v17-on.log lines 953, 1009, 1265.
 - Investigation (patch 39 fmodreplay): image 65 `ls@0x258FD` is byte 29 of the 32-B GET bounce buffer at base+0x600 — a GET-input race (reference PUTs/other threads changed live guest RAM before the shadow's GET); GET-input replay covers it. Image 70 `ls@0x2D101` is byte 1 of the 16-B time accumulator at base+0x2C00 updated in func 0x17C8 from `SPU_RdDec` (host-time input), not its GET (which targets caller arg); SPU_RdDec/SPU_RdEventStat replay covers it (and a channel-sequence guard rejects extra/reordered reads). Image 86 `ls@0x27035` is byte 5 of the deterministic PIC table at base+0x1EB0 written by func 0x180 of spu_0022; spu_0022 has NO MFC commands, and the lifted spu_0022 matched the interpreter on 2,000 reviewer states and 1.4M further random states (SIMD/scalar cross combos); the v17 real-game cause is UNKNOWN. `PS3_FMOD_LIFT_DUMP=1` now prints pre-entry GPR args + the first 16 differing LS bytes (interp vs lifted) on mismatch for the next real run. The lift stays OFF by default; the self-check still detects + disables + keeps the interpreter result.
+
+## Status 2026-12-18 midday (v18)
+
+### Merged since v17
+- Patches: 38 negrejoin, 39 fmodreplay (lift self-check input replay; lift still OFF by default), 40 spufp2, 41 spursarg9 (OFF; `PS3_SPURS_WK_ARG9=1`), 42 spuchan.
+- Patch 39 re-read of the v17 mismatches: image 65 = GET bounce-buffer race (covered by GET/GETLLAR replay), image 70 = `SPU_RdDec` time accumulator (covered by RdDec/RdEventStat replay), image 86 still unexplained — use `PS3_FMOD_LIFT_DUMP=<N>` on the next real run.
+- Package `dist/win-v18` = stack through 42, without 39.
+
+### Root causes
+- Heavy part at 15 fps: HLE dropped the 9th argument `maxContention=5` of `_cellSpursWorkloadAttributeInitialize`, so each WWS queue got one lane instead of five; only ~2 of 5 lanes are busy. Fixed by patch 41.
+- Audio lag: the FMOD SPU mixer renders only ~60% of blocks in the level (7-16 ms per block against a 5.33 ms budget); the plugin interpreter is 73% of that thread, and the lifted real plugin measured 4.66x faster.
+
+### vkdirect (patch 37) — PARKED
+- Review verdict CONDITIONAL: code is correct and dormant-safe, but the benefit is only ~2.4 us/frame for a 1965-line dual-path surface; the device test does not cover backend consumption of `tex_mask`/`stencil_ref`/`depth_bounds`/`scissor` (mutation test passed 14/14), and the design doc contradicts the patch.
+- Branch `agent/vkdirect-2` kept; review at `.tmp/n4/review-vkdirect/VERDICT.md`. Revisit only with a measurable direct-path change (barriers, descriptor caching).
+
+### Next
+- Owner run protocol lives in `dist/PACKAGES.txt`.
+- Then the next package with patch 39 + FMOD lift test: `PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_VERIFY=64 PS3_FMOD_LIFT_DUMP=16`.
+- Mixer "other" share (lifted image-4 mixer, 18% scattered): name it with `PS3_GPROF_TOP=32`.
+- Mixer diff `01-spu-fp-lean` to rebase on patch 40: `.tmp/n4/mixer/01-spu-fp-lean.diff`.
+- RSX ticker ~24 ms/frame is the next ceiling after the SPU side.
