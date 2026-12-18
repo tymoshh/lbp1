@@ -100,7 +100,9 @@ patchstack_verify_sentinels() {
            runtime/spu/spu_pmwait.h \
            tools/test_pmwait.py \
            tools/test_spumon.py \
-           tools/test_spu_simd.py; do
+           tools/test_spu_simd.py \
+           tools/test_spufast.py \
+           runtime/spu/tests/test_spufast.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -153,7 +155,13 @@ patchstack_verify_sentinels() {
              "spu__x86_shl_idx:runtime/spu/spu_helpers.h" \
              "SPU_LS_NO_PROBES:runtime/spu/spu_context.h" \
              "SPU_LIFTED_NO_PROBES:runtime/spu/spu_channels.c" \
-             "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c"; do
+             "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c" \
+             "PS3_PMWAIT_SITES:runtime/spu/spu_pmwait.h" \
+             "g_spu_pmwait_sites_on:runtime/spu/spu_pmwait.h" \
+             "mfc_cache:runtime/spu/spu_context.h" \
+             "spu_drain_flags_init:runtime/spu/spu_drain.c" \
+             "g_spu_stack_reset_on:runtime/spu/spu_channels.c" \
+             "hostprof_is_on:runtime/spu/spu_context.h"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

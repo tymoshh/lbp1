@@ -47,6 +47,7 @@ so it is part of the base for the runtime patches below.
 | 31 | `ps3recomp-lbp-spusimd.patch` | both | x86 SSSE3/SSE4.1 implementations (one `pshufb`) of the SPU quadword byte rotate/shift helpers `rotqbyi`/`rotqby`/`rotqbybi`/`shlqbyi`/`shlqby`/`shlqbybi` in `runtime/spu/spu_helpers.h`, guarded by `__SSE4_1__` with the existing scalar helpers as the fallback (aarch64 NEON path untouched) and compile-time kill switch `SPU_NO_X86_SIMD`, plus host test `tools/test_spu_simd.py` (>= 2M random cases per helper, edge counts, shufb selector classes, pshufb asm check, existing C helper fixtures). Paired with `littlebigrecomp-win-spusimd.patch` (below), which adds a probed `-msse4.1` to the 76 `SPU_SOURCES` objects (75 under `src/spu_gen` + `runtime/spu/spu_dispatch_mt.c`) so the SSE4.1 helper paths (incl. the existing `spu_shufb` `pshufb`/`blendv` path) are actually live in lifted code. Pure arithmetic, runtime default ON, no new HW requirement (runtime TUs already build with `-msse4.1`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (compile flags/header helper only, no lifted-output change, no relift). LS-probe gating is NOT part of this patch. See the section at the end. |
 | 32 | `ps3recomp-lbp-spumon.patch` | both | SPU/task monitoring gaps that hid the Bink intro decoder (`img=1` persistent `spu-task` host thread), runtime-only, all backends: `[THREADS]` collects all live threads up to 128 (`PS3_THREAD_PROF_MAX`), sorts by CPU% descending and prints at most `PS3_THREADS_MAX` rows (default 48, clamped 1..128, launcher 48), always includes main (guest tid=1) and the top CPU threads, prints `shown=`/`hidden=`, and sums `cpu_total` over ALL threads; `spu-task` threads are named `spu-task img=<id>`; `[SPUJOBS]` per-image and `jobbin` rows gain active-run accounting (the 1 Hz reporter ticks still-running jobs: wall time and thread CPU time consumed in the window are credited, `active=1`, and the end-of-run remainder keeps totals exact) plus `active=`/`cpu_ms/s=`; `hostprof_spu_set_pc` (one relaxed store when on, gated by one inline cached-flag branch when off) is published at SPU trampoline hops / drain calls, indirect branches and every 64th channel op / channel wait so `[GPROF2]` names SPU-side LS PCs; new per-second `[SPUTASK]` lines for live persistent `spu-task` threads (img, thread cpu%, DMA get/put MB/s and count/s from the CBEA MFC GET/PUT/PUTR opcode families via `cmd & 0xE0`, channel waits/s, lockline ops/s). Fix round 2: `spu_mfc_dma_class` uses `cmd & 0xE0` (keeps putr 0x30..0x36 and s-modifier variants, rejects barrier/atomic/control families; exhaustive 0..255 test) and `hostprof_spu_pop` clears fields before the release store (claim/teardown ordering protocol). Fix round 1: thread CPU clock via the portable `ps3_thread_prof` seam (Linux clockid; Windows tid opened only at the tick; `ok=0` fallback elsewhere incl. macOS) with 32-bit htid uniformity; `g_hostprof_on`/`hostprof_is_on()` inline off check; TLS-batched non-locked per-thread event counters + 64-byte padded slots; CPU sampled only at the 1 Hz tick for active runs. All runtime knobs default OFF/legacy (`PS3_HOSTPROF`/`PS3_THREAD_PROF`/`PS3_SPUJOB_PROF` gating; `PS3_THREADS_MAX` default 48); launcher turns the existing masters on and sets `PS3_THREADS_MAX=48`. Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
 | 33 | `ps3recomp-lbp-lsnoprobe.patch` | both | Compile the per-LS-access diagnostic probes/watchpoints out of the lifted SPU TUs behind `SPU_LS_NO_PROBES` (gating in `runtime/spu/spu_context.h`): `spu_ls_read128`/`spu_ls_write128` lose the `SPU_LS_WATCH` gate, the `SPU_LS_LOWREAD`/WWS-policy probe call, the WWS code-buffer write probe and the `SPU_SMC_WATCH` gate, and the probe globals/cold functions are not emitted; runtime TUs (interpreter, channels, DMA) keep the full diagnostics and env knobs. The runtime also prints one `[SPU] <KNOB> requested but probes are compiled out (build with LBP_SPU_PROBES=1)` startup line when a compiled-out knob is set (`SPU_LIFTED_NO_PROBES`, defined by `littlebigrecomp-win-lsnoprobe.patch` when `LBP_SPU_PROBES` is OFF, the default). Slot 33; applied after slot 32 `spumon` (which follows slot 31 `spusimd`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (header gating + compile definitions only, no lifter/lifted-output change, no relift). See the section at the end. |
+| 35 | `ps3recomp-lbp-spufast.patch` | both | Monitoring-cost fast paths, runtime/header-only (no lifter or lifted-output change, no relift): `PS3_PMWAIT_SITES` opt-in per-op PMWAIT site clocks (default 0 even with `PS3_PMWAIT_PROF=1`; per-op counters and per-run wall/CPU split kept; all eight site clocks gated), per-context `mfc_engine*` cache (`ctx->mfc_cache`, cleared in `spu_mfc_release`, `spu_context_init` memsets; single execution owner documented), inline `SPU_DRAIN`/`spu_drain_call` hook-gate fast paths (one-time `spu_drain_flags_init()` from `spu_run_with_halt`, stack-reset latch set by `spu_register_stack_reset_entry`, exact `ctx->steps` first-hop rule / LS-0 job-end / `SPU_TAILRET` / lockstep / hostprof / diagnostic-env fallback to the full hooks), and `/clang:-fno-ms-tls-guards` for the SPU runtime C TUs on Windows/clang-cl. Paired with `littlebigrecomp-win-spufast.patch` (same flag on the 76 `SPU_SOURCES` objects). The launcher sets `PS3_PMWAIT_SITES=0` explicitly and documents it (PS3_HOSTPROF=1 / PS3_PMWAIT_PROF=1 stay on). Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
 
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
@@ -65,6 +66,7 @@ snapshot), in this order, after all ps3recomp patches:
 | `littlebigrecomp-win-vkcond.patch` | (Vulkan only) CMakeLists.txt conditionals for the Vulkan-only package. |
 | `littlebigrecomp-win-spusimd.patch` | (all backends, slot 31) CMakeLists.txt: probed `-msse4.1` on the lifted SPU TUs' `COMPILE_OPTIONS` (Clang/GNU, `check_c_compiler_flag`), keeping `-fno-strict-aliasing -fwrapv -ffp-contract=off`; enables the `spu_helpers.h` SSE4.1 paths in all 76 `SPU_SOURCES` objects (75 under `src/spu_gen` + `runtime/spu/spu_dispatch_mt.c`). Flags only, no lift-hash entry. |
 | `littlebigrecomp-win-lsnoprobe.patch` | (all backends, slot 33; applied after `littlebigrecomp-win-spusimd.patch`; slot 32 `spumon` has no LittleBigRecomp half) CMakeLists.txt: option `LBP_SPU_PROBES` (default OFF) appends `SPU_LS_NO_PROBES` to the `COMPILE_DEFINITIONS` of the 76 `SPU_SOURCES` lifted SPU objects (75 under `src/spu_gen` + `runtime/spu/spu_dispatch_mt.c`) via `set_property(APPEND)`, independent of the patch-31 `COMPILE_OPTIONS` block, and defines `SPU_LIFTED_NO_PROBES` on `ps3recomp_runtime` for the startup warning line. Compile definitions only; no lift-hash entry. |
+| `littlebigrecomp-win-spufast.patch` | (all backends, slot 35; applied after `littlebigrecomp-win-lsnoprobe.patch`) CMakeLists.txt: appends `/clang:-fno-ms-tls-guards` to `LBP_SPU_COMPILE_OPTIONS` when the compiler frontend variant is MSVC (clang-cl), dropping the on-demand TLS init guard from the 76 `SPU_SOURCES` lifted objects (static-CRT exe; probed lifted `pm_wws`: `__tls_guard` 268->0, `__dyn_tls_on_demand_init` 210->0, `_tls_index` 450->191, `callq` 693->480, object 281,750->252,196 B with `SPU_LS_NO_PROBES` + `SPU_USE_DISPATCH_MT`). Flags only; no lift-hash entry. |
 
 
 Roll back by removing the corresponding `apply_patch "$LBC" ...` lines from
@@ -106,6 +108,15 @@ CMake from the patched LBC `CMakeLists.txt` with an explicit
 `-DLBP_SPU_PROBES=ON|OFF`, and the changed `SPU_LS_NO_PROBES` definition /
 header mtime rebuilds the lifted SPU objects (also in a persisted
 `LBP_TMPFS=0` build dir), so flags/defines take effect without a relift.
+
+Patch 35 (`ps3recomp-lbp-spufast` + `littlebigrecomp-win-spufast`) is runtime/
+header code plus compiler flags only and does not change lifted output, so it
+is in neither `PATCH_HASH` nor `VK_PATCH_HASH`: a `LBP_DIST_REUSE=1` lift
+marker stays valid because CMake reconfigures from the patched LBC
+`CMakeLists.txt`, and the changed compile options / changed headers
+(`spu_context.h`, `spu_pmwait.h`) rebuild the affected lifted/runtime objects
+(also in a persisted `LBP_TMPFS=0` build dir), so the flags take effect without
+a relift.
 
 ## Build-time requirements for 15
 
@@ -1045,3 +1056,162 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   - **Probe sites removed:** all `spu_gen` source has 35,915 `spu_ls_read128(` + 20,018 `spu_ls_write128(` call sites (55,933 LS accesses) = 131,884 statically compiled-out probe gate checks (2 per read: read probe + watch; 3 per write: WWS pre-probe + watch + SMC); plus the 5 weak/undefined gate symbols and 3 cold probe function bodies per lifted TU. Sample obj census probe-on -> probe-off (objdump gate-symbol refs / probe-call refs / gate symbols): `pm_wws` 1023/494/5 -> 0/0/0; `job_007B8180` 15072/6535/5 -> 0/0/0; `jobmod_00c5` 3123/1447/5 -> 0/0/0; `jobmod_0358` 612/343/5 -> 0/0/0; `spu_0000` 14302/6176/5 -> 0/0/0; `spu_0001` 120/131/5 -> 0/0/0.
   - **Per-function speed (Linux clang 22, Ryzen 5 5500, `nice -n 19 taskset -c 2`, 200k iters, 3 alternating reps; probe-on -> probe-off; lifted flags current branch without `-msse4.1`):** `pm_wws` 0x242C 52.3-53.7 -> 47.3-48.2 ns (-10%); `pm_wws` 2DF8..2E60 chain 46.9-48.3 -> 44.4-45.6 (-6%); `pm_wws` 0x3488 53.5-53.9 -> 50.0-50.1 (-7%); `pm_wws` 0x24D0 43.5-45.3 -> 42.6-45.3 (~-1%, noisy); `pm_wws` 0x2340 15.9-16.2 -> 15.7-15.8 (-1.5%); `job_00c5` 0x40A0 125.9-126.1 -> 127.3-127.6 (+1%, layout/noise); `job_00c5` 0x4400 1566-1576 -> 1594-1618 (~+1.7% slower in this scalar build, layout noise in a call/permute-bound block); `job_00c5` 0x4938 33.6-34.4 -> 38.4-41.5 (noisy, up). Rebuilt with `-msse4.1` on the lifted TUs (the flag patch 31 adds; still without patch 31's x86 rot helpers): `pm_wws` 0x242C 80.6 -> 74.4 (-7.7%), 2DF8..2E60 62.6 -> 54.6 (-12.8%), 0x3488 53.1 -> 50.6 (-4.7%), 0x24D0 30.5 -> 30.9 (~flat), `job_00c5` 0x4400 1867 -> 1804 (-3.4%), 0x4938 16.75 -> 16.45 (-1.8%), 0x40A0 ~270 both. Helper loop bench: `spu_ls_write128` 0.76 -> 0.51 ns/op (-33%); the constant-address `spu_ls_read128` loop was hoisted to 0.00 ns when probes compile out (not a comparable number). Honest conclusion: the policy-module blocks gain ~5-13%, job-module blocks 0-3.5% (or noise), object size drops ~1/3; the movie/game-level "10-15%" is NOT confirmed by this function-level bench (it was an n2 estimate) and should be re-measured in the merged package.
 - **Review state:** reviewed by an independent NSSub+ session (2026-12-18): verdict **PASS (0 blockers)** at `a9b0a50`; fix round 1 merged main `b2d5913` (patch 31 `spusimd`; slot 32 `spumon` added at merge between 31 and 33), resolved `docker/scripts/container/dist-win.sh` (preflight/apply: ... `pmwait` 30, `spusimd` 31, slot-32 `SLOT GAP` note, `lsnoprobe` 33; LBC `littlebigrecomp-win-spusimd` then `littlebigrecomp-win-lsnoprobe`), `docker/scripts/patchstack-lib.sh` (spusimd 5 + lsnoprobe 3 sentinel markers, `test_spu_simd.py` file) and `docs/PATCH_STACK.md` (rows/sections 31 then 33 at review time; spumon 32 inserted between them at merge), then re-verified on the merged tree: `bash -n` OK; `make patch-check` PASS (37 patches: 32 ps3recomp + 5 LBC in order; reverse-check, targets, sentinels, docs); `nice -n 19 make ci-tests` PASS **74 pass / 0 fail / 3 skip (77 total)**; clang-cl `--target=x86_64-pc-windows-msvc /Zs /TC /std:c17` vs `~/.local/share/xwin` rc=0 on `spu_interp.c`, `spu_channels.c` (default + `-DSPU_LIFTED_NO_PROBES`), `spu_dispatch_mt.c` (`-DSPU_USE_DISPATCH_MT -DSPU_LS_NO_PROBES`), lifted `pm_wws`/`jobmod_0358`/`spu_0001` with/without `-DSPU_LS_NO_PROBES`; `LittleBigRecomp.bat` CRLF-only unchanged. Pre-merge independent review evidence remains in the previous round (lifted differential 512+300+256 seeds identical, objects -28.5..-39.3%, startup-line fixture, CMake property-order/both patch orders verified). Advisories accepted: `spu_ls_probes_startup_warn`'s `static int done` is non-atomic (startup registration is effectively serial; diagnostic line only), and WWS `[wws-res]`/`[wws-code]` prints vanish from lifted `pm_wws` by default (documented, no functional impact; `LBP_SPU_PROBES=1` restores). NOT run: `make pkg`, `make wine-test`, `make host-tests`, no Windows/RTX game run, no full 76-object Windows link/text-size measurement.
+
+## ps3recomp-lbp-spufast (patch 35; monitoring-cost fast paths + mfc cache + TLS-guard flags) + littlebigrecomp-win-spufast
+
+- **Files:** `docker/patches/ps3recomp-lbp-spufast.patch` (new
+  `runtime/spu/tests/test_spufast.c`, new `tools/test_spufast.py`; edits
+  `runtime/spu/spu_context.h`, `runtime/spu/spu_channels.c`,
+  `runtime/spu/spu_drain.c`, `runtime/spu/spu_job_prof.c`,
+  `runtime/spu/spu_pmwait.h`, `runtime/spu/spu_coherency.c`,
+  `runtime/spu/spurs_policy.c`, `runtime/spu/tests/test_spu_coherency.c`,
+  `tools/test_pmwait.py`, `tools/test_spurs_scheduler.py`, `CMakeLists.txt`
+  per-file Windows TU flag); `docker/patches/littlebigrecomp-win-spufast.patch`
+  (`CMakeLists.txt` flag). Runtime/header/compile-option-only: no lifter or
+  lifted-output change, no relift.
+- **Slot / order:** slot **35**, applied after slot 33 `lsnoprobe` (LBC half
+  after `littlebigrecomp-win-lsnoprobe`). `dist-win.sh` preflight entries and
+  apply lines are added; `patchstack-lib.sh` sentinels
+  (`tools/test_spufast.py`, `runtime/spu/tests/test_spufast.c`,
+  `PS3_PMWAIT_SITES`/`g_spu_pmwait_sites_on` in `spu_pmwait.h`, `mfc_cache`/
+  `hostprof_is_on` in `spu_context.h`, `spu_drain_flags_init` in `spu_drain.c`,
+  `g_spu_stack_reset_on` in `spu_channels.c`). Not in `PATCH_HASH` or
+  `VK_PATCH_HASH` (no lifted-output/tooling change; see above). The hunks in
+  `spu_drain.c`/`spu_context.h` are kept small and delimited around the drain
+  hooks/struct tail so the parallel slot-34 `fmodlift2` work can be merged.
+- **Why:** the shipped launcher enabled diagnostics that slowed the game:
+  `PS3_PMWAIT_PROF=1` timed every atomic MFC command site (+~43 ns/MFC_Cmd in
+  the n3 report; our Linux real-runtime loop measured base `GETLLAR` 145.3 ns
+  with PMWAIT active vs 40.5 ns off), and the PM hot loops spent most of their
+  time in out-of-line channel/MFC runtime calls (`mfc_for` registry scans and
+  per-op PMWAIT hooks). The Windows clang-cl build also emitted an on-demand
+  TLS init guard on every lifted branch site's `__declspec(thread)` access.
+- **Part A - `PS3_PMWAIT_SITES` opt-in site clocks:** new `PS3_PMWAIT_SITES`
+  env knob (read once in `spu_pmwait_enabled`, exported as
+  `g_spu_pmwait_sites_on`, default **0** even when `PS3_PMWAIT_PROF=1`). All
+  per-op/per-lock/per-dispatch site clocks are gated (`spu_wrch`: atomic, DMA,
+  linehook in `spu_mfc_atomic`, chanwait, smc; `spu_coherency.c` lockline;
+  `spurs_policy.c` polslot/polrel) and `spu_pmwait_site_add` also returns
+  early when the flag is off. The per-op counters, the run/dispatch wall-vs-CPU
+  split and the one-per-second `[PMWAIT]` main+cnt lines remain with
+  `PS3_PMWAIT_PROF=1`, so the launcher keeps the cheap useful `[PMWAIT]` split
+  without the per-op clocks. `PS3_PMWAIT_SITES=1` restores the old full block
+  including `site=` lines.
+- **Part B - channel fast path (`mfc_cache` + inline note gate):**
+  `spu_context.mfc_cache` caches the context's private `mfc_engine*` returned
+  by `mfc_for()` (`mfc_for_slow` does the SRW registry scan only on a miss).
+  A live `spu_context` has one execution owner (its SPU host thread) at a time,
+  so the plain pointer store/load on `mfc_cache` needs no lock; the registry
+  SRW lock still protects slot admission/lookup/removal across contexts.
+  `spu_mfc_release()` clears `ctx->mfc_cache` before the slot can be freed (a
+  recycled context address gets a fresh engine); `spu_context_init()` memsets
+  the whole struct (`mfc_cache = 0`); `spu_mfc_forget_range()` only retires
+  slots of abandoned contexts (pointer comparisons only, dead ctx memory is
+  never read; a reused address must go through `spu_context_init`). The
+  `spu_pmwait_note_wrch/rdch/rchcnt` calls in the channel hot path are gated by
+  the inline cached `g_spu_pmwait_on` flag (published before the release store
+  of `spu_pmwait_enabled`'s cached `on`), as are the `spu_pmwait_selected()`
+  calls in `spu_ch_wait`/lockline/atomic/smc paths; when the knob is off they
+  compile to one predicted branch (no out-of-line call per channel op).
+- **Part C - inline drain hook gates:** `spu_drain.c` defines
+  `g_spu_depth_limit` (2000 default), `g_spu_tailret_on`, `g_spu_drain_diag`,
+  `g_spu_drain_flags_ready`, `g_spu_stack_reset_on` and
+  `spu_drain_flags_init()`, which parses `SPU_HOST_DEPTH_MAX`, `SPU_TAILRET`
+  and the diagnostic env set (`SPU_EXITTRACE`, `SPU_STEPTRACE`,
+  `SPU_STEPTRACE_FROM`, `SPU_JOBDRAIN`, `SPURS_PM_FLOW`,
+  `SPURS_PM_FLOW_ALL`, `SPU_NO_LS0_END`) once. It is called from
+  `spu_run_with_halt`, `spu_drain_call` and lazily from `SPU_DRAIN`.
+  `spu_register_stack_reset_entry()` sets `g_spu_stack_reset_on`. The inline
+  gates in `SPU_DRAIN` (spu_context.h) and `spu_drain_call` are the same
+  predicates as the hooks:
+  - depth guard runs only when `ctx->host_depth >= g_spu_depth_limit` (same
+    default/parse as `spu_depth_guard`);
+  - tail return uses `g_spu_tailret_on` (same first-char `'1'` rule);
+  - lockstep tick is skipped when `g_yz_lockstep_on == 0` (when `-1` it calls
+    the tick once, which initialises `ls_hot` exactly like the base hook);
+  - `spu_task_launch_check` is called whenever `g_spu_drain_diag` is set, a
+    stack reset is registered with a live non-policy host frame, or the LS-0
+    job-end rule matches (`steps != 0 && pc == 0 && !policy_mode && image_id >
+    0`); otherwise the fast path performs the identical `ctx->steps = steps+1`
+    and inline `hostprof_spu_set_pc` (order: hostprof then steps);
+  - `SPU_NO_LS0_END` is in the diagnostic set because the base hook's
+    `!s_no_ls0 && ctx->steps++` short-circuits `steps++` when set; forcing the
+    full hook preserves that exact behaviour. `SPU_EXITTRACE`/`STEPTRACE`/
+    `JOBDRAIN`/`SPURS_PM_FLOW` still record their rings/logs.
+  - Diagnostic-only bookkeeping intentionally skipped on the fast path: the
+    depth guard's recent-PC ring below the limit and `t_recent` in
+    `spu_task_launch_check`; both still run on the full path when their env
+    knobs are set (or depth limit is reached). No functional state differs.
+- **Part D - Windows clang-cl TLS guards:** `CMakeLists.txt` (ps3recomp) adds
+  `/clang:-fno-ms-tls-guards` per-source to `spu_channels.c`, `spu_drain.c`,
+  `spu_job_prof.c`, `spu_lockstep.c`, `spurs_policy.c`, `hostprof.c` under the
+  MSVC frontend variant; `littlebigrecomp-win-spufast.patch` appends the same
+  flag to `LBP_SPU_COMPILE_OPTIONS` for the 76 `SPU_SOURCES` objects. Verified
+  under clang-cl + xwin: bare `-fno-ms-tls-guards` is silently ignored (208
+  on-demand calls remain), `/clang:` is required. Measured lifted `pm_wws`
+  object with/without flag (same `SPU_LS_NO_PROBES`+`SPU_USE_DISPATCH_MT`
+  flags): `__tls_guard` 268->0, `__dyn_tls_on_demand_init` 210->0,
+  `_tls_index` 450->191, `callq` 693->480, size 281,750->252,196 B (-10.5%);
+  without `SPU_LS_NO_PROBES` earlier probe: 266/208 -> 0, callq 1640->1432,
+  size 362,730->340,218 B. `spu_channels.c`: guards 30->0, dyn 27->0,
+  `_tls_index` 80->46, callq 1357->1344. A minimal CMake+clang-cl probe with
+  the same source property confirmed guards 3->0/dyn 3->0/tls_index 6->3 on
+  the CMake path. Static-CRT exe / C POD TLS only; C++ TUs keep their guards.
+- **Launcher (`docker/dist-win/LittleBigRecomp.bat`):** keeps
+  `PS3_HOSTPROF=1` and `PS3_PMWAIT_PROF=1` (the cheap wall/CPU split and
+  counters); adds `if not defined PS3_PMWAIT_SITES set "PS3_PMWAIT_SITES=0"`
+  and a rem block documenting the opt-in per-op `site=` clocks (CRLF
+  preserved). No other launcher knob changes.
+- **Measured (Linux clang 22, Ryzen 5 5500, `nice -n 19 taskset -c 2`,
+  real runtime TUs + synthetic loops, min of 3; host load noisy):**
+  - hop loop (2M hops): base **13.70 ns/hop** -> patched **9.88 ns/hop**
+    (-28%); with `PS3_HOSTPROF=1`: 22.37 -> 10.55 ns/hop (inline hostprof PC
+    update; report's prototype was 12.8 -> 4.1 ns/hop with a lighter handler).
+  - channel ops with PMWAIT off: `wrch MFC_LSA` 25.45 -> 14.46 ns (-43%),
+    `rdch TagStat` 21.14 -> 12.24 (-42%), `rchcnt EvStat` 11.19 -> 8.96
+    (-20%), `GETLLAR` 40.53 -> 35.95 (-11%).
+  - PMWAIT active (launcher): `MFC_LSA` 25.36 -> 19.43 ns (-23%); `GETLLAR`
+    **145.30 -> 53.48 ns** (-63%, 10x fewer site-clock reads + cache); patched
+    with `PS3_PMWAIT_SITES=1` 149.24 ns vs base 144.95 ns (site clocks are the
+    cost; default keeps them off).
+  - n3-hooks report context: +43 ns/atomic MFC_Cmd under PMWAIT_PROF=1, channel
+    fast path -6.8 ns/MFC op (-7.4/rdch), Windows TLS guards 266->0.
+  - Not proven: no Windows/Wine/RTX game run (package impact is [G]); Python
+    `test_spufast.py`/POSIX fixtures skip on Windows (the C fixture uses
+    pthreads), so Windows validation is clang-cl syntax/object checks + CMake
+    probe; depth-ring/`t_recent` diagnostics are deliberately reduced only when
+    no diagnostic env knob is set.
+- **Bit-exactness / tests:**
+  - `tools/test_spufast.py` builds the real `spu_channels.c` (included so it can
+    inspect static `mfc_for`), `spu_drain.c`, `spu_lockstep.c`,
+    `spu_coherency.c`, runtime TUs and `test_spufast.c`; covers mfc_cache
+    create/release/reuse/fresh-engine/forget_range/two-thread ownership, LS-0
+    halt/steps/first-hop rule, policy-mode and image-0 skips, tailret
+    match/mismatch, stack reset, depth limit, `SPU_NO_LS0_END`, STEPTRACE/
+    EXITTRACE full paths, lockstep quantum counter, hostprof PC publication,
+    PMWAIT off/counters/sites-on/sites-without-prof; PASS locally.
+  - `tools/test_pmwait.py` extended for default sites-off (no `site=` lines,
+    zero site counters) and `PS3_PMWAIT_SITES=1`; `test_spu_coherency.c`
+    extended with lockline site-gating checks; `test_spurs_scheduler.py` runs
+    default, PMWAIT sites-off, sites-on and hostprof variants; all PASS.
+  - Offline base-vs-patched differential (scratch `.tmp/n3/spufast-impl`): 20
+    hop/draincall scenarios (ls0/policy/img0/first/tailret/stackreset/depth/
+    lockstep/hostprof/`SPU_NO_LS0_END`/STEPTRACE/EXITTRACE, draincall) printed
+    identical stop_code/status/pc/lr/steps/depth/visits/lockq/lines; 8 real
+    lifted functions x seeds 300/512/256 (full normalized `spu_context` prefix
+    + 256 KiB LS FNV-1a) identical base vs patched:
+    `0x765DF1F92A934306` / `0xE5EA22B83E6D5075` / `0x2A623889E75E78A5`.
+  - Windows xwin `clang-cl /Zs /TC /std:c17` rc=0 on all six runtime TUs; the
+    lifted-object guard drop was verified as above.
+- **How to disable / roll back:** runtime knobs: leave `PS3_PMWAIT_SITES`
+  unset/0 (site clocks off; the rest of the patch is transparent), unset
+  `SPU_*` diag knobs for the fast path (they force full hooks). To remove the
+  patch: delete the two `apply_patch` lines, preflight entries, sentinel
+  files/markers and this row/section; restore `LittleBigRecomp.bat` rem lines
+  if desired. The `LBP_DIST_REUSE=1` lift marker stays valid without a relift
+  (flags/headers only).
+- **Review state:** initial implementation submitted for independent review
+  (NSBuild/NSSub+); test run results in the MR note. `make patch-check`
+  (order incl. slot 35, reverse-check, sentinels, docs), `make ci-tests`,
+  `make linux-vk-patched`, `make fmod-gate-test`, `bash -n` and Windows xwin
+  syntax checks are recorded there; Windows game/Wine/RTX validation NOT run.
