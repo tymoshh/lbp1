@@ -47,6 +47,7 @@ so it is part of the base for the runtime patches below.
 | 31 | `ps3recomp-lbp-spusimd.patch` | both | x86 SSSE3/SSE4.1 implementations (one `pshufb`) of the SPU quadword byte rotate/shift helpers `rotqbyi`/`rotqby`/`rotqbybi`/`shlqbyi`/`shlqby`/`shlqbybi` in `runtime/spu/spu_helpers.h`, guarded by `__SSE4_1__` with the existing scalar helpers as the fallback (aarch64 NEON path untouched) and compile-time kill switch `SPU_NO_X86_SIMD`, plus host test `tools/test_spu_simd.py` (>= 2M random cases per helper, edge counts, shufb selector classes, pshufb asm check, existing C helper fixtures). Paired with `littlebigrecomp-win-spusimd.patch` (below), which adds a probed `-msse4.1` to the 76 `SPU_SOURCES` objects (75 under `src/spu_gen` + `runtime/spu/spu_dispatch_mt.c`) so the SSE4.1 helper paths (incl. the existing `spu_shufb` `pshufb`/`blendv` path) are actually live in lifted code. Pure arithmetic, runtime default ON, no new HW requirement (runtime TUs already build with `-msse4.1`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (compile flags/header helper only, no lifted-output change, no relift). LS-probe gating is NOT part of this patch. See the section at the end. |
 | 32 | `ps3recomp-lbp-spumon.patch` | both | SPU/task monitoring gaps that hid the Bink intro decoder (`img=1` persistent `spu-task` host thread), runtime-only, all backends: `[THREADS]` collects all live threads up to 128 (`PS3_THREAD_PROF_MAX`), sorts by CPU% descending and prints at most `PS3_THREADS_MAX` rows (default 48, clamped 1..128, launcher 48), always includes main (guest tid=1) and the top CPU threads, prints `shown=`/`hidden=`, and sums `cpu_total` over ALL threads; `spu-task` threads are named `spu-task img=<id>`; `[SPUJOBS]` per-image and `jobbin` rows gain active-run accounting (the 1 Hz reporter ticks still-running jobs: wall time and thread CPU time consumed in the window are credited, `active=1`, and the end-of-run remainder keeps totals exact) plus `active=`/`cpu_ms/s=`; `hostprof_spu_set_pc` (one relaxed store when on, gated by one inline cached-flag branch when off) is published at SPU trampoline hops / drain calls, indirect branches and every 64th channel op / channel wait so `[GPROF2]` names SPU-side LS PCs; new per-second `[SPUTASK]` lines for live persistent `spu-task` threads (img, thread cpu%, DMA get/put MB/s and count/s from the CBEA MFC GET/PUT/PUTR opcode families via `cmd & 0xE0`, channel waits/s, lockline ops/s). Fix round 2: `spu_mfc_dma_class` uses `cmd & 0xE0` (keeps putr 0x30..0x36 and s-modifier variants, rejects barrier/atomic/control families; exhaustive 0..255 test) and `hostprof_spu_pop` clears fields before the release store (claim/teardown ordering protocol). Fix round 1: thread CPU clock via the portable `ps3_thread_prof` seam (Linux clockid; Windows tid opened only at the tick; `ok=0` fallback elsewhere incl. macOS) with 32-bit htid uniformity; `g_hostprof_on`/`hostprof_is_on()` inline off check; TLS-batched non-locked per-thread event counters + 64-byte padded slots; CPU sampled only at the 1 Hz tick for active runs. All runtime knobs default OFF/legacy (`PS3_HOSTPROF`/`PS3_THREAD_PROF`/`PS3_SPUJOB_PROF` gating; `PS3_THREADS_MAX` default 48); launcher turns the existing masters on and sets `PS3_THREADS_MAX=48`. Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
 | 33 | `ps3recomp-lbp-lsnoprobe.patch` | both | Compile the per-LS-access diagnostic probes/watchpoints out of the lifted SPU TUs behind `SPU_LS_NO_PROBES` (gating in `runtime/spu/spu_context.h`): `spu_ls_read128`/`spu_ls_write128` lose the `SPU_LS_WATCH` gate, the `SPU_LS_LOWREAD`/WWS-policy probe call, the WWS code-buffer write probe and the `SPU_SMC_WATCH` gate, and the probe globals/cold functions are not emitted; runtime TUs (interpreter, channels, DMA) keep the full diagnostics and env knobs. The runtime also prints one `[SPU] <KNOB> requested but probes are compiled out (build with LBP_SPU_PROBES=1)` startup line when a compiled-out knob is set (`SPU_LIFTED_NO_PROBES`, defined by `littlebigrecomp-win-lsnoprobe.patch` when `LBP_SPU_PROBES` is OFF, the default). Slot 33; applied after slot 32 `spumon` (which follows slot 31 `spusimd`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (header gating + compile definitions only, no lifter/lifted-output change, no relift). See the section at the end. |
+| 36 | `ps3recomp-lbp-spufp.patch` | both | x86 SSE4.1/SSE2 vector fast paths (four lanes at once) for the SPU single-precision FP helpers in `runtime/spu/spu_helpers.h`: `fa`/`fs`/`fm`/`fma`/`fms`/`fnms` (double-precision fast path mirrored from the NEON code with per-lane scalar fix-up; no FMA contraction), `fceq`/`fcgt`/`fcmeq`/`fcmgt`, `cflts`/`cfltu`/`csflt`/`cuflt` (all 256 scales, double exact power-of-two scaling + SPU pack rules), `fi` (two 64-bit integer halves), `frest` (pshufb byte-plane 32-entry LUT) and `frsqest` (vector exponent + 64-entry LUT gather); guarded by `__SSE4_1__` with the scalar helpers as fallback (NEON path untouched; double-precision helpers and `fesd`/`frds` stay scalar) and compile-time kill switch `SPU_NO_X86_FP_SIMD`, plus host test `tools/test_spu_fp_simd.py` + `runtime/spu/tests/test_spu_fp_simd.c`. Runtime-only, all backends, header-inline only: no lifted-output or compile-flag change (lifted SPU TUs already build with `-msse4.1` from slot 31 `spusimd`), so NOT in `PATCH_HASH` or `VK_PATCH_HASH` and no relift. Slot 36 (parallel slots 34/35 are disjoint; keep after them when present). See the section at the end. |
 
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
@@ -106,6 +107,13 @@ CMake from the patched LBC `CMakeLists.txt` with an explicit
 `-DLBP_SPU_PROBES=ON|OFF`, and the changed `SPU_LS_NO_PROBES` definition /
 header mtime rebuilds the lifted SPU objects (also in a persisted
 `LBP_TMPFS=0` build dir), so flags/defines take effect without a relift.
+
+Patch 36 (`ps3recomp-lbp-spufp`) is header-inline only too (no lifter or
+lifted-output change and no compile-flag change; the lifted SPU TUs already
+get `-msse4.1` from slot 31), so it is in neither `PATCH_HASH` nor
+`VK_PATCH_HASH`: a `LBP_DIST_REUSE=1` lift marker stays valid and CMake
+rebuilds the affected lifted objects from the changed header mtime (also in a
+persisted `LBP_TMPFS=0` build dir).
 
 ## Build-time requirements for 15
 
@@ -1045,3 +1053,157 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   - **Probe sites removed:** all `spu_gen` source has 35,915 `spu_ls_read128(` + 20,018 `spu_ls_write128(` call sites (55,933 LS accesses) = 131,884 statically compiled-out probe gate checks (2 per read: read probe + watch; 3 per write: WWS pre-probe + watch + SMC); plus the 5 weak/undefined gate symbols and 3 cold probe function bodies per lifted TU. Sample obj census probe-on -> probe-off (objdump gate-symbol refs / probe-call refs / gate symbols): `pm_wws` 1023/494/5 -> 0/0/0; `job_007B8180` 15072/6535/5 -> 0/0/0; `jobmod_00c5` 3123/1447/5 -> 0/0/0; `jobmod_0358` 612/343/5 -> 0/0/0; `spu_0000` 14302/6176/5 -> 0/0/0; `spu_0001` 120/131/5 -> 0/0/0.
   - **Per-function speed (Linux clang 22, Ryzen 5 5500, `nice -n 19 taskset -c 2`, 200k iters, 3 alternating reps; probe-on -> probe-off; lifted flags current branch without `-msse4.1`):** `pm_wws` 0x242C 52.3-53.7 -> 47.3-48.2 ns (-10%); `pm_wws` 2DF8..2E60 chain 46.9-48.3 -> 44.4-45.6 (-6%); `pm_wws` 0x3488 53.5-53.9 -> 50.0-50.1 (-7%); `pm_wws` 0x24D0 43.5-45.3 -> 42.6-45.3 (~-1%, noisy); `pm_wws` 0x2340 15.9-16.2 -> 15.7-15.8 (-1.5%); `job_00c5` 0x40A0 125.9-126.1 -> 127.3-127.6 (+1%, layout/noise); `job_00c5` 0x4400 1566-1576 -> 1594-1618 (~+1.7% slower in this scalar build, layout noise in a call/permute-bound block); `job_00c5` 0x4938 33.6-34.4 -> 38.4-41.5 (noisy, up). Rebuilt with `-msse4.1` on the lifted TUs (the flag patch 31 adds; still without patch 31's x86 rot helpers): `pm_wws` 0x242C 80.6 -> 74.4 (-7.7%), 2DF8..2E60 62.6 -> 54.6 (-12.8%), 0x3488 53.1 -> 50.6 (-4.7%), 0x24D0 30.5 -> 30.9 (~flat), `job_00c5` 0x4400 1867 -> 1804 (-3.4%), 0x4938 16.75 -> 16.45 (-1.8%), 0x40A0 ~270 both. Helper loop bench: `spu_ls_write128` 0.76 -> 0.51 ns/op (-33%); the constant-address `spu_ls_read128` loop was hoisted to 0.00 ns when probes compile out (not a comparable number). Honest conclusion: the policy-module blocks gain ~5-13%, job-module blocks 0-3.5% (or noise), object size drops ~1/3; the movie/game-level "10-15%" is NOT confirmed by this function-level bench (it was an n2 estimate) and should be re-measured in the merged package.
 - **Review state:** reviewed by an independent NSSub+ session (2026-12-18): verdict **PASS (0 blockers)** at `a9b0a50`; fix round 1 merged main `b2d5913` (patch 31 `spusimd`; slot 32 `spumon` added at merge between 31 and 33), resolved `docker/scripts/container/dist-win.sh` (preflight/apply: ... `pmwait` 30, `spusimd` 31, slot-32 `SLOT GAP` note, `lsnoprobe` 33; LBC `littlebigrecomp-win-spusimd` then `littlebigrecomp-win-lsnoprobe`), `docker/scripts/patchstack-lib.sh` (spusimd 5 + lsnoprobe 3 sentinel markers, `test_spu_simd.py` file) and `docs/PATCH_STACK.md` (rows/sections 31 then 33 at review time; spumon 32 inserted between them at merge), then re-verified on the merged tree: `bash -n` OK; `make patch-check` PASS (37 patches: 32 ps3recomp + 5 LBC in order; reverse-check, targets, sentinels, docs); `nice -n 19 make ci-tests` PASS **74 pass / 0 fail / 3 skip (77 total)**; clang-cl `--target=x86_64-pc-windows-msvc /Zs /TC /std:c17` vs `~/.local/share/xwin` rc=0 on `spu_interp.c`, `spu_channels.c` (default + `-DSPU_LIFTED_NO_PROBES`), `spu_dispatch_mt.c` (`-DSPU_USE_DISPATCH_MT -DSPU_LS_NO_PROBES`), lifted `pm_wws`/`jobmod_0358`/`spu_0001` with/without `-DSPU_LS_NO_PROBES`; `LittleBigRecomp.bat` CRLF-only unchanged. Pre-merge independent review evidence remains in the previous round (lifted differential 512+300+256 seeds identical, objects -28.5..-39.3%, startup-line fixture, CMake property-order/both patch orders verified). Advisories accepted: `spu_ls_probes_startup_warn`'s `static int done` is non-atomic (startup registration is effectively serial; diagnostic line only), and WWS `[wws-res]`/`[wws-code]` prints vanish from lifted `pm_wws` by default (documented, no functional impact; `LBP_SPU_PROBES=1` restores). NOT run: `make pkg`, `make wine-test`, `make host-tests`, no Windows/RTX game run, no full 76-object Windows link/text-size measurement.
+
+## ps3recomp-lbp-spufp (patch 36; x86 SSE4.1/SSE2 vector single-precision FP helpers)
+
+- **Goal / change:** give the SPU single-precision FP helpers four-lane x86
+  fast paths (the SPU FP helpers are 76-96% of the Bink hot-loop cost and 92%
+  of job 0x4400). The NEON path (`spu__nv_*`, already in `spu_helpers.h`) was
+  the bit-exact template; the scalar implementations stay as the fallback and
+  the exact reference. Guarded by `__SSE4_1__` (the lifted SPU TUs already get
+  `-msse4.1` from slot 31 `littlebigrecomp-win-spusimd`); NEON untouched.
+- **Files:**
+  - `docker/patches/ps3recomp-lbp-spufp.patch`: modifies
+    `runtime/spu/spu_helpers.h` (x86 SSE4.1/SSE2 vector implementations of the
+    FA/FM/FMA family, compares, conversions, `fi`, `frest`, `frsqest`; scalar
+    helpers renamed `*_ref` and kept as the fallback), adds
+    `tools/test_spu_fp_simd.py` and `runtime/spu/tests/test_spu_fp_simd.c`.
+  - no LittleBigRecomp half (no compile-flag/source-list change).
+- **SPU single-precision semantics (the exact scalar reference each vector
+  helper is proven against):** SPU single is **not IEEE**: biased exponent
+  255 is an ordinary binade (no Inf/NaN; max magnitude `Smax=0x7FFFFFFF`),
+  biased exponent 0 is zero whatever the fraction/sign (no denormals), the
+  only rounding is truncation toward zero, every zero result is `+0`, results
+  above `Smax` saturate to `+-Smax` (`sign|0x7FFFFFFF`) and below `Smin`
+  (`2^-126`) flush to `+0`.
+
+  | Helper | Exact SPU semantics (scalar reference) | x86 SSE4.1/SSE2 vector path (4 lanes) |
+  |---|---|---|
+  | `spu_fa` / `spu_fs` | exact extended-range add/subtract: operands split to 24-bit significand * 2^e; exact 128-bit signed sum; truncate once; zero operand returns the other operand's bits (or +0); saturation/flush per section 9.1; FS flips the sign bit of b | two `f64x2` halves: plain-or-true-`+-0.0` operands and exponent gap <=29 (or a true-zero term) are exact in double (24+d<=53 bits); mask the 29 low significand bits (truncation); clear sign of exact zeros; lanes that are denormal/extended/gap>29/out-of-range/joint-zero go to scalar `spu__fa_any` (fast else exact integer `spu__fa_lane`); no rounding-mode change |
+  | `spu_fm` | exact product of two singles, truncated once; sign = xor; zero if either exp-0 operand; saturation/flush | two `f64x2` halves: 24x24 product exact in double (48<=53 bits), mask low 29 bits, clear zero sign; zero/extended/out-of-range lanes go to scalar `spu__fm_any` |
+  | `spu_fma` / `spu_fms` / `spu_fnms` | single-rounding fused `(+-a*b)+-c`: product exact/unbounded, added to c exactly, one truncation; zero product returns sign-adjusted c; zero addend returns product; sign flips `negp`/`negc`; saturation/flush | two `f64x2` halves: double product exact, Knuth TwoSum gives double sum + exact rounding error; a lane is accepted when the result is a normal single (or exact zero) and either `err==0` or the rounded double has nonzero low 29 bits (not on a 24-bit boundary); otherwise scalar `spu__fma_any`; **no FMA instruction/contraction** (`-ffp-contract=off`, only addpd/mulpd/subpd) |
+  | `spu_fceq` / `spu_fcgt` / `spu_fcmeq` / `spu_fcmgt` | extended-range compare, no NaN: `key = sign * (exp!=0 ? 31-bit magnitude : 0)`, `mag = exp!=0 ? 31-bit magnitude : 0`; all exp-0 values equal zero and compare as 0; result all-ones/0 per lane | full vector int32: signed key fits int32 (`<=0x7FFFFFFF`), built with masks/negation and compared with `pcmpgtd`; magnitude masked to 0 for exp-0 lanes and compared |
+  | `spu_cflts` / `spu_cfltu` | `value * 2^(173-(i8&0xFF))` truncated toward zero, saturating signed `[-2^31,2^31-1]` / unsigned `[0,2^32-1]` (unsigned negative -> 0, sh>=9 -> `0xFFFFFFFF`); exp-0 -> 0 | vector `sh = be + 23 - (i8&0xFF)`; magnitude `0x800000|frac` exact in double, multiplied by a per-lane power-of-two double built from the exponent field (exact), `cvttpd2dq` truncates; saturation/negation/zero masks apply exact scalar rules; saturating lanes zero the double first to keep conversion in range |
+  | `spu_csflt` / `spu_cuflt` | `v * 2^((i8&0xFF)-155)` as an extended-range single truncated to 24 bits: biased exp >255 saturates to `sign|0x7FFFFFFF`, biased exp <1 flushes to `+0`; INT_MIN magnitude is `2^31`; zero v -> +0 | vector abs/uint32 magnitude -> exact double `m * 2^(s-155)`; mask the 29 low significand bits; extract exponent/fraction from the double bits into SPU fields (`spu__x86_spu_single_pack`); apply saturation (`0x7FFFFFFF`), flush and sign rules exactly |
+  | `spu_fi` | Floating Interpolate: rb estimate (sign, exp, 13-bit base, 10-bit step), ra Y low 19 bits; `m=((2^13|base)<<19)-step*y` fixed point (33 bits); exp==0 -> +0; `m<2^32` -> normalise `m<<=1`, `--exp`, underflow (exp 0) -> +0; `frac=(m>>9)&0x7FFFFF`; out=`sign|(exp<<23)|frac`; exp 255 stays extended | two 64-bit integer halves per 4 lanes: `pmuludq` for step*y, 64-bit subtract/shift for the exact 33-bit term, conditional normalise via high-dword-zero test, exponent decrement/underflow mask, lane-wise pack |
+  | `spu_frest` | reciprocal estimate: sign kept; `rexp = exp==0 ? 255 : exp>=253 ? 0 : 253-exp`; 32-entry fraction LUT indexed by bits 22:18; `out=sign|(rexp<<23)|(lut&0x7FFFFF)` | vector exp/sign/rexp + `pshufb` byte-plane LUT lookup (2 blocks x 3 byte planes x 16 entries; low nibble selects within block, bit 4 selects block) |
+  | `spu_frsqest` | reciprocal-sqrt estimate: sign ignored (0); `rexp = exp==0 ? 255 : 190-((exp+1)>>1)`; 64-entry LUT indexed by bits 23:18; `out=(rexp<<23)|(lut&0x7FFFFF)` | vector exp/rexp + four scalar 32-bit table loads assembled into a vector (the 64-entry pshufb expansion measured 4.3 ns vs 2.0 ns gathered; exponent/sign arithmetic is four-lane) |
+
+  **No x86 vector path (stay scalar by design):** `spu_fesd`, `spu_frds`, all
+  double-precision helpers (`spu_dfa/dfs/dfm/dfma/dfms/dfnms/dfnma/dfceq/dfcgt/dfcmeq/dfcmgt/dftsv`),
+  and `spu_fscrrd`. In `fa/fs/fm/fma/fms/fnms` the exceptional lanes
+  (SPU-denormal/exp-0-with-fraction, extended exp-255 operands, exponent gap
+  >29, out-of-normal-range results, TwoSum boundary lanes) still use the
+  scalar `spu__fa_any`/`spu__fm_any`/`spu__fma_any` fix-up, exactly like NEON
+  (those helpers remain exact for every input; the vector fast path is only
+  accepted where proven bit-identical). `SPU_FLOATFIX_STATS` remains
+  NEON-only (not counted by the x86 path).
+- **Inlining / codegen:** the public `spu_fa/fs/fm/fma/fms/fnms` wrappers are
+  `noinline` (`unused`) on x86, not `always_inline` like NEON: forcing the
+  fast path inline every time grew the Bink 0x151F8 function from 19 KB to
+  38 KB and regressed both Bink loops by ~45% (i-cache pressure; matches the
+  report's "forced-inline attempt regressed"). With out-of-line wrappers the
+  function is 11.5 KB and emits `addpd`/`mulpd`/`subpd`/`cvtps2pd` per call;
+  the inner fast path stays `always_inline` inside each wrapper. `fa/fm/fma_fix`
+  are `noinline` (removing `cold` improved the hot loops ~4%; they are not
+  rare on rotated Bink data).
+- **Compile switch / kill:** `-DSPU_NO_X86_FP_SIMD` (also disables via
+  `-mno-sse4.1`) restores the scalar helpers; `SPU_X86_FP_SIMD` is defined by
+  the `__SSE4_1__ && !__ARM_NEON && !SPU_SCALAR_HELPERS &&
+  !SPU_NO_X86_FP_SIMD` guard. Independent of slot 31's `SPU_NO_X86_SIMD`
+  (tested: integer kill switch leaves the FP vector path active). No runtime
+  knob; no new hardware requirement beyond the existing `-msse4.1` lifted TU
+  flags and runtime TUs.
+- **Order / slot:** slot **36**, applied after slot 33 `lsnoprobe` in this
+  branch (`dist-win.sh` preflight `for _p` entry + `apply_patch` line; comment
+  notes parallel slots 34 `fmodlift2` / 35 `spufast` touch disjoint files, keep
+  this after them when present). No LittleBigRecomp patch; no fixture source
+  lists change. NOT in `PATCH_HASH` or `VK_PATCH_HASH` (header-inline only, no
+  lifted output / compile-flag change, no relift; see the lift-hash note).
+- **Sentinels / wiring:** `docker/scripts/patchstack-lib.sh` asserts files
+  `tools/test_spu_fp_simd.py`, `runtime/spu/tests/test_spu_fp_simd.c` and
+  markers `SPU_X86_FP_SIMD`, `SPU_NO_X86_FP_SIMD`, `spu__x86_trunc0`,
+  `spu__x86_fi_pair`, `spu__x86_spu_single_pack`, `spu__x86_frest_lut` in
+  `runtime/spu/spu_helpers.h`.
+- **Host test (`tools/test_spu_fp_simd.py` + `runtime/spu/tests/test_spu_fp_simd.c`):**
+  compares every public helper against its scalar `*_ref` on: exhaustive
+  special-class pairs/triples (zeros, SPU denormals exp 0, min normal, exp
+  254/255 extended range, +-Smax, 1.0, powers of two, 2^-24/2^-29/2^-30/2^-60
+  boundary values, sign combinations, mixed lanes), all 256 scales x special
+  float and integer inputs for `cflt*`/`csflt` (including INT_MIN/MAX),
+  every `frest`/`frsqest` exponent and fraction index, `fi` field extremes
+  and the `m=2^32`/underflow boundaries, fa/fs exponent-gap sweeps -32..32,
+  fma TwoSum boundary sweep, cyclic lane-rotation mixes, and random weighted
+  four-lane operands. Asserts the scalar kill switch (`SPU_NO_X86_FP_SIMD`,
+  `-mno-sse4.1`) and slot-31 kill-switch independence; asm-probes that
+  `-msse4.1` emits `addpd`/`mulpd`/`subpd`/`cvttpd2dq`/`cvtdq2pd` and the
+  kill switch emits none; re-runs `test_spu_helpers.c` (63 checks) and
+  `test_spu_numeric_semantics.c` (17 checks) with `-msse4.1`.
+- **Evidence (this host, Linux clang 22, 2026-12-18):**
+  - **Heavy differential (scratch):** `CC=clang SPU_FP_SIMD_ITERS=50000000
+    SPU_FP_SIMD_JOBS=8 python3 tools/test_spu_fp_simd.py` -> **50,000,000
+    random four-lane cases per helper** (200M random lane pairs/triples per
+    helper), `total_cases=866,417,152`, `mismatches=0`; kill/nosse/intkill
+    variants 100,000 iters each (`5,777,152` cases each, 0 mismatches);
+    existing fixtures 63/17 passed; ASan+UBSan 3,000 simd + 1,000 scalar
+    iterations passed.
+  - **Lifted-function differential:** 8 real lifted functions / 6 TUs
+    (`spu_0000` 0x151F8 + 0x14BE0 Bink loops, `jobmod_00c5` 0x4400,
+    `jobmod_a091` 0xE8B8 [frsqest/fi/frest], `jobmod_0973` 0x6648,
+    `spu_0013` 0x15C [fceq/fcgt/cfltu/fi/frest], `spu_0004` 0x5154 + 0x10414),
+    float-valued random 256 KB LS, full `spu_context`+LS hash, three builds
+    (old header scalar / new vector / new `-DSPU_NO_X86_FP_SIMD`), compiled
+    `-O2 -msse4.1 -DSPU_LS_NO_PROBES -fno-strict-aliasing -fwrapv
+    -ffp-contract=off`: 400 seeds base `0x51ED270F1234ABCD` -> all
+    `0x9D9606990CA4B1E8`; 350 seeds base `0x2C94B0E7D15A638F` -> all
+    `0xC26FF6E1151C0ADD`; 300 seeds base `0x7A5F1E2D3C4B6A80` -> all
+    `0x96FBE0FBC160994E`. No mismatches; old objects emit 0 addpd/mulpd, new
+    objects emit 1804 addpd / 528 mulpd in `spu_0000`.
+  - **Per-helper bench** (Ryzen 5 5500, `nice -n 19 taskset -c 10`, min of 5
+    reps x 2M ops, ordinary single operands, old scalar -> new vector):
+    `fa` 12.68 -> 6.13 ns (2.07x), `fs` 12.80 -> 6.54 (1.96x), `fm` 11.90 ->
+    4.99 (2.39x), `fma` 13.54 -> 8.59 (1.58x), `fms` 13.46 -> 8.84 (1.52x),
+    `fnms` 13.15 -> 8.99 (1.46x), `fi` 6.64 -> 4.74 (1.40x), `frest` 2.88 ->
+    2.65 (1.09x), `frsqest` 2.49 -> 1.95 (1.27x), `fceq` 4.29 -> 1.61 (2.67x),
+    `fcgt` 4.55 -> 1.60 (2.84x), `fcmeq` 1.87 -> 1.01 (1.85x), `fcmgt` 2.18
+    -> 0.99 (2.20x), `cflts` 5.50 -> 2.70 (2.04x), `cfltu` 3.42 -> 3.48
+    (~flat 0.98x), `csflt` 10.17 -> 4.80 (2.12x), `cuflt` 9.11 -> 3.73
+    (2.44x). Per-op totals are ~2.4x faster for the `fa/fm/fma` family; the
+    `cfltu` double path is neutral for ordinary small floats.
+  - **Hot lifted functions** (`nice -n 19 taskset -c 10`, best of 3 alternating
+    paired reps, 20,000 calls with fresh GPR template + fresh 3 KB LS window
+    per call; a no-op control call = 44 ns, subtracted below; loop limit 20
+    => 10 iterations): `spu_0000` 0x151F8 12,861 -> 13,074 ns (**0.98x, ~1.6%
+    slower**; dependency-chain-heavy and 19% of fa/fs vector ops hit the scalar
+    fix-up on rotated data); `spu_0000` 0x14BE0 7,974 -> 5,667 ns (**1.41x
+    faster**); `jobmod_00c5` 0x4400 1,490 -> 1,478 ns (**1.01x, flat**).
+    Forced-inline prototype was ~45% slower on both Bink loops; out-of-line
+    wrappers selected. Honest conclusion: helper throughput improves
+    1.05-2.8x, the Bink 0x14BE0 loop gains 41%, 0x151F8 is ~2% slower and
+    job 0x4400 flat in this synthetic float-LS bench; movie-level gain still
+    needs a real package run.
+  - **Windows syntax:** `clang --target=x86_64-pc-windows-msvc
+    -fsyntax-only` against `~/.local/share/xwin` (clang-cl headers, `_MSC_VER`
+    path) rc=0 on `runtime/spu/spu_interp.c` + `spu_channels.c` with
+    `-msse4.1` and `-mno-sse4.1`, and on lifted `spu_0000` TU with
+    `-msse4.1 -DSPU_LS_NO_PROBES` and with `-DSPU_NO_X86_FP_SIMD`.
+  - **Verification in worktree:** `make patch-check` PASS; `nice -n 19 make
+    ci-tests` (counts in the review-state line); `nice -n 19 make
+    linux-vk-patched` ctest 11/11.
+- **How to disable / roll back:** compile with `-DSPU_NO_X86_FP_SIMD` (or
+  drop `-msse4.1` from the lifted SPU TUs) to restore the scalar helpers
+  without removing the patch. To remove the patch: delete
+  `docker/patches/ps3recomp-lbp-spufp.patch`, its preflight `for _p` entry and
+  `apply_patch` line in `docker/scripts/container/dist-win.sh`, the two
+  sentinel files and six marker lines in `docker/scripts/patchstack-lib.sh`,
+  and this row/section plus the lift-hash note; nothing else in the stack
+  depends on it.
+- **Review state:** pending independent NSSub+ review (author self-verified:
+  host heavy differential 866,417,152 cases / 0 mismatches; 1,050 lifted
+  seeds x 8 functions identical hashes across scalar/vector/kill builds;
+  ASan+UBSan; Windows syntax rc=0; `bash -n` OK; `make patch-check` PASS (39
+  patches: 34 ps3recomp + 5 LBC in order, reverse-check/sentinels/docs);
+  `nice -n 19 make ci-tests` PASS **77 pass / 0 fail / 4 skip (81 total)**
+  with `tools/test_spu_fp_simd.py` PASS; `nice -n 19 make linux-vk-patched`
+  PASS MODE=full, ctest **11/11**, 0 failed; NOT run: `make pkg`, `make
+  wine-test`, no Windows/RTX game run).
