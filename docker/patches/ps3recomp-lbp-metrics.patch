@@ -1,0 +1,1503 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8a0c302..03ef4db 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -658,6 +658,22 @@ if(UNIX)
+     # C++ driver must do the final link or the standard library goes missing.
+     set_target_properties(ps3recomp_host PROPERTIES LINKER_LANGUAGE CXX)
+ 
++    # ps3recomp-lbp-metrics (patch 43): run the patched Vulkan backend on the
++    # headless lavapipe device with the metrics knobs on, so the [FRAMETIME],
++    # gpu(...), [RSX vulkan][DRAW] and shutdown [DRAW] total paths execute on
++    # every Vulkan gate instead of being compile-only. --shader drives guest
++    # programs through the draw engine + batched path; --metrics-hold waits
++    # ~1.15 s and presents once more so the 1 Hz STATS/DRAW window emits.
++    if(PS3RECOMP_BUILD_TESTS AND PS3RECOMP_RSX_VULKAN_ENABLED)
++        add_test(NAME vk_host_metrics
++                 COMMAND ps3recomp_host --shader --frames=2 --metrics-hold)
++        set_tests_properties(vk_host_metrics PROPERTIES
++            TIMEOUT 90
++            ENVIRONMENT "PS3_FRAMETIME=1;PS3_VK_GPU_TIME=1;PS3RECOMP_VK_STATS=1;PS3_VK_DRAW_PHASES=1;PS3RECOMP_VK_GUEST_PROGRAMS=1"
++            PASS_REGULAR_EXPRESSION "\\[RSX vulkan\\]\\[DRAW\\] t=.*\\[FRAMETIME\\] t=1s.*\\[RSX vulkan\\]\\[DRAW\\] total n=[1-9].*\\[FRAMETIME\\]\\[TOTAL\\].*gpu\\(n=[1-9].*draws through guest programs: [1-9][0-9]* OK"
++            FAIL_REGULAR_EXPRESSION "NONE|MISMATCH|FAILED|backend init failed|guest VM alloc failed|VkResult")
++    endif()
++
+     # Guest shader translation, decompilers -> HLSL -> MSL, with no GPU: the
+     # regression net for the Metal backend's shader path on every platform.
+     if(PS3RECOMP_MSL_TRANSLATION)
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index b514b36..1720df8 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -20,6 +20,9 @@
+ /* PS3_PACE_STATS=1 frame-pacing counters (ps3recomp-lbp-diagcounters; off by
+  * default: every hook is one cached branch when the knob is off). */
+ #include "../../runtime/diag/pace_stats.h"
++/* PS3_FRAMETIME=1 frame-time percentiles (ps3recomp-lbp-metrics; off by
++ * default: one cached branch, no clock read). */
++#include "../../runtime/diag/frametime.h"
+ 
+ /* Guest EA of the GCM context (begin/end/current/callback) the title writes its
+  * command stream into; recorded by cellGcmSetupContext, drained by the RSX. */
+@@ -2536,6 +2539,9 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
+      * (which counts flips_drained). Direct HLE flips are counted once at
+      * cellGcmSetFlipCommand, never here. */
+     if (in_fifo && pace_stats_enabled()) pace_stats_add(PACE_FLIPS_QUEUED, 1);
++    /* ps3recomp-lbp-metrics: game-frame time sample (guest flip-request
++     * boundary, the guest's own frame-to-frame cadence). */
++    if (frametime_enabled()) frametime_game_tick_ns(get_timestamp_ns());
+     /* GCM_FLIPCOUNT=1: every flip, with a timestamp. FLIP_DBG caps at 20 lines,
+      * which answers "did it ever flip?" and not "is it still flipping, and how
+      * fast?" -- the question that matters when a title stops appearing on
+@@ -2720,6 +2726,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
+     gcm_flip_done_signal();
+     s_flip_request_count++;
+     s_last_flip_time = get_timestamp_ns();
++    if (frametime_enabled()) frametime_game_tick_ns(s_last_flip_time);
+ 
+     /* Invoke the guest flip handler via OPD resolution -- s_flip_handler holds
+      * the raw guest OPD (e.g. 0x530D70); calling it as a host function pointer
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 780062d..108d4f9 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -74,6 +74,7 @@
+ #include "rsx_shader_spirv.h"
+ #include "rsx_shader_cache.h"
+ #include "rsx_draw_engine.h"
++#include "../../runtime/diag/frametime.h"   /* ps3recomp-lbp-metrics: GPU ms into [FRAMETIME] */
+ #include "vulkan/rsx_vk_fallback_vert.spv.h"
+ #include "vulkan/rsx_vk_fallback_frag.spv.h"
+ #include "vulkan/rsx_vk_snapshot_vert.spv.h"
+@@ -128,7 +129,9 @@
+     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) \
+     X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) \
+     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
+-    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage)
++    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage) \
++    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) \
++    X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
+ /* Window-system entry points, loaded only when a window was requested, so a
+  * headless run never depends on a driver that can present. */
+ #ifdef _WIN32
+@@ -268,6 +271,19 @@ typedef struct vk_state {
+     int              present_rb;       /* F1: per-present full-frame readback
+                                         * opt-in (PS3RECOMP_VK_PRESENT_READBACK);
+                                         * PS3RECOMP_VK_DUMP consumes too */
++    /* ps3recomp-lbp-metrics: GPU frame time (PS3_VK_GPU_TIME=1, requires
++     * PS3_FRAMETIME=1) from VK_QUERY_TYPE_TIMESTAMP pairs stamped at the
++     * start/end of each command buffer; results of the previous submitted
++     * CB are read after its fence wait (never a blocking query). */
++    VkQueryPool      gpu_qp;
++    int              gpu_time;         /* knob on AND device timestamps usable */
++    int              gpu_pair_next;    /* next pair in the ring to record */
++    int              gpu_pair_pending; /* last submitted pair, -1 = none */
++    int              gpu_pair_cur;     /* pair of the CB being recorded */
++    int              gpu_cur_valid;    /* gpu_pair_cur got its end timestamp */
++    double           gpu_ns_per_tick;  /* VkPhysicalDeviceLimits.timestampPeriod */
++    u32              gpu_ts_bits;      /* queue family timestampValidBits (1..64) */
++    double           gpu_acc_ms;       /* resolved GPU ms since the last present */
+ } vk_state;
+ 
+ static vk_state s_vk;
+@@ -308,6 +324,30 @@ static int vk_stats_on(void)
+     return s_stats_env;
+ }
+ 
++/* ps3recomp-lbp-metrics: PS3_VK_DRAW_PHASES=1 enables the per-draw phase
++ * sub-timers in vkstats. Off by default; it also requires
++ * PS3RECOMP_VK_STATS=1 (the [DRAW] line lives in the STATS window and the
++ * phases are recorded only while it is on), so requesting it alone logs once
++ * and stays off. Cached; one int check per draw when off. */
++static int s_dp_env = -1;
++static int vk_draw_phases_on(void)
++{
++    if (s_dp_env < 0) {
++        const char* e = getenv("PS3_VK_DRAW_PHASES");
++        if (e && e[0] && e[0] != '0') {
++            if (vk_stats_on()) {
++                s_dp_env = 1;
++            } else {
++                ps3_log_errf("[RSX vulkan] PS3_VK_DRAW_PHASES=1 ignored: requires PS3RECOMP_VK_STATS=1\n");
++                s_dp_env = 0;
++            }
++        } else {
++            s_dp_env = 0;
++        }
++    }
++    return s_dp_env;
++}
++
+ /* Provided by cellGcmSys.c: the whole-FIFO-drain ms accumulated in the
+  * window (STATS drain=), snapshot-and-reset like rsx_draw_engine_perf_take.
+  * Always 0 while PS3RECOMP_VK_STATS is off (the drain side gates too). */
+@@ -339,6 +379,18 @@ typedef struct {
+     u64 bt_batches, bt_draws;          /* PS3RECOMP_VK_BATCH: submitted batches, draws in them */
+     u64 bt_fl[10];                     /* flush count by reason (VK_FL_* below) */
+     double vrec_ms;                    /* STATS v3: vk_eng_draw* recording ms/window */
++    /* ps3recomp-lbp-metrics (PS3_VK_DRAW_PHASES=1): per-draw recording
++     * breakdown (ms/window, wall clock on the ticker thread), call counters
++     * and a log2-us histogram of one draw's vrec wall time; field names follow
++     * the [RSX vulkan][DRAW] line specified in .tmp/n5/rsx/report.md. */
++    double vd_res_ms, vd_alloc_ms, vd_prep_ms, vd_upd_ms, vd_mem_ms;
++    double vd_bar_ms, vd_rp_ms, vd_bind_ms, vd_draw_ms;
++    u64 vd_draws, vd_sets, vd_upds, vd_rpbegins, vd_bars, vd_hist_n;
++    u32 vd_hist[16];
++    double vd_max_us;
++    /* Descriptor-cache hits/misses: zero-valued placeholders until a
++     * descriptor cache exists (the [DRAW] line keeps the column stable). */
++    u64 vd_dchit, vd_dcmiss;
+ } vk_stats_win;
+ 
+ /* Flush reasons for the batched draw path (PS3RECOMP_VK_BATCH). */
+@@ -351,6 +403,15 @@ static vk_stats_win s_win;
+ static double s_stats_t0, s_stats_last_print, s_stats_last_frame, s_stats_last_worst;
+ static u64 s_stats_frames_total;
+ 
++/* Whole-run totals for the shutdown [RSX vulkan][DRAW] total line
++ * (ps3recomp-lbp-metrics, PS3_VK_DRAW_PHASES=1): the per-second window resets
++ * s_win, so tests and A/B runs compare these instead of parsing windows. */
++typedef struct {
++    u64 draws, sets, upds, rpbeg, bars, dchit, dcmiss;
++    double vrec_ms;
++} vk_draw_phase_tot;
++static vk_draw_phase_tot s_dpt;
++
+ /* STATS v2: frame-interval ring for the fp50/90/99 percentiles. Written only
+  * by the present callback, qsort'ed and reset only in vk_stats_maybe_print --
+  * same thread, so no lock. Keeps the most recent VK_GAP_RING gaps; cleared
+@@ -387,6 +448,20 @@ typedef struct {
+ 
+ static double vk_mb(u64 bytes) { return (double)bytes / (1024.0 * 1024.0); }
+ 
++/* Upper edge (us) of the log2 bucket holding the given percentile of the
++ * per-draw vrec histogram (ps3recomp-lbp-metrics, PS3_VK_DRAW_PHASES=1). */
++static double vk_hist_pct(const u32* h, u64 n, double p)
++{
++    if (!n) return 0.0;
++    const u64 target = (u64)(p * (double)n + 0.999999);
++    u64 acc = 0;
++    for (u32 b = 0; b < 16; b++) {
++        acc += h[b];
++        if (acc >= target) return (b == 0) ? 1.0 : (double)(1u << b);
++    }
++    return 16384.0;
++}
++
+ static void vk_stats_maybe_print(double now)
+ {
+     const double dt = now - s_stats_last_print;
+@@ -455,6 +530,54 @@ static void vk_stats_maybe_print(double now)
+             (double)s_win.present_rb_sum_ms / frames,
+             fp50, fp90, fp99,
+             ep.eng_total_ms, s_win.vrec_ms, drain_ms);
++        if (vk_draw_phases_on() && s_win.vd_draws) {
++            /* [RSX vulkan][DRAW] (ps3recomp-lbp-metrics, PS3_VK_DRAW_PHASES=1,
++             * requires PS3RECOMP_VK_STATS=1): per-draw recording breakdown
++             * (ms/s per phase), call counters, per-draw vrec log2-us
++             * histogram percentiles, b_other (bind-textures minus hash and
++             * zdepth round trip) and the engine texture-slot scan counters.
++             * Phase accounting: prep and upd are disjoint (prep = descriptor
++             * array build excluding vkUpdateDescriptorSets, upd = the
++             * vkUpdateDescriptorSets call itself), so res+alloc+prep+upd+mem+
++             * bar+rp+bind+draw partitions vrec; other = max(0, vrec - sum) is
++             * un-instrumented draw-entry work (fallback path, target/pipeline
++             * lookups) plus the timer's own vk_now_ms() calls; clamp is
++             * |vrec - sum| when timer overhead/rounding makes the sum exceed
++             * vrec (other stays non-negative). Diagnostic only. */
++            const double prep_x = s_win.vd_prep_ms > s_win.vd_upd_ms
++                                ? s_win.vd_prep_ms - s_win.vd_upd_ms : 0.0;
++            const double vrec_sum = s_win.vd_res_ms + s_win.vd_alloc_ms +
++                                    prep_x + s_win.vd_upd_ms + s_win.vd_mem_ms +
++                                    s_win.vd_bar_ms + s_win.vd_rp_ms +
++                                    s_win.vd_bind_ms + s_win.vd_draw_ms;
++            const double raw_other = s_win.vrec_ms - vrec_sum;
++            const double other = raw_other > 0.0 ? raw_other : 0.0;
++            const double clamp = raw_other < 0.0 ? -raw_other : 0.0;
++            ps3_log_errf(
++                "[RSX vulkan][DRAW] t=%.0fs n=%llu vrec=%.1f other=%.1f clamp=%.1f "
++                "res=%.1f alloc=%.1f prep=%.1f upd=%.1f mem=%.1f bar=%.1f rp=%.1f "
++                "bind=%.1f draw=%.1f "
++                "sets=%llu upds=%llu rpbeg=%llu bars=%llu "
++                "p50=%.0f p90=%.0f p99=%.0f max=%.0f "
++                "b_other=%.1f tslot_calls=%llu tslot_iters=%llu "
++                "dchit=%llu dcmiss=%llu\n",
++                (now - s_stats_t0) / 1000.0, (unsigned long long)s_win.vd_draws,
++                s_win.vrec_ms, other, clamp,
++                s_win.vd_res_ms, s_win.vd_alloc_ms, prep_x, s_win.vd_upd_ms,
++                s_win.vd_mem_ms, s_win.vd_bar_ms, s_win.vd_rp_ms, s_win.vd_bind_ms,
++                s_win.vd_draw_ms,
++                (unsigned long long)s_win.vd_sets, (unsigned long long)s_win.vd_upds,
++                (unsigned long long)s_win.vd_rpbegins, (unsigned long long)s_win.vd_bars,
++                vk_hist_pct(s_win.vd_hist, s_win.vd_hist_n, 0.50),
++                vk_hist_pct(s_win.vd_hist, s_win.vd_hist_n, 0.90),
++                vk_hist_pct(s_win.vd_hist, s_win.vd_hist_n, 0.99),
++                s_win.vd_max_us,
++                ep.bind_tex_ms - ep.tex_hash_ms - ep.zdepth_to_guest_ms,
++                (unsigned long long)ep.tex_slot_calls,
++                (unsigned long long)ep.tex_slot_iters,
++                (unsigned long long)s_win.vd_dchit,
++                (unsigned long long)s_win.vd_dcmiss);
++        }
+         memset(&s_win, 0, sizeof s_win);
+         s_gap_n = 0;
+         s_stats_last_print = now;
+@@ -481,6 +604,113 @@ static void vk_stats_maybe_print(double now)
+              VK_LOG("%s failed (VkResult %d)\n", (what), (int)r_);         \
+              return -1; } } while (0)
+ 
++/* ps3recomp-lbp-metrics: PS3_VK_GPU_TIME=1 -- per-frame GPU time from
++ * VK_QUERY_TYPE_TIMESTAMP. One pair of timestamps per command buffer
++ * (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT at vk_begin, BOTTOM_OF_PIPE at the end),
++ * VK_GPU_QUERY_PAIRS pairs in the pool. The pair of the previously submitted
++ * CB is resolved with vkGetQueryPoolResults right after its fence wait (the
++ * GPU is already done, so no stall; the current CB's pair is resolved on the
++ * next submit) and accumulated per frame, sampled into frametime as gpu(...)
++ * at present. Off (default): one cached int check, no Vulkan calls. */
++#define VK_GPU_QUERY_PAIRS 4
++
++static void vk_gpu_time_init(void)
++{
++    s_vk.gpu_pair_pending = -1;
++    {
++        const char* e = getenv("PS3_VK_GPU_TIME");
++        if (!e || !e[0] || e[0] == '0') return;
++    }
++    if (!frametime_enabled()) {
++        VK_LOG("PS3_VK_GPU_TIME=1 ignored: requires PS3_FRAMETIME=1 ([FRAMETIME] gpu field)\n");
++        return;
++    }
++    u32 valid_bits = 0;
++    {
++        u32 n = 0;
++        pvkGetPhysicalDeviceQueueFamilyProperties(s_vk.phys, &n, NULL);
++        VkQueueFamilyProperties qp[64];
++        const u32 cnt = n > 64u ? 64u : n;
++        if (cnt) {
++            u32 got = cnt;
++            pvkGetPhysicalDeviceQueueFamilyProperties(s_vk.phys, &got, qp);
++            if (s_vk.queue_family < got)
++                valid_bits = qp[s_vk.queue_family].timestampValidBits;
++        }
++    }
++    const VkPhysicalDeviceLimits* lim = &s_vk.phys_props.limits;
++    if (!lim->timestampComputeAndGraphics || !(lim->timestampPeriod > 0.0f) || !valid_bits) {
++        VK_LOG("PS3_VK_GPU_TIME=1 ignored: the Vulkan device has no usable timestamp queries\n");
++        return;
++    }
++    VkQueryPoolCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++                                  .queryType = VK_QUERY_TYPE_TIMESTAMP,
++                                  .queryCount = VK_GPU_QUERY_PAIRS * 2u };
++    if (pvkCreateQueryPool(s_vk.device, &qci, NULL, &s_vk.gpu_qp) != VK_SUCCESS) {
++        VK_LOG("PS3_VK_GPU_TIME=1 ignored: vkCreateQueryPool failed\n");
++        s_vk.gpu_qp = VK_NULL_HANDLE;
++        return;
++    }
++    s_vk.gpu_ns_per_tick = (double)lim->timestampPeriod;
++    s_vk.gpu_ts_bits = valid_bits;
++    s_vk.gpu_time = 1;
++    VK_LOG("GPU timestamps on: period=%.3f ns, %u valid bits, %u query pairs\n",
++           s_vk.gpu_ns_per_tick, s_vk.gpu_ts_bits, (unsigned)VK_GPU_QUERY_PAIRS);
++}
++
++/* Stamp the start of the command buffer being recorded (outside any render
++ * pass). Consumes the next query pair; abandoned CBs simply reuse pairs after
++ * a full ring wrap (their queries are reset before reuse). */
++static void vk_gpu_ts_begin(void)
++{
++    if (!s_vk.gpu_time || !s_vk.gpu_qp) return;
++    int pair = s_vk.gpu_pair_next;
++    /* Never reset the pair whose results are still pending a read (only
++     * reachable after abandoned CBs consume pairs); skip one slot instead. */
++    if (pair == s_vk.gpu_pair_pending) pair = (pair + 1) % VK_GPU_QUERY_PAIRS;
++    s_vk.gpu_pair_next = (pair + 1) % VK_GPU_QUERY_PAIRS;
++    s_vk.gpu_pair_cur = pair;
++    s_vk.gpu_cur_valid = 0;
++    pvkCmdResetQueryPool(s_vk.cmd, s_vk.gpu_qp, (u32)(pair * 2), 2);
++    pvkCmdWriteTimestamp(s_vk.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                         s_vk.gpu_qp, (u32)(pair * 2));
++}
++
++/* Stamp the end of the command buffer (just before vkEndCommandBuffer). */
++static void vk_gpu_ts_end(void)
++{
++    if (!s_vk.gpu_time || !s_vk.gpu_qp) return;
++    pvkCmdWriteTimestamp(s_vk.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                         s_vk.gpu_qp, (u32)(s_vk.gpu_pair_cur * 2 + 1));
++    s_vk.gpu_cur_valid = 1;
++}
++
++/* After a successful fence wait: resolve the PREVIOUS submitted CB's pair
++ * (GPU already complete -> VK_NOT_READY poll-free) and make this CB the next
++ * pending one. */
++static void vk_gpu_resolve_after_wait(void)
++{
++    if (!s_vk.gpu_time || !s_vk.gpu_qp) return;
++    if (s_vk.gpu_pair_pending >= 0) {
++        uint64_t ts[2] = { 0, 0 };
++        const VkResult r = pvkGetQueryPoolResults(s_vk.device, s_vk.gpu_qp,
++            (u32)(s_vk.gpu_pair_pending * 2), 2, sizeof ts, ts, sizeof(uint64_t),
++            VK_QUERY_RESULT_64_BIT);
++        if (r == VK_SUCCESS) {
++            /* timestampValidBits may be < 64 (the counter wraps at 2^bits and
++             * the high bits are undefined): mask and take the delta mod 2^bits. */
++            const double ms = ft_ts_delta_ms(ts[0], ts[1], s_vk.gpu_ts_bits,
++                                             s_vk.gpu_ns_per_tick);
++            if (ms > 0.0) s_vk.gpu_acc_ms += ms;
++        }
++        s_vk.gpu_pair_pending = -1;
++    }
++    if (s_vk.gpu_cur_valid) {
++        s_vk.gpu_pair_pending = s_vk.gpu_pair_cur;
++        s_vk.gpu_cur_valid = 0;
++    }
++}
++
+ /* ---------------------------------------------------------------------------
+  * Loading
+  * -------------------------------------------------------------------------*/
+@@ -818,6 +1048,7 @@ static int vk_begin(void)
+                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+     VK_CHECK(pvkBeginCommandBuffer(s_vk.cmd, &bi), "vkBeginCommandBuffer");
+     vk_snap_record_pending();
++    vk_gpu_ts_begin();
+     return 0;
+ }
+ 
+@@ -829,8 +1060,10 @@ static int vk_submit_and_wait(void)
+ {
+     const int stats = vk_stats_on();
+     double t0 = 0.0;
++    vk_gpu_ts_end();
+     if (pvkEndCommandBuffer(s_vk.cmd) != VK_SUCCESS) {
+         VK_LOG("vkEndCommandBuffer failed: the batched work of this frame is dropped\n");
++        s_vk.gpu_cur_valid = 0;
+         vk_bat_after_wait();                 /* never submitted: safe to reset */
+         return -1;
+     }
+@@ -838,12 +1071,14 @@ static int vk_submit_and_wait(void)
+                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
+     if (pvkResetFences(s_vk.device, 1, &s_vk.fence) != VK_SUCCESS) {
+         VK_LOG("vkResetFences failed: the batched work is dropped\n");
++        s_vk.gpu_cur_valid = 0;
+         vk_bat_after_wait();
+         return -1;
+     }
+     if (stats) t0 = vk_now_ms();
+     if (pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence) != VK_SUCCESS) {
+         VK_LOG("vkQueueSubmit failed: the batched work is dropped\n");
++        s_vk.gpu_cur_valid = 0;
+         vk_bat_after_wait();                 /* not executed: safe to reset */
+         return -1;
+     }
+@@ -863,6 +1098,7 @@ static int vk_submit_and_wait(void)
+         s_win.waits++;
+         s_win.wait_ms += vk_now_ms() - t0;
+     }
++    vk_gpu_resolve_after_wait();
+     vk_bat_after_wait();
+     return 0;
+ }
+@@ -968,9 +1204,25 @@ static void vk_bat_end(void)
+     if (!vk_bat_enabled()) (void)vk_submit_and_wait();
+ }
+ 
++/* Whole-run DRAW phase summary at shutdown (ps3recomp-lbp-metrics,
++ * PS3_VK_DRAW_PHASES=1): printed only when the knob is on and draws ran. */
++static void vk_draw_phase_print_total(void)
++{
++    if (!vk_draw_phases_on()) return;
++    if (!s_dpt.draws && !s_dpt.sets && !s_dpt.rpbeg) return;
++    ps3_log_errf(
++        "[RSX vulkan][DRAW] total n=%llu sets=%llu upds=%llu rpbeg=%llu bars=%llu "
++        "dchit=%llu dcmiss=%llu vrec_ms=%.1f\n",
++        (unsigned long long)s_dpt.draws, (unsigned long long)s_dpt.sets,
++        (unsigned long long)s_dpt.upds, (unsigned long long)s_dpt.rpbeg,
++        (unsigned long long)s_dpt.bars, (unsigned long long)s_dpt.dchit,
++        (unsigned long long)s_dpt.dcmiss, s_dpt.vrec_ms);
++}
++
+ static void vk_bat_shutdown(void)
+ {
+     (void)vk_bat_flush(VK_FL_DESTROY);
++    vk_draw_phase_print_total();
+     if (vk_stats_on() && s_bat.tot_batches)
+         ps3_log_errf("[RSX vulkan][BATCH] batches=%llu draws=%llu fallback=%llu setfail=%llu fl=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                      (unsigned long long)s_bat.tot_batches, (unsigned long long)s_bat.tot_draws,
+@@ -2616,7 +2868,11 @@ static void vk_present_window(void)
+     b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+     pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                           0, 0, NULL, 0, NULL, 1, &b);
+-    if (pvkEndCommandBuffer(s_vk.cmd) != VK_SUCCESS) { VK_LOG("vkEndCommandBuffer failed\n"); return; }
++    vk_gpu_ts_end();
++    if (pvkEndCommandBuffer(s_vk.cmd) != VK_SUCCESS) {
++        s_vk.gpu_cur_valid = 0;
++        VK_LOG("vkEndCommandBuffer failed\n"); return;
++    }
+ 
+     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+     VkSubmitInfo si = {
+@@ -2632,6 +2888,7 @@ static void vk_present_window(void)
+         double t0 = 0.0;
+         if (stats) t0 = vk_now_ms();
+         if (pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence) != VK_SUCCESS) {
++            s_vk.gpu_cur_valid = 0;
+             VK_LOG("vkQueueSubmit (window) failed\n"); return;
+         }
+         if (stats) {
+@@ -2644,6 +2901,7 @@ static void vk_present_window(void)
+             s_win.waits++;
+             s_win.wait_ms += vk_now_ms() - t0;
+         }
++        vk_gpu_resolve_after_wait();
+     }
+ 
+     VkPresentInfoKHR pi = {
+@@ -2761,6 +3019,14 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+     s_g.draws = 0;
+     if (px && s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
+     vk_present_window();
++    if (s_vk.gpu_time) {
++        /* ps3recomp-lbp-metrics: one GPU-time sample per presented frame (sum
++         * of the resolved submissions since the previous present). */
++        if (s_vk.gpu_acc_ms > 0.0) {
++            frametime_gpu_sample_ms(s_vk.gpu_acc_ms);
++            s_vk.gpu_acc_ms = 0.0;
++        }
++    }
+     if (stats) {
+         const double t_end = vk_now_ms();
+         const double present_ms = t_end - t_present;
+@@ -4872,7 +5138,17 @@ static void vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescriptorSet se
+               .dstBinding = RSX_SPIRV_TEXTURE_BINDING, .descriptorCount = RSX_MAX_TEXTURES,
+               .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = ii };
+     }
+-    pvkUpdateDescriptorSets(s_vk.device, n, w, 0, NULL);
++    {
++        double ut0 = 0.0;
++        const int dp = vk_draw_phases_on();
++        if (dp) ut0 = vk_now_ms();
++        pvkUpdateDescriptorSets(s_vk.device, n, w, 0, NULL);
++        if (dp) {
++            s_win.vd_upd_ms += vk_now_ms() - ut0;
++            s_win.vd_upds++;
++            s_dpt.upds++;
++        }
++    }
+ }
+ 
+ static VkDescriptorSet vk_eng_write_descriptors(const vk_eng_pipe* P)
+@@ -4972,11 +5248,18 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     const VkDeviceSize ps_rng = s_e2.ps_bytes ? s_e2.ps_bytes : 16u;
+     const VkDeviceSize ps_rel = (vs_rng + s_g.ubo_align - 1u) / s_g.ubo_align * s_g.ubo_align;
+     const VkDeviceSize ublk = ps_rel + ps_rng;
++    /* ps3recomp-lbp-metrics: per-draw phase timers (PS3_VK_DRAW_PHASES=1;
++     * off = one cached int test, no clock reads). */
++    const int dp = vk_draw_phases_on();
++    double dpt = 0.0;
+     /* May create a texture (and flush): before any ring space is taken. */
+     if (split && !vk_eng_dummy_cube_view()) return -1;
++    if (dp) dpt = vk_now_ms();
+     if (vk_bat_reserve(vbytes, ibytes, ublk)) return -1;
++    if (dp) s_win.vd_res_ms += vk_now_ms() - dpt;
+     /* Descriptor set first, before any ring write. On pool exhaustion the
+      * batch is flushed (the pool resets) and the set is taken once more. */
++    if (dp) dpt = vk_now_ms();
+     VkDescriptorSet set = vk_bat_alloc_set(split);
+     if (!set) {
+         s_bat.tot_setfail++;
+@@ -4985,7 +5268,17 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+         set = vk_bat_alloc_set(split);
+         if (!set) return -1;
+     }
++    if (dp) {
++        s_win.vd_alloc_ms += vk_now_ms() - dpt;
++        s_win.vd_sets++;
++        s_dpt.sets++;
++        dpt = vk_now_ms();
++    }
+     if (vk_bat_begin()) return -1;
++    if (dp) {
++        s_win.vd_res_ms += vk_now_ms() - dpt;
++        dpt = vk_now_ms();
++    }
+     /* Nothing below flushes: the space taken here stays valid until recorded. */
+     const VkDeviceSize voff = vk_bat_take(&s_bat.vcur, vbytes, 16);
+     memcpy((u8*)s_bat.vring.ptr + voff, vertices, (size_t)vbytes);
+@@ -4997,7 +5290,15 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     const VkDeviceSize ubase = vk_bat_take(&s_bat.ucur, ublk, s_g.ubo_align);
+     memcpy((u8*)s_bat.uring.ptr + ubase, s_g.ubo.ptr, (size_t)vs_rng);
+     memcpy((u8*)s_bat.uring.ptr + ubase + ps_rel, (u8*)s_g.ubo.ptr + s_g.ps_off, (size_t)ps_rng);
++    if (dp) {
++        s_win.vd_mem_ms += vk_now_ms() - dpt;
++        dpt = vk_now_ms();
++    }
+     vk_eng_write_descriptors_to(P, set, s_bat.uring.buf, ubase, ubase + ps_rel);
++    if (dp) {
++        s_win.vd_prep_ms += vk_now_ms() - dpt;
++        dpt = vk_now_ms();
++    }
+ 
+     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+@@ -5006,10 +5307,22 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+     for (u32 i = 0; i < n; i++)
+         vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    if (dp) {
++        s_win.vd_bar_ms += vk_now_ms() - dpt;
++        s_win.vd_bars++;
++        s_dpt.bars++;
++        dpt = vk_now_ms();
++    }
+     VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                   .renderPass = rp, .framebuffer = fb,
+                                   .renderArea = { { 0, 0 }, { w, h } } };
+     pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
++    if (dp) {
++        s_win.vd_rp_ms += vk_now_ms() - dpt;
++        s_win.vd_rpbegins++;
++        s_dpt.rpbeg++;
++        dpt = vk_now_ms();
++    }
+     pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+     VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+     if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
+@@ -5029,6 +5342,10 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
+     if (s_vk.depth_bounds_ok)
+         pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
++    if (dp) {
++        s_win.vd_bind_ms += vk_now_ms() - dpt;
++        dpt = vk_now_ms();
++    }
+     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              split ? s_e2.split_pipe_layout : s_g.pipe_layout,
+                              0, 1, &set, 0, NULL);
+@@ -5046,6 +5363,7 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+             pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
+     }
+     pvkCmdEndRenderPass(s_vk.cmd);
++    if (dp) s_win.vd_draw_ms += vk_now_ms() - dpt;
+     s_bat.ndraw++;
+     s_vk.frame_draws++;
+     if (vk_stats_on()) s_win.draws++;
+@@ -5169,7 +5487,22 @@ static void vk_eng_draw_stats(void* user, rsx_topology topology, const void* ver
+     }
+     t0 = vk_now_ms();
+     vk_eng_draw(user, topology, vertices, vertex_count, stride, indices, index_count);
+-    s_win.vrec_ms += vk_now_ms() - t0;
++    {
++        const double dt = vk_now_ms() - t0;
++        s_win.vrec_ms += dt;
++        if (vk_draw_phases_on()) {
++            const double us = dt * 1000.0;
++            u32 b = 0;
++            double lim = 1.0;
++            while (b < 15 && us >= lim) { lim *= 2.0; b++; }
++            s_win.vd_hist[b]++;
++            s_win.vd_hist_n++;
++            s_win.vd_draws++;
++            if (us > s_win.vd_max_us) s_win.vd_max_us = us;
++            s_dpt.draws++;
++            s_dpt.vrec_ms += dt;
++        }
++    }
+ }
+ 
+ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -5324,6 +5657,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+         vk_window_drop("the driver has no swapchain functions");
+     pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
+     vk_pipe_cache_create();
++    vk_gpu_time_init();              /* ps3recomp-lbp-metrics (PS3_VK_GPU_TIME=1) */
+ 
+     VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                     .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+@@ -5459,6 +5793,7 @@ void rsx_vulkan_backend_shutdown(void)
+         vk_destroy_image(&s_vk.color);
+         vk_destroy_buffer(&s_vk.vertices);
+         vk_destroy_buffer(&s_vk.readback);
++        if (s_vk.gpu_qp) pvkDestroyQueryPool(s_vk.device, s_vk.gpu_qp, NULL);
+         if (s_vk.fence) pvkDestroyFence(s_vk.device, s_vk.fence, NULL);
+         if (s_vk.pool)  pvkDestroyCommandPool(s_vk.device, s_vk.pool, NULL);
+         if (s_vk.pipe_cache) {
+diff --git a/runtime/diag/frametime.c b/runtime/diag/frametime.c
+new file mode 100644
+index 0000000..6cdf1b1
+--- /dev/null
++++ b/runtime/diag/frametime.c
+@@ -0,0 +1,301 @@
++/*
++ * ps3recomp - frame-time percentile diagnostics (ps3recomp-lbp-metrics).
++ * See frametime.h. Self-contained: only stdio/stdlib/string and __atomic
++ * builtins, so host fixtures can compile this file on its own.
++ */
++#include "frametime.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* ---- pure helpers -------------------------------------------------------- */
++
++void ft_sort_u32(uint32_t* v, uint32_t n)
++{
++    /* Shell sort: O(n log n) in practice, no recursion, no qsort callback;
++     * n is at most FT_WIN_RING (512) on the 1 Hz path. */
++    static const uint32_t gaps[] = { 701, 301, 132, 57, 23, 10, 4, 1 };
++    for (size_t g = 0; g < sizeof gaps / sizeof gaps[0]; g++) {
++        const uint32_t gap = gaps[g];
++        for (uint32_t i = gap; i < n; i++) {
++            const uint32_t x = v[i];
++            uint32_t j = i;
++            while (j >= gap && v[j - gap] > x) {
++                v[j] = v[j - gap];
++                j -= gap;
++            }
++            v[j] = x;
++        }
++    }
++}
++
++uint32_t ft_pct_sorted_u32(const uint32_t* sorted, uint32_t n, double p)
++{
++    if (!n) return 0;
++    const double idx = p * (double)(n - 1) + 0.5;
++    if (!(idx > 0.0)) return sorted[0];           /* also catches NaN -> 0 */
++    if (idx >= (double)(n - 1)) return sorted[n - 1];
++    return sorted[(uint32_t)idx];
++}
++
++void ft_stats_from_us(uint32_t* samples, uint32_t n, ft_stats* out)
++{
++    if (!out) return;
++    memset(out, 0, sizeof *out);
++    if (!n) return;
++    ft_sort_u32(samples, n);
++    out->n = n;
++    out->p50 = (double)ft_pct_sorted_u32(samples, n, 0.50) / 1000.0;
++    out->p95 = (double)ft_pct_sorted_u32(samples, n, 0.95) / 1000.0;
++    out->p99 = (double)ft_pct_sorted_u32(samples, n, 0.99) / 1000.0;
++    out->max = (double)samples[n - 1] / 1000.0;
++}
++
++void ft_hist_add_us(uint32_t* hist, uint32_t us)
++{
++    if (!hist) return;
++    uint32_t b = us / FT_HIST_US;
++    if (b > FT_HIST_N) b = FT_HIST_N;
++    hist[b]++;
++}
++
++void ft_hist_stats(const uint32_t* hist, uint32_t max_us, uint32_t n, ft_stats* out)
++{
++    if (!out) return;
++    memset(out, 0, sizeof *out);
++    if (!n || !hist) return;
++    out->n = n;
++    out->max = (double)max_us / 1000.0;
++    static const double ps[3] = { 0.50, 0.95, 0.99 };
++    double res[3] = { 0.0, 0.0, 0.0 };
++    for (int k = 0; k < 3; k++) {
++        const uint32_t rank = (uint32_t)(ps[k] * (double)(n - 1) + 0.5);
++        uint32_t cum = 0;
++        for (uint32_t b = 0; b <= FT_HIST_N; b++) {
++            cum += hist[b];
++            if (cum > rank) {
++                double ms;
++                if (b == FT_HIST_N) {
++                    ms = out->max;                /* overflow bucket: exact max */
++                } else {
++                    ms = ((double)b + 0.5) * ((double)FT_HIST_US / 1000.0);
++                    if (ms * 1000.0 > (double)max_us) ms = out->max;
++                }
++                res[k] = ms;
++                break;
++            }
++        }
++    }
++    out->p50 = res[0];
++    out->p95 = res[1];
++    out->p99 = res[2];
++}
++
++/* ---- Vulkan timestampValidBits wrap helpers ------------------------------ */
++
++uint64_t ft_ts_mask(uint32_t valid_bits)
++{
++    if (valid_bits >= 64u) return ~(uint64_t)0;
++    if (!valid_bits) return 0;
++    return ((uint64_t)1 << valid_bits) - 1u;
++}
++
++uint64_t ft_ts_delta(uint64_t t0, uint64_t t1, uint32_t valid_bits)
++{
++    const uint64_t mask = ft_ts_mask(valid_bits);
++    if (!mask) return 0;
++    return ((t1 & mask) - (t0 & mask)) & mask;
++}
++
++double ft_ts_delta_ms(uint64_t t0, uint64_t t1, uint32_t valid_bits,
++                      double ns_per_tick)
++{
++    if (!(ns_per_tick > 0.0)) return 0.0;
++    return (double)ft_ts_delta(t0, t1, valid_bits) * ns_per_tick / 1e6;
++}
++
++/* ---- state (single-process, relaxed atomics, no locks) ------------------- */
++
++typedef struct {
++    uint32_t ring[FT_WIN_RING];      /* last samples (us), written via relax atomics */
++    uint32_t ring_total;             /* count of samples ever recorded */
++    uint32_t hist[FT_HIST_N + 1];    /* whole-run FT_HIST_US buckets + overflow */
++    uint32_t hist_n;
++    uint32_t max_us;
++    uint64_t last_ns;                /* previous tick timestamp */
++    uint64_t first_ns;               /* first tick timestamp (for total uptime) */
++} ft_stream;
++
++static ft_stream s_ft[FT_STREAMS];
++static int s_ft_env = -1;
++static int s_ft_atexit;
++
++int frametime_enabled(void)
++{
++    if (s_ft_env < 0) {
++        const char* e = getenv("PS3_FRAMETIME");
++        s_ft_env = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return s_ft_env;
++}
++
++void frametime_init(void)
++{
++    if (!frametime_enabled()) return;
++    if (!s_ft_atexit) {
++        s_ft_atexit = 1;
++        atexit(frametime_print_total);
++    }
++}
++
++static void ft_max_cas(uint32_t* p, uint32_t v)
++{
++    uint32_t cur = __atomic_load_n(p, __ATOMIC_RELAXED);
++    while (v > cur &&
++           !__atomic_compare_exchange_n(p, &cur, v, 1,
++                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
++}
++
++static void ft_first_min_cas(uint64_t* p, uint64_t v)
++{
++    uint64_t cur = __atomic_load_n(p, __ATOMIC_RELAXED);
++    while ((cur == 0 || v < cur) &&
++           !__atomic_compare_exchange_n(p, &cur, v, 1,
++                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
++}
++
++static void ft_record_us(int s, uint32_t us)
++{
++    ft_stream* st = &s_ft[s];
++    const uint32_t idx =
++        __atomic_fetch_add(&st->ring_total, 1u, __ATOMIC_RELAXED);
++    __atomic_store_n(&st->ring[idx % FT_WIN_RING], us, __ATOMIC_RELAXED);
++    uint32_t b = us / FT_HIST_US;
++    if (b > FT_HIST_N) b = FT_HIST_N;
++    __atomic_fetch_add(&st->hist[b], 1u, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&st->hist_n, 1u, __ATOMIC_RELAXED);
++    ft_max_cas(&st->max_us, us);
++}
++
++static void ft_tick_ns(int s, uint64_t now_ns)
++{
++    if (!now_ns) return;
++    ft_stream* st = &s_ft[s];
++    uint64_t old = __atomic_load_n(&st->last_ns, __ATOMIC_RELAXED);
++    for (;;) {
++        /* A duplicate or backwards timestamp (clock reset / same instant)
++         * is ignored rather than corrupting the next interval. */
++        if (now_ns <= old && old != 0) break;
++        if (__atomic_compare_exchange_n(&st->last_ns, &old, now_ns, 1,
++                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++            if (old) {
++                uint64_t us = (now_ns - old + 500u) / 1000u;
++                if (us > 0xFFFFFFFFull) us = 0xFFFFFFFFull;
++                if (us) ft_record_us(s, (uint32_t)us);
++            }
++            break;
++        }
++    }
++    ft_first_min_cas(&st->first_ns, now_ns);
++}
++
++void frametime_frame_tick_ns(uint64_t now_ns)
++{
++    if (!frametime_enabled()) return;
++    ft_tick_ns(FT_FRAME, now_ns);
++}
++
++void frametime_game_tick_ns(uint64_t now_ns)
++{
++    if (!frametime_enabled()) return;
++    ft_tick_ns(FT_GAME, now_ns);
++}
++
++void frametime_gpu_sample_ms(double ms)
++{
++    if (!frametime_enabled() || !(ms > 0.0)) return;
++    uint64_t us = (uint64_t)(ms * 1000.0 + 0.5);
++    if (us > 0xFFFFFFFFull) us = 0xFFFFFFFFull;
++    if (us) ft_record_us(FT_GPU, (uint32_t)us);
++}
++
++/* ---- snapshots ----------------------------------------------------------- */
++
++void frametime_window_stats(ft_stats out[FT_STREAMS])
++{
++    if (!out) return;
++    for (int s = 0; s < FT_STREAMS; s++) {
++        memset(&out[s], 0, sizeof out[s]);
++        ft_stream* st = &s_ft[s];
++        const uint32_t total =
++            __atomic_load_n(&st->ring_total, __ATOMIC_RELAXED);
++        const uint32_t n = total < FT_WIN_RING ? total : FT_WIN_RING;
++        if (!n) continue;
++        uint32_t buf[FT_WIN_RING];
++        const uint32_t base = total - n;
++        for (uint32_t i = 0; i < n; i++)
++            buf[i] = __atomic_load_n(&st->ring[(base + i) % FT_WIN_RING],
++                                     __ATOMIC_RELAXED);
++        ft_stats_from_us(buf, n, &out[s]);
++    }
++}
++
++void frametime_run_stats(ft_stats out[FT_STREAMS])
++{
++    if (!out) return;
++    for (int s = 0; s < FT_STREAMS; s++) {
++        memset(&out[s], 0, sizeof out[s]);
++        ft_stream* st = &s_ft[s];
++        const uint32_t n = __atomic_load_n(&st->hist_n, __ATOMIC_RELAXED);
++        if (!n) continue;
++        uint32_t hist[FT_HIST_N + 1];
++        for (uint32_t b = 0; b <= FT_HIST_N; b++)
++            hist[b] = __atomic_load_n(&st->hist[b], __ATOMIC_RELAXED);
++        const uint32_t mx = __atomic_load_n(&st->max_us, __ATOMIC_RELAXED);
++        ft_hist_stats(hist, mx, n, &out[s]);
++    }
++}
++
++/* ---- printing ------------------------------------------------------------ */
++
++static void ft_print_one(FILE* f, const char* tag, const ft_stats* st)
++{
++    if (!st->n) {
++        fprintf(f, " %s(n=0)", tag);
++        return;
++    }
++    fprintf(f, " %s(n=%u p50=%.1f p95=%.1f p99=%.1f max=%.1f)",
++            tag, st->n, st->p50, st->p95, st->p99, st->max);
++}
++
++void frametime_print_window(double t_sec)
++{
++    if (!frametime_enabled()) return;
++    ft_stats st[FT_STREAMS];
++    frametime_window_stats(st);
++    if (!st[FT_FRAME].n && !st[FT_GAME].n && !st[FT_GPU].n) return;
++    fprintf(stderr, "[FRAMETIME] t=%.0fs", t_sec > 0.0 ? t_sec : 0.0);
++    ft_print_one(stderr, "fr", &st[FT_FRAME]);
++    ft_print_one(stderr, "game", &st[FT_GAME]);
++    if (st[FT_GPU].n) ft_print_one(stderr, "gpu", &st[FT_GPU]);
++    fputc('\n', stderr);
++}
++
++void frametime_print_total(void)
++{
++    if (!frametime_enabled()) return;
++    ft_stats st[FT_STREAMS];
++    frametime_run_stats(st);
++    if (!st[FT_FRAME].n && !st[FT_GAME].n && !st[FT_GPU].n) return;
++    const uint64_t f =
++        __atomic_load_n(&s_ft[FT_FRAME].first_ns, __ATOMIC_RELAXED);
++    const uint64_t l =
++        __atomic_load_n(&s_ft[FT_FRAME].last_ns, __ATOMIC_RELAXED);
++    const double t = (f && l > f) ? (double)(l - f) / 1e9 : 0.0;
++    fprintf(stderr, "[FRAMETIME][TOTAL] t=%.0fs", t);
++    ft_print_one(stderr, "fr", &st[FT_FRAME]);
++    ft_print_one(stderr, "game", &st[FT_GAME]);
++    if (st[FT_GPU].n) ft_print_one(stderr, "gpu", &st[FT_GPU]);
++    fputc('\n', stderr);
++}
+diff --git a/runtime/diag/frametime.h b/runtime/diag/frametime.h
+new file mode 100644
+index 0000000..503dc4d
+--- /dev/null
++++ b/runtime/diag/frametime.h
+@@ -0,0 +1,99 @@
++/*
++ * ps3recomp - frame-time percentile diagnostics (ps3recomp-lbp-metrics).
++ *
++ * PS3_FRAMETIME=1 (runtime default OFF; the Windows launcher turns it on)
++ * records frame-period samples from the existing pacing hooks and prints one
++ * compact [FRAMETIME] line per second on the existing 1 Hz reporter thread,
++ * plus one [FRAMETIME][TOTAL] whole-run line at exit:
++ *
++ *   fr   = frame (present/flip) interval: wall time between consecutive
++ *          presented guest frames (present_guest_frame, boot_main.cpp).
++ *   game = game-frame time: wall time between consecutive guest flip requests
++ *          (gcm_flip_request / cellGcmSetPrepareFlip, cellGcmSys.c), i.e. the
++ *          guest's own frame-to-frame cadence. It differs from fr when the
++ *          host present is delayed/dropped or presents outside a guest flip.
++ *   gpu  = GPU frame time (ms) from Vulkan timestamp queries
++ *          (PS3_VK_GPU_TIME=1, Vulkan backend only; field omitted when off).
++ *
++ * The 1 Hz line reports p50/p95/p99/max over a sliding window of the last
++ * FT_WIN_RING (512) samples per stream; [FRAMETIME][TOTAL] reports the same
++ * percentiles over the whole run (fixed 0.25 ms histogram + exact max).
++ *
++ * Off (default): frametime_enabled() is one cached int check, the hooks make
++ * no clock call and touch no state. No lock, no allocation, no new thread:
++ * writers use relaxed atomics, the 1 Hz reporter snapshots them.
++ */
++#ifndef PS3_FRAMETIME_H
++#define PS3_FRAMETIME_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Cached PS3_FRAMETIME check (non-empty value not starting with '0'). */
++int  frametime_enabled(void);
++/* Cache the knob; when on, arm the atexit [FRAMETIME][TOTAL] line. Call from
++ * main() before threads start. */
++void frametime_init(void);
++
++/* Sample sources. Callers test frametime_enabled() first so the clock read is
++ * skipped entirely when the knob is off. */
++void frametime_frame_tick_ns(uint64_t now_ns);  /* present/flip boundary */
++void frametime_game_tick_ns(uint64_t now_ns);   /* guest flip request */
++void frametime_gpu_sample_ms(double ms);        /* GPU frame time sample */
++
++/* 1 Hz reporter line ([FRAMETIME] t=<s> ...); t_sec = reporter uptime. */
++void frametime_print_window(double t_sec);
++/* Whole-run totals ([FRAMETIME][TOTAL] t=<s> ...); also the atexit handler. */
++void frametime_print_total(void);
++
++#define FT_WIN_RING 512
++#define FT_HIST_US  250    /* whole-run histogram bucket width (us) */
++#define FT_HIST_N   4096   /* buckets covering [0, 1024 ms) + 1 overflow at [N] */
++#define FT_STREAMS  3
++enum { FT_FRAME = 0, FT_GAME = 1, FT_GPU = 2 };
++
++typedef struct ft_stats {
++    uint32_t n;                 /* samples represented */
++    double p50, p95, p99, max;  /* milliseconds */
++} ft_stats;
++
++/* Sliding-window snapshot: percentiles over the last FT_WIN_RING samples. */
++void frametime_window_stats(ft_stats out[FT_STREAMS]);
++/* Whole-run snapshot: histogram percentiles + exact max. */
++void frametime_run_stats(ft_stats out[FT_STREAMS]);
++
++/* ---- pure helpers (no globals; host-tested by tools/test_frametime.py) --- */
++
++/* In-place shell sort of n uint32_t samples (ascending). */
++void ft_sort_u32(uint32_t* v, uint32_t n);
++/* Nearest-rank percentile of a sorted sample array (index round(p*(n-1)),
++ * the same rule the STATS v2 fp percentiles use); 0 for an empty array. */
++uint32_t ft_pct_sorted_u32(const uint32_t* sorted, uint32_t n, double p);
++/* Sort samples in microseconds and fill p50/p95/p99/max (ms). */
++void ft_stats_from_us(uint32_t* samples, uint32_t n, ft_stats* out);
++/* Add one sample (microseconds) to a FT_HIST_N+1 bucket histogram. */
++void ft_hist_add_us(uint32_t* hist, uint32_t us);
++/* Histogram percentiles (bucket centre, clamped to max_us; the overflow
++ * bucket [FT_HIST_N] reports max_us) and the exact max, as ms. */
++void ft_hist_stats(const uint32_t* hist, uint32_t max_us, uint32_t n, ft_stats* out);
++
++/* ---- Vulkan timestampValidBits wrap helpers (pure, host-testable) --------
++ * If timestampValidBits (bits) is not 64 the high bits of a timestamp are
++ * undefined and the counter wraps at 2^bits: mask both samples and take the
++ * delta modulo 2^bits. bits == 0 means no usable timestamps (mask/delta 0);
++ * bits >= 64 means a full 64-bit counter. */
++uint64_t ft_ts_mask(uint32_t valid_bits);
++uint64_t ft_ts_delta(uint64_t t0, uint64_t t1, uint32_t valid_bits);
++/* Delta in milliseconds given VkPhysicalDeviceLimits.timestampPeriod
++ * (ns per tick); 0.0 when valid_bits is 0 or ns_per_tick is not positive. */
++double ft_ts_delta_ms(uint64_t t0, uint64_t t1, uint32_t valid_bits,
++                      double ns_per_tick);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PS3_FRAMETIME_H */
+diff --git a/runtime/host/host_posix.c b/runtime/host/host_posix.c
+index 2aa47fc..103d764 100644
+--- a/runtime/host/host_posix.c
++++ b/runtime/host/host_posix.c
+@@ -74,6 +74,7 @@
+ 
+ #include "../syscalls/sys_ppu_thread.h"   /* --threads: the lv2 thread path */
+ #include "../../libs/audio/cellAudio.h"   /* --audio-pad: the SDL2 backends */
++#include "../diag/frametime.h"         /* ps3recomp-lbp-metrics: [FRAMETIME] lines */
+ #include "../../libs/input/cellPad.h"
+ 
+ #include <ps3emu/guest_call.h>
+@@ -1380,10 +1381,17 @@ int main(int argc, char** argv)
+ {
+     /* frames = 0 runs until the window is closed, which is what the .app
+      * bundle uses; a fixed count keeps the CI runs bounded. */
+-    int frames = 3, do_draw = 0, io_alias = 0;
++    int frames = 3, do_draw = 0, io_alias = 0, metrics_hold = 0;
++    frametime_init();   /* ps3recomp-lbp-metrics: arm atexit total when enabled */
+     for (int i = 1; i < argc; i++) {
+         if (strncmp(argv[i], "--frames=", 9) == 0) frames = atoi(argv[i] + 9);
+         else if (strcmp(argv[i], "--draw") == 0)   do_draw = 1;
++        /* ps3recomp-lbp-metrics runtime gate (ctest vk_host_metrics): after the
++         * flip loop wait >1 s, present once more so the 1 Hz [RSX vulkan]
++         * [STATS]/[DRAW] window emits on the backend, then print one
++         * [FRAMETIME] window line (this harness has no 1 Hz reporter thread;
++         * [FRAMETIME][TOTAL] follows from atexit). */
++        else if (strcmp(argv[i], "--metrics-hold") == 0) metrics_hold = 1;
+         /* --threads: no graphics at all, just the lv2 thread path. */
+         else if (strcmp(argv[i], "--threads") == 0) {
+             vm_base = host_vm_alloc();
+@@ -1573,7 +1581,21 @@ int main(int argc, char** argv)
+     }
+     printf("[host] presented %d frame(s)\n", presented);
+ 
++    /* Capture the verdict inputs BEFORE --metrics-hold's extra present: a
++     * present with no new draw resets the draw engine's last_guest_draws to
++     * 0 (eng_present), which would false-fail the guest-program check below.
++     * Keeps the harness exit code and its OK/MISMATCH/NONE verdict intact
++     * when the hold present is used to flush the 1 Hz stats window. */
+     u32 back = host_backend_center();
++    u32 gd_verdict = host_backend_guest_draws();
++
++    if (metrics_hold) {
++        const struct timespec ts = { 1, 150000000L };  /* 1.15 s */
++        nanosleep(&ts, NULL);
++        host_backend_present();
++        if (frametime_enabled()) frametime_print_window(1.0);
++    }
++
+     int rc = (got == clear_expect) ? 0 : 2;
+     if (back) {
+         /* Headless: the drawable is ours, so verify what actually landed.
+@@ -1647,7 +1669,7 @@ int main(int argc, char** argv)
+          * catches, but one that ran the vertex program and dropped the
+          * fragment program to a passthrough would also be blue -- so ask
+          * the backend which path the draw took as well. */
+-        u32 gd = host_backend_guest_draws();
++        u32 gd = gd_verdict;
+         printf("[host] draws through guest programs: %u %s\n", gd, gd ? "OK" : "NONE");
+         if (!gd) rc = 4;
+     }
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 4bb49aa..ecedfb9 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -45,6 +45,7 @@
+ #include <stdlib.h>
+ #include "../../ps3_log.h"
+ #include "../../diag/pace_stats.h"          /* PS3_PACE_STATS=1 counters */
++#include "../../diag/frametime.h"           /* PS3_FRAMETIME=1 percentiles (metrics) */
+ #include "../../diag/hostprof.h"             /* PS3_HOSTPROF=1 second-wave profiler */
+ #include "../../platform/ps3_thread_prof.h"  /* PS3_THREAD_PROF=1 registry */
+ #include "../../spu/spu_job_prof.h"          /* PS3_SPUJOB_PROF=1 counters */
+@@ -769,6 +770,9 @@ static void present_guest_frame(void)
+      * volatile ++, which is neither atomic nor a fence on arm64. */
+     InterlockedIncrement(&g_frames_presented);
+     if (pace_stats_enabled()) pace_stats_add(PACE_PRESENT, 1);
++    /* ps3recomp-lbp-metrics: frame (present/flip) interval sample; one cached
++     * int check and no clock read while PS3_FRAMETIME is off. */
++    if (frametime_enabled()) frametime_frame_tick_ns(ps3_qpc_us() * 1000ull);
+ }
+ 
+ /* ---- Guest-PC sampling profiler (PS3_GUEST_PROF=1) -----------------------
+@@ -929,6 +933,7 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+     const int spuj_on = ps3_env_flag_on("PS3_SPUJOB_PROF");
+     const int hp_on   = hostprof_enabled();
+     const int hp_hz   = hp_on ? hostprof_gprof_hz() : 0;
++    const int ft_on   = frametime_enabled();   /* ps3recomp-lbp-metrics */
+     struct Site { uint32_t tid, cia; uint32_t hits; };
+     static Site sites[256];
+     int nsites = 0;
+@@ -1092,6 +1097,14 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+               pace_prev = cur;
+               pace_frames = fr;
+             }
++            if (ft_on) {
++              /* [FRAMETIME]: p50/p95/p99/max of the frame (present/flip)
++               * interval and of game-frame time (guest flip requests) over a
++               * sliding window of the last 512 samples; the gpu(...) field is
++               * present only when PS3_VK_GPU_TIME=1 produced samples. Whole-run
++               * totals print once at exit as [FRAMETIME][TOTAL]. */
++              frametime_print_window(t_sec);
++            }
+             if (th_on) {
+               /* [THREADS]: one summary + up to PS3_THREADS_MAX rows (default
+                * 48, clamped 1..128; spumon). ALL live registered threads are
+@@ -2478,6 +2491,8 @@ int main(int argc, char** argv)
+     /* spumon B2: initialise the cached PS3_HOSTPROF flag once at startup
+      * before any worker thread tests it inline via hostprof_is_on(). */
+     (void)hostprof_enabled();
++    /* ps3recomp-lbp-metrics: cache PS3_FRAMETIME and arm the atexit total line. */
++    frametime_init();
+     /* ps3recomp-lbp-paceknobs: print the active frame-pacing experiment knob
+      * settings once at startup, but ONLY when at least one knob is non-default
+      * or PS3_PACE_STATS is on, so a run with nothing set keeps the exact old
+@@ -2636,7 +2651,7 @@ int main(int argc, char** argv)
+     CreateThread(NULL, 4u * 1024 * 1024, vblank_ticker, NULL, 0, NULL);
+     if (ps3_env_flag_on("PS3_GUEST_PROF") || ps3_env_flag_on("PS3_PACE_STATS") ||
+         ps3_env_flag_on("PS3_THREAD_PROF") || ps3_env_flag_on("PS3_SPUJOB_PROF") ||
+-        hostprof_enabled())
++        hostprof_enabled() || frametime_enabled())
+         CreateThread(NULL, 0, guest_prof_thread, NULL, 0, NULL);
+ #ifdef _WIN32
+     CreateThread(NULL, 0, hang_watchdog, NULL, 0, NULL);
+diff --git a/tools/test_frametime.py b/tools/test_frametime.py
+new file mode 100644
+index 0000000..f784c79
+--- /dev/null
++++ b/tools/test_frametime.py
+@@ -0,0 +1,322 @@
++#!/usr/bin/env python3
++"""Synthetic checks for ps3recomp-lbp-metrics (runtime/diag/frametime.[ch]).
++
++Compiles the real frametime.c into a small host program (no game data, no
++GPU, no threads) and drives it directly:
++  * pure percentile logic: shell sort, nearest-rank p50/p95/p99 (same
++    round(p*(n-1)) rule as the STATS v2 fp percentiles), max, empty/single
++    inputs, exact values on known sample sets;
++  * histogram helpers: bucket mapping and overflow, bucket-centre
++    percentiles within one bucket width, exact max, overflow -> max;
++  * state OFF (PS3_FRAMETIME unset/0): enabled()==0, every hook is a no-op
++    (window and run snapshots all n=0) and nothing is printed;
++  * state ON (PS3_FRAMETIME=1): frame/game interval ticks from synthetic
++    nanosecond timestamps, GPU samples, sliding-window snapshot over the last
++    FT_WIN_RING (512) samples (ring wrap: older samples dropped), whole-run
++    snapshot counts every sample with exact max, and the 1 Hz [FRAMETIME] /
++    atexit [FRAMETIME][TOTAL] line shapes.
++"""
++import os
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic frametime fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++CC = os.environ.get('CC')
++if not CC:
++    for cand in ('cc', 'gcc', 'clang'):
++        found = shutil.which(cand)
++        if found:
++            CC = found
++            break
++if not CC:
++    print('SKIP: no C compiler')
++    raise SystemExit(0)
++
++HARNESS = r'''
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include "frametime.h"
++
++static int fails;
++#define CHECK(c) do { if (!(c)) { \
++    fprintf(stderr, "FAIL: %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
++#define NEAR(a, b, tol) (((a) - (b) < (tol)) && ((b) - (a) < (tol)))
++
++static void check_sort_pct(void)
++{
++    uint32_t v[8] = { 5000, 1000, 4000, 2000, 3000, 1000, 8000, 3000 };
++    ft_sort_u32(v, 8);
++    for (int i = 1; i < 8; i++) CHECK(v[i - 1] <= v[i]);
++    CHECK(v[0] == 1000 && v[7] == 8000);
++    CHECK(ft_pct_sorted_u32(v, 0, 0.5) == 0);
++    CHECK(ft_pct_sorted_u32(v, 1, 0.95) == 1000);
++    /* sorted 1..100 ms: nearest-rank indices round(p*(n-1)) */
++    uint32_t s[100];
++    for (uint32_t i = 0; i < 100; i++) s[i] = (i + 1) * 1000u;
++    CHECK(ft_pct_sorted_u32(s, 100, 0.50) == 51000);
++    CHECK(ft_pct_sorted_u32(s, 100, 0.95) == 95000);
++    CHECK(ft_pct_sorted_u32(s, 100, 0.99) == 99000);
++    /* same rule as the vk_pct() in rsx_vulkan_backend.c for n=512 */
++    uint32_t big[512];
++    for (uint32_t i = 0; i < 512; i++) big[i] = i;
++    CHECK(ft_pct_sorted_u32(big, 512, 0.50) == (uint32_t)(0.50 * 511.0 + 0.5));
++    CHECK(ft_pct_sorted_u32(big, 512, 0.95) == (uint32_t)(0.95 * 511.0 + 0.5));
++    CHECK(ft_pct_sorted_u32(big, 512, 0.99) == (uint32_t)(0.99 * 511.0 + 0.5));
++}
++
++static void check_stats_from_us(void)
++{
++    ft_stats st;
++    uint32_t v[5] = { 5000, 1000, 4000, 2000, 3000 };
++    ft_stats_from_us(v, 5, &st);
++    CHECK(v[0] == 1000 && v[4] == 5000);      /* sorted in place */
++    CHECK(st.n == 5);
++    CHECK(st.p50 == 3.0 && st.p95 == 5.0 && st.p99 == 5.0 && st.max == 5.0);
++    ft_stats_from_us(v, 0, &st);
++    CHECK(st.n == 0 && st.p50 == 0.0 && st.max == 0.0);
++    uint32_t one[1] = { 33333 };
++    ft_stats_from_us(one, 1, &st);
++    CHECK(st.n == 1 && st.p50 == 33.333 && st.p99 == 33.333);
++}
++
++static void check_hist(void)
++{
++    uint32_t h[FT_HIST_N + 1];
++    ft_stats st;
++    memset(h, 0, sizeof h);
++    ft_hist_stats(h, 0, 0, &st);
++    CHECK(st.n == 0 && st.p50 == 0.0 && st.max == 0.0);
++
++    memset(h, 0, sizeof h);
++    ft_hist_add_us(h, 33000); ft_hist_add_us(h, 33000); ft_hist_add_us(h, 34000);
++    ft_hist_stats(h, 34000, 3, &st);
++    CHECK(st.n == 3);
++    CHECK(st.max == 34.0);
++    CHECK(NEAR(st.p50, 33.0, 0.20));          /* bucket centre 33.125 */
++    CHECK(st.p95 == 34.0 && st.p99 == 34.0);  /* clamped to exact max */
++
++    /* bucket edges: 250 us buckets, [0, 1024 ms) then overflow at FT_HIST_N */
++    memset(h, 0, sizeof h);
++    ft_hist_add_us(h, 0); ft_hist_add_us(h, 249); ft_hist_add_us(h, 250);
++    CHECK(h[0] == 2 && h[1] == 1);
++    memset(h, 0, sizeof h);
++    ft_hist_add_us(h, 1023750u);              /* 1023.75 ms -> index 4095 */
++    CHECK(h[FT_HIST_N - 1] == 1);
++    ft_hist_add_us(h, 1023751u); ft_hist_add_us(h, 1023752u); /* bucket 4095 */
++    CHECK(h[FT_HIST_N - 1] == 3);
++    ft_hist_add_us(h, 1024000u);              /* 1024 ms -> overflow */
++    ft_hist_add_us(h, 5000000u);              /* 5000 ms -> overflow */
++    CHECK(h[FT_HIST_N] == 2);
++    ft_hist_stats(h, 5000000u, 5, &st);
++    CHECK(st.n == 5 && st.max == 5000.0);
++    CHECK(st.p50 > 1023.0 && st.p50 <= 1024.0); /* last bucket centre */
++    CHECK(st.p95 == 5000.0 && st.p99 == 5000.0); /* overflow -> exact max */
++
++    memset(h, 0, sizeof h);
++    ft_hist_add_us(h, 5000000u);
++    ft_hist_stats(h, 5000000u, 1, &st);
++    CHECK(st.p50 == 5000.0 && st.max == 5000.0);
++    memset(h, 0, sizeof h);
++    ft_hist_add_us(h, 0xFFFFFFFFu);
++    CHECK(h[FT_HIST_N] == 1);
++}
++
++static void check_ts_wrap(void)
++{
++    /* timestampValidBits masking/wrap: bits >= 64 is a plain 64-bit delta;
++     * bits < 64 masks both samples and subtracts modulo 2^bits; bits 0 = off. */
++    CHECK(ft_ts_mask(64) == ~(uint64_t)0);
++    CHECK(ft_ts_mask(80) == ~(uint64_t)0);
++    CHECK(ft_ts_mask(0) == 0);
++    CHECK(ft_ts_mask(1) == 1);
++    CHECK(ft_ts_mask(32) == 0xFFFFFFFFull);
++    CHECK(ft_ts_mask(48) == 0xFFFFFFFFFFFFull);
++    CHECK(ft_ts_mask(36) == 0xFFFFFFFFFull);
++
++    /* 64-bit: ordinary and large deltas, high bits significant */
++    CHECK(ft_ts_delta(1000, 1250, 64) == 250);
++    CHECK(ft_ts_delta(0xFFFFFFFFFFFFFF00ull, 0x0000000000000100ull, 64)
++          == 0x200ull);   /* unsigned 64-bit wrap (not expected in practice) */
++    CHECK(ft_ts_delta(500, 500, 64) == 0);
++
++    /* 48 bits: counter wraps at 2^48; high garbage bits are undefined */
++    const uint64_t m48 = (1ull << 48) - 1;
++    CHECK(ft_ts_delta(m48 - 4, 5, 48) == 10);
++    CHECK(ft_ts_delta(0xABCD000000000100ull, 0x1234000000000180ull, 48) == 0x80);
++    CHECK(ft_ts_delta(m48, 0, 48) == 1);
++
++    /* 36 bits (a common GPU valid-bits value): wrap and normal cases */
++    const uint64_t m36 = (1ull << 36) - 1;
++    CHECK(ft_ts_delta(m36 - 9, 6, 36) == 16);
++    CHECK(ft_ts_delta(m36, 0, 36) == 1);
++    CHECK(ft_ts_delta(123456, 123556, 36) == 100);
++    /* garbage above bit 36 must be masked away on both samples */
++    CHECK(ft_ts_delta((0xEC0Full << 36) | 1000, (0x0BEEull << 36) | 1100, 36)
++          == 100);
++    /* a timestamp that wrapped and carries garbage in its top bits */
++    CHECK(ft_ts_delta(m36 - 3, (0xAAAull << 36) | 4, 36) == 8);
++
++    /* 32 bits (wrap at 2^32) and 24 bits */
++    CHECK(ft_ts_delta(0xFFFFFFF0ull, 0x00000010ull, 32) == 32);
++    CHECK(ft_ts_delta(0xFFFFFFull, 0x000001ull, 24) == 2);
++    /* 0 valid bits: usable timestamps disabled -> delta/mask 0 */
++    CHECK(ft_ts_mask(0) == 0 && ft_ts_delta(5, 9, 0) == 0);
++    CHECK(ft_ts_delta_ms(5, 9, 0, 1.0) == 0.0);
++
++    /* ms conversion: timestampPeriod (ns/tick) 1.0, 20.0, 1000.0 */
++    CHECK(ft_ts_delta_ms(1000, 2000, 64, 1.0) == 0.001);
++    CHECK(NEAR(ft_ts_delta_ms(0, 50000, 64, 20.0), 1.0, 1e-12));
++    CHECK(ft_ts_delta_ms(0, 50000, 64, 1000.0) == 50.0);
++    CHECK(NEAR(ft_ts_delta_ms(m48 - 9, 1, 48, 4.0), 44.0 / 1e6, 1e-15));
++    CHECK(ft_ts_delta_ms(0, 100, 64, 0.0) == 0.0);
++    CHECK(ft_ts_delta_ms(0, 100, 64, -1.0) == 0.0);
++}
++
++static void check_off(void)
++{
++    frametime_frame_tick_ns(1000000000ull);
++    frametime_frame_tick_ns(1030000000ull);
++    frametime_game_tick_ns(1000000000ull);
++    frametime_game_tick_ns(1025000000ull);
++    frametime_gpu_sample_ms(2.5);
++    ft_stats w[FT_STREAMS], r[FT_STREAMS];
++    frametime_window_stats(w);
++    frametime_run_stats(r);
++    for (int s = 0; s < FT_STREAMS; s++) {
++        CHECK(w[s].n == 0 && w[s].max == 0.0);
++        CHECK(r[s].n == 0 && r[s].max == 0.0);
++    }
++    frametime_print_window(1.0);
++    frametime_print_total();
++    CHECK(frametime_enabled() == 0);
++    CHECK(fails == 0);
++    printf("OFF PASS\n");
++}
++
++static void tick_at(int stream, uint64_t* t, uint64_t dt_ns)
++{
++    *t += dt_ns;
++    if (stream == FT_FRAME) frametime_frame_tick_ns(*t);
++    else                    frametime_game_tick_ns(*t);
++}
++
++static void check_on(void)
++{
++    CHECK(frametime_enabled() == 1);
++    frametime_init();
++    /* frame: first tick establishes the boundary (no sample); 600 samples:
++     * 2 x 100 ms hitches followed by 598 x 20 ms. The sliding window of the
++     * last 512 samples is the exact 20 ms tail, while the whole-run max is
++     * 100 ms and p50/p95/p99 are still the 20 ms body (< 1% hitches). */
++    uint64_t tf = 1000000000ull;
++    frametime_frame_tick_ns(tf);
++    for (int i = 0; i < 2; i++) tick_at(FT_FRAME, &tf, 100000000ull);
++    for (int i = 0; i < 598; i++) tick_at(FT_FRAME, &tf, 20000000ull);
++    /* game: 600 ticks of 25 ms */
++    uint64_t tg = 2000000000ull;
++    frametime_game_tick_ns(tg);
++    for (int i = 0; i < 600; i++) tick_at(FT_GAME, &tg, 25000000ull);
++    /* gpu: 299 samples of 2 ms + one 5 ms */
++    for (int i = 0; i < 299; i++) frametime_gpu_sample_ms(2.0);
++    frametime_gpu_sample_ms(5.0);
++    /* a backwards/duplicate timestamp is ignored, not recorded */
++    frametime_frame_tick_ns(tf - 1000000ull);
++    frametime_frame_tick_ns(tf);
++
++    ft_stats w[FT_STREAMS], r[FT_STREAMS];
++    frametime_window_stats(w);
++    frametime_run_stats(r);
++    CHECK(w[FT_FRAME].n == FT_WIN_RING);
++    CHECK(w[FT_FRAME].p50 == 20.0 && w[FT_FRAME].p95 == 20.0);
++    CHECK(w[FT_FRAME].p99 == 20.0 && w[FT_FRAME].max == 20.0);
++    CHECK(w[FT_GAME].n == FT_WIN_RING);
++    CHECK(w[FT_GAME].p50 == 25.0 && w[FT_GAME].max == 25.0);
++    CHECK(w[FT_GPU].n == 300);
++    CHECK(w[FT_GPU].p50 == 2.0 && w[FT_GPU].p99 == 2.0 && w[FT_GPU].max == 5.0);
++
++    CHECK(r[FT_FRAME].n == 600 && r[FT_FRAME].max == 100.0);
++    CHECK(NEAR(r[FT_FRAME].p50, 20.0, 0.13));
++    CHECK(NEAR(r[FT_FRAME].p99, 20.0, 0.13));
++    CHECK(r[FT_GAME].n == 600 && r[FT_GAME].max == 25.0);
++    CHECK(NEAR(r[FT_GAME].p50, 25.0, 0.13));
++    CHECK(r[FT_GPU].n == 300 && r[FT_GPU].max == 5.0);
++    CHECK(NEAR(r[FT_GPU].p50, 2.0, 0.13));
++    CHECK(NEAR(r[FT_GPU].p99, 2.0, 0.13));
++
++    frametime_print_window(12.0);
++    frametime_print_total();   /* also runs again from atexit() at process exit */
++    CHECK(fails == 0);
++    printf("ON PASS\n");
++}
++
++int main(int argc, char** argv)
++{
++    check_sort_pct();
++    check_stats_from_us();
++    check_hist();
++    check_ts_wrap();
++    if (argc > 1 && strcmp(argv[1], "off") == 0) check_off();
++    else if (argc > 1 && strcmp(argv[1], "on") == 0) check_on();
++    else { fprintf(stderr, "usage: %s off|on\n", argv[0]); return 2; }
++    if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
++    return 0;
++}
++'''
++
++with tempfile.TemporaryDirectory(prefix='ps3-frametime-') as tmp:
++    tmp = Path(tmp)
++    (tmp / 'harness.c').write_text(HARNESS, encoding='utf-8')
++    binary = tmp / 'test_frametime'
++    cmd = [CC, '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
++           '-I' + str(ROOT / 'runtime' / 'diag'),
++           str(tmp / 'harness.c'),
++           str(ROOT / 'runtime' / 'diag' / 'frametime.c'),
++           '-o', str(binary)]
++    subprocess.run(cmd, check=True)
++
++    def run(mode, extra_env):
++        env = {k: v for k, v in os.environ.items()
++               if k not in ('PS3_FRAMETIME',)}
++        env.update(extra_env)
++        return subprocess.run([str(binary), mode], env=env,
++                              capture_output=True, text=True, check=True)
++
++    # OFF: unset and explicit 0 both leave the hooks inert and print nothing
++    for extra in ({}, {'PS3_FRAMETIME': '0'}):
++        r = run('off', extra)
++        assert 'OFF PASS' in r.stdout, r
++        assert '[FRAMETIME]' not in r.stderr, r.stderr
++    print('frametime off: PASS')
++
++    # ON: line shapes, sliding window vs run totals, atexit total
++    r = run('on', {'PS3_FRAMETIME': '1'})
++    assert 'ON PASS' in r.stdout, r
++    err = r.stderr
++    lines = [l for l in err.splitlines() if l.startswith('[FRAMETIME]')]
++    win = [l for l in lines if l.startswith('[FRAMETIME] t=')]
++    tot = [l for l in lines if l.startswith('[FRAMETIME][TOTAL]')]
++    assert len(win) == 1, lines
++    assert len(tot) >= 2, lines            # explicit call + atexit handler
++    w = win[0]
++    assert r'fr(n=512 p50=20.0 p95=20.0 p99=20.0 max=20.0)' in w, w
++    assert r'game(n=512 p50=25.0 p95=25.0 p99=25.0 max=25.0)' in w, w
++    assert re.search(r'gpu\(n=300 p50=2\.0 p95=2\.0 p99=2\.0 max=5\.0\)', w), w
++    assert w.startswith('[FRAMETIME] t=12s'), w
++    t = tot[0]
++    assert t.startswith('[FRAMETIME][TOTAL] t=12s'), t
++    m = re.search(r'fr\(n=600 p50=20\.\d p95=20\.\d p99=20\.\d max=100\.0\)', t)
++    assert m, t
++    assert re.search(r'game\(n=600 p50=25\.\d p95=25\.\d p99=25\.\d max=25\.0\)', t), t
++    assert re.search(r'gpu\(n=300 p50=2\.\d p95=2\.\d p99=2\.\d max=5\.0\)', t), t
++    print('frametime on: PASS')
++
++print('PASS: frametime synthetic checks')
+diff --git a/tools/test_gcm_map_flags.py b/tools/test_gcm_map_flags.py
+index 19707c7..9df4cae 100644
+--- a/tools/test_gcm_map_flags.py
++++ b/tools/test_gcm_map_flags.py
+@@ -22,6 +22,8 @@ with tempfile.TemporaryDirectory(prefix='gcm-map-flags-') as tmp:
+         str(root/'tests/test_gcm_map_flags.c'),
+         # ps3recomp-lbp-diagcounters: cellGcmSys.c hooks (gc-sections drops them
+         # for this mapping-only fixture, but link the counter TU anyway).
+-        str(root/'runtime/diag/pace_stats.c'),*linker,'-o',str(binary)],check=True)
++        str(root/'runtime/diag/pace_stats.c'),
++        # ps3recomp-lbp-metrics: cellGcmSys.c frametime hooks (same reason).
++        str(root/'runtime/diag/frametime.c'),*linker,'-o',str(binary)],check=True)
+     subprocess.run([str(binary)],check=True,timeout=10,
+         env={k:v for k,v in os.environ.items() if not k.startswith('A2O_')})

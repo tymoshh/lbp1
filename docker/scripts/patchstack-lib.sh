@@ -91,7 +91,10 @@ patchstack_patch_targets() {
 # the spu_fmod_lift.c/context/interp/lifter patterns below (after the patch 32
 # spumon / 33 lsnoprobe ones). Slot 39 fmodreplay adds the GET-replay +
 # RdDec/EventStat channel-replay + dump-limit markers in spu_fmod_lift.c/.h,
-# spu_dma.h and spu_channels.c.
+# spu_dma.h and spu_channels.c. Slot 45 usleepprecise adds tools/
+# test_usleep_precise.py + tests/test_usleep_precise.c plus the
+# PS3_USLEEP_PRECISE / sleep_precise_timer / sleep_precise_posix / o1000p99
+# markers in runtime/syscalls/sys_timer.c.
 patchstack_verify_sentinels() {
   local base="$1" fail=0 f fpath pat
   for f in libs/video/rsx_shader_cache.c \
@@ -116,7 +119,13 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_spu_fp_diff.c \
            tools/test_spuchan.py \
            runtime/spu/tests/test_spu_spuchan.c \
-           libs/video/tests/test_vk_batch_stream.c; do
+           libs/video/tests/test_vk_batch_stream.c \
+           libs/video/tests/test_vk_batch_stress.c \
+           runtime/diag/frametime.c \
+           runtime/diag/frametime.h \
+           tools/test_frametime.py \
+           tools/test_usleep_precise.py \
+           tests/test_usleep_precise.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -237,9 +246,47 @@ patchstack_verify_sentinels() {
              "bad_reg < 0:runtime/spu/spu_fmod_lift.c" \
              "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c" \
              "PS3RECOMP_VK_BATCH_FAST:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_BATCH_CACHE_SETS:libs/video/rsx_vulkan_backend.c" \
              "vk_bat_close_pass:libs/video/rsx_vulkan_backend.c" \
              "vk_bat_draw_samples_attachment:libs/video/rsx_vulkan_backend.c" \
-             "test_vk_batch_stream:CMakeLists.txt"; do
+             "vk_bat_check_closed:libs/video/rsx_vulkan_backend.c" \
+             "vk_bat_desc_key_equal:libs/video/rsx_vulkan_backend.c" \
+             "bad_open=%llu:libs/video/rsx_vulkan_backend.c" \
+             "bad_cache=%llu:libs/video/rsx_vulkan_backend.c" \
+             "test_vk_batch_stream:CMakeLists.txt" \
+             "test_vk_batch_stress:CMakeLists.txt" \
+             "depthsnap colorsnap depthtex rtt mrt cube:CMakeLists.txt" \
+             "PS3_FRAMETIME:runtime/diag/frametime.c" \
+             "[FRAMETIME]:runtime/diag/frametime.c" \
+             "frametime_print_total:runtime/diag/frametime.c" \
+             "ft_hist_stats:runtime/diag/frametime.c" \
+             "frametime_frame_tick_ns:runtime/ppu/tests/boot_main.cpp" \
+             "frametime_init:runtime/ppu/tests/boot_main.cpp" \
+             "frametime_game_tick_ns:libs/video/cellGcmSys.c" \
+             "PS3_VK_GPU_TIME:libs/video/rsx_vulkan_backend.c" \
+             "vk_gpu_ts_begin:libs/video/rsx_vulkan_backend.c" \
+             "vk_gpu_resolve_after_wait:libs/video/rsx_vulkan_backend.c" \
+             "frametime_gpu_sample_ms:libs/video/rsx_vulkan_backend.c" \
+             "gpu_ts_bits:libs/video/rsx_vulkan_backend.c" \
+             "ft_ts_delta_ms:libs/video/rsx_vulkan_backend.c" \
+             "PS3_VK_DRAW_PHASES:libs/video/rsx_vulkan_backend.c" \
+             "[RSX vulkan][DRAW]:libs/video/rsx_vulkan_backend.c" \
+             "vd_res_ms:libs/video/rsx_vulkan_backend.c" \
+             "vk_hist_pct:libs/video/rsx_vulkan_backend.c" \
+             "vk_draw_phase_print_total:libs/video/rsx_vulkan_backend.c" \
+             "vd_dchit:libs/video/rsx_vulkan_backend.c" \
+             "frametime.c:tools/test_gcm_map_flags.py" \
+             "ft_ts_delta:runtime/diag/frametime.c" \
+             "ft_ts_mask:runtime/diag/frametime.h" \
+             "--metrics-hold:runtime/host/host_posix.c" \
+             "frametime_print_window:runtime/host/host_posix.c" \
+             "gd_verdict:runtime/host/host_posix.c" \
+             "vk_host_metrics:CMakeLists.txt" \
+             "FAIL_REGULAR_EXPRESSION:CMakeLists.txt" \
+             "PS3_USLEEP_PRECISE:runtime/syscalls/sys_timer.c" \
+             "sleep_precise_timer:runtime/syscalls/sys_timer.c" \
+             "sleep_precise_posix:runtime/syscalls/sys_timer.c" \
+             "o1000p99:runtime/syscalls/sys_timer.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

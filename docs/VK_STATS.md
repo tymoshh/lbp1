@@ -205,6 +205,8 @@ Environment knobs (read once, at the first engine draw or the first join op):
 | `PS3RECOMP_VK_BATCH_MAX_DRAWS` | 4096 | draws per batch (1..4096) |
 | `PS3RECOMP_VK_BATCH_POOL_SETS` | `MAX_DRAWS` | descriptor sets in the batch pool |
 | `PS3RECOMP_VK_BATCH_RETIRE_KB` | 262144 | staging memory kept for the retire list before a flush |
+| `PS3RECOMP_VK_BATCH_FAST` | `0` | `1` = per-draw fast path (cached descriptor sets, persistent render pass, bind elision; patch 44) |
+| `PS3RECOMP_VK_BATCH_CACHE_SETS` | 256 | fast descriptor-cache capacity (power of two 2..256; small values exercise the full-table flush path) |
 
 Threading note: the batch is owned by the backend's one driving thread (the
 vblank/present ticker); no lock. See the comment above `s_bat` in
@@ -306,20 +308,34 @@ test plus owner runs on Windows with the launcher env.
 Default OFF; requires the patch-16 `PS3RECOMP_VK_BATCH` master (default ON).
 With `PS3RECOMP_VK_BATCH_FAST=1`, consecutive batched engine draws reuse cached
 descriptor sets (dynamic UBO offsets, bounded table keyed on resolved
-views/samplers/ranges, never rewritten while in flight), keep one render pass
-open across same-target draws (closed before every non-draw command, snapshot,
-readback, upload, clear, present and feedback draw), and elide unchanged
-pipeline/viewport/scissor/stencil-reference/depth-bounds binds. With the knob
-off the old per-draw command sequence runs (only the UBO binding type is
-dynamic). All sets still get the same ordering barriers at pass open.
+views/samplers/UBO/ranges with a full resolved-field compare on a hash match,
+never rewritten while in flight), keep one render pass open across same-target
+draws (closed before every non-draw command, snapshot, readback, upload,
+clear, present and feedback draw), and elide unchanged pipeline / viewport /
+scissor / stencil-reference / depth-bounds binds. With the knob off the old
+per-draw command sequence runs (only the UBO binding type is dynamic).
+Each new render pass still gets the ordering ALL_COMMANDS memory barrier and
+per-target image barriers at pass open (not per draw/set).
 
 With `PS3RECOMP_VK_STATS=1`, the shutdown `[RSX vulkan][BATCH]` line now ends
-with ` fast=0|1 sets=N dchit=N dcmiss=N rpbeg=N bars=N`: batched-path
-descriptor-set allocations, fast descriptor-cache hits/misses, render-pass
-begins and barrier-batch counts (OFF: `fast=0 dchit=0 dcmiss=0 sets=rpbeg=bars=draws`;
-ON: `fast=1`, fewer sets/passes/bars and `dchit+dcmiss=draws`). Per-draw
-sub-timers stay patch 43's `PS3_VK_DRAW_PHASES=1` / `[RSX vulkan][DRAW]` line
-(untouched here; add `dchit/dcmiss` there after patch 43 is on main if
-wanted). `make linux-vk-patched` runs the `vk_batch_stream` ctest which A/Bs
-OFF vs ON on lavapipe and checks the final frame, a mid-stream readback and
-these counters. NVIDIA/RTX speedup is not measured by that test.
+with ` fast=0|1 sets=N dchit=N dcmiss=N rpbeg=N bars=N bad_open=N bad_cache=N
+cclr=R,G,F`: batched-path descriptor-set allocations, fast cache hits/misses,
+render-pass begins, barrier-batch counts, the two invariant counters (must be
+0; any non-draw path/CB end/feedback guard with the fast render pass still
+open increments `bad_open`; a hash match with different resolved descriptor
+fields increments `bad_cache`), and descriptor-cache clears by reason
+(release/grow/full-table). Patch 43's `PS3_VK_DRAW_PHASES=1` / `[RSX vulkan][DRAW]`
+line is preserved: its `dchit`/`dcmiss` placeholders are fed the real fast
+cache counters, and `sets/upds/rpbeg/bars` count actual descriptor-set
+allocations/updates, render-pass begins and barrier batches (misses/pass
+opens only with the fast path on). Environment knobs: `PS3RECOMP_VK_BATCH_CACHE_SETS=<2..256>`
+(default 256, power-of-two cache capacity; small values exercise the
+full-table flush path) and test-only `PS3RECOMP_VK_BATCH_TEST_FEEDBACK=1`
+(forces the feedback guard branch so the automated test proves it closes the
+pass; not for normal runs). `make linux-vk-patched` runs `vk_batch_stream`
+(144 draws, OFF/ON + ring/cap/cache/feedback variants, lavapipe OFF goldens),
+`vk_batch_stress` (3 randomized seeds + 3 variants), and host-mode ctests
+`vk_host_depthsnap`, `vk_host_colorsnap`, `vk_host_depthtex`, `vk_host_rtt`,
+`vk_host_mrt`, `vk_host_cube` with `PS3RECOMP_VK_BATCH_FAST=1` and
+`FAIL_REGULAR_EXPRESSION` guards on `bad_open`/`bad_cache`/`MISMATCH`.
+NVIDIA/RTX speedup is not measured by these tests.
