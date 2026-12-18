@@ -247,6 +247,8 @@ patchstack_verify_sentinels() {
              "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c" \
              "PS3RECOMP_VK_BATCH_FAST:libs/video/rsx_vulkan_backend.c" \
              "PS3RECOMP_VK_BATCH_CACHE_SETS:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_BATCH_TEST_SELF_SAMPLE:libs/video/rsx_vulkan_backend.c" \
+             "fast_fb_hits:libs/video/rsx_vulkan_backend.c" \
              "vk_bat_close_pass:libs/video/rsx_vulkan_backend.c" \
              "vk_bat_draw_samples_attachment:libs/video/rsx_vulkan_backend.c" \
              "vk_bat_check_closed:libs/video/rsx_vulkan_backend.c" \

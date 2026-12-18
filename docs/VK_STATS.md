@@ -319,21 +319,25 @@ per-target image barriers at pass open (not per draw/set).
 
 With `PS3RECOMP_VK_STATS=1`, the shutdown `[RSX vulkan][BATCH]` line now ends
 with ` fast=0|1 sets=N dchit=N dcmiss=N rpbeg=N bars=N bad_open=N bad_cache=N
-cclr=R,G,F`: batched-path descriptor-set allocations, fast cache hits/misses,
-render-pass begins, barrier-batch counts, the two invariant counters (must be
-0; any non-draw path/CB end/feedback guard with the fast render pass still
-open increments `bad_open`; a hash match with different resolved descriptor
-fields increments `bad_cache`), and descriptor-cache clears by reason
-(release/grow/full-table). Patch 43's `PS3_VK_DRAW_PHASES=1` / `[RSX vulkan][DRAW]`
+cclr=R,G,F fb=N`: batched-path descriptor-set allocations, fast cache
+hits/misses, render-pass begins, barrier-batch counts, the invariant counters
+(must be 0; any non-draw path/CB end/feedback guard with the fast render pass
+still open increments `bad_open`; a hash match with different resolved
+descriptor fields increments `bad_cache`), descriptor-cache clears by reason
+(release/grow/full-table), and real attachment-detection hits (`fb`). Patch 43's `PS3_VK_DRAW_PHASES=1` / `[RSX vulkan][DRAW]`
 line is preserved: its `dchit`/`dcmiss` placeholders are fed the real fast
 cache counters, and `sets/upds/rpbeg/bars` count actual descriptor-set
 allocations/updates, render-pass begins and barrier batches (misses/pass
 opens only with the fast path on). Environment knobs: `PS3RECOMP_VK_BATCH_CACHE_SETS=<2..256>`
 (default 256, power-of-two cache capacity; small values exercise the
 full-table flush path) and test-only `PS3RECOMP_VK_BATCH_TEST_FEEDBACK=1`
-(forces the feedback guard branch so the automated test proves it closes the
-pass; not for normal runs). `make linux-vk-patched` runs `vk_batch_stream`
-(144 draws, OFF/ON + ring/cap/cache/feedback variants, lavapipe OFF goldens),
+(forces one pass per draw so the automated test proves the guard closes the
+pass) / `PS3RECOMP_VK_BATCH_TEST_SELF_SAMPLE=1` (substitutes the current
+colour target into a bound texture unit so the real attachment-detection loop
+fires; artificial self-feedback draw, not for normal runs). `make
+linux-vk-patched` runs `vk_batch_stream` (146 draws incl. read-back-visible
+per-draw UBO-constant draws, OFF/ON + ring/cap/cache/feedback/self_sample
+variants, lavapipe OFF goldens),
 `vk_batch_stress` (3 randomized seeds + 3 variants), and host-mode ctests
 `vk_host_depthsnap`, `vk_host_colorsnap`, `vk_host_depthtex`, `vk_host_rtt`,
 `vk_host_mrt`, `vk_host_cube` with `PS3RECOMP_VK_BATCH_FAST=1` and
