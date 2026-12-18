@@ -110,6 +110,8 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_spufast.c \
            tools/test_spu_fp_simd.py \
            runtime/spu/tests/test_spu_fp_simd.c \
+           tools/test_spu_fp_diff.py \
+           runtime/spu/tests/test_spu_fp_diff.c \
            tools/test_spuchan.py \
            runtime/spu/tests/test_spu_spuchan.c; do
     if [ ! -f "$base/$f" ]; then
@@ -168,6 +170,10 @@ patchstack_verify_sentinels() {
              "spu__x86_fi_pair:runtime/spu/spu_helpers.h" \
              "spu__x86_spu_single_pack:runtime/spu/spu_helpers.h" \
              "spu__x86_frest_lut:runtime/spu/spu_helpers.h" \
+             "spu__x86_notden:runtime/spu/spu_helpers.h" \
+             "SPU__X86_VCALL:runtime/spu/spu_helpers.h" \
+             "spu__x86_fa_v:runtime/spu/spu_helpers.h" \
+             "ps3recomp-lbp-spufp2:runtime/spu/spu_helpers.h" \
              "SPU_LS_NO_PROBES:runtime/spu/spu_context.h" \
              "SPU_LIFTED_NO_PROBES:runtime/spu/spu_channels.c" \
              "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c" \
@@ -201,6 +207,7 @@ patchstack_verify_sentinels() {
              "Fast path for the MFC parameter registers:runtime/spu/spu_channels.c" \
              "spu_dma_has_poison:runtime/spu/spu_dma.h" \
              "g_spu_ls_watch_n != 0:runtime/spu/spu_dma.h" \
+             "g_spu_ls_watch_n:runtime/spu/tests/test_mfc_resume_elements.c" \
              "PS3_GPROF_TOP:runtime/diag/hostprof.c" \
              "hostprof_gprof_top:runtime/diag/hostprof.h" \
              "HOSTPROF_TOP_MAX 64:runtime/diag/hostprof.h" \

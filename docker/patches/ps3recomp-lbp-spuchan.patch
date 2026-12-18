@@ -1,3 +1,88 @@
+diff --git a/runtime/diag/hostprof.c b/runtime/diag/hostprof.c
+index ed6826e..751cceb 100644
+--- a/runtime/diag/hostprof.c
++++ b/runtime/diag/hostprof.c
+@@ -58,6 +58,32 @@ int hostprof_enabled(void)
+     }
+ }
+ 
++/* PS3_GPROF_TOP=<1..HOSTPROF_TOP_MAX>: buckets per [GPROF2] row (default 8).
++ * The SPU threads' lifted code is spread over many small PCs, so the default
++ * top-8 hides the bulk of it; PS3_GPROF_TOP=64 names it in one run. */
++int hostprof_gprof_top(void)
++{
++    static int top = -1;
++    if (top < 0) {
++        int v = 8;
++        const char* e = getenv("PS3_GPROF_TOP");
++        if (e && *e) {
++            char* end = NULL;
++            long x = strtol(e, &end, 10);
++            if (end == e || *end != '\0' || x <= 0) {
++                fprintf(stderr, "[GPROF2] PS3_GPROF_TOP='%s' is not a positive integer;"
++                                " using 8\n", e);
++            } else {
++                if (x < 1) x = 1;
++                if (x > HOSTPROF_TOP_MAX) x = HOSTPROF_TOP_MAX;
++                v = (int)x;
++            }
++        }
++        top = v;
++    }
++    return top;
++}
++
+ /* PS3_GPROF_HZ=<50..2000>: sampling rate of the [GPROF2] reporter. Default
+  * 500 Hz; garbage/negative/trailing junk warns once and falls back to 500. */
+ int hostprof_gprof_hz(void)
+@@ -198,7 +224,7 @@ unsigned hostprof_hist_top(uint32_t thread_key, hostprof_bucket* out, unsigned m
+     unsigned n = 0;
+     if (!hostprof_enabled() || !out) return 0;
+     if (max > HOSTPROF_TOP_MAX) max = HOSTPROF_TOP_MAX;
+-    int picked[8];
++    int picked[HOSTPROF_TOP_MAX];
+     while (n < max) {
+         int best = -1;
+         uint64_t bh = 0;
+diff --git a/runtime/diag/hostprof.h b/runtime/diag/hostprof.h
+index 80bbbaa..d8cfa65 100644
+--- a/runtime/diag/hostprof.h
++++ b/runtime/diag/hostprof.h
+@@ -70,6 +70,11 @@ static inline int hostprof_is_on(void)
+ /* PS3_GPROF_HZ sampling rate for [GPROF2]: unset/empty = 500, clamped to
+  * 50..2000; garbage/negative warns once and falls back to 500. Cached. */
+ int hostprof_gprof_hz(void);
++/* PS3_GPROF_TOP: how many PC buckets each [GPROF2] row prints (unset/empty =
++ * 8, clamped 1..HOSTPROF_TOP_MAX; garbage warns once and uses 8). Cached.
++ * The SPU threads' lifted code is spread over many small PCs, so the default
++ * top-8 hides the bulk of it; PS3_GPROF_TOP=64 names it in one run. */
++int hostprof_gprof_top(void);
+ /* Portable monotonic nanoseconds (QPC on Windows, CLOCK_MONOTONIC on POSIX). */
+ uint64_t hostprof_now_ns(void);
+ /* Current host thread id in the same namespace as the [THREADS] registry
+@@ -78,7 +83,7 @@ unsigned long hostprof_thread_id(void);
+ 
+ /* ---- [GPROF2] per-thread sampling histogram -----------------------------
+  * Called only from the 1 Hz reporter thread: no atomics, no lock. */
+-#define HOSTPROF_TOP_MAX 8
++#define HOSTPROF_TOP_MAX 64
+ typedef struct hostprof_bucket {
+     uint32_t pc;
+     uint64_t hits;
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 253aaa6..4bb49aa 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -1292,7 +1292,8 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       const uint64_t n = hostprof_hist_total(w->key);
+                       if (!n) continue;
+                       hostprof_bucket top[HOSTPROF_TOP_MAX];
+-                      const unsigned nt = hostprof_hist_top(w->key, top, HOSTPROF_TOP_MAX);
++                      const unsigned nt = hostprof_hist_top(w->key, top,
++                                                            (unsigned)hostprof_gprof_top());
+                       const uint32_t lr = hostprof_hist_last_lr(w->key);
+                       char tidb[16];
+                       if (w->guest_tid) snprintf(tidb, sizeof tidb, "%u", w->guest_tid);
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
 index 84ab838..34afcdc 100644
 --- a/runtime/spu/spu_channels.c
@@ -177,91 +262,20 @@ index 6cc3f02..18c8337 100644
            if (hitregion || haspoison) {
                static int _n = 0;
                if (_n++ < 12)
-diff --git a/runtime/diag/hostprof.c b/runtime/diag/hostprof.c
-index ed6826e..751cceb 100644
---- a/runtime/diag/hostprof.c
-+++ b/runtime/diag/hostprof.c
-@@ -58,6 +58,32 @@ int hostprof_enabled(void)
-     }
- }
- 
-+/* PS3_GPROF_TOP=<1..HOSTPROF_TOP_MAX>: buckets per [GPROF2] row (default 8).
-+ * The SPU threads' lifted code is spread over many small PCs, so the default
-+ * top-8 hides the bulk of it; PS3_GPROF_TOP=64 names it in one run. */
-+int hostprof_gprof_top(void)
-+{
-+    static int top = -1;
-+    if (top < 0) {
-+        int v = 8;
-+        const char* e = getenv("PS3_GPROF_TOP");
-+        if (e && *e) {
-+            char* end = NULL;
-+            long x = strtol(e, &end, 10);
-+            if (end == e || *end != '\0' || x <= 0) {
-+                fprintf(stderr, "[GPROF2] PS3_GPROF_TOP='%s' is not a positive integer;"
-+                                " using 8\n", e);
-+            } else {
-+                if (x < 1) x = 1;
-+                if (x > HOSTPROF_TOP_MAX) x = HOSTPROF_TOP_MAX;
-+                v = (int)x;
-+            }
-+        }
-+        top = v;
-+    }
-+    return top;
-+}
-+
- /* PS3_GPROF_HZ=<50..2000>: sampling rate of the [GPROF2] reporter. Default
-  * 500 Hz; garbage/negative/trailing junk warns once and falls back to 500. */
- int hostprof_gprof_hz(void)
-@@ -198,7 +224,7 @@ unsigned hostprof_hist_top(uint32_t thread_key, hostprof_bucket* out, unsigned m
-     unsigned n = 0;
-     if (!hostprof_enabled() || !out) return 0;
-     if (max > HOSTPROF_TOP_MAX) max = HOSTPROF_TOP_MAX;
--    int picked[8];
-+    int picked[HOSTPROF_TOP_MAX];
-     while (n < max) {
-         int best = -1;
-         uint64_t bh = 0;
-diff --git a/runtime/diag/hostprof.h b/runtime/diag/hostprof.h
-index 80bbbaa..d8cfa65 100644
---- a/runtime/diag/hostprof.h
-+++ b/runtime/diag/hostprof.h
-@@ -70,6 +70,11 @@ static inline int hostprof_is_on(void)
- /* PS3_GPROF_HZ sampling rate for [GPROF2]: unset/empty = 500, clamped to
-  * 50..2000; garbage/negative warns once and falls back to 500. Cached. */
- int hostprof_gprof_hz(void);
-+/* PS3_GPROF_TOP: how many PC buckets each [GPROF2] row prints (unset/empty =
-+ * 8, clamped 1..HOSTPROF_TOP_MAX; garbage warns once and uses 8). Cached.
-+ * The SPU threads' lifted code is spread over many small PCs, so the default
-+ * top-8 hides the bulk of it; PS3_GPROF_TOP=64 names it in one run. */
-+int hostprof_gprof_top(void);
- /* Portable monotonic nanoseconds (QPC on Windows, CLOCK_MONOTONIC on POSIX). */
- uint64_t hostprof_now_ns(void);
- /* Current host thread id in the same namespace as the [THREADS] registry
-@@ -78,7 +83,7 @@ unsigned long hostprof_thread_id(void);
- 
- /* ---- [GPROF2] per-thread sampling histogram -----------------------------
-  * Called only from the 1 Hz reporter thread: no atomics, no lock. */
--#define HOSTPROF_TOP_MAX 8
-+#define HOSTPROF_TOP_MAX 64
- typedef struct hostprof_bucket {
-     uint32_t pc;
-     uint64_t hits;
-diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index 253aaa6..4bb49aa 100644
---- a/runtime/ppu/tests/boot_main.cpp
-+++ b/runtime/ppu/tests/boot_main.cpp
-@@ -1292,7 +1292,8 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
-                       const uint64_t n = hostprof_hist_total(w->key);
-                       if (!n) continue;
-                       hostprof_bucket top[HOSTPROF_TOP_MAX];
--                      const unsigned nt = hostprof_hist_top(w->key, top, HOSTPROF_TOP_MAX);
-+                      const unsigned nt = hostprof_hist_top(w->key, top,
-+                                                            (unsigned)hostprof_gprof_top());
-                       const uint32_t lr = hostprof_hist_last_lr(w->key);
-                       char tidb[16];
-                       if (w->guest_tid) snprintf(tidb, sizeof tidb, "%u", w->guest_tid);
+diff --git a/runtime/spu/tests/test_mfc_resume_elements.c b/runtime/spu/tests/test_mfc_resume_elements.c
+index 31bd6dc..b611d72 100644
+--- a/runtime/spu/tests/test_mfc_resume_elements.c
++++ b/runtime/spu/tests/test_mfc_resume_elements.c
+@@ -36,6 +36,9 @@ volatile unsigned g_sn_defer;
+ unsigned long long ps3_ms_now(void) { return 0; }
+ unsigned spu_sn_defer_ticks(void) { return 0; }
+ unsigned* spu_ls_watch_list(int* n) { *n=0;return NULL; }
++/* ps3recomp-lbp-spuchan.patch: spu_dma.h's GET fast gate reads the armed
++ * count directly; keep the fixture linked at -O0 as well as -O2. */
++int g_spu_ls_watch_n = 0;
+ void spu_overlay_note_get(spu_context* c,uint32_t ea,const uint8_t* p,uint32_t n)
+ { (void)c;(void)ea;(void)p;(void)n; }
+ int spu_coh_is_reserved(uint32_t ea) { (void)ea;return 0; }
 diff --git a/runtime/spu/tests/test_spu_spuchan.c b/runtime/spu/tests/test_spu_spuchan.c
 new file mode 100644
 index 0000000..8fe8017
@@ -645,6 +659,41 @@ index 0000000..8fe8017
 +}
 +uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
 +void spu_thread_publish_ctx(uint32_t tid, void* ctx) { (void)tid; (void)ctx; }
+diff --git a/runtime/spu/tests/test_spufast.c b/runtime/spu/tests/test_spufast.c
+index 32e47d5..0a92fa9 100644
+--- a/runtime/spu/tests/test_spufast.c
++++ b/runtime/spu/tests/test_spufast.c
+@@ -100,6 +100,11 @@ static void test_mfc_cache(void)
+     /* public channel operation routes through the same cache */
+     spu_wrch(&a, MFC_LSA, spu_make_preferred_u32(0x1234));
+     CHECK(a.mfc_cache == ea && a.mfc_lsa == 0x1234);
++    /* ps3recomp-lbp-spuchan part A: the six plain MFC parameter stores are
++     * fast-path field writes that deliberately do not touch the MFC engine;
++     * MFC_Cmd / MFC_WrTagUpdate / MFC reads resolve the cached engine. */
++    (void)spu_rdch(&a, MFC_RdTagStat);
++    CHECK(a.mfc_cache == ea);
+ 
+     /* release clears the cache; reusing the same address is fresh */
+     ea->tag_completed = 0x11112222u;
+@@ -138,13 +143,15 @@ static void test_mfc_cache(void)
+     for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
+     CHECK(args[0].fails == 0 && args[1].fails == 0);
+ 
+-    /* callers of spu_wrch on an MFC register keep their own engines; two
+-     * live contexts at once still map to distinct engines (checked in-thread
+-     * above via barrier; here check pointer identity is stable across ops) */
++    /* MFC channel reads keep their own engines; a plain parameter-register
++     * store (spuchan fast path) leaves the cache untouched, and the first
++     * command/read op allocates a distinct engine for each context. */
+     spu_context_init(&a, 1); spu_context_init(&b, 2);
+     mfc_engine* e1 = mfc_for(&a);
+     spu_wrch(&a, MFC_LSA, spu_make_preferred_u32(1));
+     spu_wrch(&b, MFC_LSA, spu_make_preferred_u32(2));
++    CHECK(a.mfc_cache == e1 && b.mfc_cache == NULL);
++    (void)spu_rdch(&b, MFC_RdTagStat);
+     CHECK(a.mfc_cache == e1 && b.mfc_cache != NULL && b.mfc_cache != e1);
+     spu_mfc_release(&a); spu_mfc_release(&b);
+     CHECK(a.mfc_cache == NULL && b.mfc_cache == NULL);
 diff --git a/tools/test_spuchan.py b/tools/test_spuchan.py
 new file mode 100644
 index 0000000..a93027f
@@ -844,38 +893,3 @@ index 0000000..a93027f
 +    r = run([str(hp)], 'hist', {'PS3_GPROF_TOP': '32'}, timeout=10)
 +    assert r.returncode == 0 and 'OK hist=20 max=64' in r.stdout, (r.stdout, r.stderr)
 +    print('PS3_GPROF_TOP parsing/clamp/warn + HOSTPROF_TOP_MAX=64: PASS')
-diff --git a/runtime/spu/tests/test_spufast.c b/runtime/spu/tests/test_spufast.c
-index 32e47d5..0a92fa9 100644
---- a/runtime/spu/tests/test_spufast.c
-+++ b/runtime/spu/tests/test_spufast.c
-@@ -100,6 +100,11 @@ static void test_mfc_cache(void)
-     /* public channel operation routes through the same cache */
-     spu_wrch(&a, MFC_LSA, spu_make_preferred_u32(0x1234));
-     CHECK(a.mfc_cache == ea && a.mfc_lsa == 0x1234);
-+    /* ps3recomp-lbp-spuchan part A: the six plain MFC parameter stores are
-+     * fast-path field writes that deliberately do not touch the MFC engine;
-+     * MFC_Cmd / MFC_WrTagUpdate / MFC reads resolve the cached engine. */
-+    (void)spu_rdch(&a, MFC_RdTagStat);
-+    CHECK(a.mfc_cache == ea);
- 
-     /* release clears the cache; reusing the same address is fresh */
-     ea->tag_completed = 0x11112222u;
-@@ -138,13 +143,15 @@ static void test_mfc_cache(void)
-     for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
-     CHECK(args[0].fails == 0 && args[1].fails == 0);
- 
--    /* callers of spu_wrch on an MFC register keep their own engines; two
--     * live contexts at once still map to distinct engines (checked in-thread
--     * above via barrier; here check pointer identity is stable across ops) */
-+    /* MFC channel reads keep their own engines; a plain parameter-register
-+     * store (spuchan fast path) leaves the cache untouched, and the first
-+     * command/read op allocates a distinct engine for each context. */
-     spu_context_init(&a, 1); spu_context_init(&b, 2);
-     mfc_engine* e1 = mfc_for(&a);
-     spu_wrch(&a, MFC_LSA, spu_make_preferred_u32(1));
-     spu_wrch(&b, MFC_LSA, spu_make_preferred_u32(2));
-+    CHECK(a.mfc_cache == e1 && b.mfc_cache == NULL);
-+    (void)spu_rdch(&b, MFC_RdTagStat);
-     CHECK(a.mfc_cache == e1 && b.mfc_cache != NULL && b.mfc_cache != e1);
-     spu_mfc_release(&a); spu_mfc_release(&b);
-     CHECK(a.mfc_cache == NULL && b.mfc_cache == NULL);
