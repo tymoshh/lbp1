@@ -55,8 +55,9 @@ so it is part of the base for the runtime patches below.
 | 38 (applied after 34) | `ps3recomp-lbp-negrejoin.patch` | both | Negative rejoin cache for the fast SPU interpreter (`PS3_SPU_INTERP_FAST`): per-fiber/thread 256-entry (4 KiB, 16-byte entries with a 64-bit epoch) direct-mapped negative table appended to the existing decode-cache allocation, keyed on `ctx->image_id` + global `g_spu_lifted_gen`; the generation counter is bumped with **release semantics after the state write** by every mutator that can change a `spu_lifted_lookup()` answer (`spu_register_function`, overlay source/sig/region registration, overlay `note_get` when it actually evicts/assigns resident code or overlay state, `resident_task` residency in `spu_channels.c`; FMOD plugin/function/instance registration, gate invalidation via `fmod_invalidate_range`, `register_instance` and `disable_plugin` in `spu_fmod_lift.c`), and the fast loop reads it with acquire semantics; the cache is invalidated by a generation bump, `image_id` change, new run or the 0xA70 HLE syscall. Kill switch `PS3_SPU_NEGREJOIN=0` (default ON; bit-exact differential test runs both); legacy loop untouched; measured 11.10 -> 5.92 ns/step on the real FMOD plugin loop (~0.18-0.20 core saved). Runtime-only, all backends, NOT in `PATCH_HASH` or `VK_PATCH_HASH`. Slot 38, applied after the existing stack (`33 -> 35 -> 36 -> 40 -> 34 -> 38`; cannot go before 34 because 34 rewrites `spu_fmod_lift.c` and updates `spu_interp.c/.h` + `tools/test_spu_interp_fast.py`). See the section at the end. |
 | 41 (applied after 38) | `ps3recomp-lbp-spursarg9.patch` | both | SPURS workload `maxContention` (9th argument at guest SP+0x70) recovery behind default-OFF knobs: `PS3_SPURS_WK_ARG9=1` (read the real arg9 via ctx handlers for both `_cellSpursWorkloadAttributeInitialize` NID 0xEFEB2679 and `cellSpursWorkloadAttributeInitialize` NID 0xFD4204D7), `PS3_SPURS_PM_MAXCONT=1..8` (effective maxContention override, `0` stays disabled in `SetMaxContention`), `PS3_SPURS_PM_PRIO_ALL=1` (eligibility A/B); plus `[SPURSLANES]` per-lane busy/nopend/maxcont/prio/nopm ms once per second (`PS3_SPURS_LANES=1` or implied under `PS3_SPUJOB_PROF`/`PS3_HOSTPROF`). The guest stores arg9 with `std r0,0x70(r1)` (big-endian doubleword, value right-justified), so it is read with `vm_read64` (a 32-bit read at SP+0x70 sees the zero high half). Default OFF keeps the legacy hardcoded `maxContention=1` that serialized LBP's 14 WWS job queues to one lane each. Runtime-only, all backends, not in lift `PATCH_HASH` or `VK_PATCH_HASH`; coordinator host test covers maxContention 1 vs 5 cap + readyCount consumption and the SP+0x70 layout. Slot 42 `spuchan` follows. See the section at the end. |
 | 42 (applied after 41, last) | `ps3recomp-lbp-spuchan.patch` | both | SPU hot-channel/DMA/profile fast paths, runtime-only, bit-exact, three separable parts (each with its own `patchstack-lib.sh` sentinel): **A** `spu_channels.c` out-of-line `noinline spu_wrch_mfc_op` for `MFC_Cmd`/`WrTagUpdate`/stall-ack/other MFC channels plus an early inline switch for the six plain MFC parameter registers (`MFC_LSA`, `MFC_EAH`, `MFC_EAL`, `MFC_Size`, `MFC_TagID` masked `0x1F`, `MFC_WrTagMask`) after the unchanged fmod-verify/SPU_CHHIST/hostprof/pmwait hooks (removes the ~1.2 KB frame and 6-register save from every channel write; measured `MFC_EAL` wrch 9.2 -> 3.8 ns, DMA GET/PUT 64 B 112/113 -> 86/87 ns); **B** `spu_dma.h` `spu_dma_has_poison()` SIMD POISON-DMA word scan (SSE2 16 B/compare + scalar tail, `__SSE2__ && !__ARM_NEON`, identical result and `[POISON-DMA]` log; PUT 16 KB 2380 -> 1120 ns) and `g_spu_ls_watch_n` fast gate skipping `spu_ls_watch_list` on ordinary GETs; **C** `hostprof.[ch]` + `boot_main.cpp` `PS3_GPROF_TOP=<1..64>` (default 8, clamped, garbage warns once and uses 8) for `[GPROF2]` top-N rows with `HOSTPROF_TOP_MAX` 8 -> 64 and `hostprof_gprof_top()`, plus host test `tools/test_spuchan.py` + `runtime/spu/tests/test_spu_spuchan.c` (seq hash/diagnostics, POISON scan differential, wrch fast path, LS-watch gate, `PS3_GPROF_TOP`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (runtime-only, no lifter/lifted-output/compile-flag change, no relift). Applied last after slots 38 and 41 (33 -> 35 -> 36 -> 40 -> 34 -> 38 -> 41 -> 42; 38 also edits `spu_channels.c`; hunks disjoint, patch regenerated against the post-38 stack). See the section at the end. |
-| 45 (applied after 39, last) | `ps3recomp-lbp-usleepprecise.patch` | both | Precise timed `sys_timer_usleep` for requested sleeps >= 1 ms behind `PS3_USLEEP_PRECISE=1` (runtime default OFF; old sleep path behaviour unchanged when off, one cached flag test per `usec > 0` call) plus `o1000n`/`o1000p50`/`o1000p99` overshoot distribution fields (exact 1000 us requests, microseconds) on the `[USLEEP]` histogram line when `PS3_USLEEP_HIST=1` (runtime-only, all backends, not in `PATCH_HASH`/`VK_PATCH_HASH`, applied last after 39 fmodreplay). Windows: high-resolution waitable timer armed below the 1 ms system-timer period (chunk cap 900 us only for <= 2 ms sleeps) plus an ADAPTIVE, hard-capped <= 100 us QPC tail spin (`YieldProcessor`, no busy-poll) gated by a per-thread token bucket (2% of wall time refilled, 4x tail cap) so a 1153/s caller spins <= ~2% of a core; long (10 ms) sleeps arm once. POSIX: absolute `CLOCK_MONOTONIC` deadline + relative `nanosleep` remainder loop (portable to devkitPro/newlib Switch; no `clock_nanosleep`), no spin. Addresses the owner-log-measured ~1.20-1.28 ms actual per 1000 us request (0.20-0.28 ms overshoot, [THREADS] `blocked`/`poll` on the FMOD mixer thread) that parks the SPU hand-off ~0.4-0.7 ms/block. Host test `tools/test_usleep_precise.py` + `tests/test_usleep_precise.c`. See the section at the end. |
+| 45 (applied after 39, before 43) | `ps3recomp-lbp-usleepprecise.patch` | both | Precise timed `sys_timer_usleep` for requested sleeps >= 1 ms behind `PS3_USLEEP_PRECISE=1` (runtime default OFF; old sleep path behaviour unchanged when off, one cached flag test per `usec > 0` call) plus `o1000n`/`o1000p50`/`o1000p99` overshoot distribution fields (exact 1000 us requests, microseconds) on the `[USLEEP]` histogram line when `PS3_USLEEP_HIST=1` (runtime-only, all backends, not in `PATCH_HASH`/`VK_PATCH_HASH`, applied after 39 fmodreplay and before 43 metrics: order 39 -> 45 -> 43; 44 vkbatchfast will follow). Windows: high-resolution waitable timer armed below the 1 ms system-timer period (chunk cap 900 us only for <= 2 ms sleeps) plus an ADAPTIVE, hard-capped <= 100 us QPC tail spin (`YieldProcessor`, no busy-poll) gated by a per-thread token bucket (2% of wall time refilled, 4x tail cap) so a 1153/s caller spins <= ~2% of a core; long (10 ms) sleeps arm once. POSIX: absolute `CLOCK_MONOTONIC` deadline + relative `nanosleep` remainder loop (portable to devkitPro/newlib Switch; no `clock_nanosleep`), no spin. Addresses the owner-log-measured ~1.20-1.28 ms actual per 1000 us request (0.20-0.28 ms overshoot, [THREADS] `blocked`/`poll` on the FMOD mixer thread) that parks the SPU hand-off ~0.4-0.7 ms/block. Host test `tools/test_usleep_precise.py` + `tests/test_usleep_precise.c`. See the section at the end. |
 | 39 (applied after 42) | `ps3recomp-lbp-fmodreplay.patch` | both | FMOD self-check GET/time-input replay (`PS3_FMOD_LIFT_VERIFY=N` only; runtime default OFF, lift still ships OFF; not in `PATCH_HASH`/`VK_PATCH_HASH`, no relift; applied after patch 42 `spuchan`, order `36 spufp -> 40 spufp2 -> 34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 42 spuchan -> 39 fmodreplay`): reference GET-input capture post-transfer (`spu_fmod_verify_note_get` from `mfc_do_transfer`; `spu_fmod_verify_note_atomic` for GETLLAR line + atomic_stat/resv_valid after the atomic op), shadow replay by ordinal MFC pairing (cmd/lsa/ea/size/tag must match; 128 KiB cap + list-element GETs = inconclusive; a shadow GET-sequence divergence = `replay` mismatch), plus `spu_rdch` capture/compare and replay of SPU_RdDec + SPU_RdEventStat (reference pre-read AND post-poll event_status/resv_valid snapshot; event wrch log for SPU_WrEventAck/SPU_WrEventMask; mismatches `rdch_count`/`rdch@i`/`rdch_state`/`evw_count`/`evw@i`); fixes the old `!bad_reg` bug that hid mfc/rdch log differences on a clean GPR compare. **Proven**: image 65 `ls@0x258FD` is a GET bounce-buffer race (fixed). Image 70 `ls@0x2D101` is an SPU_RdDec time-accumulator divergence (addressed by time-input replay, expected fixed; not yet re-run in-game). Image 86 `ls@0x27035` (spu_0022, no DMA, lifted==interp in 2,000 + 1.4M random cross-SIMD/scalar states) remains **unexplained**; `PS3_FMOD_LIFT_DUMP=<N>` (1=16) prints pre-entry GPR args + first N differing LS bytes (interp vs lifted) on mismatch for the next real run. Extends `tools/fmod_gate_test.c` (72 checks in verify pass) with guest-RAM-change GET replay, corrupted-consumer negative, GETLLAR+PUTLLC replay, GET pairing-guard negatives (extra/missing/reordered/mis-sized/wrong EA/LSA/tag with unchanged RAM), RdDec/EventStat replay + legitimate-WrEventAck positive + extra/reordered/wrong-WrEventAck negatives + isolated guards (direct event_status flip = rdch_state only; extra non-pending ack = evw_count only) + >64-ack overflow-inconclusive/refund checks, and links `win32_compat.c` for the live-fallback VirtualQuery. See the section at the end. |
+| 43 (applied after 45, last) | `ps3recomp-lbp-metrics.patch` | both | Runtime diagnostics, all backends (the Vulkan parts sit in `rsx_vulkan_backend.c`; runtime/tooling only, NOT in `PATCH_HASH` or `VK_PATCH_HASH`, no relift): **1** `PS3_FRAMETIME=1` (runtime default OFF, Windows launcher ON) records the frame (present/flip) interval at `present_guest_frame` and the game-frame time (guest flip-request interval) at `gcm_flip_request` / `cellGcmSetPrepareFlip` and prints one compact `[FRAMETIME]` line per second on the existing 1 Hz reporter thread: p50/p95/p99/max of both over a sliding window of the last 512 samples, plus one `[FRAMETIME][TOTAL]` whole-run line at exit (fixed 0.25 ms histogram + exact max; atexit). Pure percentile/histogram helpers in new `runtime/diag/frametime.[ch]` (relaxed atomics only, no lock, no new thread, no clock read when off) with host test `tools/test_frametime.py`; **2** `PS3_VK_GPU_TIME=1` (default OFF, requires `PS3_FRAMETIME=1`) adds per-frame GPU ms from `VK_QUERY_TYPE_TIMESTAMP` pairs stamped at the start/end of each command buffer (`timestampPeriod`; device `timestampComputeAndGraphics` + queue `timestampValidBits` checked; resolved for the previously submitted CB right after its fence wait, never a blocking query) as a `gpu(...)` field on the `[FRAMETIME]` lines; **3** `PS3_VK_DRAW_PHASES=1` (default OFF, requires `PS3RECOMP_VK_STATS=1`; requesting it alone logs once and stays off) prints one `[RSX vulkan][DRAW]` line per second with the per-draw recording phases named in `.tmp/n5/rsx/report.md`: `vrec`/`other`/`clamp`/`res`/`alloc`/`prep`/`upd`/`mem`/`bar`/`rp`/`bind`/`draw` ms/s (`prep` and `upd` disjoint, so the phases partition `vrec`; `other = max(0, vrec - sum)` holds un-instrumented work + timer overhead, `clamp` = `|vrec - sum|` when it goes negative), `sets`/`upds`/`rpbeg`/`bars` counters, per-draw vrec log2-us `p50`/`p90`/`p99`/`max`, `b_other`, `tslot_calls`/`tslot_iters` and zero-valued `dchit`/`dcmiss` placeholders, plus a shutdown `[RSX vulkan][DRAW] total n=... sets=... upds=... rpbeg=... bars=... dchit=... dcmiss=... vrec_ms=...` line (from `vk_eng_draw_batched` / `vk_eng_write_descriptors_to` / `vk_eng_draw_stats`). The GPU timestamp delta is masked to the queue family's `timestampValidBits` and taken modulo 2^bits (`ft_ts_mask`/`ft_ts_delta`/`ft_ts_delta_ms` pure helpers, host-tested for bits 0/24/32/36/48/64); `bits == 0` disables the knob. `runtime/host/host_posix.c` gains `--metrics-hold` and CMake registers ctest `vk_host_metrics` (`ps3recomp_host --shader --frames=2 --metrics-hold` with `PS3_FRAMETIME=1 PS3_VK_GPU_TIME=1 PS3RECOMP_VK_STATS=1 PS3_VK_DRAW_PHASES=1 PS3RECOMP_VK_GUEST_PROGRAMS=1`) so the `[FRAMETIME]`/`gpu(...)`/`[DRAW]`/`[DRAW] total`/`[FRAMETIME][TOTAL]` paths actually execute on headless lavapipe on every Vulkan gate (PASS_REGULAR_EXPRESSION requires those lines). `tools/test_gcm_map_flags.py` links the new frametime TU like `pace_stats.c`. Launcher keeps `PS3_FRAMETIME=1` on and ships `PS3_VK_GPU_TIME` / `PS3_VK_DRAW_PHASES` commented; `[FRAMETIME]` added to the quiet-mode stats-only findstr list. Applied after slot 45 `usleepprecise` (45 merged first; final order 39 -> 45 -> 43, 44 `vkbatchfast` will follow; disjoint source files). See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -177,6 +178,18 @@ the post-38 stack). It changes no lifter, lifted
 output, compile flag or lifted-output tooling, so it is in neither
 `PATCH_HASH` nor `VK_PATCH_HASH`: a `LBP_DIST_REUSE=1` lift marker stays valid
 and the changed headers/sources rebuild the runtime objects.
+
+Patch 43 (`ps3recomp-lbp-metrics`) is runtime diagnostics only (`runtime/diag/
+frametime.c/.h` + `tools/test_frametime.py` new; `boot_main.cpp`,
+`cellGcmSys.c`, `rsx_vulkan_backend.c`, `runtime/host/host_posix.c`,
+`CMakeLists.txt` (test registration only), `tools/test_gcm_map_flags.py`
+edited) and applies last on main, after patch 45 `usleepprecise` (final order
+`... 39 fmodreplay -> 45 usleepprecise -> 43 metrics`; 44 `vkbatchfast` will
+follow). It changes no lifter or
+lifted-output tooling and no compile flag, so it is in neither `PATCH_HASH`
+nor `VK_PATCH_HASH`: a `LBP_DIST_REUSE=1` lift marker stays valid and CMake
+rebuilds the changed runtime sources. All knobs default OFF; the Windows
+launcher turns only `PS3_FRAMETIME=1` on.
 
 
 ## Build-time requirements for 15
@@ -2468,13 +2481,188 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   mutation-verified. Merge-ready after NSBuild checks. Risk: low-to-medium
   (opt-in self-check only; defaults OFF; new dump diagnostics off by default).
 
+## ps3recomp-lbp-metrics (patch 43; frame-time percentiles + GPU time + per-draw phases; APPLIED AFTER 45 usleepprecise)
 
-## ps3recomp-lbp-usleepprecise (patch 45; precise timed usleep behind `PS3_USLEEP_PRECISE=1` + `o1000*` overshoot monitoring; APPLIED LAST AFTER 39 fmodreplay)
+- **Files:** `docker/patches/ps3recomp-lbp-metrics.patch` (applied last on
+  main, after patch 45 `usleepprecise`: order `... 39 fmodreplay -> 45
+  usleepprecise -> 43 metrics`; 44 `vkbatchfast` will follow; runtime diagnostics, all backends; the Vulkan parts
+  live in `libs/video/rsx_vulkan_backend.c`) adds `runtime/diag/frametime.h`
+  and `runtime/diag/frametime.c` (new) and `tools/test_frametime.py` (new),
+  and updates `runtime/ppu/tests/boot_main.cpp`, `libs/video/cellGcmSys.c`,
+  `libs/video/rsx_vulkan_backend.c`, `runtime/host/host_posix.c`,
+  `CMakeLists.txt` (registers the `vk_host_metrics` ctest) and
+  `tools/test_gcm_map_flags.py`.
+- **Order / wiring:** base preflight `for _p` list and `apply_patch "$PS3"`
+  list after patch 45 (`ps3recomp-lbp-usleepprecise.patch`), which follows
+  patch 39 (`ps3recomp-lbp-fmodreplay.patch`): final order `39 -> 45 -> 43`
+  (43 applies after 45 since 45 merged first; 44 `vkbatchfast` will follow).
+  Source files are disjoint from 45 (`sys_timer.c` + its tests), so patch 43
+  applies unchanged. Sentinels in
+  `docker/scripts/patchstack-lib.sh` cover the new `frametime` file entries
+  and the `PS3_FRAMETIME` / `[FRAMETIME]` / `frametime_print_total` /
+  `ft_hist_stats` / `frametime_frame_tick_ns` / `frametime_init` /
+  `frametime_game_tick_ns` / `PS3_VK_GPU_TIME` / `vk_gpu_ts_begin` /
+  `vk_gpu_resolve_after_wait` / `frametime_gpu_sample_ms` /
+  `PS3_VK_DRAW_PHASES` / `[RSX vulkan][DRAW]` / `vd_res_ms` / `vk_hist_pct` /
+  `vk_draw_phase_print_total` / `vd_dchit` / `gpu_ts_bits` / `ft_ts_delta_ms` /
+  `ft_ts_delta` / `ft_ts_mask` / `--metrics-hold` / `frametime_print_window` /
+  `vk_host_metrics` / `frametime.c` patterns.
+- **Knobs (all runtime default OFF):**
+  - `PS3_FRAMETIME=1`: enable the frame-time percentile lines. The Windows
+    launcher sets it (`if not defined PS3_FRAMETIME set "PS3_FRAMETIME=1"`)
+    and adds `[FRAMETIME]` to its quiet-mode stats-only findstr list.
+  - `PS3_VK_GPU_TIME=1`: GPU frame ms via Vulkan timestamp queries; requires
+    `PS3_FRAMETIME=1` (otherwise logged once and ignored). Launcher ships it
+    commented.
+  - `PS3_VK_DRAW_PHASES=1`: per-draw phase sub-timers in vkstats; requires
+    `PS3RECOMP_VK_STATS=1`. Launcher ships it commented.
+- **What `[FRAMETIME]` reports (1 Hz, existing `guest_prof_thread`, no new
+  thread):**
+  - `fr`: frame (present/flip) interval = wall time between consecutive
+    presented guest frames (`present_guest_frame`, boot_main.cpp).
+  - `game`: game-frame time = wall time between consecutive guest flip
+    requests (`gcm_flip_request` / `cellGcmSetPrepareFlip`, cellGcmSys.c),
+    i.e. the guest's own frame-to-frame cadence; it diverges from `fr` when
+    presentation is delayed, coalesced or made outside a guest flip.
+  - `gpu`: GPU frame time (ms) = sum of resolved Vulkan submission timestamp
+    deltas since the previous present, sampled at present; field omitted when
+    `PS3_VK_GPU_TIME` is off/unsupported.
+  - Each line is `[FRAMETIME] t=<s> fr(n=<n> p50=.. p95=.. p99=.. max=..)
+    game(...) [gpu(...)]`; percentiles are exact over a sliding window of the
+    last `FT_WIN_RING` = 512 samples per stream (nearest-rank index
+    round(p*(n-1)), same rule as the STATS v2 fp percentiles).
+  - At exit (`atexit`, armed in `frametime_init` from `main()`) one
+    `[FRAMETIME][TOTAL] t=<s> fr(...) game(...) [gpu(...)]` line reports the
+    whole run from a fixed 0.25 ms histogram covering [0, 1024 ms) + overflow
+    (bucket centre, clamped to the exact max; overflow -> exact max) with the
+    exact max.
+- **What `[RSX vulkan][DRAW]` reports (`PS3_VK_DRAW_PHASES=1`):** one line
+  per STATS window (same 1 Hz cadence as `[RSX vulkan][STATS]`, printed just
+  before its reset) with the phases named in `.tmp/n5/rsx/report.md`:
+  `n` = `vk_eng_draw*` calls, `vrec` = backend draw-entry wall ms/s, `res` =
+  reserve + batch begin, `alloc` = descriptor-set allocation, `prep` =
+  descriptor array build EXCLUDING the update, `upd` = the
+  `vkUpdateDescriptorSets` call alone, `mem` = ring take + vertex/index/UBO
+  copies, `bar` = per-draw memory/image barriers, `rp` = `vkCmdBeginRenderPass`,
+  `bind` = pipeline + viewport/scissor/stencil ref/depth bounds, `draw` =
+  descriptor/vertex/index binds + draw + `vkCmdEndRenderPass` (all ms/s, wall
+  clock on the ticker thread). `prep` and `upd` are disjoint, so
+  `res+alloc+prep+upd+mem+bar+rp+bind+draw` partitions `vrec`; `other =
+  max(0, vrec - sum)` is un-instrumented draw-entry work (fallback path,
+  target/pipeline lookups) plus the timer's own `vk_now_ms()` calls; `clamp`
+  is `|vrec - sum|` when timer overhead/rounding makes the sum exceed `vrec`
+  (`other` is never negative). `sets`, `upds`, `rpbeg`, `bars` call counters;
+  `p50`/`p90`/`p99`/`max` of the per-draw `vrec` wall time from a 16-bucket
+  log2-us histogram (bucket upper edges); `b_other` = `bind_tex_ms -
+  tex_hash_ms - zdepth_to_guest_ms`; `tslot_calls`/`tslot_iters` = engine
+  texture-slot scan counters; `dchit`/`dcmiss` are zero-valued placeholders
+  for a future descriptor cache. At shutdown (`vk_bat_shutdown`, after the
+  final flush) one `[RSX vulkan][DRAW] total n=... sets=... upds=... rpbeg=...
+  bars=... dchit=... dcmiss=... vrec_ms=...` line reports the whole-run
+  counters. Requesting `PS3_VK_DRAW_PHASES=1` without `PS3RECOMP_VK_STATS=1`
+  logs once and stays off (it does not turn stats on). Diagnostic only: adds
+  `vk_now_ms()` clock reads per batched draw.
+- **GPU timestamps (Vulkan only, `PS3_VK_GPU_TIME=1`):** `VK_QUERY_TYPE_TIMESTAMP`
+  pairs (4 pairs) stamped `TOP_OF_PIPE` at `vk_begin` (after
+  `vkBeginCommandBuffer`) and `BOTTOM_OF_PIPE` just before
+  `vkEndCommandBuffer` in `vk_submit_and_wait` and `vk_present_window`;
+  `vkGetQueryPoolResults` (64-bit, no WAIT bit) is called only for the
+  previously submitted CB after its successful fence wait (already complete,
+  no stall; the current CB resolves on the next submit) and accumulated into
+  `gpu_acc_ms`, sampled into `frametime_gpu_sample_ms` at the end of
+  `vk_cb_present`. The pool is created only when the device reports
+  `timestampComputeAndGraphics`, `timestampPeriod > 0` and a non-zero
+  `timestampValidBits` (bits) for the graphics queue family; otherwise the
+  knob logs one line and is ignored. `bits < 64` wraps at 2^bits with
+  undefined high bits, so the delta is computed as `((t1 & mask) - (t0 &
+  mask)) & mask` (`mask = (1<<bits)-1`, 64 = no mask) via the pure
+  `ft_ts_mask`/`ft_ts_delta`/`ft_ts_delta_ms` helpers (host-tested for bits
+  0/1/24/32/36/48/64 incl. wrap and garbage high bits). lavapipe supports
+  timestamps (executed by ctest `vk_host_metrics`). Overhead when off:
+  one cached int check at `vk_begin` / the two submit sites; no Vulkan calls,
+  no query pool.
+- **Overhead / threading:** all three knobs default OFF: `frametime_enabled()`
+  is a cached int; the frame/game hooks check it before reading any clock;
+  `vk_gpu_ts_*`/`vk_gpu_resolve_after_wait` return on one int check;
+  `vk_draw_phases_on()` is one cached int per draw. When on: relaxed atomics
+  only (no lock, no allocation, no spin), the 1 Hz line rides the existing
+  `guest_prof_thread` (thread creation condition now also includes
+  `frametime_enabled()`), GPU resolution is post-fence (no `VK_QUERY_RESULT_WAIT_BIT`).
+- **Tests:** `tools/test_frametime.py` (host cc, compiled with
+  `-Wall -Wextra -Werror`): pure percentile/sort/max on known inputs, the
+  `vk_pct` rounding rule for n=512, histogram bucket/overflow/clamp,
+  `ft_ts_mask`/`ft_ts_delta`/`ft_ts_delta_ms` wrap handling for
+  timestampValidBits 0/1/24/32/36/48/64 (wrap boundary, garbage high bits,
+  ms conversion), knob OFF no-op/no output, knob ON sliding-window ring wrap
+  (last 512 of 600 samples) vs whole-run totals/exit max, GPU sample stream,
+  and the `[FRAMETIME]` / `[FRAMETIME][TOTAL]` line shapes. Discovered
+  automatically by `make ci-tests` (`tools/test_*.py`).
+  `tools/test_gcm_map_flags.py` links `runtime/diag/frametime.c` alongside
+  `pace_stats.c`. CTest `vk_host_metrics` (patched `CMakeLists.txt`, only
+  when the Vulkan backend is enabled and tests are on) runs
+  `ps3recomp_host --shader --frames=2 --metrics-hold` with
+  `PS3_FRAMETIME=1 PS3_VK_GPU_TIME=1 PS3RECOMP_VK_STATS=1
+  PS3_VK_DRAW_PHASES=1 PS3RECOMP_VK_GUEST_PROGRAMS=1`: the host harness
+  presents a frame driven by the FIFO on headless lavapipe, `--metrics-hold`
+  waits ~1.15 s and presents once more so the 1 Hz `[STATS]`/`[DRAW]` window
+  emits, then prints a `[FRAMETIME]` window line (the harness has no 1 Hz
+  reporter thread; `[FRAMETIME][TOTAL]` follows from atexit). The harness
+  captures `host_backend_center()` and `host_backend_guest_draws()` BEFORE the
+  hold present: a present with no new draw resets the engine's
+  `last_guest_draws` to 0 (`eng_present`), which would false-fail the
+  `--shader` verdict; the captured values feed the normal pixel/guest-draw
+  verdict (`... 1 OK`, exit 0 on success). Its `PASS_REGULAR_EXPRESSION`
+  requires the `[RSX vulkan][DRAW] t=`, `[FRAMETIME] t=1s ... gpu(n=[1-9]`,
+  `[RSX vulkan][DRAW] total n=[1-9]`, `[FRAMETIME][TOTAL]` and
+  `draws through guest programs: [1-9]... OK` lines; `FAIL_REGULAR_EXPRESSION
+  "NONE|MISMATCH|FAILED|backend init failed|guest VM alloc failed|VkResult"`
+  makes CTest fail on any harness `NONE`/`MISMATCH`/`FAILED` verdict or
+  backend error even though PASS_REGULAR_EXPRESSION overrides the process
+  exit code (mutation-checked: changing the expected `--shader` colour makes
+  the harness print `MISMATCH` and CTest fail `vk_host_metrics`, 11/12). The
+  ctest does NOT run Vulkan validation layers (not installed in
+  `lbp1:linux-vk`) and is lavapipe/llvmpipe-only; it verifies the metrics
+  lines execute, the GPU timestamp resolve produces samples and the harness
+  verdict is OK. So the GPU timestamp and draw-phase runtime paths execute on
+  every `make linux-vk-patched` gate (not compile-only).
+- **How to disable / roll back:** runtime leave `PS3_FRAMETIME`,
+  `PS3_VK_GPU_TIME`, `PS3_VK_DRAW_PHASES` unset/0; in the Windows launcher
+  change `set "PS3_FRAMETIME=1"` to 0. Remove the `apply_patch "$PS3"
+  "$PATCHES/ps3recomp-lbp-metrics.patch"` line and its preflight entry in
+  `docker/scripts/container/dist-win.sh`, the `frametime` file/sentinel
+  entries in `docker/scripts/patchstack-lib.sh`, this row/section and the
+  launcher lines, or delete `docker/patches/ps3recomp-lbp-metrics.patch`; no
+  other patch depends on it (it is applied last). No relift required.
+- **Review state:** round-1 review verdict CONDITIONAL
+  (`.tmp/n5/review-metrics/VERDICT.md`). Round-2 fixes on the branch: B1 —
+  patch 43 owns `PS3_VK_DRAW_PHASES` / the `[RSX vulkan][DRAW]` line (vkbatch
+  opt0 dropped; extras `dchit`/`dcmiss` zero placeholders + shutdown
+  `[DRAW] total` line taken from opt0, `PS3_VK_DRAW_PHASES=1` alone logs once
+  and stays off, it does not imply stats); B2 — `prep`/`upd` made disjoint so
+  the phases partition `vrec`, `other` clamped at 0 with `clamp=` reported
+  separately, timer overhead documented; B3 — timestamp deltas masked and
+  reduced mod 2^`timestampValidBits` via tested pure helpers; B4 — ctest
+  `vk_host_metrics` executes the `PS3_VK_GPU_TIME`, `PS3_VK_DRAW_PHASES` and
+  `PS3_FRAMETIME` paths on headless lavapipe in `make linux-vk-patched`
+  (PASS_REGULAR_EXPRESSION checks the `[FRAMETIME]`, `gpu(...)`, `[DRAW]`,
+  `[DRAW] total` and `[FRAMETIME][TOTAL]` lines). Round-3 fix (round-2 verdict
+  blocker 1): `--metrics-hold` now preserves the pre-hold pixel/guest-draw
+  verdict inputs (exit 0, `draws through guest programs: 1 OK` on success
+  instead of the hold present clearing `last_guest_draws` -> `0 NONE` rc=4),
+  the PASS regex also requires the `1 OK` verdict line, and
+  `FAIL_REGULAR_EXPRESSION "NONE|MISMATCH|FAILED|backend init failed|guest VM
+  alloc failed|VkResult"` prevents CTest from marking a harness failure as
+  Passed (verified by mutation: wrong `--shader` expected colour -> `MISMATCH`
+  -> ctest 11/12, FAIL). Awaiting re-review; Vulkan submit-path change still
+  requires the independent NSSub+ verdict.
+
+## ps3recomp-lbp-usleepprecise (patch 45; precise timed usleep behind `PS3_USLEEP_PRECISE=1` + `o1000*` overshoot monitoring; APPLIED AFTER 39 fmodreplay, BEFORE 43 metrics)
 
 - **Files:** `docker/patches/ps3recomp-lbp-usleepprecise.patch` modifies
   `runtime/syscalls/sys_timer.c` and adds `tests/test_usleep_precise.c` +
-  `tools/test_usleep_precise.py`; applied last in the ps3recomp list (after
-  slot 39 `fmodreplay`), both backends.
+  `tools/test_usleep_precise.py`; applied in the ps3recomp list after slot 39
+  `fmodreplay` and before slot 43 `metrics` (`39 -> 45 -> 43`; 44
+  `vkbatchfast` will follow), both backends.
 - **Problem (measured in the owner logs):** the FMOD mixer thread (tid 19,
   `func_0047FA5C` -> LV2 syscall 141) sleeps `ms * 1000` us; `[THREADS]`
   `blocked=Nms/s poll=M/s` gives **1.20-1.28 ms actual per 1000 us request**
@@ -2585,9 +2773,11 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   file, this row/section; slot 39/42 remain valid (no hunk dependencies).
 - **Order / hashes:** runtime-only, all backends; no lifter, lifted-output or
   compile-flag change, so NOT in `PATCH_HASH` or `VK_PATCH_HASH` and no
-  relift. Applied last after slot 39 `fmodreplay` (`36 spufp -> 40 spufp2 ->
-  34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 42 spuchan -> 39 fmodreplay
-  -> 45 usleepprecise`); only `sys_timer.c` overlaps earlier slots (last edit
-  was slot 26 `paceknobs`), hunks disjoint from 39. When in-flight patches 43
-  (metrics) / 44 land on main, the intended union order is 39 -> 43 -> 45 ->
-  44 (all touch wiring files; re-resolve on merge).
+  relift. Applied after slot 39 `fmodreplay` and before slot 43 `metrics`
+  (`36 spufp -> 40 spufp2 -> 34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 ->
+  42 spuchan -> 39 fmodreplay -> 45 usleepprecise -> 43 metrics`; 44
+  `vkbatchfast` will follow). Final order is `39 -> 45 -> 43`: 45 merged to
+  main first, so 43 applies after 45 (its source files are disjoint from
+  `sys_timer.c` / the usleep tests); all touch wiring files, re-resolve on
+  merge. Only `sys_timer.c` overlaps earlier slots (last edit was slot 26
+  `paceknobs`), hunks disjoint from 39 and 43.

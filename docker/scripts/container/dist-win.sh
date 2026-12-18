@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -558,10 +558,33 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodreplay.patch"
 # histogram line (PS3_USLEEP_HIST=1 only). Touches runtime/syscalls/
 # sys_timer.c and adds tests/test_usleep_precise.c + tools/test_usleep_precise.py.
 # Runtime-only, all backends, no lifter/lifted-output/compile-flag change:
-# NOT in PATCH_HASH or VK_PATCH_HASH (no relift). APPLY ORDER: last, after
-# slot 39 fmodreplay (all other ps3recomp slots leave sys_timer.c unchanged
-# since slot 26 paceknobs; disjoint files from 39).
+# NOT in PATCH_HASH or VK_PATCH_HASH (no relift). APPLY ORDER: after slot 39
+# fmodreplay and before slot 43 metrics (39 -> 45 -> 43; 44 vkbatchfast will
+# follow); all other ps3recomp slots leave sys_timer.c unchanged since slot
+# 26 paceknobs; disjoint source files from 39 and 43.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-usleepprecise.patch"
+# SLOT 43: ps3recomp-lbp-metrics -- runtime diagnostics (applied after 45
+# usleepprecise, last on main: ... fmodreplay -> 45 usleepprecise -> 43
+# metrics; 44 vkbatchfast will follow): (1) PS3_FRAMETIME=1 (runtime default OFF; Windows launcher ON)
+# records the frame (present/flip) interval and the game-frame time (guest
+# flip-request interval) at the existing pacing hooks and prints one compact
+# [FRAMETIME] line per second on the existing 1 Hz reporter thread (p50/p95/
+# p99/max over a sliding window of the last 512 samples) plus one
+# [FRAMETIME][TOTAL] whole-run line at exit; (2) PS3_VK_GPU_TIME=1 (default
+# OFF; requires PS3_FRAMETIME=1) adds per-frame GPU ms from Vulkan
+# VK_QUERY_TYPE_TIMESTAMP pairs (resolved after the previous submission's
+# fence wait, no stalls) as a gpu(...) field to those lines; (3) vkstats
+# per-draw phase sub-timers behind PS3_VK_DRAW_PHASES=1 (default OFF;
+# requires PS3RECOMP_VK_STATS=1): one [RSX vulkan][DRAW] line per second with
+# the per-draw recording phases named in .tmp/n5/rsx/report.md (vrec/other/
+# res/alloc/prep/upd/mem/bar/rp/bind/draw, call counters, per-draw vrec
+# log2-us p50/p90/p99/max, b_other, tslot counters). All off by default: cached int checks,
+# no clocks, no new threads, no spinning. Pure percentile logic + synthetic
+# host test tools/test_frametime.py; tools/test_gcm_map_flags.py links the new
+# runtime/diag/frametime.c like pace_stats.c. Runtime-only, all backends (the
+# Vulkan halves sit in rsx_vulkan_backend.c); no lifter or lifted-output
+# tooling change, so NOT in PATCH_HASH or VK_PATCH_HASH (no relift).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-metrics.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \

@@ -153,6 +153,27 @@ rem in logs\errors-*.log even in quiet mode (fresh file per run, ~3.6k
 rem lines/hour; old files safe to delete - see docs\VK_STATS.md). The quiet
 rem path below keeps stats-only logs but does not report them as errors.
 if not defined PS3RECOMP_VK_STATS set "PS3RECOMP_VK_STATS=1"
+rem PS3_FRAMETIME: per-second frame-time percentile line (ps3recomp-lbp-metrics).
+rem   ON by default: the existing 1 Hz reporter thread prints one compact
+rem   [FRAMETIME] line to stderr (logs\errors-*.log in quiet mode) with
+rem   p50/p95/p99/max of the frame (present/flip) interval (fr=) and of the
+rem   game-frame time (game=, guest flip-request cadence) over a sliding window
+rem   of the last 512 samples, and one [FRAMETIME][TOTAL] whole-run line at
+rem   exit. One cached branch per frame/flip when off, no new thread. Set to 0
+rem   before launching to turn it off.
+if not defined PS3_FRAMETIME set "PS3_FRAMETIME=1"
+rem PS3_VK_GPU_TIME: GPU frame time from Vulkan timestamp queries (same
+rem   patch), OFF by default; requires PS3_FRAMETIME=1. Adds a gpu(n=... p50/p95/
+rem   p99/max) field (ms) to the [FRAMETIME] lines. Uncomment to opt in:
+rem set "PS3_VK_GPU_TIME=1"
+rem PS3_VK_DRAW_PHASES: per-draw phase sub-timers in vkstats (same patch), OFF
+rem   by default; requires PS3RECOMP_VK_STATS=1 (already on above). Prints one
+rem   [RSX vulkan][DRAW] line per second: vrec/other/res/alloc/prep/upd/mem/
+rem   bar/rp/bind/draw ms/s, sets/upds/rpbeg/bars counters, per-draw vrec
+rem   log2-us p50/p90/p99/max, b_other and tslot_calls/tslot_iters (phases
+rem   named in .tmp/n5/rsx/report.md). Diagnostic only (adds clock reads per
+rem   draw); uncomment to opt in:
+rem set "PS3_VK_DRAW_PHASES=1"
 
 rem --- 5c. Always-on diagnostics (cheap; README-WIN.txt "DIAGNOSTIC LOGS") --
 rem Each line is "if not defined", so set X=0 (or any value starting with 0)
@@ -403,7 +424,7 @@ rem report it as stats/diagnostics instead of an error log. findstr /v prints li
 rem containing the literal prefix; errorlevel 1 = none = stats-only.
 set "STATS_ONLY="
 if exist "%ERRLOG%" (
-  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" /c:"[PMWAIT]" /c:"[SPUTASK]" "%ERRLOG%" >nul 2>&1
+  findstr /v /c:"[RSX vulkan][STATS]" /c:"[FRAMETIME]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" /c:"[PMWAIT]" /c:"[SPUTASK]" "%ERRLOG%" >nul 2>&1
   if errorlevel 1 set "STATS_ONLY=1"
 )
 
