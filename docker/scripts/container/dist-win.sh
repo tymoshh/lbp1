@@ -350,8 +350,10 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiointerp.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-hostprof.patch"
 # Fast SPU interpreter behind PS3_SPU_INTERP_FAST (default OFF in the runtime;
 # the Windows launcher turns it on): predecoded per-LS-address decode cache
-# freed at thread exit, exact per-step rejoin probe (no cached answer), inlined
-# threaded-dispatch execute switch, fast LS quadword accessors. Legacy loop
+# owned by the platform slot (Windows FLS per fiber, POSIX pthread key per OS
+# thread; freed by its destructor), exact per-step rejoin probe (no cached
+# answer), inlined threaded-dispatch execute switch, fast LS quadword accessors.
+# Legacy loop
 # unchanged and byte-identical when off (diagnostics/LS probes force it).
 # Runtime-only, all backends; slot 29 after hostprof (28) and before pmwait (30).
 # It changes no lifter or lift-output tooling, so it must NOT enter the lift

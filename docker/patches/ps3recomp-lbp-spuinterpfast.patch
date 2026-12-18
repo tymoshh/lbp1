@@ -1,5 +1,5 @@
 diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
-index 8e9880e..be97aaf 100644
+index 8e9880e..c16486b 100644
 --- a/runtime/spu/spu_interp.c
 +++ b/runtime/spu/spu_interp.c
 @@ -11,6 +11,11 @@
@@ -23,7 +23,7 @@ index 8e9880e..be97aaf 100644
  /* ---- execute one instruction; returns 1 if the SPU stopped ---- */
  #define A   (ctx->gpr[d.ra])
  #define B   (ctx->gpr[d.rb])
-@@ -387,11 +394,792 @@ void spu_trace_dump(uint32_t at) {
+@@ -387,11 +394,879 @@ void spu_trace_dump(uint32_t at) {
      }
  }
  
@@ -67,10 +67,13 @@ index 8e9880e..be97aaf 100644
 + *      if anything is armed the legacy loop runs);
 + *   4. steps/status bookkeeping is kept identical.
 + * The decode cache is allocated lazily on the first fast-path entry of a host
-+ * thread and freed by a thread-exit destructor (FLS on Windows, pthread key
-+ * elsewhere), so detached per-job threads cannot leak it.  8192 entries x 32
-+ * bytes = 256 KiB per LIVE interpreting thread; only the main/worker/audio
-+ * threads that actually reach the fast loop hold one.
++ * fiber/thread and freed by its slot destructor (FLS on Windows = per fiber,
++ * so guest cellFiber fibers own and free separate caches; pthread key on POSIX
++ * = per OS thread, shared by ucontext guest fibers and freed at thread exit).
++ * The cache pointer lives ONLY in the platform slot (no __declspec(thread) /
++ * __thread copy).  8192 entries x 32 bytes = 256 KiB per LIVE interpreting
++ * fiber (Windows) / OS thread (POSIX); only fibers/threads that actually reach
++ * the fast loop hold one.
 + * Everything diagnostic that would change per-step output (YDKJ_SPU_TRACE/
 + * SPU_STEPCAP/YDKJ_CRI_GATE1TRACE, the LS probes, policy-mode WWS probes)
 + * falls back to the legacy loop so that output is byte-for-byte what it was.
@@ -95,34 +98,56 @@ index 8e9880e..be97aaf 100644
 +    int32_t  imm;
 +    uint16_t op;
 +    uint8_t  rt, ra, rb, rc, ch;
-+    uint8_t  pad;               /* 32 bytes: 8192 entries = 256 KiB per live thread */
++    uint8_t  pad;               /* 32 bytes: 8192 entries = 256 KiB per live slot  */
 +} spu_icache_ent;
 +
-+/* Per-thread decode cache, freed when the thread exits (B3).  The pointer
-+ * itself is a fast TLS variable; a platform TLS-slot destructor owns the
-+ * free so detached per-job OS threads cannot leak the 256 KiB cache.  The
-+ * two counters are only for tests/diagnostics (allocated caches, live ones). */
++/* Per-fiber/thread decode cache, freed when its slot owner is destroyed (B3).
++ *
++ * The cache pointer lives ONLY in the platform slot -- there is no
++ * __declspec(thread)/__thread copy on either platform:
++ *   - Windows: FLS is fiber-local storage. Guest cellFiber fibers are Win32
++ *     fibers (CreateFiber/DeleteFiber), so each fiber lazily allocates its own
++ *     cache and the FlsAlloc callback frees exactly that fiber's cache when the
++ *     fiber is deleted or its thread exits. A __declspec(thread) pointer would
++ *     outlive a deleted fiber and dangle -> use-after-free (fix round 2).
++ *   - POSIX: guest fibers are ucontext makecontext/swapcontext inside one OS
++ *     thread and have no per-fiber destructor, so the pthread_key value is
++ *     thread-scoped, shared across the thread's ucontext fibers and freed by
++ *     the key destructor only when the OS thread exits. A context switch never
++ *     deletes the key, so there is no analogous hazard.
++ * The two counters are only for tests/diagnostics (allocated caches, live ones).
++ */
 +static int s_spu_ic_live;
 +static int s_spu_ic_allocs;
-+static SPU_THREAD_LOCAL spu_icache_ent* s_spu_ic;
-+#if defined(_WIN32)
-+static DWORD     s_spu_ic_fls = FLS_OUT_OF_INDEXES;
-+static INIT_ONCE s_spu_ic_once = INIT_ONCE_STATIC_INIT;
-+static void WINAPI spu_ic_thread_exit(PVOID p)
++
++static void spu_ic_slot_free_value(void* p)
 +{
 +    if (!p) return;
 +    free(p);
 +    __atomic_sub_fetch(&s_spu_ic_live, 1, __ATOMIC_RELAXED);
 +}
++
++#if defined(_WIN32)
++static DWORD     s_spu_ic_fls = FLS_OUT_OF_INDEXES;
++static INIT_ONCE s_spu_ic_once = INIT_ONCE_STATIC_INIT;
++static void WINAPI spu_ic_fls_destructor(PVOID p) { spu_ic_slot_free_value(p); }
 +static BOOL CALLBACK spu_ic_init_once(PINIT_ONCE once, PVOID param, PVOID* ctx)
 +{
 +    (void)once; (void)param; (void)ctx;
-+    s_spu_ic_fls = FlsAlloc(spu_ic_thread_exit);
++    s_spu_ic_fls = FlsAlloc(spu_ic_fls_destructor);
 +    return TRUE;
 +}
-+static int spu_ic_tls_register(void* p)
++static void spu_ic_slot_init(void)
 +{
 +    InitOnceExecuteOnce(&s_spu_ic_once, spu_ic_init_once, NULL, NULL);
++}
++static void* spu_ic_slot_get(void)
++{
++    if (s_spu_ic_fls == FLS_OUT_OF_INDEXES) return NULL;
++    return FlsGetValue(s_spu_ic_fls);
++}
++static int spu_ic_slot_set(void* p)
++{
 +    if (s_spu_ic_fls == FLS_OUT_OF_INDEXES) return 0;
 +    return FlsSetValue(s_spu_ic_fls, p) != 0;
 +}
@@ -130,32 +155,94 @@ index 8e9880e..be97aaf 100644
 +static pthread_key_t  s_spu_ic_key;
 +static pthread_once_t s_spu_ic_once = PTHREAD_ONCE_INIT;
 +static int            s_spu_ic_key_ok;
-+static void spu_ic_thread_exit(void* p)
-+{
-+    if (!p) return;
-+    free(p);
-+    __atomic_sub_fetch(&s_spu_ic_live, 1, __ATOMIC_RELAXED);
-+}
++static void spu_ic_key_destructor(void* p) { spu_ic_slot_free_value(p); }
 +static void spu_ic_key_init(void)
 +{
-+    if (pthread_key_create(&s_spu_ic_key, spu_ic_thread_exit) == 0) s_spu_ic_key_ok = 1;
++    if (pthread_key_create(&s_spu_ic_key, spu_ic_key_destructor) == 0) s_spu_ic_key_ok = 1;
 +}
-+static int spu_ic_tls_register(void* p)
++static void spu_ic_slot_init(void)
 +{
 +    pthread_once(&s_spu_ic_once, spu_ic_key_init);
++}
++static void* spu_ic_slot_get(void)
++{
++    if (!s_spu_ic_key_ok) return NULL;
++    return pthread_getspecific(s_spu_ic_key);
++}
++static int spu_ic_slot_set(void* p)
++{
 +    if (!s_spu_ic_key_ok) return 0;
 +    return pthread_setspecific(s_spu_ic_key, p) == 0;
 +}
 +#endif
 +
-+/* Lazily allocate + register this thread's decode cache.  NULL means fall back
-+ * to the legacy loop (allocation or TLS-slot failure leaves no leak). */
-+static spu_icache_ent* spu_ic_alloc_cache(void)
++#ifdef SPU_INTERP_FAST_TEST_SLOT
++/* Unit-test seam only (never compiled into production): lets
++ * tools/test_spu_interp_fast.py substitute the slot provider on POSIX and
++ * simulate per-fiber slots + fiber deletion through the exact get/set/free
++ * API the fast loop uses. */
++typedef struct spu_ic_test_ops {
++    void* (*get)(void);
++    int   (*set)(void*);
++    void  (*init)(void);
++} spu_ic_test_ops;
++static spu_ic_test_ops s_spu_ic_test_ops;
++static int s_spu_ic_test_mode;
++static void spu_ic_test_install_slot(void* (*get)(void), int (*set)(void*), void (*init)(void))
 +{
-+    spu_icache_ent* p = (spu_icache_ent*)calloc(SPU_IC_N, sizeof(spu_icache_ent));
++    if (get || set || init) {
++        s_spu_ic_test_ops.get = get;
++        s_spu_ic_test_ops.set = set;
++        s_spu_ic_test_ops.init = init;
++        s_spu_ic_test_mode = 1;
++    } else {
++        s_spu_ic_test_mode = 0;
++    }
++}
++static void spu_ic_test_free_slot_value(void* p) { spu_ic_slot_free_value(p); }
++static void spu_ic_slot_init_dispatch(void)
++{
++    if (s_spu_ic_test_mode) { if (s_spu_ic_test_ops.init) s_spu_ic_test_ops.init(); return; }
++    spu_ic_slot_init();
++}
++static void* spu_ic_slot_get_dispatch(void)
++{
++    if (s_spu_ic_test_mode) return s_spu_ic_test_ops.get ? s_spu_ic_test_ops.get() : NULL;
++    return spu_ic_slot_get();
++}
++static int spu_ic_slot_set_dispatch(void* p)
++{
++    if (s_spu_ic_test_mode) return s_spu_ic_test_ops.set ? s_spu_ic_test_ops.set(p) : 0;
++    return spu_ic_slot_set(p);
++}
++#else
++#define spu_ic_slot_init_dispatch()  spu_ic_slot_init()
++#define spu_ic_slot_get_dispatch()   spu_ic_slot_get()
++#define spu_ic_slot_set_dispatch(p)  spu_ic_slot_set(p)
++#endif
++
++/* Return this fiber/thread's decode cache, lazily allocating + registering it
++ * on the first fast-path entry. NULL falls back to the legacy loop (allocation
++ * or slot failure leaves no leak).
++ *
++ * The returned pointer is held in a local for the duration of one
++ * spu_interp_run_fast call. A guest fiber switch cannot occur inside that
++ * region: the SPU interpreter executes only SPU instructions and the runtime
++ * helpers they call -- spu_lifted_lookup is a pure registry lookup; channel
++ * handlers park this SPU host thread on a CV or touch channels/MFC/host
++ * mailbox hooks (raw-SPU mbox/interrupt, test-only user hook) and never run
++ * PPU guest code or cellFiber HLE; the 0xA70 syscall parks this SPU thread and
++ * never proxies PPU work. Even if a future host hook switched fibers, this
++ * fiber's cache stays owned by its own slot (a suspended fiber's cache is not
++ * freed) and a deleted fiber never resumes, so the local cannot dangle. */
++static spu_icache_ent* spu_ic_get(void)
++{
++    spu_ic_slot_init_dispatch();
++    spu_icache_ent* p = (spu_icache_ent*)spu_ic_slot_get_dispatch();
++    if (p) return p;
++    p = (spu_icache_ent*)calloc(SPU_IC_N, sizeof(spu_icache_ent));
 +    if (!p) return NULL;
-+    if (!spu_ic_tls_register(p)) { free(p); return NULL; }
-+    s_spu_ic = p;
++    if (!spu_ic_slot_set_dispatch(p)) { free(p); return NULL; }
 +    __atomic_add_fetch(&s_spu_ic_live, 1, __ATOMIC_RELAXED);
 +    __atomic_add_fetch(&s_spu_ic_allocs, 1, __ATOMIC_RELAXED);
 +    return p;
@@ -240,7 +327,7 @@ index 8e9880e..be97aaf 100644
 +    ctx->pc = pc;
 +    ctx->status = SPU_STATUS_RUNNING;
 +    uint64_t steps = 0;
-+    spu_icache_ent* const ic = s_spu_ic ? s_spu_ic : spu_ic_alloc_cache();
++    spu_icache_ent* const ic = spu_ic_get();
 +    if (!ic) return spu_interp_run_legacy(ctx, start_lsa, stop_lsa);
 +
 +#if defined(__clang__)
@@ -819,10 +906,10 @@ index 8e9880e..be97aaf 100644
      ctx->status = SPU_STATUS_RUNNING;
 diff --git a/tools/test_spu_interp_fast.py b/tools/test_spu_interp_fast.py
 new file mode 100644
-index 0000000..fec734b
+index 0000000..81dcbf0
 --- /dev/null
 +++ b/tools/test_spu_interp_fast.py
-@@ -0,0 +1,1369 @@
+@@ -0,0 +1,1523 @@
 +#!/usr/bin/env python3
 +"""Bit-exact differential test of the fast SPU interpreter
 +(ps3recomp-lbp-spuinterpfast, PS3_SPU_INTERP_FAST).
@@ -833,10 +920,11 @@ index 0000000..fec734b
 +The corpus is deterministic (fixed seeds) and includes the reviewer's random
 +differential plus explicit regression phases (no game data):
 +  * single: 24,824 instruction words x 25 random architectural states = 620,600
-+    cases (all opcode forms, exhaustive i7/i8, edge i10/i16/i18, bin/bisl/
-+    bisled E/D sweeps, channels, invalid .word, random words; ints, +-0/
-+    denormal/extended/NaN floats, random flags/srr0/irq/events, varied pc and
-+    image_id) plus a 79,000-case targeted sweep;
++    cases (all opcode forms incl. correctly encoded RI8 cflts/cfltu/csflt/
++    cuflt, exhaustive i7/i8, edge i10/i16/i18, bin/bisl/bisled E/D sweeps,
++    channels, invalid .word, random words; ints, +-0/denormal/extended/NaN
++    floats, random flags/srr0/irq/events, varied pc and image_id) plus a
++    79,000-case targeted sweep;
 +  * programs: 5,000 random multi-instruction programs (branches, counted loops,
 +    lq/st wraparound + unaligned, SMC islands + write-ahead stores, channels,
 +    stop_lsa and lifted-entry variants, negative image_id, policy mode);
@@ -845,8 +933,13 @@ index 0000000..fec734b
 +  * B2 exact regression: stale stop_code==0x110 + pending event + invalid op
 +    -> both return 0x110 at pc 0 HALT after 2 steps;
 +  * B3: 4 rounds x 32 threads each enter the fast interpreter and exit; the
-+    per-thread decode cache must be freed at thread exit (live == 0, allocs ==
-+    128);
++    per-thread decode cache must be freed at thread exit (live returns to the
++    main thread's 1, allocs == 128);
++  * round-2 slot lifecycle: POSIX test seam simulates per-fiber slots using the
++    same get/set/free API: each owner allocates lazily, deleting a suspended
++    owner's cache while another runs leaves the survivor's slot/cache intact;
++  * static source guard: spu_interp.c has no thread-local cache pointer and the
++    Windows FLS block uses FlsGetValue/FlsSetValue only (POSIX pthread key);
 +  * control/targeted: rejoin/stop_lsa, wrch registry/image changes, 0xA70
 +    syscall, 0x110 service, hostprof/jobprof hook args+steps+counts (per entry,
 +    not per step), legacy-name equality.
@@ -856,6 +949,7 @@ index 0000000..fec734b
 +"""
 +import os
 +import random
++import re
 +import struct
 +import subprocess
 +import sys
@@ -898,7 +992,7 @@ index 0000000..fec734b
 +    if m in RI7:
 +        return (RI7[m] << 21) | ((imm & 0x7f) << 14) | ((ra & 127) << 7) | (rt & 127)
 +    if m in RI8:
-+        return (RI8[m] << 21) | ((imm & 0xff) << 14) | ((ra & 127) << 7) | (rt & 127)
++        return (RI8[m] << 22) | ((imm & 0xff) << 14) | ((ra & 127) << 7) | (rt & 127)
 +    if m in whole:
 +        return (whole[m] << 21) | ((rb & 127) << 14) | ((ra & 127) << 7) | (rt & 127)
 +    raise KeyError(m)
@@ -1202,6 +1296,8 @@ index 0000000..fec734b
 +void     t_new_clear_pending(void);
 +int      t_new_live_caches(void);
 +int      t_new_alloc_total(void);
++void     t_new_test_install_slot(void* (*get)(void), int (*set)(void*), void (*init)(void));
++void     t_new_test_free_slot_value(void* p);
 +
 +/* ---- runtime stubs shared by both TUs ---- */
 +int g_spu_ls_watch_n = -1;
@@ -2089,6 +2185,100 @@ index 0000000..fec734b
 +    if (alloc != NTH * ROUNDS) failf("unexpected per-thread cache allocation count", 0);
 +}
 +
++/* ---- B1 round 2: per-fiber/per-slot cache lifecycle (POSIX test seam) ----
++ * Simulates the Windows FLS fiber lifecycle on POSIX with the same slot API
++ * surface the fast loop uses. In a real Windows process guest cellFiber fibers
++ * are Win32 fibers: each fiber owns its own FLS slot, the FlsAlloc destructor
++ * frees only that fiber's cache on DeleteFiber while the thread continues.
++ * The fast loop must fetch the pointer from the slot (never a thread-local
++ * copy), so deleting a suspended fiber's cache cannot make another fiber's
++ * next run touch freed memory. */
++#ifdef SPU_INTERP_FAST_TEST_SLOT
++#define TEST_IC_SLOTS 4
++static void* g_test_slot_val[TEST_IC_SLOTS];
++static int g_test_slot_active;
++static void* test_slot_get(void) { return g_test_slot_val[g_test_slot_active]; }
++static int test_slot_set(void* p) { g_test_slot_val[g_test_slot_active] = p; return 1; }
++static void test_slot_init(void) { }
++static int run_fast_on_current_slot(void)
++{
++    spu_context* c = (spu_context*)calloc(1, sizeof *c);
++    if (!c) return 0;
++    spu_context_init(c, 0);
++    c->image_id = 77; c->status = SPU_STATUS_RUNNING;
++    static const uint32_t prog[3] = { 0x40200000u, 0x40200000u, 0x00000033u }; /* nop; nop; stop 0x33 */
++    for (int i = 0; i < 3; i++) {
++        uint32_t w = prog[i];
++        c->ls[i*4] = (uint8_t)(w >> 24); c->ls[i*4+1] = (uint8_t)(w >> 16);
++        c->ls[i*4+2] = (uint8_t)(w >> 8); c->ls[i*4+3] = (uint8_t)w;
++    }
++    uint32_t r = t_new_fast(c, 0, 0);
++    int ok = (r == 0x33 && c->stop_code == 0x33 && c->status == SPU_STATUS_STOPPED_BY_STOP);
++    free(c);
++    return ok;
++}
++static void phase_slot_lifecycle(void)
++{
++    g_phase = "slot-lifecycle";
++    for (int i = 0; i < TEST_IC_SLOTS; i++) g_test_slot_val[i] = NULL;
++    g_test_slot_active = 0;
++    int base_live = t_new_live_caches();
++    int base_alloc = t_new_alloc_total();
++    t_new_test_install_slot(test_slot_get, test_slot_set, test_slot_init);
++
++    /* Fiber A enters the fast loop -> allocates its own slot-0 cache. */
++    if (!run_fast_on_current_slot()) failf("slot-lifecycle: fiber A run", 0);
++    void* pA = g_test_slot_val[0];
++    if (!pA) failf("slot-lifecycle: fiber A did not allocate", 0);
++
++    /* Switch to fiber B (A suspended, not deleted): B has a distinct cache. */
++    g_test_slot_active = 1;
++    if (!run_fast_on_current_slot()) failf("slot-lifecycle: fiber B run", 1);
++    void* pB = g_test_slot_val[1];
++    if (!pB || pB == pA) failf("slot-lifecycle: fiber B did not allocate a distinct cache", 1);
++    if (t_new_live_caches() != base_live + 2 || t_new_alloc_total() != base_alloc + 2)
++        failf("slot-lifecycle: expected two live allocations", 1);
++
++    /* DeleteFiber(A) while the thread runs B: only A's cache is freed. */
++    t_new_test_free_slot_value(pA);
++    g_test_slot_val[0] = NULL;
++    if (t_new_live_caches() != base_live + 1) failf("slot-lifecycle: A free count", 2);
++    int alloc_before = t_new_alloc_total();
++    if (!run_fast_on_current_slot()) failf("slot-lifecycle: fiber B run after A deleted", 2);
++    if (g_test_slot_val[1] != pB || t_new_alloc_total() != alloc_before ||
++        t_new_live_caches() != base_live + 1)
++        failf("slot-lifecycle: B must reuse its own slot cache after A deleted", 2);
++
++    /* New fiber C on slot 0 lazily allocates fresh (old A is gone). */
++    g_test_slot_active = 0;
++    if (!run_fast_on_current_slot()) failf("slot-lifecycle: fiber C run", 3);
++    void* pC = g_test_slot_val[0];
++    if (!pC || pC == pB || t_new_alloc_total() != alloc_before + 1)
++        failf("slot-lifecycle: fiber C did not allocate fresh cache", 3);
++
++    /* Delete B while C is active, then run C again: C's own cache is intact. */
++    t_new_test_free_slot_value(pB);
++    g_test_slot_val[1] = NULL;
++    int alloc_c = t_new_alloc_total();
++    if (!run_fast_on_current_slot()) failf("slot-lifecycle: fiber C run after B deleted", 4);
++    if (g_test_slot_val[0] != pC || t_new_alloc_total() != alloc_c ||
++        t_new_live_caches() != base_live + 1)
++        failf("slot-lifecycle: C must reuse its own cache after B deleted", 4);
++
++    /* Cleanup: free remaining test slots and disable the test provider. */
++    t_new_test_install_slot(NULL, NULL, NULL);
++    for (int i = 0; i < TEST_IC_SLOTS; i++) {
++        if (g_test_slot_val[i]) {
++            t_new_test_free_slot_value(g_test_slot_val[i]);
++            g_test_slot_val[i] = NULL;
++        }
++    }
++    if (t_new_live_caches() != base_live) failf("slot-lifecycle: cleanup live count", 5);
++    fprintf(stderr, "phase slot-lifecycle: per-fiber slot alloc/free ok, live=%d base=%d allocs=%d failures=%d\n",
++            t_new_live_caches(), base_live, t_new_alloc_total() - base_alloc, g_fail);
++}
++#endif
++
 +int main(int argc, char** argv) {
 +    if (argc < 3) { fprintf(stderr, "usage: %s single.bin progs.bin [limit]\n", argv[0]); return 2; }
 +    ls_old = malloc(SPU_LS_SIZE);
@@ -2103,6 +2293,9 @@ index 0000000..fec734b
 +    phase_epoch_repro();
 +    phase_stale110();
 +    phase_threads();
++#ifdef SPU_INTERP_FAST_TEST_SLOT
++    phase_slot_lifecycle();
++#endif
 +    phase_control();
 +    phase_targeted();
 +
@@ -2153,9 +2346,56 @@ index 0000000..fec734b
 +uint32_t t_new_run(spu_context* c, uint32_t s, uint32_t stop) { return spu_interp_run_legacy(c, s, stop); }
 +int t_new_live_caches(void) { return __atomic_load_n(&s_spu_ic_live, __ATOMIC_RELAXED); }
 +int t_new_alloc_total(void) { return __atomic_load_n(&s_spu_ic_allocs, __ATOMIC_RELAXED); }
++#ifdef SPU_INTERP_FAST_TEST_SLOT
++void t_new_test_install_slot(void* (*get)(void), int (*set)(void*), void (*init)(void)) {
++    spu_ic_test_install_slot(get, set, init);
++}
++void t_new_test_free_slot_value(void* p) { spu_ic_test_free_slot_value(p); }
++#endif
 +"""
 +
++def check_source_guard():
++    """Static guard (round-2 B1): the Windows FLS-owned cache pointer must NOT
++    be mirrored in any thread-local variable, and the hot path must fetch the
++    cache through the slot accessor. The Windows path must use FLS get/set; the
++    POSIX path must use a pthread key get/set. Comments are stripped first so
++    prose mentioning the forbidden constructs does not trip the check."""
++    raw = (SPU / 'spu_interp.c').read_text()
++    code = re.sub(r'/\*.*?\*/', '', raw, flags=re.S)
++    code = re.sub(r'//[^\n]*', '', code)
++    problems = []
++    if re.search(r'\bSPU_THREAD_LOCAL\b', code): problems.append('SPU_THREAD_LOCAL in spu_interp.c')
++    if re.search(r'__declspec\s*\(\s*thread\s*\)', code): problems.append('__declspec(thread) in spu_interp.c')
++    if re.search(r'\b__thread\b', code): problems.append('__thread in spu_interp.c')
++    if re.search(r'\bs_spu_ic\b', code): problems.append('separate s_spu_ic cache pointer variable')
++    if 'spu_ic_get()' not in code: problems.append('missing spu_ic_get() slot accessor use')
++    try:
++        i = code.index('FlsAlloc')
++        ws = code.rfind('#if defined(_WIN32)', 0, i)
++        we = code.index('#else', i)
++        assert ws >= 0 and we > i
++        win = code[ws:we]
++        for needle in ('FlsAlloc', 'FlsGetValue', 'FlsSetValue'):
++            if needle not in win: problems.append('Windows FLS block missing ' + needle)
++        for pat in ('SPU_THREAD_LOCAL', '__declspec', '__thread', 'spu_icache_ent'):
++            if pat in win: problems.append('Windows FLS block contains forbidden ' + pat)
++        if re.search(r'\bs_spu_ic\b', win): problems.append('Windows FLS block contains forbidden s_spu_ic')
++        pe = code.index('#endif', we)
++        posix = code[we:pe]
++        for needle in ('pthread_key_create', 'pthread_getspecific', 'pthread_setspecific'):
++            if needle not in posix: problems.append('POSIX slot block missing ' + needle)
++        for pat in ('SPU_THREAD_LOCAL', 'spu_icache_ent'):
++            if pat in posix: problems.append('POSIX slot block contains forbidden ' + pat)
++        if re.search(r'\bs_spu_ic\b', posix): problems.append('POSIX slot block contains forbidden s_spu_ic')
++    except ValueError as e:
++        problems.append('slot block markers missing: ' + str(e))
++    if problems:
++        raise SystemExit('source-guard FAIL: ' + '; '.join(problems))
++    print('source-guard: PASS (no thread-local cache pointer; Windows FLS get/set, POSIX pthread key)')
++
++
 +def main():
++    check_source_guard()
 +    with tempfile.TemporaryDirectory(prefix='spu-interp-fast-') as tmpdir:
 +        tmp = Path(tmpdir)
 +        write_inputs(tmp)
@@ -2165,7 +2405,8 @@ index 0000000..fec734b
 +        (tmp / 'w_new.c').write_text(WRAP % {'p': 'new', 'src': src, 'body': BODY_NEW})
 +        cc = os.environ.get('CC', 'cc')
 +        flags = ['-std=gnu17', '-O2', '-fno-strict-aliasing', '-fwrapv', '-ffp-contract=off',
-+                 '-w', '-pthread', '-I' + str(ROOT / 'include'), '-I' + str(SPU)]
++                 '-w', '-pthread', '-DSPU_INTERP_FAST_TEST_SLOT',
++                 '-I' + str(ROOT / 'include'), '-I' + str(SPU)]
 +        objs = []
 +        for name in ('w_old.c', 'w_new.c', 'myharness.c'):
 +            obj = tmp / (name + '.o')
