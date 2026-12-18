@@ -51,7 +51,7 @@ so it is part of the base for the runtime patches below.
 | 36 | `ps3recomp-lbp-spufp.patch` | both | x86 SSE4.1/SSE2 vector fast paths (four lanes at once) for the SPU single-precision FP helpers in `runtime/spu/spu_helpers.h`: `fa`/`fs`/`fm`/`fma`/`fms`/`fnms` (double-precision fast path mirrored from the NEON code with per-lane scalar fix-up; no FMA contraction), `fceq`/`fcgt`/`fcmeq`/`fcmgt`, `cflts`/`cfltu`/`csflt`/`cuflt` (all 256 scales, double exact power-of-two scaling + SPU pack rules), `fi` (two 64-bit integer halves), `frest` (pshufb byte-plane 32-entry LUT) and `frsqest` (vector exponent + 64-entry LUT gather); guarded by `__SSE4_1__` with the scalar helpers as fallback (NEON path untouched; double-precision helpers and `fesd`/`frds` stay scalar) and compile-time kill switch `SPU_NO_X86_FP_SIMD`, plus host test `tools/test_spu_fp_simd.py` + `runtime/spu/tests/test_spu_fp_simd.c`. Runtime-only, all backends, header-inline only: no lifted-output or compile-flag change (lifted SPU TUs already build with `-msse4.1` from slot 31 `spusimd`), so NOT in `PATCH_HASH` or `VK_PATCH_HASH` and no relift. Slot 36, applied after slot 35. Patch 34 `fmodlift2` applies after 36 (authoritative order 33 -> 35 -> 36 -> 34; patch 36 touches only `runtime/spu/spu_helpers.h` + new tests, disjoint). See the section at the end. |
 
 | 34 (applied after 36) | `ps3recomp-lbp-fmodlift2.patch` | both | Corrected opt-in FMOD DSP plugin lift (`PS3_FMOD_LIFT=1`, runtime default OFF; the Windows launcher ships it OFF with commented `rem set PS3_FMOD_LIFT=1` / `PS3_FMOD_LIFT_VERIFY=64` pending a real Windows audio demonstration): plugins are lifted once at natural ELF addresses with `spu_lifter.py --plugin-base-rel` (`ctx->ls_base`-relative constants; private function table) so any runtime LS base works; an MFC GET matching the content signature + full executable-segment hash registers a resident instance **owned by that context** (embedded per-context instances/token; another context is never served or poisoned); overlapping instances resolve by live content; the gate covers the entire executable PT_LOAD and is invalidated per-context by every overlapping GET/PUT/atomic/direct LS store through one inline `spu_fmod_ls_dirty(ctx,lsa,len)` span guard (direct stores 4/16 bytes; unaligned straddles caught; LV2 `write_ls`/image-load/group-start, policy KBE32/PM image, jobdrain and lifted-thread/image writers all covered; structural `tools/test_spu_ls_writers.py`; functional hook outside `SPU_LS_NO_PROBES`), with a packed global range guard + page mask/generation; `spu_drain_call` resume uses the gated `spu_lifted_lookup`; `PS3_FMOD_LIFT_VERIFY=N` self-checks the first N invocations of each entry with a side-effect-isolated shadow (local MFC shim/no guest writes/read-only GET, PUT bytes compared, reference result applied once, channel state + MFC command log + GPR/LS/pc/status/stop_code compared; shadow interpreter fallback runs in TLS shadow mode with no event consumption/global counters/traces/HLE/profiler/print side effects; no 64-hop cap, generous-budget exhaustion is inconclusive and refunds the verify slot; any real mismatch including abort-path pc/stop_code disables the plugin permanently and logs `[FMODLIFT] MISMATCH`); plugin-only lifted `heqi` abort emits `spu_fmod_halt_assert` (pc = halt instruction, stop_code = 0x1000, status HALT) while the main lifted tree stays byte-identical. Not in `PATCH_HASH` or `VK_PATCH_HASH` (like 23; generated plugin sources come from the lift step; a `LBP_DIST_REUSE=1` tree from before 34 must relift because the generated registration/helper ABI changed). See the section at the end. |
-| 38 (applied after 34) | `ps3recomp-lbp-negrejoin.patch` | both | Negative rejoin cache for the fast SPU interpreter (`PS3_SPU_INTERP_FAST`): per-fiber/thread 256-entry (2 KiB) direct-mapped negative table appended to the existing decode-cache allocation, epoch-tagged and keyed on `ctx->image_id` + global `g_spu_lifted_gen`; the generation counter is bumped by every mutator that can change a `spu_lifted_lookup()` answer (`spu_register_function`, overlay source/sig/region registration, overlay `note_get` + `resident_code`/`resident_ovl`/`resident_task` residency in `spu_channels.c`; FMOD plugin/function/instance registration, gate invalidation via `fmod_invalidate_range`, `note_get`/`note_ls_write` and `disable_plugin` in `spu_fmod_lift.c`), and the cache is invalidated by a generation bump, `image_id` change, new run or the 0xA70 HLE syscall. Kill switch `PS3_SPU_NEGREJOIN=0` (default ON; bit-exact differential test runs both); legacy loop untouched; measured 11.10 -> 5.92 ns/step on the real FMOD plugin loop (~0.18-0.20 core saved). Runtime-only, all backends, NOT in `PATCH_HASH` or `VK_PATCH_HASH`. Slot 38, applied after the existing stack (`33 -> 35 -> 36 -> 34 -> 38`; cannot go before 34 because 34 rewrites `spu_fmod_lift.c` and updates `spu_interp.c/.h` + `tools/test_spu_interp_fast.py`). See the section at the end. |
+| 38 (applied after 34) | `ps3recomp-lbp-negrejoin.patch` | both | Negative rejoin cache for the fast SPU interpreter (`PS3_SPU_INTERP_FAST`): per-fiber/thread 256-entry (4 KiB, 16-byte entries with a 64-bit epoch) direct-mapped negative table appended to the existing decode-cache allocation, keyed on `ctx->image_id` + global `g_spu_lifted_gen`; the generation counter is bumped with **release semantics after the state write** by every mutator that can change a `spu_lifted_lookup()` answer (`spu_register_function`, overlay source/sig/region registration, overlay `note_get` when it actually evicts/assigns resident code or overlay state, `resident_task` residency in `spu_channels.c`; FMOD plugin/function/instance registration, gate invalidation via `fmod_invalidate_range`, `register_instance` and `disable_plugin` in `spu_fmod_lift.c`), and the fast loop reads it with acquire semantics; the cache is invalidated by a generation bump, `image_id` change, new run or the 0xA70 HLE syscall. Kill switch `PS3_SPU_NEGREJOIN=0` (default ON; bit-exact differential test runs both); legacy loop untouched; measured 11.10 -> 5.92 ns/step on the real FMOD plugin loop (~0.18-0.20 core saved). Runtime-only, all backends, NOT in `PATCH_HASH` or `VK_PATCH_HASH`. Slot 38, applied after the existing stack (`33 -> 35 -> 36 -> 34 -> 38`; cannot go before 34 because 34 rewrites `spu_fmod_lift.c` and updates `spu_interp.c/.h` + `tools/test_spu_interp_fast.py`). See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -1744,39 +1744,51 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   stays valid and the changed headers/sources rebuild the runtime objects).
 - **Design:**
   1. **Negative rejoin cache.** The fast loop appends a 256-entry direct-mapped
-     table (`spu_neg_ent { uint32_t lsa; uint32_t epoch; }`, 2 KiB) to the
-     existing per-fiber/thread decode-cache allocation (`spu_ic_get`), so it is
-     still owned and freed by the same platform slot destructor (no new TLS,
-     no allocation for fibers that never enter the fast loop). Each run bumps
-     the global `s_spu_neg_epoch` and stores the local epoch; a hit requires
-     both `lsa == pc` and `epoch == neg_epoch`. A slot only ever caches
-     **negative** answers; a positive rejoin is still re-evaluated every step
-     (so the lookup cost is paid once per PC per generation/image, and any
-     hit/rejoin path is unchanged). `stop_lsa` still wins before the cache;
-     the legacy loop is untouched and `PS3_SPU_INTERP_FAST` is still required.
-  2. **Generation counter and invalidation.** `g_spu_lifted_gen` is defined in
-     `spu_channels.c` and bumped by every mutation that can alter a
-     `spu_lifted_lookup()` answer for an existing context:
-     - `spu_channels.c`: `spu_register_function`;
+     table (`spu_neg_ent { uint32_t lsa; uint32_t pad; uint64_t epoch; }`,
+     16 B x 256 = 4 KiB) to the existing per-fiber/thread decode-cache
+     allocation (`spu_ic_get`), so it is still owned and freed by the same
+     platform slot destructor (no new TLS, no allocation for fibers that never
+     enter the fast loop). Each run bumps the global 64-bit `s_spu_neg_epoch`
+     and stores the local epoch; a hit requires both `lsa == pc` and
+     `epoch == neg_epoch`. The 64-bit epoch makes cross-run tag reuse
+     impossible in practice (a 32-bit epoch could alias a stale non-zero entry
+     after 2^32 bumps; the wrap-to-0 guard still clears the slot's table). A
+     slot only ever caches **negative** answers; a positive rejoin is still
+     re-evaluated every step (so the lookup cost is paid once per PC per
+     generation/image, and any hit/rejoin path is unchanged). `stop_lsa` still
+     wins before the cache; the legacy loop is untouched and
+     `PS3_SPU_INTERP_FAST` is still required.
+  2. **Generation counter and invalidation (release/acquire).**
+     `g_spu_lifted_gen` is defined in `spu_channels.c`;
+     `spu_lifted_bump()` is a **release** `__atomic_fetch_add` called **after**
+     the state write, and every fast-loop read is an **acquire** load (the
+     same instruction as relaxed on x86-64). Bumped by every mutation that can
+     alter a `spu_lifted_lookup()` answer for an existing context:
+     - `spu_channels.c`: `spu_register_function` (after hash insert);
        `spu_overlay_register_source`, `_register_region` (after the span write),
-       `_register_sig`; `spu_overlay_note_get` (covers `resident_code[]`
-       eviction/assignment and `resident_ovl`); `spu_taskset_register_task_entry`,
-       `spu_taskset_register_task_elf`; `spu_indirect_branch` on every
+       `_register_sig`; `spu_overlay_note_get` only when it actually changes
+       state (evicts a `resident_code[]` span, assigns a span or changes
+       `resident_ovl`) — ordinary DMA GETs do not bump, so they no longer
+       flush other threads' caches; `spu_taskset_register_task_entry`,
+       `spu_taskset_register_task_elf`; `spu_indirect_branch` after every
        `resident_task` change (clear below the task region, depth-0 resume set,
-       adopted task image) and on the WWS job-module `resident_ovl` change.
+       adopted task image) and after the WWS job-module `resident_ovl` change.
      - `spu_fmod_lift.c`: `spu_fmod_register_plugin`,
-       `spu_fmod_register_function`, `register_instance` (per-context instance
-       table/range/page-mask changes, incl. the `CONFIRM=0` content-scan
-       registration path), `fmod_invalidate_range` (when the per-context gate
-       generation bumps; covers `note_get`/`note_put`/`note_ls_write`),
-       `disable_plugin`, `spu_fmod_note_get` and `spu_fmod_note_ls_write`.
-     The fast loop loads `g_spu_lifted_gen` (relaxed atomic) before consulting
-     the table; if it or `ctx->image_id` changed, it bumps the local epoch
+       `spu_fmod_register_function`, `register_instance` (after the instance/
+       range/page-mask writes, including the `slot < 0` path that may have
+       dropped overlapping instances, and the `CONFIRM=0` content-scan
+       registration path), `fmod_invalidate_range` (after the per-context
+       `fmod_ls_gen` increment; this covers `note_get`/`note_put`/
+       `note_ls_write` without a separate entry bump), and `disable_plugin`.
+     The fast loop loads `g_spu_lifted_gen` (acquire) before consulting the
+     table; if it or `ctx->image_id` changed, it bumps the local epoch
      (invalidating every entry) and re-reads. The 0xA70 HLE syscall path also
      refreshes the epoch. A new run always uses a fresh epoch, so mutations
-     between runs need no bump; the bump set additionally covers concurrent
-     host threads and mid-run HLE/channel/DMA hooks. Epoch wrap to 0 clears
-     the slot's table before bumping again.
+     between runs need no bump; the release-after-write + acquire-before-read
+     pairing covers concurrent host threads and mid-run HLE/channel/DMA hooks
+     (a reader that sees a new generation is guaranteed to see the state
+     written before the bump, so it cannot cache a stale negative under it).
+     Epoch wrap to 0 clears the slot's table before bumping again.
   3. **Kill switch `PS3_SPU_NEGREJOIN`** (default **ON**; `=0` disables): when
      off, the fast loop performs the pre-patch `spu_lifted_lookup` probe every
      step (still correct, just slower); the env is read once and cached like
@@ -1800,10 +1812,14 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   interpreter load = **~0.18-0.20 core** (~50% of the img=4 plugin
   interpreter CPU, per-block burst ~2.0 -> ~1.1 ms); helps Bink/policy/WWS
   interpreted code too. The added knob check is a cached branch; the
-  generation reload is one relaxed atomic load per interpreted step (already
-  in the measured proposal hot path).
+  generation reload is one acquire atomic load per interpreted step (the same
+  instruction as relaxed on x86-64). The 4 KiB (vs 2 KiB) table is still a
+  single slot-owned allocation; `spu_overlay_note_get` only bumps when a GET
+  overlaps/evicts resident code or matches a registered overlay, so ordinary
+  DMA GETs leave the generation unchanged.
 - **Tests / evidence (this MR, 2026-12-18; worktree `agent/negrejoin-1` on
-  `main` 62ab3fb):**
+  `main` 62ab3fb; all commands re-run after fix round 1 with identical
+  results):**
   - `tools/test_spu_interp_fast.py` on the patched tree: **PASS** in both
     modes — default (cache ON) and `PS3_SPU_NEGREJOIN=0` — each running
     620,600 single-instruction cases (24,824 words x 25 states), 5,000 random
@@ -1835,9 +1851,31 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   and the `g_spu_lifted_gen`/`spu_lifted_bump` stub in
   `tools/fmod_gate_test.c` (or `git revert -m 1 <merge>`); nothing else in
   the stack depends on it.
-- **Review state:** new MR (`agent/negrejoin-1`), review pending. Scoped risk:
-  the cache is negative-only and keyed on a generation counter whose bump set
-  is audited above; a missed bump would only delay a newly appeared lifted
-  entry until the next run/generation change, so reviewers should re-check
-  the mutator inventory when touching `spu_lifted_lookup`, registry, overlay/
-  taskset residency or `spu_fmod_lift.c` state.
+- **Review state:** independent NSSub+ review
+  `.tmp/n4/review-negrejoin/VERDICT.md` verdict **CONDITIONAL** (no
+  wrong-output path found; adversarial real-runtime tests included LS
+  self-modifying `stqd`, overlay swap via DMA GET, FMOD code GET/instance,
+  cross-thread generation bump and a dynamic bump-inventory check all pass).
+  **Fix round 1 (new commit on `agent/negrejoin-1` on top of `2201131`):**
+  (B1) `spu_lifted_bump()` is now a release RMW moved **after** the state
+  write at every flagged site (`spu_overlay_register_source/_sig`, overlay
+  `note_get`, `register_instance`, fmod `note_get`/`note_ls_write` now rely on
+  `fmod_invalidate_range`/`register_instance` which bump after their writes),
+  and the fast loop reads `g_spu_lifted_gen` with acquire semantics;
+  (B2) the per-slot table uses 16-byte entries with a 64-bit `s_spu_neg_epoch`
+  so wrap cannot alias a stale entry (4 KiB per slot); (perf note)
+  `spu_overlay_note_get` now bumps only when it actually evicts/assigns a
+  resident code span or changes `resident_ovl`, not on every DMA GET;
+  (B3) MR.md no longer claims `git diff --check` is clean for the patch file
+  (whitespace-only embedded context lines match every existing
+  `docker/patches/*.patch`). Re-verified on the updated patch: `bash -n` all
+  `docker/scripts/**/*.sh` OK; `make patch-check` PASS (43 patches, docs
+  complete); `tools/test_spu_interp_fast.py` PASS both modes; `make ci-tests`
+  80/0/4; `make fmod-gate-test` 220 checks 0 fail; `make linux-vk-patched`
+  MODE=full ctest 11/11. Re-review required before merge. Scoped risk: the
+  cache is negative-only and keyed on a release/acquire generation counter
+  whose post-write bump inventory is audited above; a missed bump would only
+  delay a newly appeared lifted entry until the next run/generation change, so
+  reviewers should re-check the mutator inventory when touching
+  `spu_lifted_lookup`, registry, overlay/taskset residency or
+  `spu_fmod_lift.c` state.
