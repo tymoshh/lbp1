@@ -142,7 +142,9 @@ Other targets:
 make shell-tools          # interactive shell with /work, /disc, /iso, /out
 make image-win-builder    # build just lbp1:win-builder (xwin + accepted licence)
 make image-win-builder-mingw
-make linux-vk-test        # build + ctest ps3recomp Vulkan backend on lavapipe
+make linux-vk-test        # build + ctest the UNPATCHED submodule's Vulkan backend on lavapipe
+make linux-vk-patched     # compile (+ ctest, MODE=full) the PATCHED tree from patch-check
+                          # with the Vulkan backend on lavapipe; MODE=compile = fast gate
 make rpcs3-firmware       # install /disc/PS3_UPDATE/PS3UPDAT.PUP into the named volume
 make rpcs3-run            # run RPCS3 on /iso/lbp1.iso (override LBP_RPCS3_TARGET=/disc)
 make wine-smoke           # run LittleBigRecomp.exe under Wine (smoke only)
@@ -165,8 +167,9 @@ prints the exact docker command instead of running it.
 | `make pkg` | Windows Vulkan package into `OUT/pkg` (exe, .bat, README-WIN.txt, EBOOT.elf.sha256) + `OUT/logs`, in the RAM build tree with the memory guard. Prints exe sha256/size; verifies CRLF-only launcher/README and the patch marker strings. Never writes `dist/`. | `OUT=out/pkg-build`, `REUSE=1`, `BUILD_JOBS=8` |
 | `make wine-test` | Wine/lavapipe smoke run (`lbp1:wine-runner`, 4 cpus): fresh `hdd` per run, disc mounted read-only, CROSS held via `PAD_FILE`, timeout `MINUTES*60`; prints a VERDICT block (exit 124 = pass, `[CRASH]`/`[HANG]`/`FATAL` counts, crash-dir files, first/last STATS `t=`/`fr=`, `[GUEST]` lines, `pres=`/`fp50=`) and writes `out/wine-test/<stamp>/verdict.txt`. Heavy per-run cache is deleted afterwards. | `PKG=<dir>` (default `out/pkg-build/pkg` else `dist/win`), `MINUTES=5`, `ENV='A=1 B=2'` |
 | `make host-tests` | ps3recomp Vulkan build + ctest + the 14 `ps3recomp_host` Vulkan modes (`PS3RECOMP_VK_GUEST_PROGRAMS=1`) on lavapipe (`lbp1:linux-vk`); build tree on tmpfs; compact table. | `BUILD_JOBS=8` |
+| `make linux-vk-patched` | Compile the **patched** `ps3recomp` tree from `make patch-check` (`out/patch-check/ps3recomp`, patches applied + verified, mounted read-only at `/work/ps3recomp`) with the Vulkan RSX backend in `lbp1:linux-vk` on lavapipe. `MODE=full` (default) builds everything and runs its ctest suite; `MODE=compile` builds only `ps3recomp_runtime` (rsx_vulkan_backend.c + rsx_draw_engine.c + the rest of the Vulkan library) — the fast compile gate that catches broken Vulkan patches. Helper container: 3 cpus max, `BUILD_JOBS=3` default, `nice -n 19` inside; prints PASS/FAIL with counts and logs under `out/vk-patched/`. | `MODE=full\|compile`, `BUILD_JOBS=3`, `LBP_TMPFS=1`, `LINUX_VK_CPUS=1..3`, `LBP_PS3RECOMP_SRC=`, `LBP_LBR_SRC=`, `LBP_PATCH_CHECK_TREE=` |
 | `make patch-check` | Fresh `git archive origin/lbp` of ps3recomp + LittleBigRecomp copy, applies the ordered patch list parsed from `docker/scripts/container/dist-win.sh` (single source of truth), per-patch OK/FAIL; checks every `docker/patches/*.patch` is listed in `docs/PATCH_STACK.md`. No docker. | `LBP_PS3RECOMP_SRC=`, `LBP_LBR_SRC=`, `LBP_PATCHES=` |
-| `make ci-tests` | The ps3recomp `tools/test_*.py` suite from the (re)patched tree of `make patch-check`, run with `CI=1` from the patched ps3recomp root; prints `ci-tests: N pass, M fail, K skip` (skip = exit 77 or a `SKIP:` line; ZERO tests found = FAIL). No docker. | `LBP_CI_TEST_TIMEOUT=300` |
+| `make ci-tests` | The ps3recomp `tools/test_*.py` suite from the (re)patched tree of `make patch-check`, run with `CI=1` from the patched ps3recomp root; prints `ci-tests: N pass, M fail, K skip` (skip = exit 77 or a `SKIP:` line; ZERO tests found = FAIL). Also runs a host-only `-fsyntax-only` check of the patched `rsx_vulkan_backend.c` + `rsx_draw_engine.c` when the host has Vulkan + SDL2 headers; otherwise SKIPs with the missing headers named (use `make linux-vk-patched MODE=compile` in `lbp1:linux-vk`). No docker. | `LBP_CI_TEST_TIMEOUT=300`, `LBP_VULKAN_INCLUDE=` |
 | `make fmod-gate-test` | Compile and run `tools/fmod_gate_test.c` (synthetic byte-equality gate test for the FMOD plugin lift path, patch 23) against the patched tree, in seven passes: knob unset, knob `0` (must be off), knob `1`, `+PS3_FMOD_LIFT_ONLY=65`, `+PS3_FMOD_LIFT_MAX=1`, `+PS3_FMOD_LIFT_CONFIRM=0`, `+PS3_FMOD_LIFT_HEARTBEAT=5`. No docker, no game data, no game run. | `CC=clang`, `LBP_FMOD_TEST_OUT=` |
 
 Typical loop:
@@ -202,6 +205,44 @@ modified and no submodule change is needed.** The derived `game/` and nested
 `ps3recomp/` paths never exist in the real submodule; an optional upstream
 cleanup would be to let `relift.sh` read `PS3RECOMP_DIR` / `GAME_DIR` from
 the environment.
+
+### `make linux-vk-patched`
+
+`make linux-vk-test` builds the **unpatched** `ps3recomp/` submodule (the
+pinned checkout), so Vulkan-side patches in `docker/patches/ps3recomp-lbp-*.patch`
+were never compiled or tested on lavapipe. `make linux-vk-patched` closes that
+gap (the gap found when `ps3recomp-lbp-vkdirect.patch` did not even compile and
+still passed CI):
+
+1. It refreshes/uses the same **verified patched tree** as `make patch-check`
+   (`out/patch-check/ps3recomp`, built by `patchstack_build_tree`: every
+   `apply_patch` from `dist-win.sh`, reverse-checked, target-checked and
+   sentinel-checked; honoured overrides: `LBP_PS3RECOMP_SRC`, `LBP_LBR_SRC`,
+   `LBP_PATCH_CHECK_TREE`, `LBP_PATCHES`, `LBP_DISTWIN_SH`). If the tree cannot
+   be built/verified the target fails instead of compiling an unpatched tree.
+2. It mounts that tree read-only at `/work/ps3recomp` in `lbp1:linux-vk`
+   (Mesa lavapipe, headless) and configures it with the same flags as the
+   existing Vulkan target: `-DCMAKE_BUILD_TYPE=Release
+   -DPS3RECOMP_RSX_VULKAN=ON -DPS3RECOMP_BUILD_TESTS=ON`. The build tree lives
+   in the RAM (tmpfs) work tree (`LBP_TMPFS=1`, default) or under
+   `out/vk-patched/build` (`LBP_TMPFS=0`); logs and `summary.txt` are written
+   to `out/vk-patched/`.
+3. `MODE=full` (default) builds all targets and runs `ctest` on lavapipe,
+   printing the pass/fail counts; `MODE=compile` builds only
+   `ps3recomp_runtime` (which compiles `libs/video/rsx_vulkan_backend.c`,
+   `libs/video/rsx_draw_engine.c` and the rest of the Vulkan library) and
+   asserts both object files were produced — the fast compile gate. The script
+   also verifies patch sentinels in the mounted tree (`PS3RECOMP_VK_BATCH`,
+   `rsx_bisect_on`) and records the sha256 of the two key source files in
+   `out/vk-patched/summary.txt`.
+
+Helper container rules: `--cpus 3` (or lower via `LINUX_VK_CPUS`, values > 3
+are rejected), `BUILD_JOBS=3` default (override e.g. `BUILD_JOBS=2`), `nice -n
+19` for configure/build/ctest, and the standard RAM guard from `_common.sh`.
+Host-only `make ci-tests` also runs a compile-only syntax check of the patched
+`rsx_vulkan_backend.c` + `rsx_draw_engine.c` when the host has Vulkan + SDL2
+headers, and SKIPs with an explicit message otherwise (`make linux-vk-patched
+MODE=compile` is the authoritative gate in that case).
 
 ### `make dist-win`
 

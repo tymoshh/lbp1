@@ -22,7 +22,8 @@ if [ "${LBP_DRY_RUN:-0}" = "1" ]; then
   echo "DRY RUN: make ci-tests would:"
   echo "  1. build/refresh the patched tree via patchstack_build_tree (out/patch-check/)"
   echo "  2. run: cd <tree>/ps3recomp && for t in tools/test_*.py; do CI=1 timeout ${LBP_CI_TEST_TIMEOUT:-300} python3 \"\$t\"; done"
-  echo "  3. print 'ci-tests: N pass, M fail, K skip' (0 tests found = FAIL)"
+  echo "  3. host compile-only syntax check of the patched libs/video/rsx_vulkan_backend.c + rsx_draw_engine.c (SKIP when the host lacks vulkan/vulkan.h or SDL2/SDL.h)"
+  echo "  4. print 'ci-tests: N pass, M fail, K skip' (0 tests found = FAIL)"
   exit 0
 fi
 
@@ -78,7 +79,91 @@ for t in "${tests[@]}"; do
   fi
 done
 
-echo "ci-tests: $pass pass, $fail fail, $skip skip (${#tests[@]} total; logs: ${logs#$ROOT_DIR/}/)"
+# ---- host-only compile gate for the patched Vulkan backend -----------------
+# `make linux-vk-patched MODE=compile` is the authoritative gate (lbp1:linux-vk
+# has the Vulkan + SDL2 headers). Do the same cheap -fsyntax-only compile on
+# the host when it has those headers, so a broken Vulkan patch cannot pass CI
+# without Docker. When the host lacks the headers, SKIP with a clear message
+# (never a silent pass). No Vulkan SDK is required to build the rest of the
+# runtime, so this is the only part of the Vulkan backend that can be checked
+# on a bare host.
+vk_src="$PS3_TREE/libs/video/rsx_vulkan_backend.c"
+eng_src="$PS3_TREE/libs/video/rsx_draw_engine.c"
+if [ ! -f "$vk_src" ] || [ ! -f "$eng_src" ]; then
+  fail=$((fail + 1)); rc=1
+  printf 'FAIL   vk-patched-compile (patched tree lacks libs/video/rsx_vulkan_backend.c or rsx_draw_engine.c)\n'
+else
+  CC_BIN="${CC:-clang}"
+  if ! command -v "$CC_BIN" >/dev/null 2>&1; then
+    CC_BIN=""
+    for c in cc gcc; do
+      if command -v "$c" >/dev/null 2>&1; then CC_BIN="$c"; break; fi
+    done
+  fi
+  vk_inc=()
+  vk_missing=()
+  if [ -n "${LBP_VULKAN_INCLUDE:-}" ]; then
+    if [ -f "$LBP_VULKAN_INCLUDE/vulkan/vulkan.h" ]; then
+      vk_inc+=("-I$LBP_VULKAN_INCLUDE")
+    else
+      vk_missing+=("$LBP_VULKAN_INCLUDE/vulkan/vulkan.h")
+    fi
+  else
+    vk_found=""
+    for d in /usr/include /usr/local/include ${VULKAN_SDK:+"$VULKAN_SDK/include"}; do
+      if [ -f "$d/vulkan/vulkan.h" ]; then vk_inc+=("-I$d"); vk_found=1; break; fi
+    done
+    if [ -z "$vk_found" ] && command -v pkg-config >/dev/null 2>&1; then
+      pc_inc="$(pkg-config --cflags-only-I vulkan 2>/dev/null || true)"
+      if [ -n "$pc_inc" ]; then
+        # shellcheck disable=SC2206
+        inc_arr=($pc_inc)
+        vk_inc+=("${inc_arr[@]}")
+        for d in "${inc_arr[@]}"; do
+          d="${d#-I}"
+          [ -f "$d/vulkan/vulkan.h" ] && vk_found=1
+        done
+      fi
+    fi
+    [ -n "$vk_found" ] || vk_missing+=("vulkan/vulkan.h")
+  fi
+  # rsx_vulkan_backend.c includes <SDL2/SDL.h> + <SDL2/SDL_vulkan.h> on POSIX.
+  sdl_found=""
+  for d in /usr/include /usr/local/include ${SDL2_INCLUDE:+"$SDL2_INCLUDE"}; do
+    if [ -f "$d/SDL2/SDL.h" ] && [ -f "$d/SDL2/SDL_vulkan.h" ]; then sdl_found=1; break; fi
+  done
+  [ -n "$sdl_found" ] || vk_missing+=("SDL2/SDL.h")
+  if [ -z "$CC_BIN" ]; then
+    skip=$((skip + 1))
+    printf 'SKIP   vk-patched-compile (no host C compiler; run: make linux-vk-patched MODE=compile)\n'
+  elif [ ${#vk_missing[@]} -ne 0 ]; then
+    skip=$((skip + 1))
+    missing_text="$(printf '%s, ' "${vk_missing[@]}")"
+    missing_text="${missing_text%, }"
+    printf 'SKIP   vk-patched-compile (host lacks %s; run: make linux-vk-patched MODE=compile in lbp1:linux-vk)\n' "$missing_text"
+  else
+    log="$logs/vk-patched-compile.log"
+    set +e
+    ( cd "$PS3_TREE" && "$CC_BIN" -fsyntax-only -std=gnu17 \
+        -Wall -Wextra -Wno-unused-parameter \
+        -D_GNU_SOURCE -DPS3RECOMP_RSX_VULKAN \
+        "${vk_inc[@]}" -I include -I libs/video -I runtime -I runtime/spu \
+        libs/video/rsx_vulkan_backend.c libs/video/rsx_draw_engine.c ) > "$log" 2>&1
+    r=$?
+    set -e
+    if [ "$r" -eq 0 ]; then
+      pass=$((pass + 1))
+      printf 'PASS   vk-patched-compile (rsx_vulkan_backend.c + rsx_draw_engine.c, -fsyntax-only, %s)\n' "$CC_BIN"
+    else
+      fail=$((fail + 1)); rc=1
+      printf 'FAIL   vk-patched-compile (rsx_vulkan_backend.c + rsx_draw_engine.c, -fsyntax-only, %s rc=%s)\n' "$CC_BIN" "$r"
+      tail -8 "$log" | sed 's/^/       | /'
+    fi
+  fi
+fi
+
+checks=$((pass + fail + skip))
+echo "ci-tests: $pass pass, $fail fail, $skip skip ($checks total; logs: ${logs#$ROOT_DIR/}/)"
 if [ "$rc" -ne 0 ]; then
   echo "ci-tests: FAIL" >&2
   exit 1
