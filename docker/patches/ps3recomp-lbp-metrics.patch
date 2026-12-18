@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 8a0c302..d6c3242 100644
+index 8a0c302..03ef4db 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -658,6 +658,21 @@ if(UNIX)
+@@ -658,6 +658,22 @@ if(UNIX)
      # C++ driver must do the final link or the standard library goes missing.
      set_target_properties(ps3recomp_host PROPERTIES LINKER_LANGUAGE CXX)
  
@@ -18,7 +18,8 @@ index 8a0c302..d6c3242 100644
 +        set_tests_properties(vk_host_metrics PROPERTIES
 +            TIMEOUT 90
 +            ENVIRONMENT "PS3_FRAMETIME=1;PS3_VK_GPU_TIME=1;PS3RECOMP_VK_STATS=1;PS3_VK_DRAW_PHASES=1;PS3RECOMP_VK_GUEST_PROGRAMS=1"
-+            PASS_REGULAR_EXPRESSION "\\[RSX vulkan\\]\\[DRAW\\] t=.*\\[FRAMETIME\\] t=1s.*\\[RSX vulkan\\]\\[DRAW\\] total n=[1-9].*\\[FRAMETIME\\]\\[TOTAL\\].*gpu\\(n=[1-9]")
++            PASS_REGULAR_EXPRESSION "\\[RSX vulkan\\]\\[DRAW\\] t=.*\\[FRAMETIME\\] t=1s.*\\[RSX vulkan\\]\\[DRAW\\] total n=[1-9].*\\[FRAMETIME\\]\\[TOTAL\\].*gpu\\(n=[1-9].*draws through guest programs: [1-9][0-9]* OK"
++            FAIL_REGULAR_EXPRESSION "NONE|MISMATCH|FAILED|backend init failed|guest VM alloc failed|VkResult")
 +    endif()
 +
      # Guest shader translation, decompilers -> HLSL -> MSL, with no GPU: the
@@ -1034,7 +1035,7 @@ index 0000000..503dc4d
 +
 +#endif /* PS3_FRAMETIME_H */
 diff --git a/runtime/host/host_posix.c b/runtime/host/host_posix.c
-index 2aa47fc..1ead93d 100644
+index 2aa47fc..103d764 100644
 --- a/runtime/host/host_posix.c
 +++ b/runtime/host/host_posix.c
 @@ -74,6 +74,7 @@
@@ -1064,10 +1065,18 @@ index 2aa47fc..1ead93d 100644
          /* --threads: no graphics at all, just the lv2 thread path. */
          else if (strcmp(argv[i], "--threads") == 0) {
              vm_base = host_vm_alloc();
-@@ -1573,6 +1581,13 @@ int main(int argc, char** argv)
+@@ -1573,7 +1581,21 @@ int main(int argc, char** argv)
      }
      printf("[host] presented %d frame(s)\n", presented);
  
++    /* Capture the verdict inputs BEFORE --metrics-hold's extra present: a
++     * present with no new draw resets the draw engine's last_guest_draws to
++     * 0 (eng_present), which would false-fail the guest-program check below.
++     * Keeps the harness exit code and its OK/MISMATCH/NONE verdict intact
++     * when the hold present is used to flush the 1 Hz stats window. */
+     u32 back = host_backend_center();
++    u32 gd_verdict = host_backend_guest_draws();
++
 +    if (metrics_hold) {
 +        const struct timespec ts = { 1, 150000000L };  /* 1.15 s */
 +        nanosleep(&ts, NULL);
@@ -1075,9 +1084,18 @@ index 2aa47fc..1ead93d 100644
 +        if (frametime_enabled()) frametime_print_window(1.0);
 +    }
 +
-     u32 back = host_backend_center();
      int rc = (got == clear_expect) ? 0 : 2;
      if (back) {
+         /* Headless: the drawable is ours, so verify what actually landed.
+@@ -1647,7 +1669,7 @@ int main(int argc, char** argv)
+          * catches, but one that ran the vertex program and dropped the
+          * fragment program to a passthrough would also be blue -- so ask
+          * the backend which path the draw took as well. */
+-        u32 gd = host_backend_guest_draws();
++        u32 gd = gd_verdict;
+         printf("[host] draws through guest programs: %u %s\n", gd, gd ? "OK" : "NONE");
+         if (!gd) rc = 4;
+     }
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
 index 4bb49aa..ecedfb9 100644
 --- a/runtime/ppu/tests/boot_main.cpp

@@ -262,7 +262,9 @@ patchstack_verify_sentinels() {
              "ft_ts_mask:runtime/diag/frametime.h" \
              "--metrics-hold:runtime/host/host_posix.c" \
              "frametime_print_window:runtime/host/host_posix.c" \
-             "vk_host_metrics:CMakeLists.txt"; do
+             "gd_verdict:runtime/host/host_posix.c" \
+             "vk_host_metrics:CMakeLists.txt" \
+             "FAIL_REGULAR_EXPRESSION:CMakeLists.txt"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

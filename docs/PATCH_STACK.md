@@ -2598,11 +2598,25 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   presents a frame driven by the FIFO on headless lavapipe, `--metrics-hold`
   waits ~1.15 s and presents once more so the 1 Hz `[STATS]`/`[DRAW]` window
   emits, then prints a `[FRAMETIME]` window line (the harness has no 1 Hz
-  reporter thread; `[FRAMETIME][TOTAL]` follows from atexit). Its
-  `PASS_REGULAR_EXPRESSION` requires the `[RSX vulkan][DRAW] t=`, `[FRAMETIME]
-  t=1s ... gpu(n=[1-9]`, `[RSX vulkan][DRAW] total n=[1-9]` and
-  `[FRAMETIME][TOTAL]` lines, so the GPU timestamp and draw-phase runtime
-  paths execute on every `make linux-vk-patched` gate (not compile-only).
+  reporter thread; `[FRAMETIME][TOTAL]` follows from atexit). The harness
+  captures `host_backend_center()` and `host_backend_guest_draws()` BEFORE the
+  hold present: a present with no new draw resets the engine's
+  `last_guest_draws` to 0 (`eng_present`), which would false-fail the
+  `--shader` verdict; the captured values feed the normal pixel/guest-draw
+  verdict (`... 1 OK`, exit 0 on success). Its `PASS_REGULAR_EXPRESSION`
+  requires the `[RSX vulkan][DRAW] t=`, `[FRAMETIME] t=1s ... gpu(n=[1-9]`,
+  `[RSX vulkan][DRAW] total n=[1-9]`, `[FRAMETIME][TOTAL]` and
+  `draws through guest programs: [1-9]... OK` lines; `FAIL_REGULAR_EXPRESSION
+  "NONE|MISMATCH|FAILED|backend init failed|guest VM alloc failed|VkResult"`
+  makes CTest fail on any harness `NONE`/`MISMATCH`/`FAILED` verdict or
+  backend error even though PASS_REGULAR_EXPRESSION overrides the process
+  exit code (mutation-checked: changing the expected `--shader` colour makes
+  the harness print `MISMATCH` and CTest fail `vk_host_metrics`, 11/12). The
+  ctest does NOT run Vulkan validation layers (not installed in
+  `lbp1:linux-vk`) and is lavapipe/llvmpipe-only; it verifies the metrics
+  lines execute, the GPU timestamp resolve produces samples and the harness
+  verdict is OK. So the GPU timestamp and draw-phase runtime paths execute on
+  every `make linux-vk-patched` gate (not compile-only).
 - **How to disable / roll back:** runtime leave `PS3_FRAMETIME`,
   `PS3_VK_GPU_TIME`, `PS3_VK_DRAW_PHASES` unset/0; in the Windows launcher
   change `set "PS3_FRAMETIME=1"` to 0. Remove the `apply_patch "$PS3"
@@ -2623,5 +2637,13 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `vk_host_metrics` executes the `PS3_VK_GPU_TIME`, `PS3_VK_DRAW_PHASES` and
   `PS3_FRAMETIME` paths on headless lavapipe in `make linux-vk-patched`
   (PASS_REGULAR_EXPRESSION checks the `[FRAMETIME]`, `gpu(...)`, `[DRAW]`,
-  `[DRAW] total` and `[FRAMETIME][TOTAL]` lines). Awaiting re-review; Vulkan
-  submit-path change still requires the independent NSSub+ verdict.
+  `[DRAW] total` and `[FRAMETIME][TOTAL]` lines). Round-3 fix (round-2 verdict
+  blocker 1): `--metrics-hold` now preserves the pre-hold pixel/guest-draw
+  verdict inputs (exit 0, `draws through guest programs: 1 OK` on success
+  instead of the hold present clearing `last_guest_draws` -> `0 NONE` rc=4),
+  the PASS regex also requires the `1 OK` verdict line, and
+  `FAIL_REGULAR_EXPRESSION "NONE|MISMATCH|FAILED|backend init failed|guest VM
+  alloc failed|VkResult"` prevents CTest from marking a harness failure as
+  Passed (verified by mutation: wrong `--shader` expected colour -> `MISMATCH`
+  -> ctest 11/12, FAIL). Awaiting re-review; Vulkan submit-path change still
+  requires the independent NSSub+ verdict.
