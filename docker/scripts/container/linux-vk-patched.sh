@@ -52,6 +52,9 @@ done
 if ! grep -q 'PS3RECOMP_VK_BATCH' "$SRC/libs/video/rsx_vulkan_backend.c"; then
   summary_fail source "PS3RECOMP_VK_BATCH missing from $SRC/libs/video/rsx_vulkan_backend.c: not the patched tree (run make patch-check)"
 fi
+if ! grep -q 'PS3RECOMP_VK_BATCH_FAST' "$SRC/libs/video/rsx_vulkan_backend.c"; then
+  summary_fail source "PS3RECOMP_VK_BATCH_FAST missing from $SRC/libs/video/rsx_vulkan_backend.c: not the patched tree (run make patch-check)"
+fi
 if ! grep -q 'rsx_bisect_on' "$SRC/libs/video/rsx_draw_engine.c"; then
   summary_fail source "rsx_bisect_on missing from $SRC/libs/video/rsx_draw_engine.c: not the patched tree (run make patch-check)"
 fi
@@ -158,7 +161,7 @@ if [ -z "$ctest_total" ] || [ -z "$ctest_failed" ]; then
 fi
 ctest_passed=$((ctest_total - ctest_failed))
 # The existing Vulkan host tests must be among the tests that ran.
-for t in shader_cache rsx_bisect; do
+for t in shader_cache rsx_bisect vk_batch_stream vk_batch_stress vk_host_depthsnap vk_host_colorsnap; do
   if ! grep -qE "(Test #[0-9]+: $t|Start +[0-9]+: $t)" "$OUT/ctest.log"; then
     summary_fail ctest "expected test '$t' did not run (see $OUT/ctest.log)"
   fi

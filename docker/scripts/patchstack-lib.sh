@@ -119,6 +119,8 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_spu_fp_diff.c \
            tools/test_spuchan.py \
            runtime/spu/tests/test_spu_spuchan.c \
+           libs/video/tests/test_vk_batch_stream.c \
+           libs/video/tests/test_vk_batch_stress.c \
            runtime/diag/frametime.c \
            runtime/diag/frametime.h \
            tools/test_frametime.py \
@@ -243,6 +245,19 @@ patchstack_verify_sentinels() {
              "evw_count:runtime/spu/spu_fmod_lift.c" \
              "bad_reg < 0:runtime/spu/spu_fmod_lift.c" \
              "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c" \
+             "PS3RECOMP_VK_BATCH_FAST:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_BATCH_CACHE_SETS:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_BATCH_TEST_SELF_SAMPLE:libs/video/rsx_vulkan_backend.c" \
+             "fast_fb_hits:libs/video/rsx_vulkan_backend.c" \
+             "vk_bat_close_pass:libs/video/rsx_vulkan_backend.c" \
+             "vk_bat_draw_samples_attachment:libs/video/rsx_vulkan_backend.c" \
+             "vk_bat_check_closed:libs/video/rsx_vulkan_backend.c" \
+             "vk_bat_desc_key_equal:libs/video/rsx_vulkan_backend.c" \
+             "bad_open=%llu:libs/video/rsx_vulkan_backend.c" \
+             "bad_cache=%llu:libs/video/rsx_vulkan_backend.c" \
+             "test_vk_batch_stream:CMakeLists.txt" \
+             "test_vk_batch_stress:CMakeLists.txt" \
+             "depthsnap colorsnap depthtex rtt mrt cube:CMakeLists.txt" \
              "PS3_FRAMETIME:runtime/diag/frametime.c" \
              "[FRAMETIME]:runtime/diag/frametime.c" \
              "frametime_print_total:runtime/diag/frametime.c" \
