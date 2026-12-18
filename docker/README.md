@@ -91,6 +91,7 @@ owner's consent.
 | `LBP_TMPFS_SIZE` | `10g` | Size of that tmpfs (docker size suffix `k`/`m`/`g`). Must hold the work tree; the compilers also run inside it. |
 | `BUILD_JOBS` | `8` | Parallel compile jobs (unchanged default). |
 | `LBP_DIST_REUSE` | `0` | `1` opts into reusing the previous lift in `out/dist-win-work/lifted` (written only when `REUSE=1`, validated by the `lift-info.txt` marker). **Not reproducible** — a developer convenience; the default is a fresh lift every build. |
+| `LBP_SPU_PROBES` | `0` | `0` compiles the per-LS-access diagnostic probes/watchpoints (`SPU_LS_WATCH`, `SPU_LS_LOWREAD`, `SPU_SMC_WATCH`, WWS policy buffer probes) out of the lifted SPU TUs only (patch 33). Runtime interpreter/channels/DMA keep the full diagnostics; the runtime prints one `[SPU] <KNOB> requested but probes are compiled out (build with LBP_SPU_PROBES=1)` startup line when a compiled-out knob is set. `1` keeps the probes in lifted code (debugging builds). |
 | `LBP_DRY_RUN` | `0` | `1` prints the exact `docker run` command instead of running it. |
 
 **Memory guard.** Before a build container starts, the host wrapper reads

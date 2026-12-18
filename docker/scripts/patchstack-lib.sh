@@ -135,7 +135,10 @@ patchstack_verify_sentinels() {
              "PS3_PM_NOWAKE_GUARD:runtime/spu/spu_channels.c" \
              "PS3_PM_SLOTCACHE:runtime/spu/spurs_policy.c" \
              "spu_pmwait_lockline_spin:runtime/spu/spu_coherency.c" \
-             "spu_pmwait_note_interrupt:runtime/spu/spu_drain.c"; do
+             "spu_pmwait_note_interrupt:runtime/spu/spu_drain.c" \
+             "SPU_LS_NO_PROBES:runtime/spu/spu_context.h" \
+             "SPU_LIFTED_NO_PROBES:runtime/spu/spu_channels.c" \
+             "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

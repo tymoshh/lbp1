@@ -19,7 +19,9 @@ lbp1 Docker orchestration -- make targets
                             else prints intended steps).
   make dist-win             Fresh Vulkan Windows package in ./dist/win: lift +
                             cross-build + package inside lbp1:win-builder-vk,
-                            in a RAM (tmpfs) work tree.
+                            in a RAM (tmpfs) work tree. Lifted SPU per-LS
+                            diagnostic probes are compiled out by default;
+                            LBP_SPU_PROBES=1 keeps them in lifted code.
   make dist-win-d3d12       Legacy D3D12 package (opt-in, unmaintained).
   make linux-vk-test        Build + ctest ps3recomp Vulkan backend in lbp1:linux-vk.
   make wine-smoke           Run the Windows exe under Wine (smoke only).
@@ -76,6 +78,10 @@ Build knobs (see docker/README.md):
                             2.2 GB per job on top of LBP_TMPFS_SIZE.
   LBP_DIST_REUSE=1          reuse the previous lift from out/dist-win-work
                             (opt-in, NOT reproducible; for developers).
+  LBP_SPU_PROBES=1          keep the per-LS-access SPU diagnostics (LS watch/
+                            lowread/SMC, WWS policy probes) in the lifted SPU
+                            TUs; default 0 compiles them out of lifted code
+                            (runtime interpreter/channels/DMA keep them).
   LBP_DRY_RUN=1             print the exact docker command, run nothing.
 
 Image / service names (image = lbp1:<name>, build context = docker/<name>):
