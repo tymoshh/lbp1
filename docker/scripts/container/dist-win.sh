@@ -173,12 +173,13 @@ fi
 [ -f "$EBOOT" ] || die "decrypted EBOOT not found at $EBOOT (mount lbp1disc at /disc:ro)"
 [ -f "$DISC/PS3_GAME/USRDIR/data.sdat" ] || echo "WARNING: $DISC/PS3_GAME/USRDIR/data.sdat missing; WWS job modules cannot be lifted" >&2
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
+[ -f "$PATCHES/littlebigrecomp-win-spusimd.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spusimd.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
 # Slot 29 is RESERVED for spuinterpfast (ps3recomp-lbp-spuinterpfast.patch,
 # written in parallel): it sits between hostprof (28) and pmwait (30); NSBuild
 # resolves the slot-29 insertion at merge.
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-pmwait.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -358,6 +359,14 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-hostprof.patch"
 # default to LEGACY (PS3_PM_NOWAKE_GUARD=1, PS3_PM_SLOTCACHE=1,
 # PS3_LOCKLINE_BACKOFF=<n>). Runtime-only, all backends, not lift-hashed.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmwait.patch"
+# SLOT 31: ps3recomp-lbp-spusimd -- x86 SSSE3/SSE4.1 forms (one pshufb) of the
+# quadword byte rotate/shift helpers rotqbyi/rotqby/rotqbybi/shlqbyi/shlqby/
+# shlqbybi in runtime/spu/spu_helpers.h, scalar fallback kept (NEON untouched),
+# kill switch -DSPU_NO_X86_SIMD, plus the host test tools/test_spu_simd.py.
+# Runtime-only, all backends, not lift-hashed (changes no lifter or lifted
+# output, so NOT in PATCH_HASH; not in VK_PATCH_HASH either, like 25-28/30).
+# The lift cache stays valid: only the compile flags / header helper change.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spusimd.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
@@ -369,6 +378,14 @@ apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-paths.patch"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-vkcond.patch"
 fi
+# SLOT 31 (LittleBigRecomp half): littlebigrecomp-win-spusimd -- add a probed
+# -msse4.1 to the lifted SPU TUs' COMPILE_OPTIONS in CMakeLists.txt so the
+# spu_helpers.h SSE4.1 paths (spu_shufb and the spusimd permutes) are live in
+# all 75 lifted SPU objects (the runtime TUs already build with -msse4.1).
+# Flags only, no lifted-output change and no source-file list change: NOT in
+# PATCH_HASH (no relift; build dirs are fresh per run, only the lift is cached
+# behind the marker) and not in VK_PATCH_HASH (all backends, like 25-28/30).
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-spusimd.patch"
 
 # ---- lift (fresh by default; LBP_DIST_REUSE=1 opts into reuse) ---------------
 need_lift=1

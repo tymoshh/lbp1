@@ -1,0 +1,29 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a0cf985..ce26b85 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -100,9 +100,23 @@ else()
+ endif()
+ target_compile_options(LittleBigRecomp PRIVATE -fno-strict-aliasing -fwrapv ${LBP_FP_CONTRACT_FLAG})
+ set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
++# ps3recomp-lbp-spusimd: the 75 lifted SPU TUs include runtime/spu/spu_helpers.h,
++# whose SSE4.1 paths (spu_shufb pshufb/blendv, the x86 quadword rotate/shift
++# permutes) were dead here because this target never passed -msse4.1 -- the
++# runtime TUs already do unconditionally, so this adds no hardware requirement.
++# Probed, Clang/GNU only so arm64/scalar builds are untouched; the hard
++# constraints above (-fno-strict-aliasing -fwrapv -ffp-contract=off) stay.
++set(LBP_SPU_COMPILE_OPTIONS "-w;-O2")
++if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
++    include(CheckCCompilerFlag)
++    check_c_compiler_flag(-msse4.1 LBP_SPU_HAS_SSE41)
++    if(LBP_SPU_HAS_SSE41)
++        list(APPEND LBP_SPU_COMPILE_OPTIONS -msse4.1)
++    endif()
++endif()
+ if(SPU_SOURCES)
+     set_source_files_properties(${SPU_SOURCES} PROPERTIES
+         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu;${PS3RECOMP_DIR}/include"
+         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT
+-        COMPILE_OPTIONS "-w;-O2")
++        COMPILE_OPTIONS "${LBP_SPU_COMPILE_OPTIONS}")
+ endif()
