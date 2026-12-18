@@ -300,3 +300,26 @@ Cuts are cumulative when combined (e.g. `skipengine,skiptex`). Unknown tokens
 are ignored. The parser has a GPU-free unit test (`ctest -R rsx_bisect`); the
 container does not forward arbitrary env, so the flags are exercised via that
 test plus owner runs on Windows with the launcher env.
+
+## Batched-draw fast path (`PS3RECOMP_VK_BATCH_FAST=1`, patch 44)
+
+Default OFF; requires the patch-16 `PS3RECOMP_VK_BATCH` master (default ON).
+With `PS3RECOMP_VK_BATCH_FAST=1`, consecutive batched engine draws reuse cached
+descriptor sets (dynamic UBO offsets, bounded table keyed on resolved
+views/samplers/ranges, never rewritten while in flight), keep one render pass
+open across same-target draws (closed before every non-draw command, snapshot,
+readback, upload, clear, present and feedback draw), and elide unchanged
+pipeline/viewport/scissor/stencil-reference/depth-bounds binds. With the knob
+off the old per-draw command sequence runs (only the UBO binding type is
+dynamic). All sets still get the same ordering barriers at pass open.
+
+With `PS3RECOMP_VK_STATS=1`, the shutdown `[RSX vulkan][BATCH]` line now ends
+with ` fast=0|1 sets=N dchit=N dcmiss=N rpbeg=N bars=N`: batched-path
+descriptor-set allocations, fast descriptor-cache hits/misses, render-pass
+begins and barrier-batch counts (OFF: `fast=0 dchit=0 dcmiss=0 sets=rpbeg=bars=draws`;
+ON: `fast=1`, fewer sets/passes/bars and `dchit+dcmiss=draws`). Per-draw
+sub-timers stay patch 43's `PS3_VK_DRAW_PHASES=1` / `[RSX vulkan][DRAW]` line
+(untouched here; add `dchit/dcmiss` there after patch 43 is on main if
+wanted). `make linux-vk-patched` runs the `vk_batch_stream` ctest which A/Bs
+OFF vs ON on lavapipe and checks the final frame, a mid-stream readback and
+these counters. NVIDIA/RTX speedup is not measured by that test.

@@ -115,7 +115,8 @@ patchstack_verify_sentinels() {
            tools/test_spu_fp_diff.py \
            runtime/spu/tests/test_spu_fp_diff.c \
            tools/test_spuchan.py \
-           runtime/spu/tests/test_spu_spuchan.c; do
+           runtime/spu/tests/test_spu_spuchan.c \
+           libs/video/tests/test_vk_batch_stream.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -234,7 +235,11 @@ patchstack_verify_sentinels() {
              "rdch_state:runtime/spu/spu_fmod_lift.c" \
              "evw_count:runtime/spu/spu_fmod_lift.c" \
              "bad_reg < 0:runtime/spu/spu_fmod_lift.c" \
-             "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c"; do
+             "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c" \
+             "PS3RECOMP_VK_BATCH_FAST:libs/video/rsx_vulkan_backend.c" \
+             "vk_bat_close_pass:libs/video/rsx_vulkan_backend.c" \
+             "vk_bat_draw_samples_attachment:libs/video/rsx_vulkan_backend.c" \
+             "test_vk_batch_stream:CMakeLists.txt"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
