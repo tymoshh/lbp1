@@ -407,12 +407,19 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-lsnoprobe.patch"
 # SLOT 34: ps3recomp-lbp-fmodlift2 -- corrected FMOD DSP plugin lift (replaces
 # the body of patch 23's spu_fmod_lift.c/.h): natural-base base-relative lift
 # (spu_lifter.py --plugin-base-rel + ctx->ls_base), content-signature
-# registration at any runtime base, full-executable-segment gate with GET/PUT/
-# direct-LS invalidation, content-resolved overlapping instances, gated
-# spu_drain_call resume, and PS3_FMOD_LIFT_VERIFY self-check on a context+LS
-# copy (first N invocations per entry, mismatch disables that plugin).
-# Runtime/tool patch, off by default (PS3_FMOD_LIFT=1; launcher turns it on at
-# VERIFY=64). Not in the lift PATCH_HASH; not in VK_PATCH_HASH either (all
+# registration at any runtime base in the CALLING CONTEXT's own instance
+# table (per-context ownership/token, no cross-context serve/poison),
+# full-executable-segment gate with GET/PUT/atomic/direct-LS invalidation
+# (packed global range guard + page mask/generation; hook outside
+# SPU_LS_NO_PROBES), content-resolved overlapping instances, gated
+# spu_drain_call resume, and PS3_FMOD_LIFT_VERIFY self-check on a
+# side-effect-isolated context+LS shadow copy (first N invocations per entry,
+# MFC command/PUT-byte/channel/GPR/LS/pc/status/stop_code compare; any
+# mismatch including abort-path pc/stop_code disables that plugin).
+# Runtime/tool patch, off by default (PS3_FMOD_LIFT=1). The Windows launcher
+# also ships it OFF (commented rem set lines) until a real Windows audio run
+# demonstrates it; PS3_FMOD_LIFT_VERIFY=64 is the suggested opt-in for a
+# developer test. Not in the lift PATCH_HASH; not in VK_PATCH_HASH either (all
 # backends), following patch 23. The generated plugin sources come from the
 # lift step (tools/lbp_fmod_lift.sh), not the main relift; a developer
 # LBP_DIST_REUSE=1 tree from before this patch must relift (the registration
@@ -497,13 +504,22 @@ if [ "$need_lift" = "1" ]; then
   for f in src/recomp/ppu_recomp_table.cpp src/gen/ppu_hle_nids.cpp src/spu_gen/spu_workloads.c; do
     [ -s "$LIFT_STAGE/$f" ] || die "lift did not produce $f (see $OUT_STAGE/lift.log; stage kept at $LIFT_STAGE)"
   done
-  # Scripted FMOD plugin lift step: re-lift each plugin at the runtime LS base recorded
-  # in tools/lbp_fmod_bases.py and emit src/spu_gen/fmod_register.c (base + gate hash).
-  # No game bytes in the repo; nothing here is reached unless PS3_FMOD_LIFT=1.
+  # Scripted FMOD plugin lift step: lift each plugin at its NATURAL ELF
+  # addresses with base-relative LS constants and emit src/spu_gen/fmod_register.c
+  # (content signature + full executable-segment gate hash; runtime base comes
+  # from the MFC GET at load time). No game bytes in the repo; nothing here is
+  # reached unless PS3_FMOD_LIFT=1.
+  set +e
   (
     cd "$LIFT_STAGE"
     PYTHON="${PYTHON:-python3}" sh "$WORK/tools/lbp_fmod_lift.sh" "$WORK/tools/lbp_fmod_bases.py"
-  ) 2>&1 | tee -a "$OUT_STAGE/lift.log" || echo "WARNING: lbp_fmod_lift.sh failed (see $OUT_STAGE/lift.log)" >&2
+  ) 2>&1 | tee -a "$OUT_STAGE/lift.log"
+  fmod_lift_rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$fmod_lift_rc" -ne 0 ]; then
+    tail -30 "$OUT_STAGE/lift.log" >&2 || true
+    die "lbp_fmod_lift.sh failed (exit $fmod_lift_rc); see $OUT_STAGE/lift.log (host: out/dist-win-work/lift.log)"
+  fi
   grep -E "relift_spu: WARNING|WARNING:" "$OUT_STAGE/lift.log" | sed 's/^/LIFT WARNING: /' >&2 || true
   mv "$LIFT_STAGE/src/recomp" "$LIFT_OUT/recomp"
   mv "$LIFT_STAGE/src/gen" "$LIFT_OUT/gen"

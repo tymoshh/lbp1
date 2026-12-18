@@ -1,27 +1,128 @@
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 2470d93..4a4b88c 100644
+index 25a3f06..6fc718d 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
-@@ -158,6 +158,10 @@ static SPU_TLS int     s_spu_halt_armed = 0;
+@@ -184,6 +184,10 @@ static SPU_TLS int     s_spu_halt_armed = 0;
  void spu_restart_dispatch(spu_context* ctx)
  {
      g_spu_trampoline_fn = 0;
-+    if (spu_fmod_shadow_ctx(ctx)) {
++    if (spu_fmod_halt_suppress(ctx)) {
 +        ctx->status = SPU_STATUS_STOPPED_BY_HALT;
-+        return;                             /* self-check copy: no longjmp */
++        return;                             /* self-check ref/shadow: no longjmp */
 +    }
      if (s_spu_halt_armed) longjmp(s_spu_halt_env, 2);
      fprintf(stderr, "[spu] non-local return outside execution driver at 0x%05X\n", ctx->pc);
      ctx->status = SPU_STATUS_STOPPED_BY_HALT;
-@@ -196,6 +200,7 @@ void spu_halt(spu_context* ctx)
-                 ctx->gpr[80]._u32[0], ctx->gpr[85]._u32[0]);
-         fflush(stderr);
-       } }
-+    if (spu_fmod_shadow_ctx(ctx)) return;  /* self-check copy: never longjmp the driver */
-     if (s_spu_halt_armed) { s_spu_halt_armed = 0; longjmp(s_spu_halt_env, 1); }
+@@ -207,6 +211,9 @@ void (*g_spu_put_hook)(uint32_t ea, uint32_t size) = 0;
+ 
+ void spu_halt(spu_context* ctx)
+ {
++    /* Self-check reference/shadow context: never longjmp out of verify_entry
++     * (and do not run halt diagnostics twice for the reference execution). */
++    if (spu_fmod_halt_suppress(ctx)) return;
+     /* Register/context dump at halt-asserts: the WWS job's parameter guard
+      * (heqi 0x1650 in job_wws_7BD900) checks (r12 bit0) & (r9 16-aligned) &
+      * (r15 != 0) -- job descriptor/ABI values our execute path must supply.
+@@ -461,6 +468,17 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
+     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
  }
  
-@@ -1818,7 +1823,9 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
++/* Test/diagnostic accessor: number of live global MFC engine slots. The
++ * FMOD self-check shadow must never add one (it uses a stack-local shim). */
++unsigned spu_mfc_slot_live_count(void)
++{
++    unsigned n = 0;
++    AcquireSRWLockShared(&s_mfc_claim_lock);
++    for (spu_mfc_slot* slot = s_mfc_slots; slot; slot = slot->next) n++;
++    ReleaseSRWLockShared(&s_mfc_claim_lock);
++    return n;
++}
++
+ /* ===========================================================================
+  * Atomic reservation (GETLLAR / PUTLLC / PUTLLUC) -- real lock-line semantics
+  *
+@@ -516,6 +534,9 @@ static int spu_mfc_atomic_hp(spu_context* ctx, uint32_t cmd, int hp_on)
+     uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
+     uint8_t* ls  = &ctx->ls[lsa];
+     uint8_t* mem = vm_base + ea;
++    if (__builtin_expect(g_spu_fmod_armed != 0, 0) &&
++        (cmd == MFC_PUTLLC_CMD || cmd == MFC_PUTLLUC_CMD || cmd == MFC_PUTQLLUC_CMD))
++        spu_fmod_note_put(ctx, lsa, MFC_ATOMIC_LINE);
+ 
+     { static int s_t = -1; if (s_t < 0) s_t = getenv("SPU_POLLTRACE") ? 1 : 0;
+       if (s_t) { static uint64_t s_n = 0; static uint32_t s_lastea = 0;
+@@ -570,6 +591,8 @@ static int spu_mfc_atomic_hp(spu_context* ctx, uint32_t cmd, int hp_on)
+                     cmd, ea, (uint32_t)ctx->pc & SPU_LS_MASK, ctx->image_id);
+         if (cmd == MFC_GETLLAR_CMD) {
+             memset(ls, 0, MFC_ATOMIC_LINE);
++            if (__builtin_expect(g_spu_fmod_armed != 0, 0))
++                spu_fmod_note_ls_write(ctx, lsa, MFC_ATOMIC_LINE);
+             ctx->resv_ea = ea; ctx->resv_valid = 0; ctx->atomic_stat = 4;
+         } else {
+             ctx->atomic_stat = 1;   /* PUTLLC failure (line "moved") */
+@@ -661,6 +684,8 @@ static int spu_mfc_atomic_hp(spu_context* ctx, uint32_t cmd, int hp_on)
+          * and a store that lands after the read now leaves BOTH stale -- which
+          * is what makes the lost-reservation event fire. */
+         memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
++        if (__builtin_expect(g_spu_fmod_armed != 0, 0))
++            spu_fmod_note_get(ctx, lsa, MFC_ATOMIC_LINE);
+         /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
+          * single atomic 128-byte read, so the reserved data and the reservation
+          * come from the same instant. Reading guest memory twice lets a PPU store
+@@ -914,6 +939,14 @@ static int channel_is_mfc(uint32_t ch)
+  * ===========================================================================*/
+ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+ {
++    if (__builtin_expect(g_spu_fmod_verify_active != 0, 0)) {
++        if (spu_fmod_shadow_ctx(ctx)) {
++            spu_fmod_shadow_wrch(ctx, channel, value);
++            return;
++        }
++        if (channel == MFC_Cmd && spu_fmod_verify_capture_ctx(ctx))
++            spu_fmod_verify_capture_cmd(ctx, value._u32[0]);
++    }
+     /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
+      * worker that never issues an MFC command is either not being handed its
+      * work descriptor or is waiting on a channel we never satisfy; the channel
+@@ -1193,6 +1226,8 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+  * ===========================================================================*/
+ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+ {
++    if (__builtin_expect(g_spu_fmod_verify_active != 0, 0) && spu_fmod_shadow_ctx(ctx))
++        return spu_fmod_shadow_rdch(ctx, channel);
+     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
+       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
+           r[channel & 127]++;
+@@ -1287,6 +1322,8 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+  * ===========================================================================*/
+ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+ {
++    if (__builtin_expect(g_spu_fmod_verify_active != 0, 0) && spu_fmod_shadow_ctx(ctx))
++        return spu_fmod_shadow_rchcnt(ctx, channel);
+     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
+      * with the pc each SPU is sitting at.
+      *
+@@ -1726,11 +1763,14 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+         spu_lifted_fn base_fn = (spu_lifted_fn)spu_lookup(lsa, ctx->image_id);
+         if (base_fn) return base_fn;
+     }
+-    /* Last, after the ownership order above: the FMOD DSP plugin's own recorded
+-     * base. It must not win over a resident owner, because byte equality of a
+-     * code region cannot identify which program is actually resident there or
+-     * prove its data/relocation state -- only the MFC GET that staged the bytes
+-     * can. The gate also has to agree the bytes are the lifted ones. */
++    /* Last, after the ownership order above: the calling context's own FMOD
++     * plugin instance at its runtime base. It must not win over a resident
++     * owner, because byte equality of a code region cannot identify which
++     * program is actually resident there or prove its data/relocation state --
++     * only the MFC GET that staged the bytes can. The gate also has to agree
++     * the bytes are the lifted ones. Cheap global range guard avoids the call
++     * (and any instance scan) on every non-plugin rejoin step. */
++    if (!spu_fmod_may_handle(lsa)) return NULL;
+     return spu_fmod_resolve(ctx, lsa);
+ }
+ 
+@@ -1916,7 +1956,9 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
  {
      uint32_t lsa = (uint32_t)(ls - ctx->ls);
      spu_ovl_dump(ctx, ea, lsa, ls, size);
@@ -32,7 +133,27 @@ index 2470d93..4a4b88c 100644
      for (unsigned slot = 0; slot < 4; ++slot) {
          if (!ctx->resident_code[slot].image_id) continue;
          uint32_t base = ctx->resident_code[slot].lsa;
-@@ -2416,9 +2423,16 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -2336,6 +2378,10 @@ static int spu_smc_microstep(spu_context* ctx)
+ 
+ void spu_indirect_branch(spu_context* ctx)
+ {
++    if (__builtin_expect(g_spu_fmod_verify_active != 0, 0) && spu_fmod_shadow_ctx(ctx)) {
++        spu_fmod_shadow_indirect(ctx);
++        return;
++    }
+     /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
+      * of a computed pointer (e.g. a packed handle like 0x7a028803) are ignored.
+      * Without this, any indirect branch through such a value fails the lookup
+@@ -2429,6 +2475,8 @@ void spu_indirect_branch(spu_context* ctx)
+             uint32_t ts = g_ydkj_real_taskset_ea ? g_ydkj_real_taskset_ea : 0x0F000000u;
+             ctx->ls[0x27B8]=0x00; ctx->ls[0x27B9]=0x00; ctx->ls[0x27BA]=0x00; ctx->ls[0x27BB]=0x00;
+             ctx->ls[0x27BC]=(uint8_t)(ts>>24); ctx->ls[0x27BD]=(uint8_t)(ts>>16); ctx->ls[0x27BE]=(uint8_t)(ts>>8); ctx->ls[0x27BF]=(uint8_t)ts;
++            if (__builtin_expect(g_spu_fmod_armed != 0, 0))
++                spu_fmod_note_ls_write(ctx, 0x27B8, 8);
+             if (ctx->pc == 0xA00u) { static int _n=0; if (_n++ < 4)
+                 fprintf(stderr, "[cri-r4] policy entry pc=0xA00: forced ctxt->taskset LS[0x27B8]=0x0F000000\n"); }
+         }
+@@ -2514,9 +2562,16 @@ void spu_indirect_branch(spu_context* ctx)
       * may also be registered (historical junk lifts) and must lose. */
      if (!code_owner && !fn && ctx->resident_ovl) fn = spu_lookup(ctx->pc, ctx->resident_ovl);
      if (!code_owner && !fn) fn = spu_lookup(ctx->pc, ctx->image_id);
@@ -43,7 +164,7 @@ index 2470d93..4a4b88c 100644
 +     * the content-confirmed resident plugin instance at its runtime LS base.
 +     * The dispatch hook may run the self-check through the interpreter instead
 +     * (returns 2: ctx already advanced, return to the caller's drain). */
-+    if (!code_owner && !fn) {
++    if (!code_owner && !fn && spu_fmod_may_handle(ctx->pc & SPU_LS_MASK)) {
 +        spu_fmod_fn ff = NULL;
 +        int fr = spu_fmod_dispatch(ctx, ctx->pc & SPU_LS_MASK, &ff);
 +        if (fr == 2) return;
@@ -53,34 +174,93 @@ index 2470d93..4a4b88c 100644
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index fa88c3f..51158d7 100644
+index 43eaa06..f386500 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
-@@ -45,10 +45,22 @@ extern "C" {
- extern int g_spu_ls_watch_n;
- void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr);
- unsigned* spu_ls_watch_list(int* out_n);   /* the armed lines (n may be 0) */
+@@ -38,21 +38,41 @@ extern "C" {
+  * Fires from every SPU image's spu_ls_read128/write128. Cheap: one cached
+  * compare on the hot path when disabled.
+  * -----------------------------------------------------------------------*/
+-/* The check sits on every spu_ls_read128/write128, so the disabled case must
+- * be one load and a branch: it was a real call (the function-local statics
+- * kept it out of line) and ~9% of GH3's FMOD mixer task. The list lives in
+- * spu_channels.c; g_spu_ls_watch_n is -1 until the first check reads the env. */
+-extern int g_spu_ls_watch_n;
+-void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr);
+-unsigned* spu_ls_watch_list(int* out_n);   /* the armed lines (n may be 0) */
++/* The check sits on every spu_ls_read128/write128, so the disabled case must
++ * be one load and a branch: it was a real call (the function-local statics
++ * kept it out of line) and ~9% of GH3's FMOD mixer task. The list lives in
++ * spu_channels.c; g_spu_ls_watch_n is -1 until the first check reads the env. */
++extern int g_spu_ls_watch_n;
++void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr);
++unsigned* spu_ls_watch_list(int* out_n);   /* the armed lines (n may be 0) */
 +/* FMOD plugin-lift gate: direct LS stores that overlap a gated plugin's
-+ * executable segment invalidate its cached gate verdict. Armed only while
-+ * a plugin instance is resident (PS3_FMOD_LIFT=1); off = one predicted
-+ * branch on writes (spu_ls_read128 passes 0 and folds it away). */
-+extern int g_spu_fmod_ls_armed;
-+void spu_fmod_note_ls_write(uint32_t lsa);
++ * executable segment invalidate that context's cached gate verdict. The
++ * hook is FUNCTIONAL state, not a diagnostic, so the call is kept OUTSIDE
++ * the SPU_LS_NO_PROBES probe gate (lifted plugin TUs define that). One
++ * packed global range [lo,hi) is the fast-path guard: when no plugin is
++ * resident it is 0 and every store pays one load + predicted-not-taken
++ * branch; out of range it pays only the compare (no call, no 32-slot loop).
++ * g_spu_fmod_ls_range = ((uint64_t)hi << 32) | lo. */
++typedef struct spu_context spu_context;
++extern unsigned long long g_spu_fmod_ls_range;
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size);
++static inline void spu_fmod_ls_store_hook(const spu_context* ctx, uint32_t lsa)
++{
++    unsigned long long r = __atomic_load_n(&g_spu_fmod_ls_range, __ATOMIC_RELAXED);
++    if (__builtin_expect(r != 0, 0)) {
++        const uint32_t a = lsa & SPU_LS_MASK;
++        if (a >= (uint32_t)r && a < (uint32_t)(r >> 32))
++            spu_fmod_note_ls_write(ctx, a, 16u);
++    }
++}
  static inline void spu_ls_watch_hit2(uint32_t lsa, int is_write, const uint8_t* p,
                                       uint32_t pc, uint32_t lr) {
+ #ifdef SPU_LS_NO_PROBES
+     /* ps3recomp-lbp-lsnoprobe: lifted SPU TUs compile the diagnostics out. */
+     (void)lsa; (void)is_write; (void)p; (void)pc; (void)lr;
+ #else
 -    if (__builtin_expect(g_spu_ls_watch_n == 0, 1)) return;
-+    if (__builtin_expect(g_spu_ls_watch_n == 0, 1)) {
-+        if (__builtin_expect(is_write && g_spu_fmod_ls_armed != 0, 0))
-+            spu_fmod_note_ls_write(lsa);
-+        return;
-+    }
-     spu_ls_watch_slow(lsa, is_write, p, pc, lr);
-+    if (__builtin_expect(is_write && g_spu_fmod_ls_armed != 0, 0))
-+        spu_fmod_note_ls_write(lsa);
+-    spu_ls_watch_slow(lsa, is_write, p, pc, lr);
++    if (__builtin_expect(g_spu_ls_watch_n == 0, 1)) return;
++    spu_ls_watch_slow(lsa, is_write, p, pc, lr);
+ #endif
  }
  static inline void spu_ls_watch_hit(uint32_t lsa, int is_write, const uint8_t* p) {
-     spu_ls_watch_hit2(lsa, is_write, p, 0, 0);
-@@ -189,6 +201,13 @@ typedef struct spu_context {
+@@ -189,10 +209,30 @@ typedef struct spu_channel {
+     volatile long lock;  /* spu_channel_write/read: producer and consumer are different host threads */
+ } spu_channel;
+ 
++/* FMOD plugin-lift gate state (patch 34 fmodlift2). Embedded per context so
++ * gate verdicts and resident instances are owned by exactly one SPU context:
++ * another context can neither be served a plugin it did not load nor poison
++ * this context's verdict. The shadow copy used by PS3_FMOD_LIFT_VERIFY gets
++ * its own copy by value (the owner token is preserved so the shadow can look
++ * up its own instances read-only). plugin==0 means slot unused; plugin is
++ * stored as plugin index + 1. state_gen tags the cached 1/2 hash verdict with
++ * the context's LS generation, which any overlapping LS write bumps O(1). */
++typedef struct spu_fmod_inst {
++    uint32_t plugin;        /* plugin index + 1, 0 = unused */
++    uint32_t base;          /* runtime LS address of ELF vaddr 0 */
++    uint32_t code_start;    /* base + plugin->code_va */
++    uint32_t code_size;
++    uint64_t gate_fp;
++    uint64_t state_gen;
++    uint8_t  state;         /* 0 unknown, 1 hash matches, 2 hash mismatches */
++    uint8_t  _pad[7];
++} spu_fmod_inst;
++#define SPU_FMOD_INST_MAX 32
++
+ /* ---------------------------------------------------------------------------
+  * SPU execution context
+  * -----------------------------------------------------------------------*/
+-typedef struct spu_context {
++struct spu_context {
+     /* 128 general-purpose 128-bit registers */
+     SPU_ALIGN16 u128 gpr[128];
+ 
+@@ -213,6 +253,13 @@ typedef struct spu_context {
      /* Program counter (local store address, 0-0x3FFFF) */
      uint32_t pc;
  
@@ -94,8 +274,273 @@ index fa88c3f..51158d7 100644
      /* SPU status (running, stopped, etc.) */
      uint32_t status;
      #define SPU_STATUS_STOPPED      0x0
+@@ -399,23 +446,34 @@ typedef struct spu_context {
+     uint64_t list_stall_ea_base[32];      /* ea base (hi32 carries), per tag */
+     uint32_t list_stall_cmd[32];          /* base (non-list) MFC command, per tag */
+ 
+-    /* Register file saved when an interrupt is taken, restored at its iret
+-     * (spu_drain.c). Per context: it used to be an 8-slot global table claimed
+-     * without a lock, and two SPU threads taking interrupts at once could take
+-     * the same slot -- one lost its save and returned from the handler with
+-     * the handler's registers. */
+-    int      irq_saved;
+-    uint32_t irq_resume_pc;
+-    u128     irq_gpr[128];
+-
+-    /* Return pc of the innermost spu_drain_call (0 = none). The interpreter
+-     * rejoins there: a return point sits mid-function, so it is no lifted
+-     * entry, and without this the interpreter ran a job's return straight on
+-     * through the caller's code until the next lifted entry -- GH3's job
+-     * manager then ran its buffer loop a second time on the job's registers
+-     * and died in its own assert (the song-freeze). */
+-    uint32_t drain_ret_pc;
+-} spu_context;
++    /* Register file saved when an interrupt is taken, restored at its iret
++     * (spu_drain.c). Per context: it used to be an 8-slot global table claimed
++     * without a lock, and two SPU threads taking interrupts at once could take
++     * the same slot -- one lost its save and returned from the handler with
++     * the handler's registers. */
++    int      irq_saved;
++    uint32_t irq_resume_pc;
++    u128     irq_gpr[128];
++
++    /* Return pc of the innermost spu_drain_call (0 = none). The interpreter
++     * rejoins there: a return point sits mid-function, so it is no lifted
++     * entry, and without this the interpreter ran a job's return straight on
++     * through the caller's code until the next lifted entry -- GH3's job
++     * manager then ran its buffer loop a second time on the job's registers
++     * and died in its own assert (the song-freeze). */
++    uint32_t drain_ret_pc;
++
++    /* FMOD plugin-lift per-context gate state (spu_fmod_lift.c). token is
++     * lazily assigned (0 = unassigned; spu_context_init clears it); ls_gen
++     * bumps on any LS write overlapping page_mask; page_mask has one bit per
++     * 4 KiB LS page covered by this context's resident instances. */
++    uint32_t fmod_token;
++    uint32_t fmod_ls_gen;
++    uint32_t fmod_inst_mask;    /* bit i set = fmod_inst[i].plugin != 0 */
++    uint32_t fmod_pad;
++    uint64_t fmod_page_mask;
++    spu_fmod_inst fmod_inst[SPU_FMOD_INST_MAX];
++};
+ 
+ /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
+  * base) that the HLE kernel plants as exitToKernelAddr / selectWorkloadAddr in
+@@ -445,6 +503,7 @@ typedef struct spu_context {
+  * the context. Pair with spu_coh_unregister before a reset or destruction. */
+ void spu_mfc_release(spu_context* ctx);
+ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi);
++unsigned spu_mfc_slot_live_count(void);   /* test/diagnostic accessor */
+ 
+ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+ {
+@@ -479,6 +538,7 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+     p[1] = (uint8_t)(val >> 16);
+     p[2] = (uint8_t)(val >> 8);
+     p[3] = (uint8_t)(val);
++    spu_fmod_ls_store_hook(ctx, lsa);
+ }
+ 
+ /* Local-store quadword access.
+@@ -505,33 +565,33 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+ #define SPU_LS_FAST 1
+ #endif
+ 
+-/* ps3recomp-lbp-lsnoprobe: when SPU_LS_NO_PROBES is defined (the lifted SPU
+- * TUs only; the runtime interpreter/channels/DMA never define it) the
+- * per-LS-access SPU_LS_LOWREAD / SPU_LS_WATCH / SPU_SMC_WATCH / WWS policy
+- * diagnostic probes below compile to nothing: no gate loads, no cold calls,
+- * no probe globals in the object. Build with -DLBP_SPU_PROBES=ON to keep
+- * them in lifted code. */
+-/* Debug probes of spu_ls_read128, out of line: inlined they kept every LS
+- * load a real call (~10% of GH3's FMOD mixer task). g_spu_ls_probe is -1
+- * until the first call reads SPU_LS_LOWREAD, then 0/1. */
+-
+-/* The diagnostic gates the inline helpers below read. Defined here rather than
+- * in spu_channels.c, as one merged definition per program (selectany / weak),
+- * so every target that includes this header links whether or not it builds
+- * spu_channels.c -- the SPU unit tests and sync_stress do not. */
+-#ifndef SPU_LS_NO_PROBES
+-#if defined(_MSC_VER)
+-#  define SPU_GATE __declspec(selectany)
+-#else
+-#  define SPU_GATE __attribute__((weak))
+-#endif
+-SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
+-SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
+-SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
+-SPU_GATE int g_wws_read_probe = 0;
+-static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context* ctx, uint32_t lsa)
++/* ps3recomp-lbp-lsnoprobe: when SPU_LS_NO_PROBES is defined (the lifted SPU
++ * TUs only; the runtime interpreter/channels/DMA never define it) the
++ * per-LS-access SPU_LS_LOWREAD / SPU_LS_WATCH / SPU_SMC_WATCH / WWS policy
++ * diagnostic probes below compile to nothing: no gate loads, no cold calls,
++ * no probe globals in the object. Build with -DLBP_SPU_PROBES=ON to keep
++ * them in lifted code. */
++/* Debug probes of spu_ls_read128, out of line: inlined they kept every LS
++ * load a real call (~10% of GH3's FMOD mixer task). g_spu_ls_probe is -1
++ * until the first call reads SPU_LS_LOWREAD, then 0/1. */
++
++/* The diagnostic gates the inline helpers below read. Defined here rather than
++ * in spu_channels.c, as one merged definition per program (selectany / weak),
++ * so every target that includes this header links whether or not it builds
++ * spu_channels.c -- the SPU unit tests and sync_stress do not. */
++#ifndef SPU_LS_NO_PROBES
++#if defined(_MSC_VER)
++#  define SPU_GATE __declspec(selectany)
++#else
++#  define SPU_GATE __attribute__((weak))
++#endif
++SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
++SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
++SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
++SPU_GATE int g_wws_read_probe = 0;
++static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context* ctx, uint32_t lsa)
+ {
+-    if (g_spu_ls_probe < 0) g_spu_ls_probe = getenv("SPU_LS_LOWREAD") ? 1 : 0;
++    if (g_spu_ls_probe < 0) g_spu_ls_probe = getenv("SPU_LS_LOWREAD") ? 1 : 0;
+     /* SPU_LS_LOWREAD=1: a job that reads its OWN first bytes as data is
+      * dereferencing a null base -- the job binary loads at LS 0, so [NULL+off]
+      * returns its own instruction words. Report each distinct low address once,
+@@ -565,16 +625,16 @@ static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context*
+                     off >> 6, (off >> 2) & 0xF, off);
+         }
+     }
+-}
+-#endif /* !SPU_LS_NO_PROBES */
+-
+-static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+-{
+-    u128 v;
+-#ifndef SPU_LS_NO_PROBES
+-    if (__builtin_expect(g_spu_ls_probe != 0, 0) || (ctx->image_id == 2 && ctx->policy_mode))
+-        spu_ls_read_probe(ctx, lsa);
+-#endif
++}
++#endif /* !SPU_LS_NO_PROBES */
++
++static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
++{
++    u128 v;
++#ifndef SPU_LS_NO_PROBES
++    if (__builtin_expect(g_spu_ls_probe != 0, 0) || (ctx->image_id == 2 && ctx->policy_mode))
++        spu_ls_read_probe(ctx, lsa);
++#endif
+     lsa &= SPU_LS_MASK & ~0xFu;
+     const uint8_t* p = &ctx->ls[lsa];
+ #ifndef SPU_LS_NO_PROBES
+@@ -599,7 +659,7 @@ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+ }
+ 
+ #ifndef SPU_LS_NO_PROBES
+-static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
++static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
+ {
+     if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode) {
+         extern int g_wws_code_probe;   /* defined in spu_channels.c, capped */
+@@ -627,12 +687,12 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context*
+             #undef _RD32
+         }
+     }
+-}
+-/* SPU_SMC_WATCH, out of line: g_spu_smc_watch is -1 until read, then 0/1. */
+-extern int g_spu_smc_watch;
+-static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* ctx, uint32_t lsa, const uint8_t* p)
+-{
+-    if (g_spu_smc_watch < 0) g_spu_smc_watch = getenv("SPU_SMC_WATCH") ? 1 : 0;
++}
++/* SPU_SMC_WATCH, out of line: g_spu_smc_watch is -1 until read, then 0/1. */
++extern int g_spu_smc_watch;
++static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context* ctx, uint32_t lsa, const uint8_t* p)
++{
++    if (g_spu_smc_watch < 0) g_spu_smc_watch = getenv("SPU_SMC_WATCH") ? 1 : 0;
+     /* SPU_SMC_WATCH=<img>: self-modification detector. Log any store whose
+      * target LS line falls inside that image's CODE segment (the segment
+      * bounds come from SPU_SMC_LO/HI, default the pm_wwsjob range 0xA00..
+@@ -653,42 +713,45 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context*
+ }
+ #endif /* !SPU_LS_NO_PROBES */
+ 
+-static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+-{
+-    lsa &= SPU_LS_MASK & ~0xFu;
+-    uint8_t* p = &ctx->ls[lsa];
+-    /* WWS code-buffer probe: LBP's ChangeLoadToRunJob dispatches to LS[0x1320]
+-     * (= lsaJobCodeBuffer in LBP's layout) + entryOffset. When TecRunJob writes
+-     * that code-buffer LS address, dump the RunJob decision inputs so we can see
+-     * why it resolves to an empty buffer: the resolved address, the whole
+-     * bufferSetArray (0xDF0), and the live loadCommands (0xC00) whose RunJob
+-     * command (commandNum==5) names the code buffer set. */
+-#ifndef SPU_LS_NO_PROBES
+-    if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode)
+-        spu_ls_write_probe_pre(ctx, lsa, val);
+-#endif
+-#if SPU_LS_FAST
+-    uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
+-    uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);
+-    memcpy(p,      &w0, 4); memcpy(p + 4,  &w1, 4);
+-    memcpy(p + 8,  &w2, 4); memcpy(p + 12, &w3, 4);
+-#else
+-    for (int i = 0; i < 4; i++) {
+-        uint32_t w = val._u32[i];
+-        p[i*4]     = (uint8_t)(w >> 24);
+-        p[i*4 + 1] = (uint8_t)(w >> 16);
+-        p[i*4 + 2] = (uint8_t)(w >>  8);
+-        p[i*4 + 3] = (uint8_t)w;
+-    }
+-#endif
+-#ifndef SPU_LS_NO_PROBES
+-    spu_ls_watch_hit2(lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+-                      ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+-    if (__builtin_expect(g_spu_smc_watch != 0, 0))
+-        spu_ls_write_probe_smc(ctx, lsa, p);
+-#endif
+-}
+-
++static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
++{
++    lsa &= SPU_LS_MASK & ~0xFu;
++    uint8_t* p = &ctx->ls[lsa];
++    /* WWS code-buffer probe: LBP's ChangeLoadToRunJob dispatches to LS[0x1320]
++     * (= lsaJobCodeBuffer in LBP's layout) + entryOffset. When TecRunJob writes
++     * that code-buffer LS address, dump the RunJob decision inputs so we can see
++     * why it resolves to an empty buffer: the resolved address, the whole
++     * bufferSetArray (0xDF0), and the live loadCommands (0xC00) whose RunJob
++     * command (commandNum==5) names the code buffer set. */
++#ifndef SPU_LS_NO_PROBES
++    if (lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode)
++        spu_ls_write_probe_pre(ctx, lsa, val);
++#endif
++#if SPU_LS_FAST
++    uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
++    uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);
++    memcpy(p,      &w0, 4); memcpy(p + 4,  &w1, 4);
++    memcpy(p + 8,  &w2, 4); memcpy(p + 12, &w3, 4);
++#else
++    for (int i = 0; i < 4; i++) {
++        uint32_t w = val._u32[i];
++        p[i*4]     = (uint8_t)(w >> 24);
++        p[i*4 + 1] = (uint8_t)(w >> 16);
++        p[i*4 + 2] = (uint8_t)(w >>  8);
++        p[i*4 + 3] = (uint8_t)w;
++    }
++#endif
++    /* ps3recomp-lbp-fmodlift2: functional gate invalidation, unconditional
++     * (not under SPU_LS_NO_PROBES). The watch probe stays diagnostic-only. */
++    spu_fmod_ls_store_hook(ctx, lsa);
++#ifndef SPU_LS_NO_PROBES
++    spu_ls_watch_hit2(lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
++                      ctx->gpr[0]._u32[0] & SPU_LS_MASK);
++    if (__builtin_expect(g_spu_smc_watch != 0, 0))
++        spu_ls_write_probe_smc(ctx, lsa, p);
++#endif
++}
++
+ /* ---------------------------------------------------------------------------
+  * Preferred slot extraction
+  *
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 4b4aa87..6503912 100644
+index 4b4aa87..ed41e92 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
 @@ -18,6 +18,7 @@
@@ -106,30 +551,147 @@ index 4b4aa87..6503912 100644
  #include <stdint.h>
  #include <string.h>
  #include <stdlib.h>
-@@ -666,6 +667,10 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
-               }
-           } }
-     } else if (mfc_is_put(cmd)) {
-+        /* A DMA touching a gated plugin's executable segment can move/alter
-+         * code bytes: drop the cached gate verdict (re-hashed on next use). */
-+        if (__builtin_expect(g_spu_fmod_armed != 0, 0))
-+            spu_fmod_note_put(spu, lsa, size);
-         /* PUT: local store -> main memory.
-          *
-          * A plain PUT is a store by another processor as far as every SPU
+@@ -182,6 +183,11 @@ static inline int mfc_is_fence(uint32_t cmd)
+ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                    uint32_t size, uint32_t cmd)
+ {
++    /* FMOD gate: a PUT that touches a plugin's executable segment drops that
++     * context's cached verdict (conservative; LS is indexed by lsa). Done
++     * before every early exit so a rejected/odd PUT cannot leave it stale. */
++    if (__builtin_expect(g_spu_fmod_armed != 0, 0) && mfc_is_put(cmd))
++        spu_fmod_note_put(spu, lsa & SPU_LS_MASK, size);
+     /* Upper16 command-channel bits carry replacement/transfer class IDs. */
+     if ((cmd & 0xFFFFu) == MFC_SDCRZ_CMD) {
+         /* CBEA 1.02 section 7.7.3: SDCRZ writes zeros in EA space, without an
+@@ -586,6 +592,8 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                 fprintf(stderr, "[nulldma] img%u GET ea=0x%08X size=%u -> ZEROED (skipped)\n",
+                         spu->image_id, (uint32_t)ea, size);
+             memset(ls_ptr, 0, size);
++            if (__builtin_expect(g_spu_fmod_armed != 0, 0))
++                spu_fmod_note_get(spu, lsa, size);
+             return 0;
+         }
+     }
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
-index f90c753..c8e0820 100644
+index eb65b14..4534cc9 100644
 --- a/runtime/spu/spu_drain.c
 +++ b/runtime/spu/spu_drain.c
-@@ -6,6 +6,7 @@
+@@ -6,6 +6,8 @@
   * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
   * place -- later milestones only replace the bodies. */
  #include "spu_context.h"
++#include "spu_fmod_lift.h"  /* FMOD gate hooks + verify shadow drain */
 +#include "spu_interp.h"  /* spu_lifted_lookup: gated resume lookup (FMOD plugins too) */
  #include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
+ #include "../diag/hostprof.h"  /* PS3_HOSTPROF=1 SPU PC sampling (spumon) */
  #include <setjmp.h>
+@@ -48,17 +50,17 @@ void* volatile    g_pm_flow_ctx = 0;
+  * set the done bit on the pending records -- the faithful sync equivalent of
+  * the completion interrupt. Env SPU_JOBDRAIN (default off while validating). */
+ extern void spu_halt(spu_context*);
+-/* Last 32 drain steps on this host thread (pc), for post-mortems of a run that
+- * ended where it should not have (spurs_policy.c, [pm-end]). */
+-static _Thread_local uint32_t t_recent[32];
+-static _Thread_local uint32_t t_recent_n;
+-unsigned spu_recent_pcs(uint32_t* out, unsigned max)
+-{
+-    unsigned n = t_recent_n < 32 ? t_recent_n : 32, k = n < max ? n : max;
+-    for (unsigned i = 0; i < k; i++) out[i] = t_recent[(t_recent_n - k + i) & 31];
+-    return k;
+-}
+-
++/* Last 32 drain steps on this host thread (pc), for post-mortems of a run that
++ * ended where it should not have (spurs_policy.c, [pm-end]). */
++static _Thread_local uint32_t t_recent[32];
++static _Thread_local uint32_t t_recent_n;
++unsigned spu_recent_pcs(uint32_t* out, unsigned max)
++{
++    unsigned n = t_recent_n < 32 ? t_recent_n : 32, k = n < max ? n : max;
++    for (unsigned i = 0; i < k; i++) out[i] = t_recent[(t_recent_n - k + i) & 31];
++    return k;
++}
++
+ void spu_task_launch_check(spu_context* ctx, void* fn)
+ {
+     /* spumon: this is the one hook every lifted tail/indirect transfer passes
+@@ -67,7 +69,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
+      * spumon B2). */
+     if (hostprof_is_on())
+         hostprof_spu_set_pc((uint32_t)ctx->pc & SPU_LS_MASK);
+-    t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
++    t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+     extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
+     spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
+     /* A SPURS job returning to LS 0 is finished -- its crt tail-jumps to the
+@@ -231,9 +233,9 @@ unsigned spu_sn_defer_ticks(void)
+  * until iret). */
+ static void spu_irq_regs_save(spu_context* ctx)
+ {
+-    ctx->irq_saved = 1;
+-    ctx->irq_resume_pc = ctx->srr0;
+-    memcpy(ctx->irq_gpr, ctx->gpr, sizeof ctx->irq_gpr);
++    ctx->irq_saved = 1;
++    ctx->irq_resume_pc = ctx->srr0;
++    memcpy(ctx->irq_gpr, ctx->gpr, sizeof ctx->irq_gpr);
+ }
  
-@@ -451,9 +452,11 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+ /* Called from spu_indirect_branch on every dispatch. Restores + clears when
+@@ -244,17 +246,17 @@ static void spu_irq_regs_save(spu_context* ctx)
+  * context's registers wholesale. A fresh run must never do that. */
+ void spu_irq_regs_forget(spu_context* ctx)
+ {
+-    ctx->irq_saved = 0;
++    ctx->irq_saved = 0;
+ }
+ 
+ int spu_irq_regs_maybe_restore(spu_context* ctx)
+ {
+-    {
+-        if (ctx->irq_saved) {
+-            if ((ctx->pc & SPU_LS_MASK) == (ctx->irq_resume_pc & SPU_LS_MASK) &&
++    {
++        if (ctx->irq_saved) {
++            if ((ctx->pc & SPU_LS_MASK) == (ctx->irq_resume_pc & SPU_LS_MASK) &&
+                 ctx->int_enable) {
+-                memcpy(ctx->gpr, ctx->irq_gpr, sizeof ctx->irq_gpr);
+-                ctx->irq_saved = 0;
++                memcpy(ctx->gpr, ctx->irq_gpr, sizeof ctx->irq_gpr);
++                ctx->irq_saved = 0;
+                 /* The iret completed below the frame that took the interrupt:
+                  * abandon the handler's host frames and resume there. */
+                 spu_irq_frame* f = (spu_irq_frame*)ctx->irq_frame;
+@@ -406,6 +408,12 @@ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
+ 
+ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+ {
++    /* FMOD plugin self-check shadow: isolated drain (no interrupt/hostprof/
++     * lockstep/global state), only trampolines and plugin-entry rejoins. */
++    if (__builtin_expect(g_spu_fmod_verify_active != 0, 0) && spu_fmod_shadow_ctx(ctx)) {
++        spu_fmod_shadow_drain(ctx, return_pc);
++        return;
++    }
+     /* spumon: called after every lifted brsl/bisl call bracket with ctx->pc =
+      * the continuation PC; sample it for [GPROF2] SPU PC attribution (one
+      * inline cached-flag test; spumon B2). */
+@@ -418,7 +426,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+      * loop exits, whichever first. */
+     spu_irq_frame f;
+     f.prev = 0; f.depth = 0; f.image_id = 0;
+-#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; } while (0)
++#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = 0; } while (0)
+     for (;;) {
+         while (g_spu_trampoline_fn) {
+             if (g_spu_trampoline_fn == spu_indirect_branch &&
+@@ -429,7 +437,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+             }
+             void (*fn)(spu_context*) = g_spu_trampoline_fn;
+             g_spu_trampoline_fn = 0;
+-            ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
++            ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
+             yz_lockstep_tick(ctx);
+             spu_task_launch_check(ctx, (void*)fn);
+             if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
+@@ -463,9 +471,11 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
          }
          {
              uint32_t pc = ctx->pc & SPU_LS_MASK;
@@ -145,10 +707,10 @@ index f90c753..c8e0820 100644
                      fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
                              (unsigned)(return_pc & SPU_LS_MASK), pc, ctx->image_id, ctx->host_depth,
 diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
-index 46d2eeb..2abfaa2 100644
+index 46d2eeb..767c8a6 100644
 --- a/runtime/spu/spu_fmod_lift.c
 +++ b/runtime/spu/spu_fmod_lift.c
-@@ -1,110 +1,149 @@
+@@ -1,110 +1,186 @@
  /*
   * FMOD DSP plugin lift path (opt-in: PS3_FMOD_LIFT=1).
   *
@@ -186,22 +748,39 @@ index 46d2eeb..2abfaa2 100644
 + *      0x80.. overlap images registered there).
 + *   2. An MFC GET whose written bytes cover a plugin's executable PT_LOAD and
 + *      match both its content signature (FNV-1a-64 over the first 256 bytes +
-+ *      code_size) and its full executable-segment hash registers a resident
-+ *      instance {image_id, base = lsa - code_va} at THAT runtime base. Any
-+ *      base works; no recorded-base table is involved.
-+ *   3. Dispatch resolves an address through the overlapping resident
++ *      code_size) and its full executable-segment hash records a resident
++ *      instance {base = lsa - code_va} in the CALLING CONTEXT's own table.
++ *      Only private normal-LS contexts (ctx->ls == ctx->ls_store) own
++ *      instances; raw SPU PPU-mapped LS contexts never do.
++ *   3. Dispatch resolves an address ONLY through the calling context's own
 + *      instances and accepts the one whose LIVE LS bytes still hash to its
-+ *      lifted executable segment. Overlapping recorded regions are therefore
-+ *      resolved by content, never by registration order; ambiguity refuses.
++ *      lifted executable segment. A context is never served a plugin it did
++ *      not load (no cross-context serve), and another context's LS can never
++ *      poison this context's cached verdict (per-context ownership/token).
++ *      Overlapping recorded regions are resolved by content, never by
++ *      registration order; ambiguity refuses.
 + *   4. The gate covers the ENTIRE executable PT_LOAD (code + embedded
-+ *      read-only bytes the lifted constants depend on). Every overlapping MFC
-+ *      GET/PUT or direct 16-byte LS store drops the cached gate verdict; the
-+ *      next lookup re-hashes the whole segment (partial writes included).
++ *      read-only bytes the lifted constants depend on). Verdicts are cached
++ *      per instance with the context's LS generation; any overlapping MFC
++ *      GET/PUT, atomic line op, direct LS store (spu_ls_write128,
++ *      spu_ls_write32, fast interpreter) or memset bumps the generation O(1),
++ *      so the next lookup re-hashes the whole segment. The direct-store hook
++ *      is functional state, is NOT compiled out by SPU_LS_NO_PROBES, and is
++ *      guarded by one packed global [lo,hi) range compare (no per-store loop
++ *      over instances).
 + *   5. With PS3_FMOD_LIFT_VERIFY=N (default 0) the first N invocations of each
-+ *      lifted entry run the interpreter on the real context and the lifted
-+ *      function on a full copy of the context + 256 KB LS, comparing the
-+ *      whole register file and LS bytes (plus pc/status/stop_code). A
-+ *      mismatch disables the plugin permanently and logs
++ *      lifted entry run the interpreter on the real context (reference) and
++ *      the lifted function on a full copy of the context + 256 KB LS (shadow).
++ *      The shadow run is side-effect isolated: its channel/MFC handlers mutate
++ *      only the shadow context, GET reads guest memory read-only into the
++ *      shadow LS, PUT is recorded with a full source-byte digest and never
++ *      writes guest memory (the reference run applies it exactly once),
++ *      global MFC slots are never allocated, and host hooks/counters/locks/CVs
++ *      are suppressed. MFC commands {cmd,lsa,ea,size,tag} and PUT source
++ *      bytes, the whole register file, LS bytes, channel state and
++ *      pc/status/stop_code are compared; ANY difference (including the abort
++ *      path's pc/stop_code difference) is a MISMATCH that permanently disables
++ *      the plugin and logs
 + *      `[FMODLIFT] MISMATCH image=... entry=0x... first_diff=...`.
   *
 - * Byte equality alone is NOT enough, and the first real run with the knob on showed it
@@ -227,10 +806,11 @@ index 46d2eeb..2abfaa2 100644
 - * in a plugin region handed to the interpreter. A plugin whose gate fails can only
 - * ever show up in interp, which is how the recorded bases are confirmed or falsified
 - * on a real run.
-+ * Everything is off by default: every hook is one cached-int test and the
-+ * runtime behaves exactly as it did before this file existed.
++ * Everything is off by default: every hook is one cached-int / range test and
++ * the runtime behaves exactly as it did before this file existed.
   */
  #include "spu_fmod_lift.h"
++#include "spu_dma.h"           /* mfc_engine, MFC cmd helpers, VirtualQuery seam */
  #include "spu_workload.h"      /* spu_workload_fingerprint */
 -#include "../ps3_log.h"        /* ps3_env_flag_on: same flag semantics as every other knob */
 +#include "spu_interp.h"        /* spu_interp_run_until_budget */
@@ -253,23 +833,23 @@ index 46d2eeb..2abfaa2 100644
 +
 +#define FMOD_PLUGIN_MAX 32
 +#define FMOD_FUNC_MAX   4096
-+#define FMOD_INST_MAX   32
 +#define FMOD_SIG_BYTES  256
 +#define FMOD_VERIFY_MAX 65535u
 +#define FMOD_VERIFY_STEP_BUDGET 2000000ull
 +#define FMOD_LOG_CAP    96
-+
-+typedef struct {
-+    uint32_t   addr;         /* natural ELF address (lsa - instance base) */
-+    spu_fmod_fn fn;
-+    uint32_t   verify_left;  /* remaining self-check invocations */
-+} fmod_fn_entry;
++#define FMOD_MFC_LOG_MAX 512
 +
  typedef struct {
 -    int image_id;        /* registry image the plugin's lifted functions live under */
 -    uint32_t ls_code;    /* LS address the lifter was told to lift at */
 -    uint32_t code_size;  /* bytes lifted and hashed */
 -    uint64_t gate_fp;    /* FNV-1a-64 over those bytes as they were lifted */
++    uint32_t   addr;         /* natural ELF address (lsa - instance base) */
++    spu_fmod_fn fn;
++    uint32_t   verify_left;  /* remaining self-check invocations */
++} fmod_fn_entry;
++
++typedef struct {
 +    int        image_id;
 +    int        registered;
 +    uint32_t   code_va;      /* natural ELF vaddr of the executable PT_LOAD */
@@ -289,36 +869,55 @@ index 46d2eeb..2abfaa2 100644
 -static unsigned s_plugin_count;
 +typedef struct {
 +    int        plugin;       /* index in s_plugins */
-+    uint32_t   base;         /* runtime LS address of ELF vaddr 0 */
-+    uint32_t   code_start;   /* base + code_va */
-+    uint32_t   code_size;
-+    uint64_t   gate_fp;
-+    uint8_t    used;
-+    uint8_t    state;        /* 0 unknown, 1 hash matches, 2 hash mismatches */
-+} fmod_instance;
++    int        fn_index;
++    uint32_t   base;
++    uint32_t   natural_addr;
++    spu_fmod_fn fn;
++} fmod_hit;
++
++/* One recorded MFC command (reference interpreter pass or shadow lifted pass). */
++typedef struct {
++    uint32_t cmd;
++    uint32_t lsa;
++    uint32_t size;
++    uint32_t tag;
++    uint64_t ea;
++    uint64_t src_hash;       /* PUT source-byte digest, 0 for non-PUT */
++    uint32_t rc;
++    uint32_t reserved;
++} fmod_mfc_op;
 +
 +typedef struct {
-+    int          plugin;
-+    int          fn_index;
-+    uint32_t     base;
-+    uint32_t     natural_addr;
-+    spu_fmod_fn  fn;
-+} fmod_hit;
++    spu_context* real;
++    spu_context* shadow;
++    int          mode;       /* 0 idle, 1 reference capture, 2 shadow run */
++    mfc_engine   shadow_mfc; /* stack-local shim: never mfc_for(shadow) */
++    fmod_mfc_op  ref[FMOD_MFC_LOG_MAX];
++    fmod_mfc_op  sh[FMOD_MFC_LOG_MAX];
++    uint32_t     ref_n, ref_ovf;
++    uint32_t     sh_n, sh_ovf;
++} fmod_verify_run;
  
 -static unsigned long long s_lifted, s_interp;
 +static fmod_plugin   s_plugins[FMOD_PLUGIN_MAX];
 +static unsigned      s_plugin_count;
 +static fmod_fn_entry s_funcs[FMOD_FUNC_MAX];
 +static unsigned      s_func_count;
-+static fmod_instance s_instances[FMOD_INST_MAX];
 +static int           s_reg_plugin = -1;
 +static unsigned      s_log_n;
++static uint32_t      s_next_token = 1;
++
++/* One per-thread verify state. Two mixer threads can verify concurrently:
++ * their shadow contexts, channel/MFC shims and command logs are thread-local,
++ * and each real context owns its own gate/instance table. */
++static FMOD_TLS fmod_verify_run* s_vrun;
 +
 +/* Exported fast-path flags. Off (0) unless the knob is on and metadata /
-+ * instances exist, so the per-store checks in the SPU hot paths are one
-+ * predicted-not-taken load. */
++ * instances exist. */
 +int g_spu_fmod_armed;
-+int g_spu_fmod_ls_armed;
++int g_spu_fmod_confirm = 1;
++unsigned long long g_spu_fmod_ls_range;   /* ((uint64_t)hi << 32) | lo */
++int g_spu_fmod_verify_active;             /* threads inside verify_entry */
 +
 +/* Counters + last PC breadcrumbs, per-second deltas. */
 +static unsigned long long s_lifted, s_interp, s_mismatch, s_verified;
@@ -373,7 +972,13 @@ index 46d2eeb..2abfaa2 100644
  
  static void parse_bisect(void)
  {
-@@ -129,9 +168,23 @@ static void parse_bisect(void)
+@@ -124,14 +200,29 @@ static void parse_bisect(void)
+     if (m && *m) s_max_lifted = (unsigned long long)strtoull(m, 0, 0);
+     const char* c = getenv("PS3_FMOD_LIFT_CONFIRM");
+     if (c && *c) s_confirm = ps3_env_flag_on("PS3_FMOD_LIFT_CONFIRM") ? 1 : 0;
++    g_spu_fmod_confirm = s_confirm;
+     const char* h = getenv("PS3_FMOD_LIFT_HEARTBEAT");
+     if (h && *h) {
          long v = strtol(h, 0, 0);
          if (v > 0) s_heartbeat = (unsigned)v;
      }
@@ -398,7 +1003,7 @@ index 46d2eeb..2abfaa2 100644
  int spu_fmod_allow(int image_id)
  {
      if (!s_only_count) return 1;
-@@ -139,16 +192,15 @@ int spu_fmod_allow(int image_id)
+@@ -139,16 +230,15 @@ int spu_fmod_allow(int image_id)
      return 0;
  }
  
@@ -418,7 +1023,7 @@ index 46d2eeb..2abfaa2 100644
  static unsigned long long mono_ns(void)
  {
  #ifdef _WIN32
-@@ -169,72 +221,6 @@ static unsigned long long mono_ns(void)
+@@ -169,72 +259,6 @@ static unsigned long long mono_ns(void)
  #endif
  }
  
@@ -491,7 +1096,7 @@ index 46d2eeb..2abfaa2 100644
  static void print_window(void)
  {
      unsigned long long now = mono_ns();
-@@ -243,10 +229,15 @@ static void print_window(void)
+@@ -243,10 +267,15 @@ static void print_window(void)
      if (now - win < 1000000000ull) return;
      unsigned long long lifted = __atomic_load_n(&s_lifted, __ATOMIC_RELAXED);
      unsigned long long interp = __atomic_load_n(&s_interp, __ATOMIC_RELAXED);
@@ -509,7 +1114,7 @@ index 46d2eeb..2abfaa2 100644
          if (s_last_lifted_img >= 0)
              fprintf(stderr, " (last served image %d LS 0x%05X)",
                      s_last_lifted_img, (unsigned)s_last_lifted_pc);
-@@ -255,11 +246,9 @@ static void print_window(void)
+@@ -255,11 +284,9 @@ static void print_window(void)
                      s_last_interp_img, (unsigned)s_last_interp_pc);
          fprintf(stderr, "\n");
          fflush(stderr);
@@ -522,7 +1127,7 @@ index 46d2eeb..2abfaa2 100644
          fprintf(stderr, "[FMODLIFT] quiet %u s; last served image %d LS 0x%05X, last to "
                  "interpreter image %d LS 0x%05X\n",
                  s_heartbeat, s_last_lifted_img, (unsigned)s_last_lifted_pc,
-@@ -269,119 +258,608 @@ static void print_window(void)
+@@ -269,119 +296,1366 @@ static void print_window(void)
      }
      __atomic_store_n(&s_printed_lifted, lifted, __ATOMIC_RELAXED);
      __atomic_store_n(&s_printed_interp, interp, __ATOMIC_RELAXED);
@@ -536,6 +1141,18 @@ index 46d2eeb..2abfaa2 100644
 - * not the hot path, so hashing the region here is affordable; the per-instruction
 - * cost is only the cached state test. */
 -static int gate_ok(fmod_plugin* p, const uint8_t* ls)
+-{
+-    unsigned char st = __atomic_load_n(&p->state, __ATOMIC_RELAXED);
+-    if (st) return st == 1;
+-    if (p->ls_code + p->code_size > (uint32_t)SPU_LS_SIZE) return 0;
+-    uint64_t now_fp = spu_workload_fingerprint(ls + p->ls_code, p->code_size);
+-    st = (unsigned char)(now_fp == p->gate_fp ? 1 : 2);
+-    __atomic_store_n(&p->state, st, __ATOMIC_RELAXED);
+-    if (__atomic_fetch_add(&s_reported, 1u, __ATOMIC_RELAXED) < FMOD_PLUGIN_MAX) {
+-        fprintf(stderr, "[FMODLIFT] %s image %d lifted at LS 0x%05X: %s\n",
+-                p->name, p->image_id, p->ls_code,
+-                st == 1 ? "byte-equal, lifted dispatch allowed"
+-                              : "byte mismatch, interpreter keeps it");
 +/* ---- content fingerprints --------------------------------------------- */
 +
 +uint64_t spu_fmod_signature_fp(const uint8_t* code, uint32_t code_size)
@@ -552,6 +1169,15 @@ index 46d2eeb..2abfaa2 100644
 +        h ^= sz[i];
 +        h *= 1099511628211ULL;
 +    }
++    return h;
++}
++
++static uint64_t fmod_bytes_hash(const uint8_t* p, uint32_t n)
++{
++    uint64_t h = 1469598103934665603ULL;
++    for (uint32_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
++    h ^= (uint64_t)n;
++    h *= 1099511628211ULL;
 +    return h;
 +}
 +
@@ -574,7 +1200,7 @@ index 46d2eeb..2abfaa2 100644
 +        fprintf(stderr, "[FMODLIFT] %s image %d is in the runtime's own image-id namespace "
 +                        "(reserved, e.g. %d): lift refuses it, interpreter only\n",
 +                name ? name : "plugin", image_id, SPU_RESOLVER_ONLY_IMAGE_ID);
-+        fflush(stderr);
+         fflush(stderr);
 +        return;
 +    }
 +    int idx = find_plugin_by_id(image_id);
@@ -642,147 +1268,238 @@ index 46d2eeb..2abfaa2 100644
 +    return NULL;
 +}
 +
-+/* ---- resident instances ------------------------------------------------- */
++/* ---- per-context ownership token, range guard, page mask ---------------- */
 +
-+static int inst_overlaps(const fmod_instance* in, uint32_t lsa, uint32_t size)
++static uint32_t fmod_touch_ctx(spu_context* ctx)
 +{
-+    if (!in->used) return 0;
-+    uint64_t a0 = in->code_start, a1 = a0 + in->code_size;
-+    uint64_t b0 = lsa, b1 = b0 + size;
-+    return b0 < a1 && b1 > a0;
++    if (!ctx) return 0;
++    uint32_t t = __atomic_load_n(&ctx->fmod_token, __ATOMIC_RELAXED);
++    if (t) return t;
++    uint32_t fresh = __atomic_add_fetch(&s_next_token, 1u, __ATOMIC_RELAXED);
++    if (!fresh) fresh = __atomic_add_fetch(&s_next_token, 1u, __ATOMIC_RELAXED);
++    uint32_t zero = 0;
++    if (!__atomic_compare_exchange_n(&ctx->fmod_token, &zero, fresh, 0,
++                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        fresh = zero;
++    return fresh;
 +}
 +
-+static void register_instance(int plugin_idx, uint32_t base, uint32_t code_start)
++static uint64_t fmod_pages_mask(uint32_t lsa, uint32_t size)
 +{
++    if (!size || lsa >= SPU_LS_SIZE) return 0;
++    uint32_t a = lsa & SPU_LS_MASK;
++    uint64_t end = (uint64_t)a + size;
++    if (end > SPU_LS_SIZE) end = SPU_LS_SIZE;
++    if (end <= a) return 0;
++    uint32_t p0 = a >> 12;
++    uint32_t p1 = (uint32_t)((end - 1) >> 12);
++    uint64_t m = 0;
++    for (uint32_t p = p0; p <= p1 && p < 64; p++) m |= 1ull << p;
++    return m;
++}
++
++static void fmod_recompute_page_mask(spu_context* ctx)
++{
++    uint64_t m = 0;
++    uint32_t im = 0;
++    for (unsigned i = 0; i < SPU_FMOD_INST_MAX; i++) {
++        const spu_fmod_inst* in = &ctx->fmod_inst[i];
++        if (in->plugin) {
++            m |= fmod_pages_mask(in->code_start, in->code_size);
++            im |= 1u << i;
++        }
++    }
++    __atomic_store_n(&ctx->fmod_page_mask, m, __ATOMIC_RELAXED);
++    __atomic_store_n(&ctx->fmod_inst_mask, im, __ATOMIC_RELAXED);
++}
++
++static void fmod_update_range(uint32_t lo, uint32_t hi)
++{
++    if (!lo && !hi) return;
++    unsigned long long old = __atomic_load_n(&g_spu_fmod_ls_range, __ATOMIC_RELAXED);
++    for (;;) {
++        uint32_t olo = (uint32_t)old, ohi = (uint32_t)(old >> 32);
++        uint32_t nlo = (old == 0) ? lo : (lo < olo ? lo : olo);
++        uint32_t nhi = (old == 0) ? hi : (hi > ohi ? hi : ohi);
++        unsigned long long nw = ((unsigned long long)nhi << 32) | (unsigned long long)nlo;
++        if (__atomic_compare_exchange_n(&g_spu_fmod_ls_range, &old, nw, 0,
++                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++            break;
++    }
++}
++
++static int fmod_ls_in_range(uint32_t lsa)
++{
++    unsigned long long r = __atomic_load_n(&g_spu_fmod_ls_range, __ATOMIC_RELAXED);
++    if (!r) return 0;
++    lsa &= SPU_LS_MASK;
++    return lsa >= (uint32_t)r && lsa < (uint32_t)(r >> 32);
++}
++
++/* ---- resident instances (per context) ----------------------------------- */
++
++static void register_instance(spu_context* ctx, int plugin_idx, uint32_t base,
++                              uint32_t code_start)
++{
++    if (!ctx || !ctx->ls || ctx->ls != ctx->ls_store) return;
++    if (plugin_idx < 0 || plugin_idx >= (int)s_plugin_count) return;
 +    const fmod_plugin* p = &s_plugins[plugin_idx];
++    if (!p->registered) return;
 +    if ((uint64_t)code_start + p->code_size > SPU_LS_SIZE) return;
 +    if (code_start != base + p->code_va) return;      /* internal consistency */
++    fmod_touch_ctx(ctx);
 +
 +    /* A fresh copy of a plugin's executable segment overwrites whatever
-+     * overlapped it: drop those stale instances (never resolve them by
-+     * registration order). */
-+    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
-+        fmod_instance* in = &s_instances[i];
-+        if (!in->used) continue;
-+        if (in->plugin == plugin_idx && in->code_start == code_start) continue;
++     * overlapped it in THIS context: drop those stale instances (never
++     * resolve them by registration order). Other contexts' instances are
++     * independent and stay untouched. */
++    for (unsigned i = 0; i < SPU_FMOD_INST_MAX; i++) {
++        spu_fmod_inst* in = &ctx->fmod_inst[i];
++        if (!in->plugin) continue;
++        if ((int)in->plugin - 1 == plugin_idx && in->code_start == code_start) continue;
 +        if (in->code_start < code_start + p->code_size &&
 +            code_start < in->code_start + in->code_size)
-+            in->used = 0;
++            in->plugin = 0;
 +    }
 +
-+    int slot = -1;
-+    for (unsigned i = 0; i < FMOD_INST_MAX; i++)
-+        if (s_instances[i].used && s_instances[i].plugin == plugin_idx &&
-+            s_instances[i].code_start == code_start) { slot = (int)i; break; }
-+    if (slot < 0) {
-+        for (unsigned i = 0; i < FMOD_INST_MAX; i++)
-+            if (!s_instances[i].used) { slot = (int)i; break; }
++    int slot = -1, was_same = 0;
++    for (unsigned i = 0; i < SPU_FMOD_INST_MAX; i++) {
++        spu_fmod_inst* in = &ctx->fmod_inst[i];
++        if (in->plugin && (int)in->plugin - 1 == plugin_idx &&
++            in->code_start == code_start) {
++            slot = (int)i; was_same = 1; break;
++        }
 +    }
 +    if (slot < 0) {
-+        for (unsigned i = 0; i < FMOD_INST_MAX; i++)
-+            if (s_instances[i].state != 1) { slot = (int)i; break; }
++        for (unsigned i = 0; i < SPU_FMOD_INST_MAX; i++)
++            if (!ctx->fmod_inst[i].plugin) { slot = (int)i; break; }
++    }
++    if (slot < 0) {
++        for (unsigned i = 0; i < SPU_FMOD_INST_MAX; i++)
++            if (ctx->fmod_inst[i].state != 1) { slot = (int)i; break; }
 +    }
 +    if (slot < 0) {
 +        if (fmod_log_allow()) {
 +            fprintf(stderr, "[FMODLIFT] %s image %d instance table full at LS 0x%05X "
 +                    "(%u entries): interpreter keeps it\n",
-+                    p->name, p->image_id, code_start, (unsigned)FMOD_INST_MAX);
++                    p->name, p->image_id, code_start, (unsigned)SPU_FMOD_INST_MAX);
 +            fflush(stderr);
 +        }
 +        return;
 +    }
-+    fmod_instance* in = &s_instances[slot];
-+    int was_same = in->used && in->plugin == plugin_idx && in->code_start == code_start;
-+    in->plugin = plugin_idx;
++    spu_fmod_inst* in = &ctx->fmod_inst[slot];
++    in->plugin = (uint32_t)(plugin_idx + 1);
 +    in->base = base;
 +    in->code_start = code_start;
 +    in->code_size = p->code_size;
 +    in->gate_fp = p->gate_fp;
-+    in->used = 1;
-+    __atomic_store_n(&in->state, 1, __ATOMIC_RELAXED);
-+    g_spu_fmod_ls_armed = 1;
++    in->state = 1;
++    in->state_gen = ctx->fmod_ls_gen;
++    fmod_recompute_page_mask(ctx);
++    fmod_update_range(code_start, code_start + p->code_size);
++
 +    if (!was_same) {
-+        /* Log once per (plugin, base) pair. */
-+        static struct { int plugin; uint32_t base; } s_logged[64];
++        /* Log once per (plugin, base) pair, lock-free dedup (two threads may
++         * race a duplicate line; logging is best-effort, no functional state). */
++        static unsigned long long s_logged[64];
 +        static unsigned s_logged_n;
++        uint64_t key = ((uint64_t)(uint32_t)plugin_idx << 32) | base;
++        unsigned n = __atomic_load_n(&s_logged_n, __ATOMIC_RELAXED);
++        if (n > 64) n = 64;
 +        int seen = 0;
-+        for (unsigned i = 0; i < s_logged_n; i++)
-+            if (s_logged[i].plugin == plugin_idx && s_logged[i].base == base) { seen = 1; break; }
-+        if (!seen && s_logged_n < 64) {
-+            s_logged[s_logged_n].plugin = plugin_idx;
-+            s_logged[s_logged_n].base = base;
-+            s_logged_n++;
++        for (unsigned i = 0; i < n; i++)
++            if (__atomic_load_n(&s_logged[i], __ATOMIC_RELAXED) == key) { seen = 1; break; }
++        int fresh = 0;
++        if (!seen) {
++            unsigned idx = __atomic_fetch_add(&s_logged_n, 1u, __ATOMIC_RELAXED);
++            if (idx < 64) {
++                __atomic_store_n(&s_logged[idx], key, __ATOMIC_RELAXED);
++                fresh = 1;
++            }
 +        }
-+        if (!seen && fmod_log_allow()) {
++        if (fresh && fmod_log_allow()) {
 +            fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X "
 +                    "(base 0x%05X): signature + full-segment hash match, "
-+                    "base registered\n",
-+                    p->name, p->image_id, code_start, base);
++                    "base registered for ctx %p\n",
++                    p->name, p->image_id, code_start, base, (void*)ctx);
 +            fflush(stderr);
 +        }
 +    }
 +}
 +
-+/* Re-hash an instance's entire executable segment when its cached verdict is
-+ * unknown. Returns 1 when the live LS bytes equal the lifted bytes. */
-+static int eval_gate(fmod_instance* in, const uint8_t* ls)
- {
--    unsigned char st = __atomic_load_n(&p->state, __ATOMIC_RELAXED);
--    if (st) return st == 1;
--    if (p->ls_code + p->code_size > (uint32_t)SPU_LS_SIZE) return 0;
--    uint64_t now_fp = spu_workload_fingerprint(ls + p->ls_code, p->code_size);
--    st = (unsigned char)(now_fp == p->gate_fp ? 1 : 2);
--    __atomic_store_n(&p->state, st, __ATOMIC_RELAXED);
--    if (__atomic_fetch_add(&s_reported, 1u, __ATOMIC_RELAXED) < FMOD_PLUGIN_MAX) {
--        fprintf(stderr, "[FMODLIFT] %s image %d lifted at LS 0x%05X: %s\n",
--                p->name, p->image_id, p->ls_code,
--                st == 1 ? "byte-equal, lifted dispatch allowed"
--                              : "byte mismatch, interpreter keeps it");
-+    unsigned char st = __atomic_load_n(&in->state, __ATOMIC_RELAXED);
-+    if (st == 1) return 1;
-+    if (st == 2) return 0;
-+    if (!ls || (uint64_t)in->code_start + in->code_size > SPU_LS_SIZE) {
-+        st = 2;
-+    } else {
-+        uint64_t fp = spu_workload_fingerprint(ls + in->code_start, in->code_size);
-+        st = (unsigned char)(fp == in->gate_fp ? 1 : 2);
-+    }
-+    __atomic_store_n(&in->state, st, __ATOMIC_RELAXED);
-+    if (st == 2 && fmod_log_allow()) {
-+        const fmod_plugin* p = &s_plugins[in->plugin];
-+        fprintf(stderr, "[FMODLIFT] %s image %d LS 0x%05X size 0x%X: "
-+                "byte mismatch, interpreter keeps it\n",
-+                p->name, p->image_id, in->code_start, in->code_size);
-         fflush(stderr);
-     }
-     return st == 1;
- }
- 
-+static void invalidate_ls_range(uint32_t lsa, uint32_t size)
++/* Re-hash an instance's entire executable segment. Real lookups cache the
++ * verdict per context LS generation; shadow lookups are read-only (never
++ * write the shared instance state). Returns 1 when live LS bytes equal the
++ * lifted bytes. */
++static int eval_gate(spu_context* ctx, spu_fmod_inst* in, int readonly)
 +{
-+    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
-+        fmod_instance* in = &s_instances[i];
-+        if (inst_overlaps(in, lsa, size))
-+            __atomic_store_n(&in->state, 0, __ATOMIC_RELAXED);
++    if (!in->plugin) return 0;
++    int plugin_idx = (int)in->plugin - 1;
++    if (plugin_idx < 0 || plugin_idx >= (int)s_plugin_count) return 0;
++    if (!ctx->ls || (uint64_t)in->code_start + in->code_size > SPU_LS_SIZE) {
++        if (!readonly) {
++            in->state = 2;
++            in->state_gen = ctx->fmod_ls_gen;
++        }
++        return 0;
 +    }
++    if (!readonly) {
++        uint64_t gen = __atomic_load_n(&ctx->fmod_ls_gen, __ATOMIC_RELAXED);
++        unsigned st = in->state;
++        if (in->state_gen == gen) {
++            if (st == 1) return 1;
++            if (st == 2) return 0;
++        }
++        uint64_t fp = spu_workload_fingerprint(ctx->ls + in->code_start, in->code_size);
++        st = (unsigned)(fp == in->gate_fp ? 1 : 2);
++        in->state = (uint8_t)st;
++        in->state_gen = gen;
++        if (st == 2 && fmod_log_allow()) {
++            const fmod_plugin* p = &s_plugins[plugin_idx];
++            fprintf(stderr, "[FMODLIFT] %s image %d LS 0x%05X size 0x%X: "
++                    "byte mismatch, interpreter keeps it\n",
++                    p->name, p->image_id, in->code_start, in->code_size);
++            fflush(stderr);
++        }
++        return st == 1;
++    }
++    uint64_t fp = spu_workload_fingerprint(ctx->ls + in->code_start, in->code_size);
++    return fp == in->gate_fp;
 +}
 +
-+/* Find the plugin entry for lsa. Overlapping instances are each checked by
-+ * their own full-segment hash; exactly one must match. When
-+ * PS3_FMOD_LIFT_CONFIRM=0 and no instance exists, content-scan the plugin
-+ * function addresses for a full-segment match at an unrecorded base. */
-+static int fmod_find_hit(const spu_context* ctx, uint32_t lsa, fmod_hit* h)
++static void fmod_invalidate_range(spu_context* ctx, uint32_t lsa, uint32_t size)
 +{
-+    if (!spu_fmod_lift_on() || !ctx || !ctx->ls) return 0;
++    if (!ctx || !ctx->ls || ctx->ls != ctx->ls_store) return;
++    uint32_t a = lsa & SPU_LS_MASK;
++    if (a >= SPU_LS_SIZE || !size) return;
++    uint64_t pm = fmod_pages_mask(a, size);
++    if (!pm) return;
++    if (__atomic_load_n(&ctx->fmod_page_mask, __ATOMIC_RELAXED) & pm)
++        __atomic_add_fetch(&ctx->fmod_ls_gen, 1u, __ATOMIC_RELAXED);
++}
++
++/* Find the plugin entry for lsa in ctx's own instance table. Overlapping
++ * instances are each checked by their own full-segment hash; exactly one must
++ * match. When PS3_FMOD_LIFT_CONFIRM=0 and no instance exists, content-scan the
++ * plugin function addresses for a full-segment match at an unrecorded base. */
++static int fmod_find_hit(spu_context* ctx, uint32_t lsa, int readonly, fmod_hit* h)
++{
++    if (!spu_fmod_lift_on() || !ctx || !ctx->ls || ctx->ls != ctx->ls_store) return 0;
 +    lsa &= SPU_LS_MASK;
-+    const uint8_t* ls = ctx->ls;
++    if (s_confirm && !fmod_ls_in_range(lsa)) return 0;
++    uint32_t token = readonly ? __atomic_load_n(&ctx->fmod_token, __ATOMIC_RELAXED)
++                              : fmod_touch_ctx(ctx);
++    if (!token) return 0;
 +
 +    int best = -1, valid = 0;
-+    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
-+        fmod_instance* in = &s_instances[i];
-+        if (!in->used) continue;
++    uint32_t im = __atomic_load_n(&ctx->fmod_inst_mask, __ATOMIC_RELAXED);
++    for (; im; im &= im - 1u) {
++        unsigned i = (unsigned)__builtin_ctz(im);
++        if (i >= SPU_FMOD_INST_MAX) break;
++        spu_fmod_inst* in = &ctx->fmod_inst[i];
++        if (!in->plugin) continue;
 +        if (lsa < in->code_start || lsa - in->code_start >= in->code_size) continue;
-+        if (eval_gate(in, ls)) {
++        if (eval_gate(ctx, in, readonly)) {
 +            valid++;
 +            if (best < 0) best = (int)i;
 +        }
@@ -797,7 +1514,7 @@ index 46d2eeb..2abfaa2 100644
 +        return 0;
 +    }
 +
-+    if (best < 0 && !s_confirm) {
++    if (best < 0 && !readonly && !s_confirm) {
 +        /* Experiment knob CONFIRM=0: let a full-segment hash match at an
 +         * unrecorded base resolve by content (still requires the signature
 +         * over the first 256 bytes and the entire segment hash). */
@@ -813,8 +1530,8 @@ index 46d2eeb..2abfaa2 100644
 +                uint64_t cs64 = (uint64_t)base + p->code_va;
 +                if (cs64 + p->code_size > SPU_LS_SIZE) continue;
 +                uint32_t cs = (uint32_t)cs64;
-+                if (spu_fmod_signature_fp(ls + cs, p->code_size) != p->sig_fp) continue;
-+                if (spu_workload_fingerprint(ls + cs, p->code_size) != p->gate_fp) continue;
++                if (spu_fmod_signature_fp(ctx->ls + cs, p->code_size) != p->sig_fp) continue;
++                if (spu_workload_fingerprint(ctx->ls + cs, p->code_size) != p->gate_fp) continue;
 +                if (m_plugin >= 0 && (m_plugin != (int)pi || m_base != base)) {
 +                    m_plugin = -2;
 +                    break;
@@ -825,7 +1542,7 @@ index 46d2eeb..2abfaa2 100644
 +            if (m_plugin == -2) break;
 +        }
 +        if (m_plugin >= 0) {
-+            register_instance(m_plugin, m_base, m_base + s_plugins[m_plugin].code_va);
++            register_instance(ctx, m_plugin, m_base, m_base + s_plugins[m_plugin].code_va);
 +            h->plugin = m_plugin;
 +            h->fn_index = m_fn_idx;
 +            h->base = m_base;
@@ -837,14 +1554,14 @@ index 46d2eeb..2abfaa2 100644
 +    }
 +    if (best < 0) return 0;
 +
-+    fmod_instance* in = &s_instances[best];
-+    fmod_plugin* p = &s_plugins[in->plugin];
++    const spu_fmod_inst* in = &ctx->fmod_inst[best];
++    fmod_plugin* p = &s_plugins[in->plugin - 1];
 +    if (!p->registered || p->disabled) return 0;
 +    uint32_t nat = lsa - in->base;
 +    int fidx = -1;
-+    const fmod_fn_entry* fe = find_plugin_fn(in->plugin, nat, &fidx);
++    const fmod_fn_entry* fe = find_plugin_fn((int)in->plugin - 1, nat, &fidx);
 +    if (!fe) return 0;
-+    h->plugin = in->plugin;
++    h->plugin = (int)in->plugin - 1;
 +    h->fn_index = fidx;
 +    h->base = in->base;
 +    h->natural_addr = nat;
@@ -854,14 +1571,25 @@ index 46d2eeb..2abfaa2 100644
 +
 +/* ---- self-check (PS3_FMOD_LIFT_VERIFY) --------------------------------- */
 +
-+/* Set while the lifted side runs on a copy of the context; hooks ignore the
-+ * shadow so it cannot mutate global gate/counter state or VM. */
-+static FMOD_TLS int s_shadow_active;
-+static FMOD_TLS spu_context* s_shadow_ctx;
-+
 +int spu_fmod_shadow_ctx(const spu_context* ctx)
 +{
-+    return s_shadow_active && ctx && ctx == s_shadow_ctx;
++    fmod_verify_run* r = s_vrun;
++    return r && r->mode == 2 && ctx && ctx == r->shadow;
++}
++
++int spu_fmod_halt_suppress(const spu_context* ctx)
++{
++    fmod_verify_run* r = s_vrun;
++    if (!r || !ctx) return 0;
++    if (r->mode == 2 && ctx == r->shadow) return 1;
++    if (r->mode == 1 && ctx == r->real) return 1;
++    return 0;
++}
++
++int spu_fmod_verify_capture_ctx(const spu_context* ctx)
++{
++    fmod_verify_run* r = s_vrun;
++    return r && r->mode == 1 && ctx && ctx == r->real;
 +}
 +
 +static void disable_plugin(int plugin_idx)
@@ -870,22 +1598,567 @@ index 46d2eeb..2abfaa2 100644
 +    __atomic_store_n(&s_plugins[plugin_idx].disabled, 1, __ATOMIC_RELAXED);
 +}
 +
-+/* Called from spu_indirect_branch when the first N invocations of an entry
-+ * must be self-checked. Runs the interpreter on the real context (so the
-+ * authoritative result stays in place) and the lifted function on a full copy
-+ * of the context + LS, then compares the entire register file, LS bytes,
-+ * pc/status/stop_code. Returns 1 when the call was handled (real context
-+ * already advanced), 0 when verification could not run (plugin disabled and
-+ * the real context restored, so the normal interpreter fallback runs). */
++/* Record the MFC_Cmd fields of a reference or shadow run. Called from
++ * spu_wrch (reference capture) / spu_fmod_shadow_wrch (shadow) BEFORE the
++ * command executes, so both sides see the same staging registers. */
++static void verify_record_cmd(spu_context* ctx, uint32_t cmd)
++{
++    fmod_verify_run* r = s_vrun;
++    if (!r || !ctx) return;
++    fmod_mfc_op* arr;
++    uint32_t* n;
++    uint32_t* ovf;
++    if (r->mode == 1 && ctx == r->real) {
++        arr = r->ref; n = &r->ref_n; ovf = &r->ref_ovf;
++    } else if (r->mode == 2 && ctx == r->shadow) {
++        arr = r->sh; n = &r->sh_n; ovf = &r->sh_ovf;
++    } else {
++        return;
++    }
++    if (*n >= FMOD_MFC_LOG_MAX) { *ovf = 1; return; }
++    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
++    fmod_mfc_op* op = &arr[(*n)++];
++    op->cmd = cmd;
++    op->lsa = lsa;
++    op->size = ctx->mfc_size;
++    op->tag = ctx->mfc_tag & 0x1Fu;
++    op->ea = ((uint64_t)ctx->mfc_eah << 32) | ctx->mfc_eal;
++    op->rc = 0;
++    op->reserved = 0;
++    op->src_hash = 0;
++    if (cmd == MFC_PUTLLC_CMD || cmd == MFC_PUTLLUC_CMD || cmd == MFC_PUTQLLUC_CMD) {
++        if (ctx->ls && lsa + 128u <= SPU_LS_SIZE)
++            op->src_hash = fmod_bytes_hash(ctx->ls + lsa, 128u);
++    } else if ((cmd & 0x20u) && !(cmd & 0x40u)) {
++        /* PUT family incl. list: digest the LS range the command stages (for a
++         * plain PUT this is exactly the source bytes transferred). */
++        if (ctx->ls) {
++            uint32_t a = lsa;
++            uint32_t len = ctx->mfc_size;
++            if ((uint64_t)a + len > SPU_LS_SIZE)
++                len = (a < SPU_LS_SIZE) ? (SPU_LS_SIZE - a) : 0;
++            op->src_hash = fmod_bytes_hash(ctx->ls + a, len);
++        }
++    }
++}
++
++void spu_fmod_verify_capture_cmd(spu_context* ctx, uint32_t cmd)
++{
++    if (s_vrun && s_vrun->mode == 1 && ctx == s_vrun->real)
++        verify_record_cmd(ctx, cmd);
++}
++
++/* ---- shadow channel / MFC execution (side-effect isolated) --------------- */
++
++static uint32_t shadow_chan_read(spu_channel* ch)
++{
++    uint32_t val = ch->value;
++    if (ch->count) {
++        ch->head = (ch->head + 1u) % SPU_CHANNEL_CAP;
++        if (ch->count > 1) ch->value = ch->q[ch->head];
++        ch->count--;
++    }
++    return val;
++}
++
++static void shadow_chan_write(spu_channel* ch, uint32_t val)
++{
++    if (ch->count >= SPU_CHANNEL_CAP) return;
++    ch->q[(ch->head + ch->count) % SPU_CHANNEL_CAP] = val;
++    ch->value = ch->q[ch->head];
++    ch->count++;
++}
++
++static int shadow_chan_is_mfc(uint32_t ch)
++{
++    switch (ch) {
++    case MFC_WrMSSyncReq: case MFC_RdTagMask:  case MFC_LSA:
++    case MFC_EAH:         case MFC_EAL:         case MFC_Size:
++    case MFC_TagID:       case MFC_Cmd:         case MFC_WrTagMask:
++    case MFC_WrTagUpdate: case MFC_RdTagStat:   case MFC_RdListStallStat:
++    case MFC_WrListStallAck: case MFC_RdAtomicStat:
++        return 1;
++    default:
++        return 0;
++    }
++}
++
++/* Read-only guest-memory check: does NOT demand-commit pages (unlike
++ * mfc_ea_range_committed), so a wrong lifted function probing a bad EA in the
++ * shadow cannot mutate host/guest VM state. */
++static int shadow_ea_readable(uint64_t ea, uint32_t size)
++{
++    if (!vm_base || !size || (ea >> 32)) return 0;
++    uint32_t e = (uint32_t)ea;
++    if ((uint64_t)e + (uint64_t)size > 0x100000000ull) return 0;
++    uint32_t last = e + size - 1u;
++    uint32_t p0 = e >> 16, p1 = last >> 16;
++    for (uint32_t pg = p0;; pg++) {
++        MEMORY_BASIC_INFORMATION mbi;
++        uint8_t* p = vm_base + ((uintptr_t)pg << 16);
++        if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
++        if (mbi.State != MEM_COMMIT) return 0;
++        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
++        if (pg == p1) break;
++    }
++    return 1;
++}
++
++static void shadow_resv_lost_poll(spu_context* ctx)
++{
++    if (!(ctx->event_mask & 0x400u) || !ctx->resv_valid) return;
++    if (!vm_base || ctx->resv_ea == 0) return;
++    if (!shadow_ea_readable(ctx->resv_ea & ~127u, MFC_ATOMIC_LINE)) return;
++    if (memcmp(vm_base + (ctx->resv_ea & ~127u), ctx->resv_line, MFC_ATOMIC_LINE) != 0) {
++        ctx->resv_valid = 0;
++        ctx->event_status |= 0x400u;
++    }
++}
++
++static int shadow_malformed(uint32_t cmd, uint32_t lsa, uint64_t ea, uint32_t size)
++{
++    static int s_lax = -1;
++    if (s_lax < 0) s_lax = getenv("SPU_DMA_LAX") ? 1 : 0;
++    if (s_lax) return 0;
++    return (size == 0) || (size > 0x4000u)
++        || (size >= 16u && (size & 15u))
++        || (((lsa ^ (uint32_t)ea) & 15u) != 0)
++        || (((cmd & 0x20u) && !(cmd & 0x40u)) && (uint32_t)ea < 0x10000u);
++}
++
++static int shadow_do_transfer(spu_context* ctx, uint32_t lsa, uint64_t ea,
++                              uint32_t size, uint32_t cmd)
++{
++    if (shadow_malformed(cmd, lsa, ea, size)) return 0;
++    if (size == 0 || size > MFC_MAX_DMA_SIZE) return -1;
++    lsa &= SPU_LS_MASK;
++    if ((uint64_t)lsa + size > SPU_LS_SIZE) return -1;
++    if (!shadow_ea_readable(ea, size)) return -1;
++    if (mfc_is_get(cmd)) {
++        static int s_skip = -1;
++        if (s_skip < 0) s_skip = getenv("LBP_SKIP_NULL_DMA") ? 1 : 0;
++        if (s_skip && (uint32_t)ea < 0x10000u) {
++            memset(ctx->ls + lsa, 0, size);
++            return 0;
++        }
++        memcpy(ctx->ls + lsa, vm_base + (uint32_t)ea, size);
++        return 0;
++    }
++    /* PUT family: guest memory write suppressed; the reference interpreter run
++     * already applied it exactly once and the digest is compared above. */
++    return 0;
++}
++
++static void shadow_atomic_op(spu_context* ctx, uint32_t cmd)
++{
++    uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
++    uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
++    if (cmd == MFC_GETLLAR_CMD) {
++        if (!shadow_ea_readable(ea, MFC_ATOMIC_LINE) ||
++            (uint64_t)lsa + MFC_ATOMIC_LINE > SPU_LS_SIZE) {
++            if ((uint64_t)lsa + MFC_ATOMIC_LINE <= SPU_LS_SIZE)
++                memset(ctx->ls + lsa, 0, MFC_ATOMIC_LINE);
++            ctx->resv_ea = ea;
++            ctx->resv_valid = 0;
++            ctx->atomic_stat = 4;
++            return;
++        }
++        memcpy(ctx->ls + lsa, vm_base + ea, MFC_ATOMIC_LINE);
++        memcpy(ctx->resv_line, ctx->ls + lsa, MFC_ATOMIC_LINE);
++        ctx->resv_ea = ea;
++        ctx->resv_valid = 1;
++        ctx->atomic_stat = 4;
++        ctx->dbg_getllar++;
++        return;
++    }
++    int readable = shadow_ea_readable(ea, MFC_ATOMIC_LINE);
++    if (!readable) {
++        if (cmd == MFC_PUTLLC_CMD) ctx->atomic_stat = 1;
++        else { ctx->atomic_stat = 1; }    /* real guard sets 1 for all non-GETLLAR */
++        return;
++    }
++    if (cmd == MFC_PUTLLC_CMD) {
++        int ok = ctx->resv_valid && ctx->resv_ea == ea &&
++                 memcmp(vm_base + ea, ctx->resv_line, MFC_ATOMIC_LINE) == 0;
++        if (ok) {
++            /* guest memory write suppressed (reference already committed once) */
++            ctx->resv_valid = 0;
++            ctx->atomic_stat = 0;
++        } else {
++            ctx->atomic_stat = 1;
++        }
++        ctx->resv_valid = 0;              /* real consumes the reservation */
++        return;
++    }
++    /* PUTLLUC / PUTQLLUC */
++    ctx->resv_valid = 0;
++    ctx->atomic_stat = 2;
++}
++
++static int shadow_do_list(spu_context* ctx, uint32_t list_lsa, uint64_t ea_base,
++                          uint32_t num_elements, uint32_t dest_lsa, uint32_t base_cmd,
++                          uint32_t tag)
++{
++    for (uint32_t i = 0; i < num_elements; i++) {
++        uint32_t el = (list_lsa + i * 8u) & SPU_LS_MASK;
++        uint32_t sf = spu_ls_read32(ctx, el);
++        uint32_t eal = spu_ls_read32(ctx, el + 4u);
++        uint32_t xfer = sf & 0x7FFFu;
++        int stall_notify = (sf >> 31) & 1;
++        uint64_t ea = (ea_base & 0xFFFFFFFF00000000ull) | eal;
++        if (xfer) {
++            uint32_t tl = (dest_lsa & ~15u) | (eal & 15u);
++            int rc = shadow_do_transfer(ctx, tl, ea, xfer, base_cmd);
++            if (rc != 0) return rc;
++            dest_lsa = (dest_lsa & ~15u) + ((xfer + 15u) & ~15u);
++        }
++        if (stall_notify) {
++            uint32_t t = tag & 0x1Fu;
++            ctx->list_stall_elem_lsa[t] = (el + 8u) & SPU_LS_MASK;
++            ctx->list_stall_remaining[t] = num_elements - i - 1u;
++            ctx->list_stall_dest_lsa[t] = dest_lsa;
++            ctx->list_stall_ea_base[t] = ea_base;
++            ctx->list_stall_cmd[t] = base_cmd;
++            ctx->list_stall_mask |= (1u << t);
++            ctx->list_stall_stat |= (1u << t);
++            ctx->event_status |= 0x2u;
++            return 0;
++        }
++    }
++    return 0;
++}
++
++static void shadow_mfc_submit(fmod_verify_run* r, spu_context* ctx, uint32_t cmd)
++{
++    mfc_engine* mfc = &r->shadow_mfc;
++    uint32_t lsa = ctx->mfc_lsa;
++    uint64_t ea = ((uint64_t)ctx->mfc_eah << 32) | ctx->mfc_eal;
++    uint32_t size = ctx->mfc_size;
++    uint32_t tag = ctx->mfc_tag & 0x1Fu;
++
++    if (cmd == MFC_BARRIER_CMD || cmd == MFC_EIEIO_CMD || cmd == MFC_SYNC_CMD) {
++        mfc->tag_completed |= (1u << tag);
++        return;
++    }
++    mfc->tag_completed &= ~(1u << tag);
++    int rc = 0;
++    if ((cmd & 0xFFFFu) == MFC_SDCRZ_CMD) {
++        if (!size || size > MFC_MAX_DMA_SIZE || (size & 127u) || (ea & 127u) ||
++            (ea >> 32) || !shadow_ea_readable(ea, size) ||
++            (ctx->list_stall_mask & (1u << tag)))
++            rc = -1;
++        else
++            rc = 0;                        /* guest memory zero suppressed */
++    } else if (cmd == MFC_GETLLAR_CMD || cmd == MFC_PUTLLC_CMD ||
++               cmd == MFC_PUTLLUC_CMD || cmd == MFC_PUTQLLUC_CMD) {
++        shadow_atomic_op(ctx, cmd);
++        rc = 0;
++    } else if (mfc_is_list(cmd)) {
++        rc = shadow_do_list(ctx, (uint32_t)ea & SPU_LS_MASK, ea & 0xFFFFFFFF00000000ull,
++                            size / 8u, lsa & SPU_LS_MASK, cmd & ~0x04u, tag);
++    } else {
++        rc = shadow_do_transfer(ctx, lsa, ea, size, cmd);
++    }
++    if (!(ctx->list_stall_mask & (1u << tag)) &&
++        ((cmd & 0xFFFFu) != MFC_SDCRZ_CMD || rc == 0))
++        mfc->tag_completed |= (1u << tag);
++}
++
++static void shadow_list_ack(fmod_verify_run* r, spu_context* ctx, uint32_t value)
++{
++    uint32_t t = value & 0x1Fu;
++    mfc_engine* mfc = &r->shadow_mfc;
++    if (!(ctx->list_stall_mask & (1u << t))) return;
++    ctx->list_stall_mask &= ~(1u << t);
++    int rc = shadow_do_list(ctx, ctx->list_stall_elem_lsa[t] & SPU_LS_MASK,
++                            ctx->list_stall_ea_base[t], ctx->list_stall_remaining[t],
++                            ctx->list_stall_dest_lsa[t], ctx->list_stall_cmd[t], t);
++    if (!(ctx->list_stall_mask & (1u << t)) && rc == 0)
++        mfc->tag_completed |= (1u << t);
++}
++
++void spu_fmod_shadow_wrch(spu_context* ctx, uint32_t channel, u128 value)
++{
++    fmod_verify_run* r = s_vrun;
++    if (!r || r->mode != 2 || ctx != r->shadow) return;
++    uint32_t v = value._u32[0];
++
++    if (shadow_chan_is_mfc(channel)) {
++        if (channel == MFC_Cmd) {
++            verify_record_cmd(ctx, v);
++            shadow_mfc_submit(r, ctx, v);
++            return;
++        }
++        switch (channel) {
++        case MFC_LSA:    ctx->mfc_lsa = v; break;
++        case MFC_EAH:    ctx->mfc_eah = v; break;
++        case MFC_EAL:    ctx->mfc_eal = v; break;
++        case MFC_Size:   ctx->mfc_size = v; break;
++        case MFC_TagID:  ctx->mfc_tag = v & 0x1Fu; break;
++        case MFC_WrTagMask: ctx->mfc_tag_mask = v; break;
++        case MFC_WrTagUpdate:
++            ctx->mfc_tag_status = mfc_tag_wait(&r->shadow_mfc, ctx->mfc_tag_mask, v);
++            if (v != 0 && (ctx->event_mask & 0x1u)) ctx->event_status |= 0x1u;
++            break;
++        case MFC_WrListStallAck:
++            shadow_list_ack(r, ctx, v);
++            break;
++        default:
++            break;
++        }
++        return;
++    }
++
++    switch (channel) {
++    case SPU_WrOutMbox:
++        shadow_chan_write(&ctx->ch_out_mbox, v);
++        break;
++    case SPU_WrOutIntrMbox:
++        /* Host user/out hooks are not called from the shadow; a hook that
++         * consumes the reference write makes the channel-state compare
++         * report a mismatch and disables the plugin (safe fallback). */
++        shadow_chan_write(&ctx->ch_out_intr_mbox, v);
++        break;
++    case SPU_WrDec:
++        ctx->decrementer = v;
++        ctx->dec_base_ns = mono_ns();
++        break;
++    case SPU_WrEventMask:
++        ctx->event_mask = v;
++        break;
++    case SPU_WrEventAck:
++        ctx->event_status &= ~v;
++        if (ctx->list_stall_stat) ctx->event_status |= 0x2u;
++        break;
++    case SPU_WrSRR0:
++        ctx->srr0 = v;
++        break;
++    default:
++        break;
++    }
++}
++
++u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel)
++{
++    fmod_verify_run* r = s_vrun;
++    if (!r || r->mode != 2 || ctx != r->shadow) return spu_make_preferred_u32(0);
++    uint32_t v = 0;
++
++    if (shadow_chan_is_mfc(channel)) {
++        switch (channel) {
++        case MFC_RdTagStat:      v = ctx->mfc_tag_status; break;
++        case MFC_RdTagMask:      v = ctx->mfc_tag_mask; break;
++        case MFC_RdListStallStat: {
++            v = ctx->list_stall_stat;
++            ctx->list_stall_stat = 0;
++            break;
++        }
++        case MFC_RdAtomicStat:   v = ctx->atomic_stat; break;
++        default:                 v = 0; break;
++        }
++        return spu_make_preferred_u32(v);
++    }
++
++    switch (channel) {
++    case SPU_RdInMbox:
++        if (ctx->rcv_evt_n > 0) {
++            v = ctx->rcv_evt[ctx->rcv_evt_i++];
++            ctx->rcv_evt_n--;
++        } else {
++            v = shadow_chan_read(&ctx->ch_in_mbox);
++        }
++        break;
++    case SPU_RdSigNotify1: v = shadow_chan_read(&ctx->ch_sig_notify[0]); break;
++    case SPU_RdSigNotify2: v = shadow_chan_read(&ctx->ch_sig_notify[1]); break;
++    case SPU_RdDec: {
++        if (!ctx->dec_base_ns) ctx->dec_base_ns = mono_ns();
++        uint64_t elapsed = (uint64_t)mono_ns() - ctx->dec_base_ns;
++        const uint64_t secs = elapsed / 1000000000ull, rem = elapsed % 1000000000ull;
++        uint32_t ticks = (uint32_t)(secs * 79800000ull +
++                                    (rem * 79800000ull) / 1000000000ull);
++        v = ctx->decrementer - ticks;
++        break;
++    }
++    case SPU_RdEventMask: v = ctx->event_mask; break;
++    case SPU_RdEventStat: shadow_resv_lost_poll(ctx); v = ctx->event_status; break;
++    case SPU_RdMachStat:  v = ctx->int_enable & 1u; break;
++    case SPU_RdSRR0:      v = ctx->srr0; break;
++    default: v = 0; break;
++    }
++    return spu_make_preferred_u32(v);
++}
++
++uint32_t spu_fmod_shadow_rchcnt(spu_context* ctx, uint32_t channel)
++{
++    fmod_verify_run* r = s_vrun;
++    if (!r || r->mode != 2 || ctx != r->shadow) return 0;
++    switch (channel) {
++    case SPU_RdInMbox:
++        return (uint32_t)ctx->rcv_evt_n + ctx->ch_in_mbox.count;
++    case SPU_WrOutMbox:
++        return ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH
++             ? 0u : (uint32_t)(SPU_MBOX_DEPTH - ctx->ch_out_mbox.count);
++    case SPU_WrOutIntrMbox:
++        return ctx->ch_out_intr_mbox.count >= SPU_INTR_MBOX_DEPTH
++             ? 0u : (uint32_t)(SPU_INTR_MBOX_DEPTH - ctx->ch_out_intr_mbox.count);
++    case SPU_RdSigNotify1: return ctx->ch_sig_notify[0].count;
++    case SPU_RdSigNotify2: return ctx->ch_sig_notify[1].count;
++    case MFC_Cmd:          return MFC_QUEUE_DEPTH - r->shadow_mfc.queue_count;
++    case MFC_RdTagStat:    return 1;
++    case MFC_RdListStallStat: return ctx->list_stall_stat ? 1 : 0;
++    case SPU_RdEventStat:
++        shadow_resv_lost_poll(ctx);
++        return (ctx->event_status & ctx->event_mask) != 0;
++    default: return 1;
++    }
++}
++
++void spu_fmod_shadow_indirect(spu_context* ctx)
++{
++    ctx->pc &= SPU_LS_MASK;
++    fmod_hit h;
++    if (fmod_find_hit(ctx, ctx->pc, 1, &h)) {
++        const fmod_plugin* p = &s_plugins[h.plugin];
++        if (!__atomic_load_n(&p->disabled, __ATOMIC_RELAXED)) {
++            ctx->ls_base = h.base;
++            h.fn(ctx);
++            return;
++        }
++    }
++    /* Not a lifted plugin target: interpret the target in isolation with
++     * no rejoin, bounded by the verify budget. */
++    int exceeded = 0;
++    (void)spu_interp_run_until_budget(ctx, ctx->pc & SPU_LS_MASK, 0,
++                                      FMOD_VERIFY_STEP_BUDGET, 1, &exceeded);
++    if (exceeded) ctx->status = SPU_STATUS_STOPPED_BY_HALT;
++}
++
++void spu_fmod_shadow_drain(spu_context* ctx, uint32_t return_pc)
++{
++    for (int iter = 0; iter < 64; iter++) {
++        if (!g_spu_trampoline_fn) break;
++        if (g_spu_trampoline_fn == spu_indirect_branch &&
++            (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
++            g_spu_trampoline_fn = 0;
++            return;
++        }
++        void (*fn)(spu_context*) = g_spu_trampoline_fn;
++        g_spu_trampoline_fn = 0;
++        ctx->drain_ret_pc = return_pc & SPU_LS_MASK;
++        fn(ctx);
+     }
+-    return st == 1;
++    int hops = 0;
++    while (ctx->status == SPU_STATUS_RUNNING &&
++           (ctx->pc & SPU_LS_MASK) != (return_pc & SPU_LS_MASK) && hops++ < 64) {
++        if (g_spu_trampoline_fn) {
++            void (*fn)(spu_context*) = g_spu_trampoline_fn;
++            g_spu_trampoline_fn = 0;
++            fn(ctx);
++            continue;
++        }
++        fmod_hit h;
++        if (fmod_find_hit(ctx, ctx->pc & SPU_LS_MASK, 1, &h)) {
++            const fmod_plugin* p = &s_plugins[h.plugin];
++            if (!__atomic_load_n(&p->disabled, __ATOMIC_RELAXED)) {
++                ctx->ls_base = h.base;
++                h.fn(ctx);
++                continue;
++            }
++        }
++        break;
++    }
++    if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) return;
++    if (ctx->status == SPU_STATUS_RUNNING) {
++        int exceeded = 0;
++        (void)spu_interp_run_until_budget(ctx, ctx->pc & SPU_LS_MASK, return_pc,
++                                          FMOD_VERIFY_STEP_BUDGET, 1, &exceeded);
++        if (ctx->status == SPU_STATUS_RUNNING &&
++            (ctx->pc & SPU_LS_MASK) != (return_pc & SPU_LS_MASK))
++            ctx->status = SPU_STATUS_STOPPED_BY_HALT;
++    }
++    g_spu_trampoline_fn = 0;
++}
++
++/* ---- channel/context state compare -------------------------------------- */
++
++static int chan_equal_ignoring_lock(const spu_channel* a, const spu_channel* b)
++{
++    if (a->value != b->value || a->count != b->count || a->head != b->head) return 0;
++    for (int i = 0; i < SPU_CHANNEL_CAP; i++)
++        if (a->q[i] != b->q[i]) return 0;
++    return 1;
++}
++
++/* Returns a static diff tag, or NULL when all compared channel/MFC fields
++ * match. Compares architectural channel state and MFC/atomic staging state;
++ * time-base stamps, host wait objects and fmod gate state are excluded. */
++static const char* ctx_state_diff(const spu_context* a, const spu_context* b)
++{
++#define CMP32(field, name) do { if (a->field != b->field) return name; } while (0)
++    CMP32(event_status, "event_status");
++    CMP32(event_mask, "event_mask");
++    CMP32(decrementer, "decrementer");
++    CMP32(srr0, "srr0");
++    CMP32(int_enable, "int_enable");
++    CMP32(rcv_evt_n, "rcv_evt_n");
++    CMP32(rcv_evt_i, "rcv_evt_i");
++    for (int i = 0; i < 4; i++)
++        if (a->rcv_evt[i] != b->rcv_evt[i]) return "rcv_evt";
++    CMP32(mfc_lsa, "mfc_lsa");
++    CMP32(mfc_eah, "mfc_eah");
++    CMP32(mfc_eal, "mfc_eal");
++    CMP32(mfc_size, "mfc_size");
++    CMP32(mfc_tag, "mfc_tag");
++    CMP32(mfc_tag_mask, "mfc_tag_mask");
++    CMP32(mfc_tag_status, "mfc_tag_status");
++    CMP32(resv_ea, "resv_ea");
++    CMP32(resv_valid, "resv_valid");
++    CMP32(atomic_stat, "atomic_stat");
++    CMP32(dbg_getllar, "dbg_getllar");
++    CMP32(list_stall_mask, "list_stall_mask");
++    CMP32(list_stall_stat, "list_stall_stat");
++#undef CMP32
++    if (memcmp(a->resv_line, b->resv_line, sizeof a->resv_line) != 0) return "resv_line";
++    if (!chan_equal_ignoring_lock(&a->ch_out_mbox, &b->ch_out_mbox)) return "chan.out_mbox";
++    if (!chan_equal_ignoring_lock(&a->ch_in_mbox, &b->ch_in_mbox)) return "chan.in_mbox";
++    if (!chan_equal_ignoring_lock(&a->ch_out_intr_mbox, &b->ch_out_intr_mbox)) return "chan.out_intr_mbox";
++    if (!chan_equal_ignoring_lock(&a->ch_sig_notify[0], &b->ch_sig_notify[0])) return "chan.sig1";
++    if (!chan_equal_ignoring_lock(&a->ch_sig_notify[1], &b->ch_sig_notify[1])) return "chan.sig2";
++    return NULL;
+ }
+ 
++static int claim_verify(fmod_fn_entry* fe)
++{
++    unsigned v = __atomic_load_n(&fe->verify_left, __ATOMIC_RELAXED);
++    while (v > 0) {
++        if (__atomic_compare_exchange_n(&fe->verify_left, &v, v - 1u, 0,
++                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++            return 1;
++    }
++    return 0;
++}
++
++/* Called from spu_indirect_branch when a verified invocation of an entry
++ * must be self-checked. Budget was already claimed atomically (two mixer
++ * threads never run the same entry's self-check twice for one slot). Runs the
++ * interpreter on the real context (reference, authoritative result applied
++ * once) and the lifted function on a side-effect-isolated copy of the
++ * context + LS (shadow), then compares every piece of architectural state
++ * listed above. Returns 1 when the call was handled (real context already
++ * advanced), 0 when verification could not run (plugin disabled, real context
++ * untouched, normal interpreter fallback runs). */
 +static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
 +{
 +    fmod_plugin* p = &s_plugins[h->plugin];
-+    fmod_fn_entry* fe = &s_funcs[h->fn_index];
 +    uint32_t stop = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
 +    uint8_t* real_ls = ctx->ls;
-+    spu_context* shadow = (spu_context*)malloc(sizeof *shadow);
-+    if (!shadow) {
++    if (s_vrun) return 0;              /* nested verify on this thread: fall back */
++
++    void* block = malloc(sizeof(spu_context) + sizeof(fmod_verify_run));
++    if (!block) {
 +        disable_plugin(h->plugin);
++        __atomic_fetch_add(&s_mismatch, 1ull, __ATOMIC_RELAXED);
 +        if (fmod_log_allow()) {
 +            fprintf(stderr, "[FMODLIFT] MISMATCH image=%d entry=0x%05X "
 +                    "first_diff=alloc\n", p->image_id, lsa);
@@ -893,42 +2166,64 @@ index 46d2eeb..2abfaa2 100644
 +        }
 +        return 0;
 +    }
-+    /* Snapshot the entry state (used both to restore on a step-limit abort
-+     * and as the lifted side's input copy). */
++    spu_context* shadow = (spu_context*)block;
++    fmod_verify_run* run = (fmod_verify_run*)((uint8_t*)block + sizeof(spu_context));
++    memset(run, 0, sizeof *run);
++    (void)fmod_touch_ctx(ctx);
 +    memcpy(shadow, ctx, sizeof *shadow);
 +    memcpy(shadow->ls_store, real_ls, SPU_LS_SIZE);
 +    shadow->ls = shadow->ls_store;
-+    /* Both sides execute the plugin at this base (the interpreter does not
-+     * consult ls_base, but lifted base-relative constants do). */
 +    shadow->ls_base = h->base;
-+    ctx->ls_base = h->base;
++    shadow->ch_wait_cv = 0;            /* shadow never waits or wakes */
++    shadow->ch_wait_lock = 0;
++    shadow->fmod_token = __atomic_load_n(&ctx->fmod_token, __ATOMIC_RELAXED);
++    shadow->ch_out_mbox.lock = 0;
++    shadow->ch_in_mbox.lock = 0;
++    shadow->ch_out_intr_mbox.lock = 0;
++    shadow->ch_sig_notify[0].lock = 0;
++    shadow->ch_sig_notify[1].lock = 0;
++
++    run->real = ctx;
++    run->shadow = shadow;
++    run->mode = 1;
++    mfc_engine_init(&run->shadow_mfc);
++    s_vrun = run;
++    __atomic_add_fetch(&g_spu_fmod_verify_active, 1, __ATOMIC_RELAXED);
 +
 +    int exceeded = 0;
-+    (void)spu_interp_run_until_budget(ctx, lsa, stop, FMOD_VERIFY_STEP_BUDGET, 1, &exceeded);
++    (void)spu_interp_run_until_budget(ctx, lsa, stop, FMOD_VERIFY_STEP_BUDGET, 1,
++                                      &exceeded);
++
 +    if (exceeded) {
-+        /* Undo the partial interpreter run and let the normal fallback
-+         * interpreter run the entry with the plugin now disabled. */
-+        memcpy(ctx, shadow, sizeof *ctx);
-+        if (real_ls != ctx->ls_store) memcpy(real_ls, ctx->ls_store, SPU_LS_SIZE);
-+        ctx->ls = real_ls;
-+        free(shadow);
++        /* The reference interpreter already applied some real side effects
++         * once. Do NOT restore and re-run the entry (that would duplicate
++         * PUTs): disable the plugin and finish the interpreter execution from
++         * where the budget stopped it. */
++        run->mode = 0;
++        s_vrun = 0;
++        __atomic_sub_fetch(&g_spu_fmod_verify_active, 1, __ATOMIC_RELAXED);
 +        disable_plugin(h->plugin);
 +        __atomic_fetch_add(&s_mismatch, 1ull, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_last_interp_pc, lsa, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_last_interp_img, p->image_id, __ATOMIC_RELAXED);
 +        if (fmod_log_allow()) {
 +            fprintf(stderr, "[FMODLIFT] MISMATCH image=%d entry=0x%05X "
 +                    "first_diff=step_limit\n", p->image_id, lsa);
 +            fflush(stderr);
 +        }
++        uint32_t pc = ctx->pc & SPU_LS_MASK;
++        if (ctx->status == SPU_STATUS_RUNNING && pc != (stop & SPU_LS_MASK))
++            (void)spu_interp_run_until(ctx, pc, stop);
++        free(block);
 +        print_window();
-+        return 0;
++        return 1;
 +    }
 +
-+    /* Lifted side on the saved copy. host_depth was already incremented by
-+     * the caller's call bracket, so SPU_RET returns to the host frame. */
++    /* Shadow lifted run on the pre-entry copy. */
++    run->mode = 2;
 +    void (*saved_tramp)(spu_context*) = g_spu_trampoline_fn;
 +    g_spu_trampoline_fn = 0;
-+    s_shadow_ctx = shadow;
-+    s_shadow_active = 1;
 +    h->fn(shadow);
 +    for (int hops = 0; hops < 64 && shadow->status == SPU_STATUS_RUNNING &&
 +         (shadow->pc & SPU_LS_MASK) != stop && g_spu_trampoline_fn; hops++) {
@@ -936,9 +2231,10 @@ index 46d2eeb..2abfaa2 100644
 +        g_spu_trampoline_fn = 0;
 +        tf(shadow);
 +    }
-+    s_shadow_active = 0;
-+    s_shadow_ctx = 0;
 +    g_spu_trampoline_fn = saved_tramp;
++    run->mode = 0;
++    s_vrun = 0;
++    __atomic_sub_fetch(&g_spu_fmod_verify_active, 1, __ATOMIC_RELAXED);
 +
 +    int bad_reg = -1, bad_ls = -1;
 +    for (int r = 0; r < 128; r++) {
@@ -951,13 +2247,40 @@ index 46d2eeb..2abfaa2 100644
 +    int bad_pc = (ctx->pc & SPU_LS_MASK) != (shadow->pc & SPU_LS_MASK);
 +    int bad_st = ctx->status != shadow->status;
 +    int bad_sc = ctx->stop_code != shadow->stop_code;
-+    if (bad_reg >= 0 || bad_ls >= 0 || bad_pc || bad_st || bad_sc) {
-+        char diff[48];
++    const char* chan_diff = ctx_state_diff(ctx, shadow);
++    char mfc_diff[48];
++    mfc_diff[0] = 0;
++    if (!bad_reg && bad_ls < 0 && !bad_pc && !bad_st && !bad_sc && !chan_diff) {
++        if (run->ref_ovf || run->sh_ovf) {
++            snprintf(mfc_diff, sizeof mfc_diff, "mfc_log_overflow");
++        } else if (run->ref_n != run->sh_n) {
++            snprintf(mfc_diff, sizeof mfc_diff, "mfc_count");
++        } else {
++            for (uint32_t i = 0; i < run->ref_n; i++) {
++                const fmod_mfc_op* a = &run->ref[i];
++                const fmod_mfc_op* b = &run->sh[i];
++                if (a->cmd != b->cmd || a->lsa != b->lsa || a->ea != b->ea ||
++                    a->size != b->size || a->tag != b->tag) {
++                    snprintf(mfc_diff, sizeof mfc_diff, "mfc@%u", i);
++                    break;
++                }
++                if (a->src_hash != b->src_hash) {
++                    snprintf(mfc_diff, sizeof mfc_diff, "mfc_put@%u", i);
++                    break;
++                }
++            }
++        }
++    }
++    if (bad_reg >= 0 || bad_ls >= 0 || bad_pc || bad_st || bad_sc ||
++        chan_diff || mfc_diff[0]) {
++        char diff[64];
 +        if (bad_ls >= 0) snprintf(diff, sizeof diff, "ls@0x%05X", (unsigned)bad_ls);
 +        else if (bad_reg >= 0) snprintf(diff, sizeof diff, "gpr[%d]", bad_reg);
 +        else if (bad_pc) snprintf(diff, sizeof diff, "pc");
 +        else if (bad_st) snprintf(diff, sizeof diff, "status");
-+        else snprintf(diff, sizeof diff, "stop_code");
++        else if (bad_sc) snprintf(diff, sizeof diff, "stop_code");
++        else if (chan_diff) snprintf(diff, sizeof diff, "%s", chan_diff);
++        else snprintf(diff, sizeof diff, "%s", mfc_diff);
 +        disable_plugin(h->plugin);
 +        __atomic_fetch_add(&s_mismatch, 1ull, __ATOMIC_RELAXED);
 +        __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
@@ -968,7 +2291,7 @@ index 46d2eeb..2abfaa2 100644
 +                    "first_diff=%s\n", p->image_id, lsa, diff);
 +            fflush(stderr);
 +        }
-+        free(shadow);
++        free(block);
 +        print_window();
 +        return 1;
 +    }
@@ -976,9 +2299,7 @@ index 46d2eeb..2abfaa2 100644
 +    __atomic_fetch_add(&s_verified, 1ull, __ATOMIC_RELAXED);
 +    __atomic_store_n(&s_last_interp_pc, lsa, __ATOMIC_RELAXED);
 +    __atomic_store_n(&s_last_interp_img, p->image_id, __ATOMIC_RELAXED);
-+    if (__atomic_load_n(&fe->verify_left, __ATOMIC_RELAXED) > 0)
-+        __atomic_fetch_sub(&fe->verify_left, 1u, __ATOMIC_RELAXED);
-+    free(shadow);
++    free(block);
 +    print_window();
 +    return 1;
 +}
@@ -990,8 +2311,15 @@ index 46d2eeb..2abfaa2 100644
      if (!spu_fmod_lift_on() || !ctx) return NULL;
 -    fmod_plugin* p = plugin_at(lsa);
 -    if (!p) return NULL;
++    if (!ctx->ls || ctx->ls != ctx->ls_store) return NULL;
++    if (__atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0 &&
++        spu_fmod_shadow_ctx(ctx))
++        return NULL;
++    spu_context* mc = (spu_context*)ctx;
++    lsa &= SPU_LS_MASK;
++    if (s_confirm && !fmod_ls_in_range(lsa)) return NULL;
 +    fmod_hit h;
-+    if (!fmod_find_hit(ctx, lsa, &h)) return NULL;
++    if (!fmod_find_hit(mc, lsa, 0, &h)) return NULL;
 +    const fmod_plugin* p = &s_plugins[h.plugin];
 +    if (__atomic_load_n(&p->disabled, __ATOMIC_RELAXED)) return NULL;
      if (!spu_fmod_allow(p->image_id)) return NULL;
@@ -1008,6 +2336,9 @@ index 46d2eeb..2abfaa2 100644
 -        __atomic_store_n(&s_last_lifted_pc, lsa, __ATOMIC_RELAXED);
 -        __atomic_store_n(&s_last_lifted_img, p->image_id, __ATOMIC_RELAXED);
 -        print_window();
++    /* Rejoin/spu_dispatch callers invoke the returned fn directly; publish
++     * the runtime base here too (spu_dispatch has no other source for it). */
++    mc->ls_base = h.base;
 +    return h.fn;
 +}
 +
@@ -1015,22 +2346,35 @@ index 46d2eeb..2abfaa2 100644
 +{
 +    if (!spu_fmod_lift_on() || !ctx) return 0;
 +    lsa &= SPU_LS_MASK;
++    if (!ctx->ls || ctx->ls != ctx->ls_store) return 0;
++
++    fmod_verify_run* vr = s_vrun;
++    if (vr) {
++        if (vr->mode == 2 && ctx == vr->shadow) {
++            fmod_hit h;
++            if (!fmod_find_hit(ctx, lsa, 1, &h)) return 0;
++            const fmod_plugin* p = &s_plugins[h.plugin];
++            if (__atomic_load_n(&p->disabled, __ATOMIC_RELAXED)) return 0;
++            if (!spu_fmod_allow(p->image_id)) return 0;
++            ctx->ls_base = h.base;
++            if (fn_out) *fn_out = h.fn;
++            return 1;
++        }
++        if (vr->mode == 1 && ctx == vr->real) return 0;   /* reference pass */
++    }
++
++    if (s_confirm && !fmod_ls_in_range(lsa)) return 0;
 +    fmod_hit h;
-+    if (!fmod_find_hit(ctx, lsa, &h)) return 0;
++    if (!fmod_find_hit(ctx, lsa, 0, &h)) return 0;
 +    fmod_plugin* p = &s_plugins[h.plugin];
 +    if (__atomic_load_n(&p->disabled, __ATOMIC_RELAXED)) return 0;
 +    if (!spu_fmod_allow(p->image_id)) return 0;
 +    if (spu_fmod_cap_hit()) return 0;
 +
-+    if (s_shadow_active) {             /* lifted side of a verification pass */
-+        ctx->ls_base = h.base;
-+        if (fn_out) *fn_out = h.fn;
-+        return 1;
-+    }
 +    fmod_fn_entry* fe = &s_funcs[h.fn_index];
-+    if (s_verify && __atomic_load_n(&fe->verify_left, __ATOMIC_RELAXED) > 0) {
++    if (s_verify && claim_verify(fe)) {
 +        if (verify_entry(ctx, &h, lsa)) return 2;
-+        return 0;                      /* disabled + real context restored */
++        return 0;                      /* disabled + real context untouched */
      }
 -    return fn;
 +    ctx->ls_base = h.base;
@@ -1047,14 +2391,20 @@ index 46d2eeb..2abfaa2 100644
      if (!spu_fmod_lift_on() || !ctx) return;
 -    fmod_plugin* p = plugin_at(lsa);
 -    if (!p) return;                  /* only the DSP plugin region is counted */
-+    if (s_shadow_active) return;
++    if (__atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0 &&
++        spu_fmod_shadow_ctx(ctx))
++        return;
 +    lsa &= SPU_LS_MASK;
++    if (!fmod_ls_in_range(lsa)) return;
 +    int in_plugin = 0;
-+    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
-+        const fmod_instance* in = &s_instances[i];
-+        if (!in->used) continue;
++    uint32_t im = __atomic_load_n(&ctx->fmod_inst_mask, __ATOMIC_RELAXED);
++    for (; im; im &= im - 1u) {
++        unsigned i = (unsigned)__builtin_ctz(im);
++        if (i >= SPU_FMOD_INST_MAX) break;
++        const spu_fmod_inst* in = &ctx->fmod_inst[i];
++        if (!in->plugin) continue;
 +        if (lsa >= in->code_start && lsa - in->code_start < in->code_size) {
-+            __atomic_store_n(&s_last_interp_img, s_plugins[in->plugin].image_id,
++            __atomic_store_n(&s_last_interp_img, s_plugins[in->plugin - 1].image_id,
 +                             __ATOMIC_RELAXED);
 +            in_plugin = 1;
 +            break;
@@ -1102,15 +2452,33 @@ index 46d2eeb..2abfaa2 100644
 -            /* A write that only covers part of the region can change bytes there, so
 -             * drop the cached verdict; the next lookup re-hashes. */
 -            __atomic_store_n(&p->state, 0, __ATOMIC_RELAXED);
+-        }
 +    if (!spu_fmod_lift_on() || !ctx || !ctx->ls || !size) return;
-+    if (s_shadow_active) return;
++    if (__atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0 &&
++        spu_fmod_shadow_ctx(ctx))
+         return;
+-    }
++    if (ctx->ls != ctx->ls_store) return;      /* raw SPU: no instance ownership */
 +    if (lsa >= SPU_LS_SIZE || (uint64_t)lsa + size > SPU_LS_SIZE) return;
 +
-+    /* Any write inside an instance's executable segment can change the bytes
-+     * the gate proves: drop the cached verdict for EVERY overlapping
-+     * instance (not only the first). */
-+    invalidate_ls_range(lsa, size);
-+
++    /* Any write inside a gated instance's executable segment can change the
++     * bytes the gate proves: drop the cached verdict for the whole context. */
++    spu_context* mc = (spu_context*)ctx;
++    fmod_invalidate_range(mc, lsa, size);
+ 
+-    /* The copy landed outside every recorded region. Identify the plugin by its gate
+-     * hash and say where it landed, so a base that is wrong on this run is visible.
+-     * A size match alone is not enough -- several DSP plugins share the same
+-     * prologue, so only the hash identifies one. */
+-    for (unsigned i = 0; i < s_plugin_count; i++) {
+-        fmod_plugin* q = &s_plugins[i];
+-        if (q->code_size != size) continue;
+-        if (spu_workload_fingerprint(ctx->ls + lsa, size) != q->gate_fp) continue;
+-        if (!__atomic_load_n(&q->seen, __ATOMIC_RELAXED)) {
+-            __atomic_store_n(&q->seen, lsa, __ATOMIC_RELAXED);
+-            fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X (lifted at LS 0x%05X, %s)\n",
+-                    q->name, q->image_id, lsa, q->ls_code,
+-                    lsa == q->ls_code ? "matches" : "does not match: cannot be served");
 +    /* Content-signature registration: the GET wrote the whole executable
 +     * segment of a known plugin at some runtime code_start (= base + code_va).
 +     * Require the size signature AND the full segment hash to match. */
@@ -1130,46 +2498,37 @@ index 46d2eeb..2abfaa2 100644
 +    if (n_match == 1) {
 +        const fmod_plugin* p = &s_plugins[match_p];
 +        uint32_t base = lsa - p->code_va;
-+        register_instance(match_p, base, lsa);
++        register_instance(mc, match_p, base, lsa);
 +    } else if (n_match > 1) {
 +        static unsigned warned;
 +        if (__atomic_fetch_add(&warned, 1u, __ATOMIC_RELAXED) < 4) {
 +            fprintf(stderr, "[FMODLIFT] ambiguous signature match at LS 0x%05X (%d plugins); "
 +                            "refusing registration\n", lsa, n_match);
-+            fflush(stderr);
+             fflush(stderr);
          }
--        return;
-     }
-+}
- 
--    /* The copy landed outside every recorded region. Identify the plugin by its gate
--     * hash and say where it landed, so a base that is wrong on this run is visible.
--     * A size match alone is not enough -- several DSP plugins share the same
--     * prologue, so only the hash identifies one. */
--    for (unsigned i = 0; i < s_plugin_count; i++) {
--        fmod_plugin* q = &s_plugins[i];
--        if (q->code_size != size) continue;
--        if (spu_workload_fingerprint(ctx->ls + lsa, size) != q->gate_fp) continue;
--        if (!__atomic_load_n(&q->seen, __ATOMIC_RELAXED)) {
--            __atomic_store_n(&q->seen, lsa, __ATOMIC_RELAXED);
--            fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X (lifted at LS 0x%05X, %s)\n",
--                    q->name, q->image_id, lsa, q->ls_code,
--                    lsa == q->ls_code ? "matches" : "does not match: cannot be served");
--            fflush(stderr);
-+void spu_fmod_note_put(const spu_context* ctx, uint32_t lsa, uint32_t size)
-+{
-+    (void)ctx;
-+    if (!spu_fmod_lift_on() || !size) return;
-+    if (s_shadow_active) return;
-+    if (lsa >= SPU_LS_SIZE || (uint64_t)lsa + size > SPU_LS_SIZE) return;
-+    invalidate_ls_range(lsa, size);
+-        __atomic_store_n(&q->state, (unsigned char)(lsa == q->ls_code ? 1 : 2), __ATOMIC_RELAXED);
++    }
 +}
 +
-+void spu_fmod_note_ls_write(uint32_t lsa)
++void spu_fmod_note_put(const spu_context* ctx, uint32_t lsa, uint32_t size)
 +{
-+    if (!spu_fmod_lift_on() || s_shadow_active) return;
-+    lsa &= SPU_LS_MASK;
-+    invalidate_ls_range(lsa & ~0xFu, 16);
++    if (!spu_fmod_lift_on() || !ctx || !ctx->ls || !size) return;
++    if (__atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0 &&
++        spu_fmod_shadow_ctx(ctx))
++        return;
++    if (ctx->ls != ctx->ls_store) return;
++    if (lsa >= SPU_LS_SIZE) return;
++    if ((uint64_t)lsa + size > SPU_LS_SIZE) size = (uint32_t)(SPU_LS_SIZE - lsa);
++    fmod_invalidate_range((spu_context*)ctx, lsa, size);
++}
++
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{
++    if (!g_spu_fmod_armed || !ctx) return;
++    if (__atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0 &&
++        spu_fmod_shadow_ctx(ctx))
+         return;
++    fmod_invalidate_range((spu_context*)ctx, lsa, size);
 +}
 +
 +/* ---- test accessors ----------------------------------------------------- */
@@ -1191,38 +2550,44 @@ index 46d2eeb..2abfaa2 100644
 +    }
 +}
 +
-+unsigned spu_fmod_instance_count(void)
++unsigned spu_fmod_instance_count(const spu_context* ctx)
 +{
++    if (!ctx) return 0;
++    uint32_t im = __atomic_load_n(&ctx->fmod_inst_mask, __ATOMIC_RELAXED);
 +    unsigned n = 0;
-+    for (unsigned i = 0; i < FMOD_INST_MAX; i++) if (s_instances[i].used) n++;
++    for (; im; im &= im - 1u) n++;
 +    return n;
 +}
 +
-+int spu_fmod_instance_for(int image_id, uint32_t* base_out, uint32_t* code_start_out)
++int spu_fmod_instance_for(const spu_context* ctx, int image_id,
++                          uint32_t* base_out, uint32_t* code_start_out)
 +{
++    if (!ctx) return 0;
 +    int pi = find_plugin_by_id(image_id);
 +    if (pi < 0) return 0;
-+    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
-+        if (s_instances[i].used && s_instances[i].plugin == pi) {
-+            if (base_out) *base_out = s_instances[i].base;
-+            if (code_start_out) *code_start_out = s_instances[i].code_start;
++    uint32_t im = __atomic_load_n(&ctx->fmod_inst_mask, __ATOMIC_RELAXED);
++    for (; im; im &= im - 1u) {
++        unsigned i = (unsigned)__builtin_ctz(im);
++        if (i >= SPU_FMOD_INST_MAX) break;
++        if (ctx->fmod_inst[i].plugin && (int)ctx->fmod_inst[i].plugin - 1 == pi) {
++            if (base_out) *base_out = ctx->fmod_inst[i].base;
++            if (code_start_out) *code_start_out = ctx->fmod_inst[i].code_start;
 +            return 1;
-         }
--        __atomic_store_n(&q->state, (unsigned char)(lsa == q->ls_code ? 1 : 2), __ATOMIC_RELAXED);
--        return;
++        }
      }
 -    return;
 +    return 0;
  }
 diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
-index ef51228..194b0d2 100644
+index ef51228..248c651 100644
 --- a/runtime/spu/spu_fmod_lift.h
 +++ b/runtime/spu/spu_fmod_lift.h
-@@ -6,45 +6,110 @@
+@@ -6,45 +6,156 @@
  
  /* Opt-in FMOD DSP plugin lift path: PS3_FMOD_LIFT=1. See docs/PATCH_STACK.md.
   *
 - * Off by default: every hook below is a cached-int test and the runtime behaves
+- * exactly as it did before this file existed. */
 + * LBP's FMOD mixer SPU (image 4) streams each DSP plugin ELF into local store
 + * at a runtime-chosen LS base and applies its SCE .fixup there. The lifted
 + * functions are position-dependent, so a plugin is lifted ONCE at its natural
@@ -1231,22 +2596,26 @@ index ef51228..194b0d2 100644
 + * served at ANY runtime base, identified by content:
 + *
 + *   - an MFC GET that writes a known plugin's executable segment into LS
-+ *     (size >= code_size, signature over the first 256 bytes + size and the
-+ *     full executable-segment hash both match the lifted bytes) records a
-+ *     resident instance {image_id, base = lsa - code_va}; and
-+ *   - dispatch resolves an address through the resident instances, picking the
-+ *     one whose LIVE LS bytes still hash to the lifted executable segment
-+ *     (overlapping recorded bases are resolved by content, never by recorded
-+ *     order). No instance is ever created from an ambiguous hash.
++ *     (content signature over the first 256 bytes + size and the full
++ *     executable-segment hash both match the lifted bytes) records a resident
++ *     instance {base = lsa - code_va} in THAT CONTEXT's own instance table;
++ *   - dispatch resolves an address ONLY through the calling context's own
++ *     instances, picking one whose LIVE LS bytes still hash to the lifted
++ *     executable segment (overlapping bases resolved by content, never by
++ *     registration order). No instance is ever created from an ambiguous hash.
++ *     A context therefore cannot be served a plugin it did not load, and a
++ *     probe from another context cannot poison this context's cached verdict.
 + *
-+ * The byte-equality gate covers the entire executable PT_LOAD content the
-+ * lifted code depends on (code plus any embedded read-only bytes). It is
-+ * re-evaluated after any MFC GET/PUT or direct LS store that overlaps an
-+ * instance's executable range (partial writes drop the cached verdict), so a
-+ * region that is overwritten or self-modified can never be served stale.
++ * Gate verdicts are cached per context and tagged with the context's LS
++ * generation. Any MFC GET/PUT, atomic line write, direct 16-byte LS store,
++ * spu_ls_write32 or fast-interpreter store overlapping an instance's pages
++ * bumps that generation O(1); the next lookup re-hashes the full executable
++ * segment. A coarse global [lo,hi) range guard keeps the direct-store hook
++ * off unrelated lifted code (one load + predicted-not-taken branch when no
++ * plugin instance is resident).
 + *
-+ * Off by default: every hook is one cached-int test and the runtime behaves
-  * exactly as it did before this file existed. */
++ * Off by default: every hook is a cached-int / PM-range test and the runtime
++ * behaves exactly as it did before this file existed. */
  
  typedef void (*spu_fmod_fn)(spu_context*);
  
@@ -1305,9 +2674,10 @@ index ef51228..194b0d2 100644
 - * refuses it (plugin not byte-equal at its lifted base), when the base has not been
 - * confirmed by a full-region load, when the image is outside the allowlist, or when
 - * the per-run lifted-dispatch cap is reached. Counts a lifted dispatch. */
-+/* Pure probe: lifted function for lsa through a resident instance whose gate
-+ * passes, or NULL. No ctx/counter side effects (the gate cache may update).
-+ * Used by spu_lifted_lookup and spu_drain_call's resume lookup. */
++/* Pure probe: lifted function for lsa through a resident instance owned by
++ * this context whose gate passes, or NULL. No ctx/counter side effects (the
++ * gate cache may update). Used by spu_lifted_lookup and the interpreter's
++ * rejoin check. */
  spu_fmod_fn spu_fmod_resolve(const spu_context* ctx, uint32_t lsa);
  
 -/* Called from the MFC GET path with the just-copied bytes: byte-equality gate,
@@ -1324,38 +2694,79 @@ index ef51228..194b0d2 100644
 + * brackets keeps nested plugin calls correct. */
 +int spu_fmod_dispatch(spu_context* ctx, uint32_t lsa, spu_fmod_fn* fn_out);
 +
-+/* MFC GET/PUT hooks: register a content-confirmed plugin instance when the
-+ * written bytes are exactly a lifted plugin's executable segment; invalidate
-+ * the cached gate verdict for every instance whose executable range overlaps
-+ * the transfer (partial writes included). */
++/* MFC GET/PUT hooks: register a content-confirmed plugin instance in ctx's
++ * own table when the written bytes are exactly a lifted plugin's executable
++ * segment; invalidate ctx's cached gate verdict when the transfer overlaps
++ * any owned instance page (partial writes included). */
  void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size);
 +void spu_fmod_note_put(const spu_context* ctx, uint32_t lsa, uint32_t size);
-+
-+/* Direct LS stores (spu_ls_write128) overlapping a gated instance invalidate
-+ * its cached gate verdict (self-modification). Called only when
-+ * g_spu_fmod_ls_armed. */
-+void spu_fmod_note_ls_write(uint32_t lsa);
  
 -/* Counts one plugin dispatch that went to the interpreter. */
++/* Direct/atomic LS writes (spu_ls_write128, spu_ls_write32, fast interpreter,
++ * atomic GETLLAR/PUTLLC, MFC memset paths): invalidate ctx's cached gate
++ * verdict if the written range overlaps an owned instance page. The inline
++ * spu_ls_write128 wrapper checks the packed global range first; functional
++ * hook, NOT compiled out by SPU_LS_NO_PROBES. */
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size);
++
 +/* Counts one plugin-region dispatch that went to the interpreter. */
  void spu_fmod_count_interp(const spu_context* ctx, uint32_t lsa);
  
-+extern int g_spu_fmod_armed;     /* lift on + at least one plugin metadata entry */
-+extern int g_spu_fmod_ls_armed;  /* at least one gated plugin instance registered */
++/* Fast-path globals. g_spu_fmod_armed = lift on + metadata; the packed
++ * LS range is ((uint64_t)hi << 32) | lo over all resident instances (0 when
++ * none); g_spu_fmod_verify_active is a count of threads inside verify_entry
++ * (reference interpreter OR shadow lifted run) so channel/transfer hooks can
++ * be one predicted-not-taken load when verification is not running. */
++extern int g_spu_fmod_armed;
++extern int g_spu_fmod_confirm;            /* CONFIRM knob (1 default; 0 experiment) */
++extern unsigned long long g_spu_fmod_ls_range;
++extern int g_spu_fmod_verify_active;
 +
-+/* 1 when ctx is the shadow copy used by the self-check (spu_halt and
-+ * spu_restart_dispatch must not longjmp out of the verification run). */
++/* Cheap call-site guard for indirect branches / interpreter rejoin: one
++ * relaxed load + range compare. When no instance is resident (range 0) this
++ * is a single predicted-not-taken branch and the hook is not called at all.
++ * CONFIRM=0 (content-scan experiment) bypasses the guard so an unrecorded
++ * base can still be scanned. */
++static inline int spu_fmod_may_handle(uint32_t lsa)
++{
++    unsigned long long r = __atomic_load_n(&g_spu_fmod_ls_range, __ATOMIC_RELAXED);
++    if (__builtin_expect(r == 0, 1)) return g_spu_fmod_confirm == 0;
++    const uint32_t a = lsa & SPU_LS_MASK;
++    if (a >= (uint32_t)r && a < (uint32_t)(r >> 32)) return 1;
++    return g_spu_fmod_confirm == 0;
++}
++
++/* 1 when ctx is the shadow copy used by the self-check (or the reference
++ * context during its interpreter pass): spu_halt / spu_restart_dispatch must
++ * not longjmp out of the verification run. */
 +int spu_fmod_shadow_ctx(const spu_context* ctx);
++int spu_fmod_halt_suppress(const spu_context* ctx);
++int spu_fmod_verify_capture_ctx(const spu_context* ctx);
++
++/* Self-check side-effect isolation (spu_channels.c / spu_drain.c only call
++ * these while g_spu_fmod_verify_active != 0 and the shadow predicate holds).
++ * Shadow channel/MFC operations mutate only the shadow context copy, never
++ * guest memory, host hooks, channel locks/CVs, global MFC slots or counters.
++ * MFC PUTs are recorded (with a FNV-1a-64 digest of the source bytes) and
++ * compared against the reference interpreter run, which has already applied
++ * them to guest memory exactly once. */
++void spu_fmod_shadow_wrch(spu_context* ctx, uint32_t channel, u128 value);
++u128 spu_fmod_shadow_rdch(spu_context* ctx, uint32_t channel);
++uint32_t spu_fmod_shadow_rchcnt(spu_context* ctx, uint32_t channel);
++void spu_fmod_shadow_indirect(spu_context* ctx);
++void spu_fmod_shadow_drain(spu_context* ctx, uint32_t return_pc);
++void spu_fmod_verify_capture_cmd(spu_context* ctx, uint32_t cmd);
 +
 +/* Test accessors (tools/fmod_gate_test.c and tools/test_spu_fmod_lift.py). */
 +int spu_fmod_plugin_disabled(int image_id);
 +unsigned long long spu_fmod_counter(int which); /* 0 lifted,1 interp,2 mismatch,3 verified */
-+unsigned spu_fmod_instance_count(void);
-+int spu_fmod_instance_for(int image_id, uint32_t* base_out, uint32_t* code_start_out);
++unsigned spu_fmod_instance_count(const spu_context* ctx);
++int spu_fmod_instance_for(const spu_context* ctx, int image_id,
++                          uint32_t* base_out, uint32_t* code_start_out);
 +
  #endif
 diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
-index c16486b..60e0bcf 100644
+index c16486b..88896de 100644
 --- a/runtime/spu/spu_interp.c
 +++ b/runtime/spu/spu_interp.c
 @@ -105,6 +105,9 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
@@ -1413,7 +2824,18 @@ index c16486b..60e0bcf 100644
          uint32_t next = (pc + 4) & 0x3FFFC;
          int stopped = 0;
  
-@@ -1249,10 +1261,25 @@ static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32
+@@ -991,7 +1003,9 @@ static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32
+         L_SPU_stqd: L_SPU_stqx: L_SPU_stqa: L_SPU_stqr: {
+             uint32_t a = (op==SPU_stqd) ? PREF(A)+ (uint32_t)I
+                        : (op==SPU_stqx) ? PREF(A)+PREF(B) : ftgt;
+-            spu_fast_ls_write128(ls, a, DST); goto L_done; }
++            spu_fast_ls_write128(ls, a, DST);
++            spu_fmod_ls_store_hook(ctx, a);
++            goto L_done; }
+         /* integer arithmetic */
+         L_SPU_a:  DST = spu_a(A,B); goto L_done;
+         L_SPU_ai: DST = spu_ai(A,I); goto L_done;
+@@ -1249,10 +1263,25 @@ static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32
          ctx->pc = next;
      }
  }
@@ -1439,7 +2861,7 @@ index c16486b..60e0bcf 100644
  uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa)
  {
  #if SPU_INTERP_FAST_OK
-@@ -1266,7 +1293,9 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
+@@ -1266,7 +1295,9 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
      return spu_interp_run_until(ctx, start_lsa, 0);
  }
  
@@ -1450,7 +2872,7 @@ index c16486b..60e0bcf 100644
      const uint32_t _hp_entry = start_lsa & 0x3FFFCu;   /* PS3_HOSTPROF bucket key */
      ctx->pc = start_lsa & 0x3FFFC;
      ctx->status = SPU_STATUS_RUNNING;
-@@ -1304,7 +1333,8 @@ static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint
+@@ -1304,7 +1335,8 @@ static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint
           * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
           * another image's functions that happen to share an LS address. */
          /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
@@ -1460,7 +2882,7 @@ index c16486b..60e0bcf 100644
          g_spu_interp_last_pc = ctx->pc;
          if (_g1>0) {
              int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
-@@ -1322,6 +1352,12 @@ static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint
+@@ -1322,6 +1354,12 @@ static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint
          }
          if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
          steps++;
@@ -1473,7 +2895,7 @@ index c16486b..60e0bcf 100644
          /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
           * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
          if (_tr>0 && _cap && steps == _cap) {
-@@ -1380,3 +1416,8 @@ void spu_dispatch(spu_context* ctx, uint32_t target) {
+@@ -1380,3 +1418,8 @@ void spu_dispatch(spu_context* ctx, uint32_t target) {
          target = next;
      }
  }
@@ -1500,11 +2922,62 @@ index 0266d46..9eea9a9 100644
  
  /* The single dispatch point every computed branch routes through. If `target`
   * is a registered lifted entry, runs it; otherwise interprets from `target`.
+diff --git a/runtime/spu/spu_lifted_thread.c b/runtime/spu/spu_lifted_thread.c
+index fbd439b..22cf7c8 100644
+--- a/runtime/spu/spu_lifted_thread.c
++++ b/runtime/spu/spu_lifted_thread.c
+@@ -61,6 +61,7 @@ static void spu_deploy_image(spu_context* ctx, uint32_t img_ea)
+         } else if (type == 2) {
+             memset(&ctx->ls[ls], (int)(src & 0xFFu), size);
+         }
++        spu_fmod_note_ls_write(ctx, ls, size);
+     }
+ }
+ 
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 3ce08a2..42ba5bd 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -402,8 +402,10 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     ctx->policy_mode = 1;
+ 
+     /* PM image at its load base (first entry only -- LS persists). */
+-    if (first)
++    if (first) {
+         memcpy(ctx->ls + 0xA00, pm_host, pm_size);
++        spu_fmod_note_ls_write(ctx, 0xA00, pm_size);
++    }
+ 
+     /* SpursKernelContext at LS 0x100 (fields big-endian, like all guest data). */
+     uint8_t* ls = ctx->ls;
+@@ -804,6 +806,7 @@ int spurs_run_taskset_policy_probe(uint32_t taskset_ea, uint32_t taskid,
+     if (!g_taskset_policy_size ||
+         g_taskset_policy_size > SPU_LS_SIZE - 0xA00) { free(ctx); return -1; }
+     memcpy(ctx->ls + 0xA00, g_taskset_policy_bytes, g_taskset_policy_size);
++    spu_fmod_note_ls_write(ctx, 0xA00, g_taskset_policy_size);
+ 
+     /* SpursKernelContext at LS 0x100 (same layout as spu_run_policy_module). */
+     uint8_t* ls = ctx->ls;
+diff --git a/runtime/spu/tests/spu_interp_diff_test.c b/runtime/spu/tests/spu_interp_diff_test.c
+index 47488b2..f8c4e08 100644
+--- a/runtime/spu/tests/spu_interp_diff_test.c
++++ b/runtime/spu/tests/spu_interp_diff_test.c
+@@ -53,6 +53,10 @@ u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c; g_ch_last = ch; g_ch_n++;
+ void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c; g_ch_last = ch; g_ch_n++; g_ch_val = v; }
+ uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c; g_ch_last = ch; g_ch_n++; return g_ch_cnt; }
+ int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_smc_watch, g_spu_ls_dbg;
++/* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert range guard). */
++unsigned long long g_spu_fmod_ls_range;
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{ (void)ctx; (void)lsa; (void)size; }
+ spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c;(void)a; return 0; }
+ int (*g_spu_lv2_stop_hook)(spu_context*) = 0;   /* no lv2: stops end the step */
+ void spu_spurs_taskset_syscall(spu_context* c) { (void)c; }
 diff --git a/runtime/spu/tests/spu_interp_selftest.c b/runtime/spu/tests/spu_interp_selftest.c
-index 21bc39e..38876b5 100644
+index 21bc39e..9133bb1 100644
 --- a/runtime/spu/tests/spu_interp_selftest.c
 +++ b/runtime/spu/tests/spu_interp_selftest.c
-@@ -18,12 +18,15 @@ u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c;(void)ch; u128 z; memset(&z
+@@ -18,12 +18,16 @@ u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c;(void)ch; u128 z; memset(&z
  void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c;(void)ch;(void)v; }
  uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c;(void)ch; return 1; }
  
@@ -1516,9 +2989,10 @@ index 21bc39e..38876b5 100644
 -
 +/* The rest of the runtime the interpreter reaches: probes off, nothing lifted. */
 +int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_smc_watch;
-+/* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert). */
-+int g_spu_fmod_ls_armed;
-+void spu_fmod_note_ls_write(uint32_t lsa) { (void)lsa; }
++/* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert range guard). */
++unsigned long long g_spu_fmod_ls_range;
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{ (void)ctx; (void)lsa; (void)size; }
 +spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c;(void)a; return 0; }
 +void spu_spurs_taskset_syscall(spu_context* c) { (void)c; }
 +void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)l;(void)w;(void)p;(void)pc;(void)lr; }
@@ -1526,7 +3000,7 @@ index 21bc39e..38876b5 100644
  /* .text of the assembled snippet (big-endian words, verbatim). */
  static const unsigned char PROG[] = {
      0x40,0x80,0x02,0x82, 0x40,0x80,0x03,0x83, 0x18,0x00,0xc1,0x04,
-@@ -64,22 +67,22 @@ int main(void) {
+@@ -64,22 +68,22 @@ int main(void) {
      };
      static spu_context lc;
      memset(&lc, 0, sizeof lc);
@@ -1560,34 +3034,55 @@ index 21bc39e..38876b5 100644
      return 0;
  }
 diff --git a/runtime/spu/tests/test_mfc_resume_elements.c b/runtime/spu/tests/test_mfc_resume_elements.c
-index a81be01..c0fd963 100644
+index a81be01..1016f15 100644
 --- a/runtime/spu/tests/test_mfc_resume_elements.c
 +++ b/runtime/spu/tests/test_mfc_resume_elements.c
-@@ -18,6 +18,10 @@ int g_cri_video_dma;
+@@ -18,6 +18,15 @@ int g_cri_video_dma;
   * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
  unsigned long long g_spu_dma_zero_rejected;
  void spu_dma_zero_check(void) {}
-+/* ps3recomp-lbp-fmodlift2.patch: spu_dma.h PUT invalidation hook (inert). */
++/* ps3recomp-lbp-fmodlift2.patch: spu_dma.h GET/PUT + LS hooks (inert). */
 +int g_spu_fmod_armed;
++unsigned long long g_spu_fmod_ls_range;
 +void spu_fmod_note_put(const spu_context* c, uint32_t lsa, uint32_t size)
++{ (void)c; (void)lsa; (void)size; }
++void spu_fmod_note_get(const spu_context* c, uint32_t lsa, uint32_t size)
++{ (void)c; (void)lsa; (void)size; }
++void spu_fmod_note_ls_write(const spu_context* c, uint32_t lsa, uint32_t size)
 +{ (void)c; (void)lsa; (void)size; }
  uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
  uint32_t g_barrier_sync_watch;
  void (*g_spu_put_hook)(uint32_t, uint32_t);
 diff --git a/runtime/spu/tests/test_spu_interpreter_ilh.c b/runtime/spu/tests/test_spu_interpreter_ilh.c
-index 35a5669..4c396e6 100644
+index 35a5669..230f8a0 100644
 --- a/runtime/spu/tests/test_spu_interpreter_ilh.c
 +++ b/runtime/spu/tests/test_spu_interpreter_ilh.c
-@@ -12,6 +12,9 @@ u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c; (void)ch; abort(); }
+@@ -12,6 +12,10 @@ u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c; (void)ch; abort(); }
  void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c; (void)ch; (void)v; abort(); }
  uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c; (void)ch; abort(); }
  int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_smc_watch;
-+/* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert). */
-+int g_spu_fmod_ls_armed;
-+void spu_fmod_note_ls_write(uint32_t lsa) { (void)lsa; }
++/* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert range guard). */
++unsigned long long g_spu_fmod_ls_range;
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{ (void)ctx; (void)lsa; (void)size; }
  spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c; (void)a; abort(); }
  void spu_spurs_taskset_syscall(spu_context* c) { (void)c; abort(); }
  void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) {
+diff --git a/tests/test_spu_fnms_zero_extended.c b/tests/test_spu_fnms_zero_extended.c
+index 4ccb605..3e2a1e1 100644
+--- a/tests/test_spu_fnms_zero_extended.c
++++ b/tests/test_spu_fnms_zero_extended.c
+@@ -7,6 +7,10 @@ u128 spu_rdch(spu_context*c,uint32_t ch){fprintf(stderr,"UNEXPECTED_CHANNEL pc=%
+ void spu_wrch(spu_context*c,uint32_t ch,u128 v){(void)v;fprintf(stderr,"UNEXPECTED_CHANNEL pc=%x ch=%u\n",c->pc,ch);abort();}
+ uint32_t spu_rchcnt(spu_context*c,uint32_t ch){(void)c;(void)ch;abort();}
+ int g_spu_ls_watch_n,g_spu_ls_probe,g_wws_read_probe,g_wws_code_probe,g_spu_smc_watch;
++/* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert range guard). */
++unsigned long long g_spu_fmod_ls_range;
++void spu_fmod_note_ls_write(const spu_context*c,uint32_t lsa,uint32_t size)
++{(void)c;(void)lsa;(void)size;}
+ spu_lifted_fn spu_lifted_lookup(const spu_context*c,uint32_t a){(void)c;(void)a;return NULL;}
+ void spu_spurs_taskset_syscall(spu_context*c){(void)c;abort();}
+ void spu_ls_watch_slow(uint32_t l,int w,const uint8_t*p,uint32_t pc,uint32_t lr){(void)l;(void)w;(void)p;(void)pc;(void)lr;abort();}
 diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
 index 7cce85a..212e32f 100644
 --- a/tools/spu_lifter.py
@@ -1806,10 +3301,10 @@ index 7cce85a..212e32f 100644
          print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "
 diff --git a/tools/test_spu_fmod_lift.py b/tools/test_spu_fmod_lift.py
 new file mode 100644
-index 0000000..2fa32fd
+index 0000000..7245ce5
 --- /dev/null
 +++ b/tools/test_spu_fmod_lift.py
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,559 @@
 +#!/usr/bin/env python3
 +"""Synthetic end-to-end test for the FMOD plugin base-relative lift (patch 34).
 +
@@ -1901,14 +3396,31 @@ index 0000000..2fa32fd
 +uint32_t ppu_vm_size;
 +extern void spu_begin_image(int);
 +extern void spu_indirect_branch(spu_context*);
++extern void spu_wrch(spu_context*, uint32_t, u128);
 +extern void fmod_syn_spu_recomp_register(void);
 +
 +static const unsigned char g_code[] = { CODE_GOOD };
 +static const unsigned char g_code2[] = { CODE_BAD };
++static const unsigned char g_code3[] = { CODE_RET };
 +
 +static void wrong_lifted(spu_context* ctx)
 +{
 +    ctx->gpr[6]._u32[0] = 0xDEADBEEFu;
++    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++}
++
++/* Deliberately wrong lifted function for a no-op plugin: it issues an MFC PUT
++ * of 16 bytes to guest EA 0x2000. The self-check shadow must NOT write guest
++ * RAM, must detect the extra MFC/channel activity, and the reference
++ * interpreter result (no PUT) must stay authoritative. */
++static void wrong_put_lifted(spu_context* ctx)
++{
++    spu_wrch(ctx, MFC_LSA, spu_make_preferred_u32(0x3000));
++    spu_wrch(ctx, MFC_EAH, spu_make_preferred_u32(0));
++    spu_wrch(ctx, MFC_EAL, spu_make_preferred_u32(0x2000));
++    spu_wrch(ctx, MFC_Size, spu_make_preferred_u32(16));
++    spu_wrch(ctx, MFC_TagID, spu_make_preferred_u32(0));
++    spu_wrch(ctx, MFC_Cmd, spu_make_preferred_u32(MFC_PUT_CMD));
 +    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
 +}
 +
@@ -1940,6 +3452,13 @@ index 0000000..2fa32fd
 +    uint64_t gate1 = spu_workload_fingerprint(g_code, sizeof g_code);
 +    uint64_t sig2 = spu_fmod_signature_fp(g_code2, sizeof g_code2);
 +    uint64_t gate2 = spu_workload_fingerprint(g_code2, sizeof g_code2);
++    uint64_t sig3 = spu_fmod_signature_fp(g_code3, sizeof g_code3);
++    uint64_t gate3 = spu_workload_fingerprint(g_code3, sizeof g_code3);
++    vm_base = (uint8_t*)calloc(1, 0x40000);
++    if (!vm_base) return 2;
++    ppu_vm_size = 0x40000;
++    { extern unsigned char g_vm_page_bitmap[65536 / 8];
++      memset(g_vm_page_bitmap, 0xFF, sizeof g_vm_page_bitmap); }
 +
 +    spu_fmod_register_plugin(65, 0x80, sizeof g_code, sig1, gate1, "syn_good");
 +    spu_fmod_begin_register(65);
@@ -1947,6 +3466,9 @@ index 0000000..2fa32fd
 +    spu_fmod_register_plugin(66, 0x80, sizeof g_code2, sig2, gate2, "syn_bad");
 +    spu_fmod_begin_register(66);
 +    spu_fmod_register_function(0x80, wrong_lifted);
++    spu_fmod_register_plugin(67, 0x80, sizeof g_code3, sig3, gate3, "syn_put");
++    spu_fmod_begin_register(67);
++    spu_fmod_register_function(0x80, wrong_put_lifted);
 +    expect(spu_fmod_lift_on(), "lift knob on");
 +    expect(spu_fmod_verify_count() == 1, "verify knob = 1");
 +
@@ -1995,8 +3517,191 @@ index 0000000..2fa32fd
 +    spu_fmod_fn fn = NULL;
 +    int r = spu_fmod_dispatch(c, B3 + 0x80, &fn);
 +    expect(r == 0, "disabled plugin stays on interpreter");
++
++    /* Deliberately wrong lifted function that issues an MFC PUT: the shadow
++     * must not write guest RAM, must be detected and disable the plugin, and
++     * must not allocate a global MFC engine slot for the shadow context. */
++    uint32_t B4 = 0x32000;
++    fresh(c);
++    c->gpr[0]._u32[0] = 0x3F800;
++    memcpy(c->ls + B4 + 0x80, g_code3, sizeof g_code3);
++    spu_fmod_note_get(c, B4 + 0x80, sizeof g_code3);
++    expect(spu_fmod_resolve(c, B4 + 0x80) != NULL, "put setup: no-op plugin served");
++    spu_wrch(c, MFC_LSA, spu_make_preferred_u32(0x100));
++    unsigned slots_before = spu_mfc_slot_live_count();
++    memset(vm_base + 0x2000, 0xA5, 16);
++    unsigned long long m0 = spu_fmod_counter(2);
++    unsigned long long v0 = spu_fmod_counter(3);
++    c->pc = B4 + 0x80;
++    spu_indirect_branch(c);
++    expect(spu_fmod_counter(2) - m0 == 1, "verify: shadow PUT mismatch detected");
++    expect(spu_fmod_counter(3) - v0 == 0, "verify: mismatching shadow PUT not counted verified");
++    expect(spu_fmod_plugin_disabled(67) == 1, "verify: shadow PUT plugin disabled");
++    { int untouched = 1; for (int i = 0; i < 16; i++)
++          if (vm_base[0x2000 + i] != 0xA5) untouched = 0;
++      expect(untouched, "verify: shadow lifted PUT did not modify guest RAM"); }
++    expect(spu_mfc_slot_live_count() == slots_before,
++           "verify: shadow lifted run allocated no global MFC slot");
++    expect((c->pc & SPU_LS_MASK) == 0x3F800,
++           "verify: reference interpreter result kept (bi r0 return)");
++
++    /* Real fast/legacy interpreter direct LS store: a stqd into a gated
++     * plugin's code region invalidates the cached verdict (fast path has its
++     * own spu_fast_ls_write128 write site). */
++    uint32_t B5 = 0x34000;
++    fresh(c);
++    memcpy(c->ls + B5 + 0x80, g_code, sizeof g_code);
++    spu_fmod_note_get(c, B5 + 0x80, sizeof g_code);
++    expect(spu_fmod_resolve(c, B5 + 0x80) != NULL, "interp-store setup: plugin served");
++    {
++        u128 orig = spu_ls_read128(c, B5 + 0x80 + 0x10);
++        orig._u32[0] ^= 0xFFFFFFFFu;
++        c->gpr[3] = orig;
++        c->image_id = 4;
++        c->status = SPU_STATUS_RUNNING;
++        c->host_depth = 0;
++        uint32_t p = 0x4000;
++        uint32_t tgt = B5 + 0x80 + 0x10;
++        spu_ls_write32(c, p + 0, 0x42000000u | (((tgt & 0x3FFFFu) << 7)) | 4u); /* ila $r4,tgt */
++        spu_ls_write32(c, p + 4, 0x24000000u | (4u << 7) | 3u);                   /* stqd $r3,0($r4) */
++        (void)spu_interp_run_until(c, p, p + 8);
++        expect(spu_fmod_resolve(c, B5 + 0x80) == NULL,
++               "interpreter stqd into plugin code invalidates gate");
++    }
++    memcpy(c->ls + B5 + 0x80, g_code, sizeof g_code);
++    spu_fmod_note_get(c, B5 + 0x80, sizeof g_code);
++    expect(spu_fmod_resolve(c, B5 + 0x80) != NULL, "interp-store restore: plugin served");
++
++    /* Real atomic GETLLAR LS write: guest line -> LS inside the gated range
++     * must invalidate the cached verdict too. */
++    uint32_t B6 = 0x36000;
++    fresh(c);
++    memcpy(c->ls + B6 + 0x80, g_code, sizeof g_code);
++    spu_fmod_note_get(c, B6 + 0x80, sizeof g_code);
++    expect(spu_fmod_resolve(c, B6 + 0x80) != NULL, "atomic setup: plugin served");
++    memset(vm_base + 0x1000, 0xEE, 128);
++    c->mfc_lsa = B6 + 0x80;
++    c->mfc_eah = 0;
++    c->mfc_eal = 0x1000;
++    c->mfc_size = 128;
++    c->mfc_tag = 0;
++    spu_wrch(c, MFC_Cmd, spu_make_preferred_u32(MFC_GETLLAR_CMD));
++    expect(spu_fmod_resolve(c, B6 + 0x80) == NULL,
++           "atomic GETLLAR LS write invalidates gate");
++    memcpy(c->ls + B6 + 0x80, g_code, sizeof g_code);
++    spu_fmod_note_get(c, B6 + 0x80, sizeof g_code);
++    expect(spu_fmod_resolve(c, B6 + 0x80) != NULL, "atomic restore: plugin served");
++
 +    printf("ALL OK lifted=%llu interp=%llu verified=%llu mismatch=%llu\n",
 +           spu_fmod_counter(0), spu_fmod_counter(1),
++           spu_fmod_counter(3), spu_fmod_counter(2));
++    return 0;
++}
++
++/* Link-only boundaries outside this CPU-only fixture (same as the other
++ * standalone SPU runtime fixtures). */
++void spu_thread_publish_ctx(uint32_t tid, void* c) { (void)tid; (void)c; abort(); }
++void ppu_resv_break_store(uint64_t ea) { (void)ea; abort(); }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; abort(); }
++unsigned long long ps3_ms_now(void) { abort(); }
++uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi;
++int g_resv_store_active;
++uint32_t g_barrier_sync_watch;
++uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
++void ydkj_wake_all_event_flags(void) { abort(); }
++void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d) {
++    (void)c; (void)a; (void)b; (void)d; abort();
++}
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++'''
++
++THREAD_DRIVER_TEMPLATE = r'''
++#include "spu_helpers.h"
++#include "spu_interp.h"
++#include "spu_fmod_lift.h"
++#include "spu_workload.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <pthread.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++extern void spu_indirect_branch(spu_context*);
++extern void spu_wrch(spu_context*, uint32_t, u128);
++extern void fmod_syn2_spu_recomp_register(void);
++
++static const unsigned char g_code[] = { CODE_THREAD };
++
++static pthread_barrier_t g_bar;
++typedef struct { int id; uint32_t base; int ok; } targ;
++
++static void* worker(void* vp)
++{
++    targ* a = (targ*)vp;
++    spu_context* c = (spu_context*)calloc(1, sizeof *c);
++    if (!c) { a->ok = 0; return NULL; }
++    spu_context_init(c, (uint32_t)a->id);
++    c->image_id = 4;
++    c->status = SPU_STATUS_RUNNING;
++    c->host_depth = 1;
++    memcpy(c->ls + a->base + 0x80, g_code, sizeof g_code);
++    spu_fmod_note_get(c, a->base + 0x80, sizeof g_code);
++    pthread_barrier_wait(&g_bar);
++    for (int i = 0; i < 100; i++) {
++        c->gpr[0]._u32[0] = 0x3F800;
++        c->gpr[3]._u32[0] = a->base;
++        c->pc = a->base + 0x80;
++        c->status = SPU_STATUS_RUNNING;
++        c->stop_code = 0;
++        spu_indirect_branch(c);
++        if (c->gpr[6]._u32[0] != a->base + 11u ||
++            (c->pc & SPU_LS_MASK) != 0x3F800 ||
++            c->status != SPU_STATUS_RUNNING) {
++            a->ok = 0;
++            break;
++        }
++        if (spu_ls_read32(c, a->base + 0x40) != a->base + 11u) {
++            a->ok = 0;
++            break;
++        }
++    }
++    spu_mfc_release(c);
++    free(c);
++    return NULL;
++}
++
++int main(void)
++{
++    uint64_t sig = spu_fmod_signature_fp(g_code, sizeof g_code);
++    uint64_t gate = spu_workload_fingerprint(g_code, sizeof g_code);
++    spu_fmod_register_plugin(67, 0x80, sizeof g_code, sig, gate, "syn_thread");
++    spu_fmod_begin_register(67);
++    fmod_syn2_spu_recomp_register();
++    if (!spu_fmod_lift_on() || spu_fmod_verify_count() != 4) {
++        fprintf(stderr, "FAIL: knob/verify env wrong\n");
++        return 1;
++    }
++    if (pthread_barrier_init(&g_bar, NULL, 2) != 0) return 1;
++    targ a = { 1, 0x25000, 1 }, b = { 2, 63488u, 1 };  /* 0x25000, 0xF800 */
++    pthread_t t1, t2;
++    if (pthread_create(&t1, NULL, worker, &a) != 0) return 1;
++    if (pthread_create(&t2, NULL, worker, &b) != 0) return 1;
++    pthread_join(t1, NULL);
++    pthread_join(t2, NULL);
++    pthread_barrier_destroy(&g_bar);
++    if (!a.ok || !b.ok) { fprintf(stderr, "FAIL: worker mismatch\n"); return 1; }
++    if (spu_fmod_counter(2) != 0) {
++        fprintf(stderr, "FAIL: mismatch=%llu\n", spu_fmod_counter(2));
++        return 1;
++    }
++    if (spu_fmod_counter(3) != 4) {
++        fprintf(stderr, "FAIL: verified=%llu (expected 4 atomic claims)\n",
++                spu_fmod_counter(3));
++        return 1;
++    }
++    printf("THREADS OK verified=%llu mismatch=%llu\n",
 +           spu_fmod_counter(3), spu_fmod_counter(2));
 +    return 0;
 +}
@@ -2031,34 +3736,39 @@ index 0000000..2fa32fd
 +def main():
 +    raw_good, c_good = c_bytes(program(7))
 +    raw_bad, c_bad = c_bytes(program(9))
++    raw_ret, c_ret = c_bytes([bi(0)])
++    raw_thr, c_thr = c_bytes(program(11))
 +    with tempfile.TemporaryDirectory(prefix='spu-fmod-lift-') as tmp:
 +        tmp = Path(tmp)
-+        code_bin = tmp / 'code.bin'
-+        code_bin.write_bytes(raw_good)
 +        (tmp / 'funcs.json').write_text(
 +            '[{"start": 128, "end": 148}, {"start": 148, "end": 156}]')
++        def lift(raw, prefix, out):
++            code_bin = tmp / (prefix + '.bin')
++            code_bin.write_bytes(raw)
++            res = subprocess.run(
++                [sys.executable, str(root / 'tools' / 'spu_lifter.py'),
++                 str(code_bin), '--offset', '0', '--base', '0x80',
++                 '--functions', str(tmp / 'funcs.json'),
++                 '--plugin-base-rel', '--symbol-prefix', prefix,
++                 '-o', str(out)],
++                capture_output=True, text=True)
++            if res.returncode:
++                print(res.stdout, res.stderr)
++                raise SystemExit('spu_lifter --plugin-base-rel failed')
++            gen_c = out / 'spu_recomp.c'
++            src = gen_c.read_text()
++            # Normalise includes the way tools/lbp_fmod_lift.sh does.
++            src = src.replace('#include "../../runtime/spu/spu_helpers.h"',
++                              '#include "spu_helpers.h"')
++            gen_c.write_text(src)
++            gen_h = out / 'spu_recomp.h'
++            hdr = gen_h.read_text()
++            hdr = hdr.replace('#include "../../runtime/spu/spu_context.h"',
++                              '#include "spu_context.h"')
++            gen_h.write_text(hdr)
++            return gen_c, src, hdr
 +        out = tmp / 'gen'
-+        res = subprocess.run(
-+            [sys.executable, str(root / 'tools' / 'spu_lifter.py'),
-+             str(code_bin), '--offset', '0', '--base', '0x80',
-+             '--functions', str(tmp / 'funcs.json'),
-+             '--plugin-base-rel', '--symbol-prefix', 'fmod_syn_',
-+             '-o', str(out)],
-+            capture_output=True, text=True)
-+        if res.returncode:
-+            print(res.stdout, res.stderr)
-+            raise SystemExit('spu_lifter --plugin-base-rel failed')
-+        gen_c = out / 'spu_recomp.c'
-+        src = gen_c.read_text()
-+        # Normalise includes the way tools/lbp_fmod_lift.sh does.
-+        src = src.replace('#include "../../runtime/spu/spu_helpers.h"',
-+                          '#include "spu_helpers.h"')
-+        gen_c.write_text(src)
-+        gen_h = out / 'spu_recomp.h'
-+        hdr = gen_h.read_text()
-+        hdr = hdr.replace('#include "../../runtime/spu/spu_context.h"',
-+                          '#include "spu_context.h"')
-+        gen_h.write_text(hdr)
++        gen_c, src, hdr = lift(raw_good, 'fmod_syn_', out)
 +        for needle, what in [
 +                ('SPU_LIFT_PLUGIN_BASE_REL', 'base-rel marker in header'),
 +                ('spu_fmod_register_function', 'private registration function'),
@@ -2070,9 +3780,15 @@ index 0000000..2fa32fd
 +            if needle not in src and needle not in hdr:
 +                raise SystemExit('generated lift missing: ' + what + ' (%s)' % needle)
 +
++        out2 = tmp / 'gen2'
++        gen2_c, src2, _ = lift(raw_thr, 'fmod_syn2_', out2)
++        if 'fmod_syn2_spu_recomp_register' not in src2:
++            raise SystemExit('second generated lift missing registration')
++
 +        driver = tmp / 'driver.c'
 +        driver.write_text(DRIVER_TEMPLATE.replace('CODE_GOOD', c_good)
-+                                            .replace('CODE_BAD', c_bad))
++                                            .replace('CODE_BAD', c_bad)
++                                            .replace('CODE_RET', c_ret))
 +        binary = tmp / 'test'
 +        cmd = [CC, '-std=gnu17', '-O1', '-UNDEBUG',
 +               '-I' + str(root / 'include'), '-I' + str(spu),
@@ -2084,6 +3800,21 @@ index 0000000..2fa32fd
 +                str(root / 'runtime/platform/win32_compat.c'),
 +                '-pthread', '-lm', '-o', str(binary)]
 +        subprocess.run(cmd, check=True)
++
++        tdriver = tmp / 'thread_driver.c'
++        tdriver.write_text(THREAD_DRIVER_TEMPLATE.replace('CODE_THREAD', c_thr))
++        tbinary = tmp / 'thread_test'
++        tcmd = [CC, '-std=gnu17', '-O1', '-UNDEBUG',
++                '-I' + str(root / 'include'), '-I' + str(spu),
++                '-I' + str(root / 'runtime/platform'),
++                '-I' + str(root / 'runtime'), '-I' + str(root / 'libs'),
++                '-I' + str(out2),
++                str(tdriver), str(gen2_c)]
++        tcmd += [str(spu / name) for name in RUNTIME_SOURCES]
++        tcmd += [str(root / 'runtime/ps3_log.c'),
++                 str(root / 'runtime/platform/win32_compat.c'),
++                 '-pthread', '-lm', '-o', str(tbinary)]
++        subprocess.run(tcmd, check=True)
 +
 +        for fast in (False, True):
 +            env = {k: v for k, v in os.environ.items()
@@ -2102,6 +3833,7 @@ index 0000000..2fa32fd
 +            passes = [l for l in res.stdout.splitlines() if l.startswith('PASS ')]
 +            print('%s: %d checks pass' % (label, len(passes)))
 +            if '[FMODLIFT] MISMATCH image=66 entry=0x' not in res.stderr or \
++               '[FMODLIFT] MISMATCH image=67 entry=0x' not in res.stderr or \
 +               'first_diff=' not in res.stderr:
 +                print(res.stderr)
 +                raise SystemExit('missing MISMATCH log line (%s)' % label)
@@ -2112,24 +3844,42 @@ index 0000000..2fa32fd
 +                                    if l.startswith('ALL OK')][0]:
 +                raise SystemExit('verified counter wrong (%s)' % label)
 +
++            tenv = dict(env)
++            tenv['PS3_FMOD_LIFT_VERIFY'] = '4'
++            tres = subprocess.run([str(tbinary)], capture_output=True, text=True,
++                                  timeout=30, env=tenv)
++            if tres.returncode:
++                print(tres.stdout)
++                print(tres.stderr[-4000:])
++                raise SystemExit('thread driver failed (%s)' % label)
++            if 'THREADS OK verified=4 mismatch=0' not in tres.stdout:
++                print(tres.stdout)
++                print(tres.stderr[-4000:])
++                raise SystemExit('thread driver counters wrong (%s)' % label)
++            if 'MISMATCH' in tres.stderr:
++                print(tres.stderr[-4000:])
++                raise SystemExit('thread driver saw unexpected mismatch (%s)' % label)
++            print('%s: 2-thread concurrent verify OK (4 atomic claims)' % label)
++
 +
 +if __name__ == '__main__':
 +    main()
 diff --git a/tools/test_spu_interp_fast.py b/tools/test_spu_interp_fast.py
-index 81dcbf0..9d60a1f 100644
+index 81dcbf0..e35ed72 100644
 --- a/tools/test_spu_interp_fast.py
 +++ b/tools/test_spu_interp_fast.py
-@@ -389,6 +389,9 @@ void     t_new_test_free_slot_value(void* p);
+@@ -389,6 +389,10 @@ void     t_new_test_free_slot_value(void* p);
  
  /* ---- runtime stubs shared by both TUs ---- */
  int g_spu_ls_watch_n = -1;
 +/* patch 34 fmodlift2: spu_ls_write128 calls the gated plugin LS-store hook. */
-+int g_spu_fmod_ls_armed;
-+void spu_fmod_note_ls_write(uint32_t lsa) { (void)lsa; }
++unsigned long long g_spu_fmod_ls_range;
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{ (void)ctx; (void)lsa; (void)size; }
  void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) {
      (void)l;(void)w;(void)p;(void)pc;(void)lr;
  }
-@@ -1397,6 +1400,7 @@ int main(int argc, char** argv) {
+@@ -1397,6 +1401,7 @@ int main(int argc, char** argv) {
  WRAP = r"""
  #define spu_interp_run rv_%(p)s_spu_interp_run
  #define spu_interp_run_until rv_%(p)s_spu_interp_run_until
@@ -2137,7 +3887,7 @@ index 81dcbf0..9d60a1f 100644
  #define spu_dispatch rv_%(p)s_spu_dispatch
  #define g_spu_interp_last_pc rv_%(p)s_last_pc
  #define g_spu_interp_steps rv_%(p)s_steps
-@@ -1407,6 +1411,7 @@ WRAP = r"""
+@@ -1407,6 +1412,7 @@ WRAP = r"""
  #include "%(src)s"
  #undef spu_interp_run
  #undef spu_interp_run_until
@@ -2146,16 +3896,17 @@ index 81dcbf0..9d60a1f 100644
  #undef g_spu_interp_last_pc
  #undef g_spu_interp_steps
 diff --git a/tools/test_spu_smc_lqa_stqa.py b/tools/test_spu_smc_lqa_stqa.py
-index 68a1bd6..0057245 100644
+index 68a1bd6..4df0ee6 100644
 --- a/tools/test_spu_smc_lqa_stqa.py
 +++ b/tools/test_spu_smc_lqa_stqa.py
-@@ -49,6 +49,9 @@ HARNESS = r'''
+@@ -49,6 +49,10 @@ HARNESS = r'''
  
  SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
  int g_spu_ls_watch_n = 0;   /* LS watch off */
 +/* patch 34 fmodlift2: spu_ls_write128 calls the gated plugin LS-store hook. */
-+int g_spu_fmod_ls_armed;
-+void spu_fmod_note_ls_write(uint32_t lsa) { (void)lsa; }
++unsigned long long g_spu_fmod_ls_range;
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{ (void)ctx; (void)lsa; (void)size; }
  void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr)
  { (void)lsa; (void)is_write; (void)p; (void)pc; (void)lr; }
  void spu_indirect_branch(spu_context* ctx) { (void)ctx; }

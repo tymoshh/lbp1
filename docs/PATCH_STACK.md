@@ -49,7 +49,7 @@ so it is part of the base for the runtime patches below.
 | 33 | `ps3recomp-lbp-lsnoprobe.patch` | both | Compile the per-LS-access diagnostic probes/watchpoints out of the lifted SPU TUs behind `SPU_LS_NO_PROBES` (gating in `runtime/spu/spu_context.h`): `spu_ls_read128`/`spu_ls_write128` lose the `SPU_LS_WATCH` gate, the `SPU_LS_LOWREAD`/WWS-policy probe call, the WWS code-buffer write probe and the `SPU_SMC_WATCH` gate, and the probe globals/cold functions are not emitted; runtime TUs (interpreter, channels, DMA) keep the full diagnostics and env knobs. The runtime also prints one `[SPU] <KNOB> requested but probes are compiled out (build with LBP_SPU_PROBES=1)` startup line when a compiled-out knob is set (`SPU_LIFTED_NO_PROBES`, defined by `littlebigrecomp-win-lsnoprobe.patch` when `LBP_SPU_PROBES` is OFF, the default). Slot 33; applied after slot 32 `spumon` (which follows slot 31 `spusimd`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (header gating + compile definitions only, no lifter/lifted-output change, no relift). See the section at the end. |
 
 
-| 34 | `ps3recomp-lbp-fmodlift2.patch` | both | Corrected opt-in FMOD DSP plugin lift (`PS3_FMOD_LIFT=1`, runtime default OFF; the Windows launcher turns it on with `PS3_FMOD_LIFT_VERIFY=64`): plugins are lifted once at natural ELF addresses with `spu_lifter.py --plugin-base-rel` (`ctx->ls_base`-relative constants; private function table) so any runtime LS base works; an MFC GET that matches the content signature + full executable-segment hash registers the runtime instance `{image_id, base=lsa-code_va}`; overlapping instances resolve by live content, never by recorded-registration order; the gate covers the entire executable PT_LOAD and is invalidated by every overlapping GET/PUT/direct LS store; `spu_drain_call` resume uses the gated `spu_lifted_lookup`; `PS3_FMOD_LIFT_VERIFY=N` self-checks the first N invocations of each entry (interpreter on the real context + lifted on a context/LS copy, full GPR/LS compare; mismatch permanently disables that plugin and logs `[FMODLIFT] MISMATCH`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (like 23; generated plugin sources come from the lift step; a `LBP_DIST_REUSE=1` tree from before 34 must relift because the generated registration ABI changed). See the section at the end. |
+| 34 | `ps3recomp-lbp-fmodlift2.patch` | both | Corrected opt-in FMOD DSP plugin lift (`PS3_FMOD_LIFT=1`, runtime default OFF; the Windows launcher ships it OFF with commented `rem set PS3_FMOD_LIFT=1` / `PS3_FMOD_LIFT_VERIFY=64` pending a real Windows audio demonstration): plugins are lifted once at natural ELF addresses with `spu_lifter.py --plugin-base-rel` (`ctx->ls_base`-relative constants; private function table) so any runtime LS base works; an MFC GET matching the content signature + full executable-segment hash registers a resident instance **owned by that context** (embedded per-context instances/token; another context is never served or poisoned); overlapping instances resolve by live content; the gate covers the entire executable PT_LOAD and is invalidated per-context by every overlapping GET/PUT/atomic/direct LS store (`spu_ls_write128`, `spu_ls_write32`, fast interpreter, MFC memset) with a packed global range guard + page mask/generation (functional hook outside `SPU_LS_NO_PROBES`); `spu_drain_call` resume uses the gated `spu_lifted_lookup`; `PS3_FMOD_LIFT_VERIFY=N` self-checks the first N invocations of each entry with a side-effect-isolated shadow (local MFC shim/no guest writes/read-only GET, PUT bytes compared, reference result applied once, channel state + MFC command log + GPR/LS/pc/status/stop_code compared; any mismatch including abort-path pc/stop_code disables the plugin permanently and logs `[FMODLIFT] MISMATCH`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (like 23; generated plugin sources come from the lift step; a `LBP_DIST_REUSE=1` tree from before 34 must relift because the generated registration ABI changed). See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -1055,157 +1055,223 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   - **Per-function speed (Linux clang 22, Ryzen 5 5500, `nice -n 19 taskset -c 2`, 200k iters, 3 alternating reps; probe-on -> probe-off; lifted flags current branch without `-msse4.1`):** `pm_wws` 0x242C 52.3-53.7 -> 47.3-48.2 ns (-10%); `pm_wws` 2DF8..2E60 chain 46.9-48.3 -> 44.4-45.6 (-6%); `pm_wws` 0x3488 53.5-53.9 -> 50.0-50.1 (-7%); `pm_wws` 0x24D0 43.5-45.3 -> 42.6-45.3 (~-1%, noisy); `pm_wws` 0x2340 15.9-16.2 -> 15.7-15.8 (-1.5%); `job_00c5` 0x40A0 125.9-126.1 -> 127.3-127.6 (+1%, layout/noise); `job_00c5` 0x4400 1566-1576 -> 1594-1618 (~+1.7% slower in this scalar build, layout noise in a call/permute-bound block); `job_00c5` 0x4938 33.6-34.4 -> 38.4-41.5 (noisy, up). Rebuilt with `-msse4.1` on the lifted TUs (the flag patch 31 adds; still without patch 31's x86 rot helpers): `pm_wws` 0x242C 80.6 -> 74.4 (-7.7%), 2DF8..2E60 62.6 -> 54.6 (-12.8%), 0x3488 53.1 -> 50.6 (-4.7%), 0x24D0 30.5 -> 30.9 (~flat), `job_00c5` 0x4400 1867 -> 1804 (-3.4%), 0x4938 16.75 -> 16.45 (-1.8%), 0x40A0 ~270 both. Helper loop bench: `spu_ls_write128` 0.76 -> 0.51 ns/op (-33%); the constant-address `spu_ls_read128` loop was hoisted to 0.00 ns when probes compile out (not a comparable number). Honest conclusion: the policy-module blocks gain ~5-13%, job-module blocks 0-3.5% (or noise), object size drops ~1/3; the movie/game-level "10-15%" is NOT confirmed by this function-level bench (it was an n2 estimate) and should be re-measured in the merged package.
 - **Review state:** reviewed by an independent NSSub+ session (2026-12-18): verdict **PASS (0 blockers)** at `a9b0a50`; fix round 1 merged main `b2d5913` (patch 31 `spusimd`; slot 32 `spumon` added at merge between 31 and 33), resolved `docker/scripts/container/dist-win.sh` (preflight/apply: ... `pmwait` 30, `spusimd` 31, slot-32 `SLOT GAP` note, `lsnoprobe` 33; LBC `littlebigrecomp-win-spusimd` then `littlebigrecomp-win-lsnoprobe`), `docker/scripts/patchstack-lib.sh` (spusimd 5 + lsnoprobe 3 sentinel markers, `test_spu_simd.py` file) and `docs/PATCH_STACK.md` (rows/sections 31 then 33 at review time; spumon 32 inserted between them at merge), then re-verified on the merged tree: `bash -n` OK; `make patch-check` PASS (37 patches: 32 ps3recomp + 5 LBC in order; reverse-check, targets, sentinels, docs); `nice -n 19 make ci-tests` PASS **74 pass / 0 fail / 3 skip (77 total)**; clang-cl `--target=x86_64-pc-windows-msvc /Zs /TC /std:c17` vs `~/.local/share/xwin` rc=0 on `spu_interp.c`, `spu_channels.c` (default + `-DSPU_LIFTED_NO_PROBES`), `spu_dispatch_mt.c` (`-DSPU_USE_DISPATCH_MT -DSPU_LS_NO_PROBES`), lifted `pm_wws`/`jobmod_0358`/`spu_0001` with/without `-DSPU_LS_NO_PROBES`; `LittleBigRecomp.bat` CRLF-only unchanged. Pre-merge independent review evidence remains in the previous round (lifted differential 512+300+256 seeds identical, objects -28.5..-39.3%, startup-line fixture, CMake property-order/both patch orders verified). Advisories accepted: `spu_ls_probes_startup_warn`'s `static int done` is non-atomic (startup registration is effectively serial; diagnostic line only), and WWS `[wws-res]`/`[wws-code]` prints vanish from lifted `pm_wws` by default (documented, no functional impact; `LBP_SPU_PROBES=1` restores). NOT run: `make pkg`, `make wine-test`, `make host-tests`, no Windows/RTX game run, no full 76-object Windows link/text-size measurement.
 
-## ps3recomp-lbp-fmodlift2 (patch 34; corrected FMOD DSP plugin lift) + launcher defaults
+## ps3recomp-lbp-fmodlift2 (patch 34; corrected FMOD DSP plugin lift)
 
 - **Files:** `docker/patches/ps3recomp-lbp-fmodlift2.patch` rewrites
-  `runtime/spu/spu_fmod_lift.c/.h` (from patch 23), extends
-  `runtime/spu/spu_channels.c` (dispatch hook, shadow-halt/restart guards,
-  gated GET hook), `runtime/spu/spu_context.h` (`ctx->ls_base`, direct-LS-store
-  hook), `runtime/spu/spu_dma.h` (PUT invalidation hook), `runtime/spu/spu_drain.c`
-  (resume through the gated `spu_lifted_lookup`), `runtime/spu/spu_interp.c/.h`
-  (`spu_interp_run_until_budget`: bounded, no-rejoin interpreter run for the
-  self-check; public three-argument loops unchanged), `tools/spu_lifter.py`
+  `runtime/spu/spu_fmod_lift.c/.h` (from patch 23), and updates
+  `runtime/spu/spu_channels.c` (dispatch hook, shadow channel/atomic/MFC
+  isolation hooks, shadow-halt/restart guards, gated GET hook, call-site
+  range guard), `runtime/spu/spu_context.h` (`ctx->ls_base`; embedded
+  per-context gate state `fmod_token/fmod_inst/fmod_inst_mask/fmod_ls_gen/fmod_page_mask`;
+  direct-LS-store inline hook outside `SPU_LS_NO_PROBES`),
+  `runtime/spu/spu_dma.h` (GET/PUT early-exit + skip-null memset hooks),
+  `runtime/spu/spu_drain.c` (resume through gated `spu_lifted_lookup`; shadow
+  drain path), `runtime/spu/spu_interp.c/.h` (bounded no-rejoin interpreter run
+  `spu_interp_run_until_budget`; fast-LS-store hook; public 3-arg loops
+  unchanged), `runtime/spu/spu_lifted_thread.c` + `runtime/spu/spurs_policy.c`
+  (LS image-copy invalidation hooks), `tools/spu_lifter.py`
   (`--plugin-base-rel`; explicit `--functions` with `--auto-functions`), adds
-  `tools/test_spu_fmod_lift.py`, and adds inert hook stubs to three existing
-  standalone tests (`tools/test_spu_interp_fast.py`, `tools/test_spu_smc_lqa_stqa.py`,
-  `runtime/spu/tests/test_mfc_resume_elements.c`, `test_spu_interpreter_ilh.c`,
-  `spu_interp_selftest.c`). Top-level `tools/lbp_fmod_bases.py`,
-  `tools/lbp_fmod_lift.sh`, `tools/fmod_gate_test.c` and
-  `docker/scripts/fmod-gate-test.sh` are updated in the same MR;
-  `docker/dist-win/LittleBigRecomp.bat` turns the lift on by default.
-- **Order / wiring:** slot 34, after `spusimd` (31); marked gaps for the
-  parallel slots 32 (`spumon`) and 33 (`lsnoprobe`) are left in
-  `docker/scripts/container/dist-win.sh` (preflight `for _p` and the apply
-  list), `docker/scripts/patchstack-lib.sh` (sentinel comment), this table and
-  the launcher comments; NSBuild resolves the insertion at merge. Preflight
-  checks the patch exists. Runtime/tool, all backends: **not in `PATCH_HASH` or
-  `VK_PATCH_HASH`**, following patch 23. The generated plugin sources
-  (`src/spu_gen/fmod/*` and `fmod_register.c`) come from the lift step
-  (`tools/lbp_fmod_lift.sh`), not the main relift; because the generated
-  registration ABI changed (`spu_fmod_register_plugin` now takes code_va /
-  signature / gate), a developer `LBP_DIST_REUSE=1` tree from before patch 34
-  must relift (`LBP_FORCE_LIFT=1`); the default fresh lift is unaffected.
-- **What it fixes (patch 23 findings, report `.tmp/n3/fmodlift/report.md`):**
-  1. `spu_fmod_note_get` used to update only the first overlapping recorded
-     plugin and return (spu_0022's load was attributed to spu_0001). It now
-     checks/invalidates every overlapping instance, and registers an instance
-     only when a GET of at least `code_size` bytes matches BOTH the content
-     signature (FNV-1a-64 of the first min(256,size) bytes + big-endian size)
-     and the full executable-segment hash, at any runtime base
-     (`base = lsa - code_va`).
-  2. First-registration `plugin_at` overlap attribution is gone. Resident
-     instances are content-keyed; dispatch resolves an address through every
-     instance covering it, re-hashes each one's full executable segment when
-     its cached verdict is unknown, accepts exactly one match and refuses
-     ambiguity; loading a new segment evicts overlapping stale instances.
-  3. The seven missed entry points (five PIC thunks + two real prologues) were
-     caused by `rebase_spu_elf.py`: the rebase shifted the code range while the
-     PIC immediates/function-pointer tables kept natural link-time addresses,
-     so `find_spu_functions.py` data-table heuristics saw them out of range.
-     Plugins are now lifted at their NATURAL ELF addresses (no rebase) with
-     `spu_lifter.py --plugin-base-rel`, and `lbp_fmod_lift.sh` runs
-     `find_spu_functions.py` explicitly on that natural ELF; all 15 observed
-     entry starts (verified against the recovered ELFs) are in the lifted
-     function list.
-  4. `spu_drain_call` resume uses `spu_lifted_lookup` (same ownership order and
-     FMOD gate as interpreter rejoin), not raw `spu_lookup(addr, ctx->image_id)`.
-  5. ANY runtime base: `--plugin-base-rel` emits every code-address-derived LS
-     constant as `(ctx->ls_base + N) & mask` (branch/PC/link/return constants,
-     `lqa/lqr/stqa/stqr`, `spu_drain_call` return PCs, cross-function stubs),
-     while immediates stay literal for the PIC idiom; the lifted function
-     table is private per plugin (natural addresses never enter the shared SPU
-     registry, which would collide at 0x80..). `spu_fmod_dispatch` sets
-     `ctx->ls_base`; base-relative call brackets save/restore it. Caller/callee
-     link constants are runtime addresses, so `SPU_RET`/drain parity holds.
-  6. The gate covers the ENTIRE executable PT_LOAD (code + embedded rodata the
-     lifted addresses depend on). Every MFC GET or PUT overlapping an
-     instance's executable range, and every direct 16-byte LS store
-     (`spu_ls_write128`, guarded by `g_spu_fmod_ls_armed`), drops the cached
-     verdict; partial writes re-hash the full segment on next lookup. A byte
-     change past the 256-byte signature is caught by the full-segment hash.
-     (`spu_fmod_note_put` is conservative: an MFC PUT does not change LS, but
-     invalidation keeps the gate current across peer/self-modification paths
-     and matches the GET/direct-store rule.)
-  7. `PS3_FMOD_LIFT_VERIFY=N` (default 0): for the first N invocations of each
-     lifted entry, the interpreter runs on the real context (with rejoin
-     disabled, 2,000,000-step budget, legacy and fast loops) while the lifted
-     function runs on a full copy of `spu_context` + 256 KB LS; GPR[0..127],
-     LS bytes, pc/status/stop_code are compared. A mismatch increments
-     `mismatch`, permanently disables that plugin (all its entries then serve
-     the interpreter), logs once `[FMODLIFT] MISMATCH image=<id> entry=0x... first_diff=...`,
-     and keeps the interpreter's result on the real context. On a match
-     `verified` increments, the real context keeps the interpreter result (so
-     the self-checked call is correct even if a later shadow diverges), and the
-     entry's verify budget decrements. A step-limit hit restores the context
-     from the snapshot, disables the plugin, logs `first_diff=step_limit`, and
-     returns 0 so the normal interpreter fallback runs. Shadow execution
-     suppresses all hooks and never longjmps (`spu_halt`/`spu_restart_dispatch`
-     check `spu_fmod_shadow_ctx`). `PS3_SPU_INTERP_FAST` on/off both use the
-     same bounded/no-rejoin path.
-  8. Defaults: runtime `PS3_FMOD_LIFT` remains OFF when unset/0 (byte-identical
-     behaviour: hooks are cached-int tests and the GET/DMA/LS hooks are gated
-     by `g_spu_fmod_armed`/`g_spu_fmod_ls_armed`). The Windows launcher sets
-     `PS3_FMOD_LIFT=1` and `PS3_FMOD_LIFT_VERIFY=64` (also documented in the
-     bat comments, CRLF preserved). Honest risk: the first 64 invocations per
-     lifted entry cost an interpreter run + a 256 KB context/LS copy and
-     lifted shadow run; after that the entry is trusted. The self-check assumes
-     a plugin entry is pure register/LS compute (the observed entries are; a
-     plugin performing DMA/channel side effects inside a verified call could
-     repeat those side effects on the shadow copy, so keep `VERIFY=0`/lift off
-     if a future title violates that). Split code loads that never deliver one
-     GET covering the executable segment stay on the interpreter (safe).
-  9. Existing bisect knobs stay (`PS3_FMOD_LIFT_ONLY`, `_MAX`, `_CONFIRM`,
-     `_HEARTBEAT`). `CONFIRM=1` (default) serves only signature-GET registered
-     instances; `CONFIRM=0` additionally content-scans registered function
-     addresses for an unrecorded base with both signature and full hash match.
-- **Tests / evidence:** `tools/fmod_gate_test.c` (synthetic, no game bytes;
-  `make fmod-gate-test` eight passes: unset, 0, 1, ONLY=65, MAX=1, CONFIRM=0,
-  HEARTBEAT=5, VERIFY=1): **165 checks, 0 fail** over the passes
-  (3+3+26+15+30+27+26+35). `tools/test_spu_fmod_lift.py` (CI, auto-discovered)
-  hand-assembles a tiny SPU program, lifts it with the real lifter
-  `--plugin-base-rel`, compiles the real runtime + lifted TU, and proves
-  interpreter/lifted equality at two arbitrary bases, self-check verified
-  count, and mismatch disable + `[FMODLIFT] MISMATCH image=66 entry=...`
-  logging with legacy and `PS3_SPU_INTERP_FAST=1`: **16 checks per mode**
-  (32), through the real `spu_indirect_branch` path. Scratch differential (not committed; reads game ELF bytes under
-  `.tmp/nssub-fmodlift-1/...`): all 15 observed entry PCs (8 plugins) x 200
-  random trials each (100 at the recorded base + 100 at an arbitrary base
-  0x4000), real ELF data segment loaded, non-zero aligned DSP state block
-  varying per trial, random registers 80..127 / r5/r8/r7, both legacy and fast
-  interpreter: **6,000 trials (3,000 per interpreter mode), 0 mismatches,
-  0 halted/stopped** (`done: trials=200 mismatches=0 ... lifted=200` for every
-  one of the 15 entries). These trials exercise normal-return paths; abort
-  paths (`heqi` assert / synthesised-stop exits) still differ in pc/stop_code
-  as documented in the investigation report (`report.md` §2) and are caught by
-  the runtime self-check (which disables the plugin rather than trusting it).
-  Lift dry run: `lbp_fmod_lift.sh` lifted all 20 runtime-streamed plugin ELFs
-  (natural base) in 3.4 s; the generated `fmod_register.c` + all 20 lifted TUs
-  are clang syntax-clean for host and `--target=x86_64-pc-windows-msvc`
-  (against xwin headers); all 15 observed natural starts are present in the
-  `find_spu_functions.py` output before lifting (the old rebased lift missed
-  exactly 7). `make patch-check` PASS (34 patches, docs complete, sentinels
-  PASS); `bash -n` clean on the touched shell scripts; `make ci-tests`
-  **75 pass / 0 fail / 3 skip (78 total; `test_spu_fmod_lift.py` PASS, the
-  existing interpreter/fixture tests PASS in both modes)**; clang xwin syntax
-  check clean on touched TUs (only pre-existing `getenv`/`fopen` deprecation
-  warnings and the pre-existing unused variables in `spu_dma.h`). NOT run:
-  `make pkg`, `make wine-test`, `make host-tests`, no Windows/Wine/RTX game
-  run.
+  `tools/test_spu_fmod_lift.py`, and updates inert hook stubs in
+  `tools/test_spu_interp_fast.py`, `tools/test_spu_smc_lqa_stqa.py`,
+  `runtime/spu/tests/test_mfc_resume_elements.c`,
+  `runtime/spu/tests/test_spu_interpreter_ilh.c`,
+  `runtime/spu/tests/spu_interp_selftest.c`,
+  `runtime/spu/tests/spu_interp_diff_test.c`, `tests/test_spu_fnms_zero_extended.c`.
+  Top-level `tools/lbp_fmod_bases.py`, `tools/lbp_fmod_lift.sh`,
+  `tools/fmod_gate_test.c`, `docker/scripts/fmod-gate-test.sh` are updated in
+  the same MR; `docker/dist-win/LittleBigRecomp.bat` keeps the lift OFF by
+  default (commented `rem set PS3_FMOD_LIFT=1` / `rem set PS3_FMOD_LIFT_VERIFY=64`).
+- **Order / wiring:** slot 34, after `spusimd` (31), `spumon` (32) and
+  `lsnoprobe` (33), in the single base stack (both backends). Preflight checks
+  the patch exists. Runtime/tool: **not in `PATCH_HASH` or `VK_PATCH_HASH`**,
+  following patch 23. The generated plugin sources (`src/spu_gen/fmod/*` and
+  `fmod_register.c`) come from the lift step (`tools/lbp_fmod_lift.sh`), not
+  the main relift; because the generated registration ABI changed
+  (`spu_fmod_register_plugin` takes `code_va`/`sig_fp`/`gate_fp`), a developer
+  `LBP_DIST_REUSE=1` tree from before patch 34 must relift (`LBP_FORCE_LIFT=1`);
+  the default fresh lift is unaffected.
+- **Design (patch 23 findings + independent review fix round, report
+  `.tmp/n3/review-fmodlift2/VERDICT.md`):**
+  1. **Per-context ownership (B3).** Gate/instance state is embedded in the
+     `spu_context` (`fmod_token`, `fmod_inst[32]`, `fmod_inst_mask`,
+     `fmod_ls_gen`, `fmod_page_mask`) instead of process globals. Only private
+     normal-LS contexts (`ctx->ls == ctx->ls_store`) own instances; a raw SPU
+     PPU-mapped LS context never does. `spu_fmod_note_get` registers in the
+     calling context only; dispatch/resolve search only that context's
+     instance bitmask and require its token. Another context is therefore
+     never served this context's plugin, and another context's differing LS
+     can never poison this context's cached verdict. Cached verdicts are tagged
+     with `fmod_ls_gen`; shadow lookups hash read-only and never write shared
+     state. (The old global instance table and global `s_logged` were removed;
+     `tools/fmod_gate_test.c` multi-context checks and the review's
+     `diff/ctx_test.c` now show `A_resolve=SERVED B_dispatch=0`.)
+  2. **Content registration / overlap / ANY base.** Every plugin ELF is lifted
+     once at its natural ELF address with `spu_lifter.py --plugin-base-rel`,
+     which emits code-derived LS constants as `(ctx->ls_base + N) & mask`
+     (branch/PC/link/return constants, `lqa/lqr/stqa/stqr`, drain return PCs,
+     external stubs); the function table is private per plugin. An MFC GET of
+     at least `code_size` bytes matching BOTH the content signature (FNV-1a-64
+     of first min(256,size) bytes + big-endian size) and the full
+     executable-segment hash registers `{base = lsa - code_va}` in the calling
+     context. Overlapping instances resolve by live full-segment hash (exactly
+     one match, otherwise ambiguous = interpreter); a fresh overlapping segment
+     drops the stale instance in that context.
+  3. **Gate + invalidation holes (B1/B4).** The gate covers the entire
+     executable PT_LOAD; partial writes force a full-segment re-hash on next
+     lookup. The direct-store hook is functional state outside
+     `SPU_LS_NO_PROBES` (patch 33's probe compile-out cannot remove it): every
+     `spu_ls_write128` store calls `spu_fmod_ls_store_hook` unconditionally,
+     guarded only by a packed global `g_spu_fmod_ls_range = (hi<<32)|lo` and
+     a 64-bit 4 KiB **page mask**; invalidation is O(1)
+     (`ctx->fmod_ls_gen++`), never a 32-slot loop. Call sites
+     (`spu_lifted_lookup`, `spu_indirect_branch`) use a one-load inline
+     `spu_fmod_may_handle` range guard so unrelated indirect branches and
+     per-step interpreter rejoins do not call into the gate; `find_hit` and
+     `count_interp` iterate only `fmod_inst_mask` set bits. Same guards cover
+     the fast interpreter (`spu_interp.c:1007`), `spu_ls_write32`,
+     atomic GETLLAR/uncommitted memset (`spu_channels.c:593,686`), PUT/PUTLLC
+     invalidation/GET path (`spu_dma.h:190`, `spu_channels.c:539,595,688`),
+     skip-null memset (`spu_dma.h:594,596`), normal GET
+     (`spu_dma.h:630` -> `spu_overlay_note_get` at `spu_channels.c:1961`),
+     taskset injection (`spu_channels.c:2476,2479`), and policy/thread LS
+     image copies (`spurs_policy.c:406,407,808,809`,
+     `spu_lifted_thread.c:60,62,64`). Full LS writer inventory:
+     - hooked: `spu_context.h:541` (`spu_ls_write32`), `spu_context.h:746`
+       (`spu_ls_write128`), `spu_interp.c:144,1007` (legacy/fast interp),
+       `spu_channels.c:593,686,2275,2287,2293,2476` (atomic/GETLLAR/smc
+       microstep/taskset), `spu_dma.h:594,630` (MFC GET skip-null/normal),
+       `spurs_policy.c:406,808`, `spu_lifted_thread.c:60,62`;
+     - not hooked by invariant: `spurs_job.c:186,222,234,249,348` and
+       `spu_workload.c:171,173,520,746,774` initialize a freshly-created job/
+       image context before any plugin instance is owned by it;
+       `spu_raw.c:450` and `runtime/syscalls/lv2_register.c:810,812` load raw
+       SPU PPU-mapped LS, which never owns instances (raw contexts are
+       excluded from registration/serving). `spu_raw.c:679,680` writes guest
+       RAM (not LS).
+  4. **Side-effect-isolated self-check (B2/B4).** `PS3_FMOD_LIFT_VERIFY=N`
+     (default 0) atomically claims a budget slot per entry (CAS only while
+     `verify_left > 0`; two mixer threads cannot double-run one claim) and runs
+     the interpreter on the real context (reference) plus the lifted function
+     on a full copy of `spu_context` + 256 KB LS (shadow) in a thread-local
+     `fmod_verify_run`. Shadow channel/MFC handlers mutate ONLY the shadow
+     copy: MFC commands `{cmd,lsa,ea,size,tag}` are recorded for both sides, a
+     GET copies guest memory **read-only** into the shadow LS (using a
+     VirtualQuery readability check that never demand-commits), a PUT is
+     recorded with an FNV-1a-64 digest of the source bytes and never writes
+     guest RAM (the reference interpreter run already applied it exactly
+     once; a wrong shadow PUT cannot alter guest RAM and is detected), atomic
+     GETLLAR/PUTLLC/PUTLLUC read-only semantics are mirrored in the shadow,
+     channel locks/CVs/hostprof/PMW counters/user-mailbox-put hooks and global
+     `mfc_engine` allocation are bypassed (stack-local shim, `mfc_for(shadow)`
+     is never called). `spu_halt`/`spu_restart_dispatch` never longjmp for
+     either verify context; the shadow drain/indirect paths handle only
+     trampolines and isolated interpreter fallback. The compare covers all 128
+     GPRs, full 256 KB LS, pc/status/stop_code, channel/mailbox/event/MFC/
+     atomic/list-stall context state, and the recorded MFC command log
+     (including PUT source digests). ANY difference is a permanent disable +
+     `[FMODLIFT] MISMATCH image=<id> entry=0x... first_diff=...`; the real
+     context keeps the interpreter result applied once. A step-limit abort
+     disables the plugin and finishes the interpreter from the stopped pc (no
+     context restore + re-run, so no duplicate PUTs). Allocation failure
+     counts a mismatch and disables. On a match `verified` increments and the
+     entry budget is consumed; `PS3_SPU_INTERP_FAST` on/off share the same
+     bounded/no-rejoin interpreter path.
+  5. **Abort-path policy + defaults (B5).** The lifted `heqi`/halt path's
+     pc/stop_code divergence is treated like any other mismatch: the compare
+     includes pc/status/stop_code, and `spu_0007 0x1190` with VERIFY=1 is
+     caught on the first call (`first_diff=pc`) and permanently disabled, while
+     the real interpreter result (pc/stop_code) is kept. With VERIFY=0 the
+     divergence remains visible (`pc 0x19190 vs 0x1920C`, `stop_code 0 vs
+     0x1000`), so the launcher ships the lift **OFF**: runtime default OFF
+     (`PS3_FMOD_LIFT` unset/0) and the Windows launcher's `PS3_FMOD_LIFT`
+     / `PS3_FMOD_LIFT_VERIFY=64` lines are commented `rem set` with the reason
+     documented (not demonstrated on a real Windows audio run). Do not turn it
+     on for production until that demonstration exists.
+  6. **Bisect/experiment knobs** remain (`PS3_FMOD_LIFT_ONLY`, `_MAX`,
+     `_CONFIRM`, `_HEARTBEAT`). `CONFIRM=1` (default) serves only
+     signature-GET registered instances; `CONFIRM=0` additionally content-scans
+     registered function addresses at an unrecorded base with both signature
+     and full hash match (`g_spu_fmod_confirm` bypasses the range guard).
+- **Tests / evidence (final fix round):**
+  - `make patch-check`: **PASS** (34 patches, reverse-check + sentinels +
+    docs complete).
+  - `make fmod-gate-test` (compiled with `-DSPU_LS_NO_PROBES`, eight passes:
+    unset, 0, 1, ONLY=65, MAX=1, CONFIRM=0, HEARTBEAT=5, VERIFY=1):
+    **205 checks, 0 fail** (3+3+34+15+38+35+34+43), including actual
+    `spu_ls_write128`/`spu_ls_write32` direct-store invalidation with probes
+    compiled out and the multi-context no-serve/no-poison checks.
+  - `tools/test_spu_fmod_lift.py`: hand-assembles tiny SPU programs, lifts them
+    with the real lifter `--plugin-base-rel`, compiles the real runtime + both
+    lifted TUs, and verifies (legacy + fast, 29 checks each):
+    - matching self-check and trusted path at arbitrary bases; mismatch
+      disable + `[FMODLIFT] MISMATCH image=66` log;
+    - deliberately wrong lifted function issuing an MFC PUT: mismatch detected,
+      plugin disabled, guest RAM sentinel unchanged, real reference result kept,
+      and **no global MFC engine slot allocated for the shadow** (counter
+      before/after);
+    - real interpreter `stqd` into plugin code (legacy + fast path) and real
+      atomic GETLLAR LS write invalidate the gate;
+    - separate 2-thread driver (two contexts, barrier-synchronized, 100 calls
+      each, VERIFY=4, legacy + fast): both workers correct, **4 atomic verify
+      claims**, `mismatch=0` (`THREADS OK verified=4 mismatch=0`).
+  - Scratch differential (not committed; game-derived bytes only under
+    `.tmp/n3/fmodlift2-fix/diff3`, new seed `20261219`, clang 22 `-O2
+    -msse4.1`, generated plugin TUs `-DSPU_LS_NO_PROBES`): real runtime + all
+    8 observed plugin lifts from the reviewer's natural-base lift, 16 entries
+    x 300 trials (100 per base: recorded base, 0x18000, 0x2B000) x legacy+fast =
+    **4,800 trials/mode, 9,600 total, 0 mismatches, 0 halted/stopped, 4,800
+    lifted/mode**; compares full 256 KB LS, 128 GPRs, pc/status/stop_code and
+    4 MB guest-memory hash.
+  - Corrupted-function negative tests (`spu_0001` `spu_ai` operand changed 4->8;
+    seed 20261219, 5 trials, legacy + fast): VERIFY=0 -> mismatches every
+    trial (rc 1); VERIFY=1 -> real context keeps interpreter result
+    (`mismatches=0`, `lifted=0`), plugin disabled permanently, log
+    `[FMODLIFT] MISMATCH image=65 entry=0x25370 first_diff=ls@0x258E0`.
+  - Abort-path verify test (`spu_0007` natural 0x1190, 4 trials, legacy +
+    fast): VERIFY=0 -> pc/stop_code divergence mismatches; VERIFY=1 -> first
+    call caught `[FMODLIFT] MISMATCH image=71 entry=0x264C0 first_diff=pc`,
+    plugin disabled, all trials match the interpreter (rc 0, lifted=0).
+  - Review B3 `diff/ctx_test.c` against the new runtime:
+    `A_resolve=SERVED B_dispatch=0 B_fn=(nil)` (wrong-program cross-context
+    serve closed).
+  - Lift dry run (`tools/lbp_fmod_lift.sh` with `LBP_ANALYSIS` from the
+    recovered ELFs, scratch): 20/20 plugin ELFs lifted in 3.4 s, 2256
+    functions, 20 registration lines, 20 generated TUs.
+  - `make ci-tests` (`nice -n 19`): **77 pass, 0 fail, 4 skip (81 total)**;
+    `tools/test_spu_fmod_lift.py` and all existing runtime/fixture tests PASS.
+  - `make linux-vk-patched` (`MODE=full`, patched tree, `--cpus 3`): **PASS**,
+    ctest **11/11**.
+  - Windows syntax: `clang --target=x86_64-pc-windows-msvc -fsyntax-only
+    -std=c17 -O2 -msse4.1 -Wno-deprecated-declarations` against xwin headers
+    (`~/.local/share/xwin`) -> rc 0 on touched runtime C files
+    (`spu_fmod_lift.c`, `spu_channels.c`, `spu_drain.c`, `spu_interp.c`,
+    `spurs_policy.c`, `spu_lifted_thread.c`), `spu_interp_selftest.c`,
+    `test_spu_interpreter_ilh.c`, `test_mfc_resume_elements.c`, generated
+    sample plugin TUs (`-DSPU_LS_NO_PROBES`), `fmod_register.c`
+    (`-DSPU_LS_NO_PROBES`) and `tools/fmod_gate_test.c`; NOT syntax-checked
+    standalone: `spu_interp_diff_test.c` and `tests/test_spu_fnms_zero_extended.c`
+    lack generated fixture headers (`spu_optab.h`/`fnms_test_lifted.h`) in the
+    patched tree (their stub edits are the same two lines; ci-tests compiles
+    `test_spu_fnms_zero_extended` on the Linux host). Also clean: `bash -n` on
+    touched shell scripts, `python3 -m py_compile` on touched tools.
+  - NOT run: `make pkg`, `make wine-test`, `make host-tests`, no Docker
+    Windows build/link, no RTX/game/audio run (hence launcher default OFF).
 - **How to disable / roll back:** at run time leave `PS3_FMOD_LIFT` unset or set
-  `PS3_FMOD_LIFT=0` (and/or `PS3_FMOD_LIFT_VERIFY=0`): the runtime is
-  byte-identical to before patch 34. To remove the patch: delete its
-  `apply_patch` line and preflight entry, the sentinel lines
-  (`tools/test_spu_fmod_lift.py` + the fmod_lift/context/interp/lifter
-  patterns), this row/section, the launcher lines/defaults, and revert the
+  `PS3_FMOD_LIFT=0` (runtime is byte-identical old behaviour; hooks are a
+  cached-int/range test and instance range is 0 when no plugin is registered).
+  To remove the patch: delete its `apply_patch` line and preflight entry, the
+  sentinel lines (`tools/test_spu_fmod_lift.py` + fmod_lift/context/interp/
+  lifter patterns), this row/section, the launcher comments, and revert the
   top-level tools (`lbp_fmod_bases.py`, `lbp_fmod_lift.sh`, `fmod_gate_test.c`,
   `fmod-gate-test.sh`) to patch 23's versions (or `git revert -m 1 <merge>`);
   patch 24's fixture source lists still include `spu_fmod_lift.c` and work
   with patch 23's file.
-- **Review state:** unreviewed (implementation worker, 2026-12-18). Shared
-  runtime + lifter change; an independent NSSub+ review is required before
-  merge. Remaining uncertainties: real game run/Wine audio not possible on
-  this host; self-check pure-compute assumption; only observed entries tested
-  (random-state interpreter runs exercise the code paths reachable from them,
-  not every branch); full game benchmark gain unmeasured (expected small:
-  fast interpreter already makes plugin code ~0.14-0.17 core, lift saves part
-  of that; owner explicitly asked to ship).
+- **Review state:** fix round for independent NSSub+ review verdict FAIL
+  (B1-B5, review 2026-12-18; fixes 2026-12-18). Re-review required before
+  merge. Remaining risks: the self-check covers the first N calls per entry
+  and later calls are trusted (keep launcher default OFF until a real Windows
+  audio run validates benefit); timing channels (RdDec) or host mailbox hooks
+  that consume writes could make a correct entry compare unequal and disable
+  the plugin (safe fallback to the interpreter); split code loads not covered
+  by one GET stay on the interpreter; only observed entries/random-state paths
+  are covered by the differential, not every branch of all 2256 functions.

@@ -4,12 +4,16 @@
 #
 # It uses the patched tree from `make patch-check` (same cached tree, rebuilt when
 # stale), compiles tools/fmod_gate_test.c against runtime/spu on the host with
-# ${CC:-clang} (fallback cc/gcc), and runs it in eight passes:
+# ${CC:-clang} (fallback cc/gcc) and -DSPU_LS_NO_PROBES (the shipped lifted-TU
+# configuration: proves direct LS-store invalidation survives patch 33's probe
+# compile-out), and runs it in eight passes:
 #   1 PS3_FMOD_LIFT unset          (hooks must be inert)
 #   2 PS3_FMOD_LIFT=0              (must be off, like every other knob)
 #   3 PS3_FMOD_LIFT=1              (content-signature registration at any base,
 #                                    full-segment gate, partial/PUT/LS invalidation,
-#                                    content-resolved overlaps)
+#                                    content-resolved overlaps, per-context
+#                                    no-serve/no-poison, real spu_ls_write128 /
+#                                    spu_ls_write32 direct stores)
 #   4 + PS3_FMOD_LIFT_ONLY=65      (the allowlist: only the listed image is served)
 #   5 + PS3_FMOD_LIFT_MAX=1        (the cap: at most one lifted dispatch)
 #   6 + PS3_FMOD_LIFT_CONFIRM=0    (content scan without a confirming GET)
@@ -51,7 +55,7 @@ test_src="$ROOT_DIR/tools/fmod_gate_test.c"
 if [ "${LBP_DRY_RUN:-0}" = "1" ]; then
   echo "DRY RUN: make fmod-gate-test would:"
   echo "  1. build/refresh the patched tree via patchstack_build_tree (out/patch-check/)"
-  echo "  2. $CC_BIN -std=gnu11 -Wall -Wextra -I include -I runtime/spu tools/fmod_gate_test.c \\"
+  echo "  2. $CC_BIN -std=gnu11 -Wall -Wextra -DSPU_LS_NO_PROBES -I include -I runtime/spu tools/fmod_gate_test.c \\"
   echo "       runtime/spu/spu_fmod_lift.c runtime/spu/spu_workload.c -o out/fmod-gate-test/fmod_gate_test"
   echo "  3. run it in eight passes: knob unset, knob 0, knob 1, +ONLY=65, +MAX=1, +CONFIRM=0, +HEARTBEAT=5, +VERIFY=1"
   exit 0
@@ -80,12 +84,14 @@ mkdir -p "$out_dir"
 bin="$out_dir/fmod_gate_test"
 
 echo "==> Compiling the synthetic gate test ($CC_BIN, tree: $tree)"
-if ! "$CC_BIN" -std=gnu11 -Wall -Wextra -I "$tree/include" -I "$tree/runtime/spu" \
+if ! "$CC_BIN" -std=gnu11 -Wall -Wextra -DSPU_LS_NO_PROBES -I "$tree/include" -I "$tree/runtime/spu" \
       -I "$tree/runtime" -I "$tree/libs" \
       "$test_src" "$gate_src" "$tree/runtime/spu/spu_workload.c" -o "$bin" 2>/dev/null; then
   # Only the fingerprint is linked from spu_workload.c; the rest of that
   # translation unit's dependencies are never called, so ignore them.
-  "$CC_BIN" -std=gnu11 -Wall -Wextra -I "$tree/include" -I "$tree/runtime/spu" \
+  # -DSPU_LS_NO_PROBES mirrors the shipped lifted-TU configuration and proves
+  # the direct-LS-store invalidation hook survives patch 33's probe compile-out.
+  "$CC_BIN" -std=gnu11 -Wall -Wextra -DSPU_LS_NO_PROBES -I "$tree/include" -I "$tree/runtime/spu" \
       -I "$tree/runtime" -I "$tree/libs" \
       "$test_src" "$gate_src" "$tree/runtime/spu/spu_workload.c" \
       -Wl,--unresolved-symbols=ignore-all -o "$bin" || {

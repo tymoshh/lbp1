@@ -19,7 +19,10 @@
  *   6. a byte change beyond the 256-byte signature (full-segment gate) is
  *      refused even though the signature still matches;
  *   7. an overlapping MFC PUT invalidates a cached verdict;
- *   8. an overlapping direct 16-byte LS store invalidates a cached verdict;
+ *   8. overlapping direct LS stores (actual spu_ls_write128 / spu_ls_write32
+ *      with -DSPU_LS_NO_PROBES, i.e. the shipped lifted-TU configuration)
+ *      invalidate a cached verdict; another context is never served this
+ *      context's plugin and cannot poison its verdict;
  *   9. an image id in the runtime's own namespace (< 64) is refused;
  *  10. the allowlist and the lifted-dispatch cap are honoured;
  *  11. PS3_FMOD_LIFT_VERIFY=N runs the self-check: a matching lifted function
@@ -155,7 +158,7 @@ int main(void)
     /* ---- 2. arbitrary-base content-signature registration ---------------- */
     stage(&ctx, 65, s_codeA, sizeof s_codeA, 0x10000, 1);
     uint32_t ibase = 0, ics = 0;
-    ck(spu_fmod_instance_for(65, &ibase, &ics), "signature GET registers an instance");
+    ck(spu_fmod_instance_for(&ctx, 65, &ibase, &ics), "signature GET registers an instance");
     ck(ibase == 0x10000 && ics == 0x10000 + CODE_VA,
        "instance base = GET lsa - natural code_va (arbitrary runtime base)");
     ck(spu_fmod_resolve(&ctx, 0x10000 + ENTRY_NAT) == lifted_good,
@@ -251,16 +254,51 @@ int main(void)
         stage(&ctx, 66, s_codeB, sizeof s_codeB, base, 1);
     }
 
-    /* 8. Direct 16-byte LS store invalidates the cached verdict. */
+    /* 8. Direct LS stores invalidate the cached verdict. This translation
+     * unit is compiled with -DSPU_LS_NO_PROBES (the shipped lifted-TU
+     * configuration): the hook must still run with the lsnoprobe patch on. */
     {
         uint32_t base = 0x20000, cs = base + CODE_VA;
         ck(spu_fmod_resolve(&ctx, base + 0xA8) == lifted_good,
            "LS-write setup: B served");
-        ctx.ls[cs + 0x31] ^= 0x01;
-        spu_fmod_note_ls_write((cs + 0x31) & ~0xFu);
+        u128 v = spu_ls_read128(&ctx, cs + 0x30);
+        v._u32[0] ^= 0x5A5A5A5Au;
+        spu_ls_write128(&ctx, cs + 0x30, v);
         ck(spu_fmod_resolve(&ctx, base + 0xA8) == NULL,
-           "overlapping direct LS store invalidates the cached verdict");
+           "overlapping direct spu_ls_write128 store invalidates (SPU_LS_NO_PROBES)");
         stage(&ctx, 66, s_codeB, sizeof s_codeB, base, 1);
+        ck(spu_fmod_resolve(&ctx, base + 0xA8) == lifted_good,
+           "LS-write restore: B served again");
+        spu_ls_write32(&ctx, cs + 0x31, 0x12345678u);
+        ck(spu_fmod_resolve(&ctx, base + 0xA8) == NULL,
+           "overlapping spu_ls_write32 store invalidates (SPU_LS_NO_PROBES)");
+        stage(&ctx, 66, s_codeB, sizeof s_codeB, base, 1);
+    }
+
+    /* 8b. Per-context ownership: another context (different program / image)
+     * is never served this context's plugin and cannot poison its verdict. */
+    {
+        static spu_context other;
+        spu_context_init(&other, (uint32_t)1);
+        other.image_id = 2;
+        other.policy_mode = 1;
+        uint32_t base = 0x26000, cs = base + CODE_VA;
+        stage(&ctx, 66, s_codeB, sizeof s_codeB, base, 1);
+        memset(other.ls + cs, 0xCC, sizeof s_codeB);
+        ck(spu_fmod_resolve(&ctx, base + 0xA8) == lifted_good,
+           "multi-context: owner context is served");
+        spu_fmod_fn ofn = NULL;
+        ck(spu_fmod_resolve(&other, base + 0xA8) == NULL,
+           "multi-context: other context with different LS is not served");
+        ck(spu_fmod_dispatch(&other, base + 0xA8, &ofn) == 0 && ofn == NULL,
+           "multi-context: other context dispatch refuses (no cross-context serve)");
+        ck(spu_fmod_instance_count(&other) == 0,
+           "multi-context: other context owns no instances");
+        other.ls[cs + 0x20] ^= 0xFF;
+        ck(spu_fmod_resolve(&other, base + 0xA8) == NULL,
+           "multi-context: mismatching LS in other context refused");
+        ck(spu_fmod_resolve(&ctx, base + 0xA8) == lifted_good,
+           "multi-context: other context's mismatch cannot poison owner verdict");
     }
 
     }
