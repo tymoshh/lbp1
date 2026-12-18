@@ -98,7 +98,8 @@ patchstack_verify_sentinels() {
            runtime/diag/hostprof.c \
            tools/test_spu_interp_fast.py \
            runtime/spu/spu_pmwait.h \
-           tools/test_pmwait.py; do
+           tools/test_pmwait.py \
+           tools/test_spu_simd.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -135,7 +136,12 @@ patchstack_verify_sentinels() {
              "PS3_PM_NOWAKE_GUARD:runtime/spu/spu_channels.c" \
              "PS3_PM_SLOTCACHE:runtime/spu/spurs_policy.c" \
              "spu_pmwait_lockline_spin:runtime/spu/spu_coherency.c" \
-             "spu_pmwait_note_interrupt:runtime/spu/spu_drain.c"; do
+             "spu_pmwait_note_interrupt:runtime/spu/spu_drain.c" \
+             "SPU_X86_SIMD:runtime/spu/spu_helpers.h" \
+             "SPU_NO_X86_SIMD:runtime/spu/spu_helpers.h" \
+             "spu__x86_perm:runtime/spu/spu_helpers.h" \
+             "spu__x86_rot_idx:runtime/spu/spu_helpers.h" \
+             "spu__x86_shl_idx:runtime/spu/spu_helpers.h"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
