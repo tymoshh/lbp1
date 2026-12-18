@@ -175,10 +175,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-# Slot 29 is RESERVED for spuinterpfast (ps3recomp-lbp-spuinterpfast.patch,
-# written in parallel): it sits between hostprof (28) and pmwait (30); NSBuild
-# resolves the slot-29 insertion at merge.
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-pmwait.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -351,8 +348,19 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiointerp.patch"
 # Runtime-only, all backends (changes no lifter or lifted-output tooling), so
 # it must NOT enter the lift PATCH_HASH (nor VK_PATCH_HASH, like 25/27).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-hostprof.patch"
-# SLOT 29 GAP: reserved for spuinterpfast (ps3recomp-lbp-spuinterpfast.patch),
-# written in parallel and applied here at merge. pmwait is slot 30 (below).
+# Fast SPU interpreter behind PS3_SPU_INTERP_FAST (default OFF in the runtime;
+# the Windows launcher turns it on): predecoded per-LS-address decode cache
+# owned by the platform slot (Windows FLS per fiber, POSIX pthread key per OS
+# thread; freed by its destructor), exact per-step rejoin probe (no cached
+# answer), inlined threaded-dispatch execute switch, fast LS quadword accessors.
+# Legacy loop
+# unchanged and byte-identical when off (diagnostics/LS probes force it).
+# Runtime-only, all backends; slot 29 after hostprof (28) and before pmwait (30).
+# It changes no lifter or lift-output tooling, so it must NOT enter the lift
+# PATCH_HASH (nor VK_PATCH_HASH, like 23/25-28). It only modifies
+# runtime/spu/spu_interp.c and adds tools/test_spu_interp_fast.py (extends
+# tools/test_spu_interpreter_handoff.py); no fixture source lists change.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuinterpfast.patch"
 # SLOT 30: ps3recomp-lbp-pmwait -- PS3_PMWAIT_PROF=1 SPURS policy-module
 # wall-vs-CPU split + [PMWAIT] site/counter table, plus three A/B knobs that
 # default to LEGACY (PS3_PM_NOWAKE_GUARD=1, PS3_PM_SLOTCACHE=1,

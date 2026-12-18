@@ -96,6 +96,7 @@ patchstack_verify_sentinels() {
            runtime/platform/ps3_thread_prof.c \
            runtime/spu/spu_job_prof.c \
            runtime/diag/hostprof.c \
+           tools/test_spu_interp_fast.py \
            runtime/spu/spu_pmwait.h \
            tools/test_pmwait.py; do
     if [ ! -f "$base/$f" ]; then
@@ -103,9 +104,6 @@ patchstack_verify_sentinels() {
       fail=$((fail + 1))
     fi
   done
-  # SLOT 29 GAP: sentinels for spuinterpfast (ps3recomp-lbp-spuinterpfast.patch)
-  # go after the hostprof entries at merge; the pmwait (30) sentinels below are
-  # appended after that slot.
   for pat in "PS3RECOMP_VK_BATCH:libs/video/rsx_vulkan_backend.c" \
              "fp_wpos:libs/video/rsx_fp_decompiler.c" \
              "PS3_USLEEP0_YIELD:runtime/syscalls/sys_timer.c" \
@@ -129,6 +127,8 @@ patchstack_verify_sentinels() {
              "hostprof_interp_done:runtime/spu/spu_interp.c" \
              "hostprof_job_begin:libs/spurs/cellSpurs.c" \
              "cellAudio_hostprof_read:libs/audio/cellAudio.c" \
+             "PS3_SPU_INTERP_FAST:runtime/spu/spu_interp.c" \
+             "spu_interp_run_fast:runtime/spu/spu_interp.c" \
              "PS3_PMWAIT_PROF:runtime/spu/spu_pmwait.h" \
              "PMW_SITE_LOCKLINE:runtime/spu/spu_pmwait.h" \
              "spu_pmwait_note_rdch:runtime/spu/spu_job_prof.c" \

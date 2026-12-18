@@ -94,6 +94,19 @@ rem "... unlifted LS ...: interpreting (runtime-loaded code)"). Set it to 0
 rem before launching for the old loud stop ("... ending the job
 rem (SPU_INTERP_UNLIFTED=0)"). See ps3recomp-lbp-audiointerp.
 if not defined SPU_INTERP_UNLIFTED set "SPU_INTERP_UNLIFTED=1"
+rem PS3_SPU_INTERP_FAST: fast SPU interpreter (ps3recomp-lbp-spuinterpfast).
+rem   The runtime default is OFF (the unchanged legacy loop); this launcher
+rem   turns on the predecoded fast interpreter: per-LS-address decode cache
+rem   (self-modifying code / DMA visible every step, 256 KiB per live fiber/
+rem   thread, owned only by the Windows FLS / POSIX pthread key slot and freed by
+rem   its destructor at fiber deletion / thread exit), exact per-step rejoin
+rem   lookup like legacy, inlined
+rem   threaded-dispatch execute switch and fast LS quadword accessors. Bit-exact
+rem   with the legacy loop (same helpers, same state transitions); diagnostics/
+rem   LS probes/stepcap force the legacy loop.
+rem   Set to 0 (or any value starting with 0, or empty) before launching to
+rem   compare against the legacy interpreter.
+if not defined PS3_SPU_INTERP_FAST set "PS3_SPU_INTERP_FAST=1"
 rem LBP runs single-player as a local network session over loopback sockets.
 if not defined PS3_NET_SOCKETS set "PS3_NET_SOCKETS=1"
 
@@ -198,8 +211,6 @@ rem     version). Cost when on: <1% of a core at 500 Hz; set PS3_HOSTPROF=0
 rem     before launching to turn all of it off.
 if not defined PS3_HOSTPROF set "PS3_HOSTPROF=1"
 if not defined PS3_GPROF_HZ set "PS3_GPROF_HZ=500"
-rem SLOT 29 GAP: reserved for spuinterpfast (ps3recomp-lbp-spuinterpfast.patch);
-rem   pmwait (slot 30) below is applied after it. NSBuild resolves at merge.
 rem PS3_PMWAIT_PROF / PS3_PM_NOWAKE_GUARD / PS3_PM_SLOTCACHE /
 rem PS3_LOCKLINE_BACKOFF: SPURS policy-module wait/compute split
 rem   (ps3recomp-lbp-pmwait). The runtime default is OFF (PS3_PMWAIT_PROF unset);
