@@ -196,6 +196,10 @@ rem   [GPROF2] samples the SPU LS PC at trampoline hops and every 64th channel
 rem   op / channel wait (one relaxed store while on, zero when off). New
 rem   [SPUTASK] lines print per persistent spu-task: img, thread cpu%, DMA
 rem   get/put MB/s and count/s, channel waits/s and lockline ops/s.
+rem   Thread CPU for active [SPUJOBS] runs is sampled once per second at the
+rem   reporter tick (Windows GetThreadTimes: 100 ns units, ~15.6 ms kernel
+rem   tick granularity; Linux thread CPU clock; 0 when no per-thread CPU clock
+rem   is available, e.g. macOS).
 if not defined PS3_THREADS_MAX set "PS3_THREADS_MAX=48"
 rem PS3_HOSTPROF / PS3_GPROF_HZ: second-wave host profiling
 rem   (ps3recomp-lbp-hostprof). The runtime defaults are OFF (PS3_HOSTPROF unset);
