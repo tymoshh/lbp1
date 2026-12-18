@@ -102,7 +102,9 @@ patchstack_verify_sentinels() {
            tools/test_spumon.py \
            tools/test_spu_simd.py \
            tools/test_spufast.py \
-           runtime/spu/tests/test_spufast.c; do
+           runtime/spu/tests/test_spufast.c \
+           tools/test_spu_fp_simd.py \
+           runtime/spu/tests/test_spu_fp_simd.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -153,6 +155,12 @@ patchstack_verify_sentinels() {
              "spu__x86_perm:runtime/spu/spu_helpers.h" \
              "spu__x86_rot_idx:runtime/spu/spu_helpers.h" \
              "spu__x86_shl_idx:runtime/spu/spu_helpers.h" \
+             "SPU_X86_FP_SIMD:runtime/spu/spu_helpers.h" \
+             "SPU_NO_X86_FP_SIMD:runtime/spu/spu_helpers.h" \
+             "spu__x86_trunc0:runtime/spu/spu_helpers.h" \
+             "spu__x86_fi_pair:runtime/spu/spu_helpers.h" \
+             "spu__x86_spu_single_pack:runtime/spu/spu_helpers.h" \
+             "spu__x86_frest_lut:runtime/spu/spu_helpers.h" \
              "SPU_LS_NO_PROBES:runtime/spu/spu_context.h" \
              "SPU_LIFTED_NO_PROBES:runtime/spu/spu_channels.c" \
              "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c" \
