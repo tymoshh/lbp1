@@ -55,6 +55,7 @@ so it is part of the base for the runtime patches below.
 | 38 (applied after 34) | `ps3recomp-lbp-negrejoin.patch` | both | Negative rejoin cache for the fast SPU interpreter (`PS3_SPU_INTERP_FAST`): per-fiber/thread 256-entry (4 KiB, 16-byte entries with a 64-bit epoch) direct-mapped negative table appended to the existing decode-cache allocation, keyed on `ctx->image_id` + global `g_spu_lifted_gen`; the generation counter is bumped with **release semantics after the state write** by every mutator that can change a `spu_lifted_lookup()` answer (`spu_register_function`, overlay source/sig/region registration, overlay `note_get` when it actually evicts/assigns resident code or overlay state, `resident_task` residency in `spu_channels.c`; FMOD plugin/function/instance registration, gate invalidation via `fmod_invalidate_range`, `register_instance` and `disable_plugin` in `spu_fmod_lift.c`), and the fast loop reads it with acquire semantics; the cache is invalidated by a generation bump, `image_id` change, new run or the 0xA70 HLE syscall. Kill switch `PS3_SPU_NEGREJOIN=0` (default ON; bit-exact differential test runs both); legacy loop untouched; measured 11.10 -> 5.92 ns/step on the real FMOD plugin loop (~0.18-0.20 core saved). Runtime-only, all backends, NOT in `PATCH_HASH` or `VK_PATCH_HASH`. Slot 38, applied after the existing stack (`33 -> 35 -> 36 -> 40 -> 34 -> 38`; cannot go before 34 because 34 rewrites `spu_fmod_lift.c` and updates `spu_interp.c/.h` + `tools/test_spu_interp_fast.py`). See the section at the end. |
 | 41 (applied after 38) | `ps3recomp-lbp-spursarg9.patch` | both | SPURS workload `maxContention` (9th argument at guest SP+0x70) recovery behind default-OFF knobs: `PS3_SPURS_WK_ARG9=1` (read the real arg9 via ctx handlers for both `_cellSpursWorkloadAttributeInitialize` NID 0xEFEB2679 and `cellSpursWorkloadAttributeInitialize` NID 0xFD4204D7), `PS3_SPURS_PM_MAXCONT=1..8` (effective maxContention override, `0` stays disabled in `SetMaxContention`), `PS3_SPURS_PM_PRIO_ALL=1` (eligibility A/B); plus `[SPURSLANES]` per-lane busy/nopend/maxcont/prio/nopm ms once per second (`PS3_SPURS_LANES=1` or implied under `PS3_SPUJOB_PROF`/`PS3_HOSTPROF`). The guest stores arg9 with `std r0,0x70(r1)` (big-endian doubleword, value right-justified), so it is read with `vm_read64` (a 32-bit read at SP+0x70 sees the zero high half). Default OFF keeps the legacy hardcoded `maxContention=1` that serialized LBP's 14 WWS job queues to one lane each. Runtime-only, all backends, not in lift `PATCH_HASH` or `VK_PATCH_HASH`; coordinator host test covers maxContention 1 vs 5 cap + readyCount consumption and the SP+0x70 layout. Slot 42 `spuchan` follows. See the section at the end. |
 | 42 (applied after 41, last) | `ps3recomp-lbp-spuchan.patch` | both | SPU hot-channel/DMA/profile fast paths, runtime-only, bit-exact, three separable parts (each with its own `patchstack-lib.sh` sentinel): **A** `spu_channels.c` out-of-line `noinline spu_wrch_mfc_op` for `MFC_Cmd`/`WrTagUpdate`/stall-ack/other MFC channels plus an early inline switch for the six plain MFC parameter registers (`MFC_LSA`, `MFC_EAH`, `MFC_EAL`, `MFC_Size`, `MFC_TagID` masked `0x1F`, `MFC_WrTagMask`) after the unchanged fmod-verify/SPU_CHHIST/hostprof/pmwait hooks (removes the ~1.2 KB frame and 6-register save from every channel write; measured `MFC_EAL` wrch 9.2 -> 3.8 ns, DMA GET/PUT 64 B 112/113 -> 86/87 ns); **B** `spu_dma.h` `spu_dma_has_poison()` SIMD POISON-DMA word scan (SSE2 16 B/compare + scalar tail, `__SSE2__ && !__ARM_NEON`, identical result and `[POISON-DMA]` log; PUT 16 KB 2380 -> 1120 ns) and `g_spu_ls_watch_n` fast gate skipping `spu_ls_watch_list` on ordinary GETs; **C** `hostprof.[ch]` + `boot_main.cpp` `PS3_GPROF_TOP=<1..64>` (default 8, clamped, garbage warns once and uses 8) for `[GPROF2]` top-N rows with `HOSTPROF_TOP_MAX` 8 -> 64 and `hostprof_gprof_top()`, plus host test `tools/test_spuchan.py` + `runtime/spu/tests/test_spu_spuchan.c` (seq hash/diagnostics, POISON scan differential, wrch fast path, LS-watch gate, `PS3_GPROF_TOP`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (runtime-only, no lifter/lifted-output/compile-flag change, no relift). Applied last after slots 38 and 41 (33 -> 35 -> 36 -> 40 -> 34 -> 38 -> 41 -> 42; 38 also edits `spu_channels.c`; hunks disjoint, patch regenerated against the post-38 stack). See the section at the end. |
+| 45 (applied after 39, last) | `ps3recomp-lbp-usleepprecise.patch` | both | Precise timed `sys_timer_usleep` for requested sleeps >= 1 ms behind `PS3_USLEEP_PRECISE=1` (runtime default OFF; original path byte-identical when off) plus `o1000n`/`o1000p50`/`o1000p99` overshoot distribution fields (exact 1000 us requests, microseconds) on the `[USLEEP]` histogram line when `PS3_USLEEP_HIST=1` (runtime-only, all backends, not in `PATCH_HASH`/`VK_PATCH_HASH`, applied last after 39 fmodreplay). Windows: high-resolution waitable timer armed below the 1 ms system-timer period (chunk cap 900 us, absolute QPC deadline) and a bounded <= 200 us QPC tail spin (`YieldProcessor`, no busy-poll); POSIX: absolute `CLOCK_MONOTONIC` `clock_nanosleep(TIMER_ABSTIME)` (macOS `nanosleep` remainder loop), no spin. Addresses the owner-log-measured ~1.20-1.28 ms actual per 1000 us request (0.20-0.28 ms overshoot, [THREADS] `blocked`/`poll` on the FMOD mixer thread) that parks the SPU hand-off ~0.4-0.7 ms/block. Host test `tools/test_usleep_precise.py` + `tests/test_usleep_precise.c`. See the section at the end. |
 | 39 (applied after 42) | `ps3recomp-lbp-fmodreplay.patch` | both | FMOD self-check GET/time-input replay (`PS3_FMOD_LIFT_VERIFY=N` only; runtime default OFF, lift still ships OFF; not in `PATCH_HASH`/`VK_PATCH_HASH`, no relift; applied after patch 42 `spuchan`, order `36 spufp -> 40 spufp2 -> 34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 42 spuchan -> 39 fmodreplay`): reference GET-input capture post-transfer (`spu_fmod_verify_note_get` from `mfc_do_transfer`; `spu_fmod_verify_note_atomic` for GETLLAR line + atomic_stat/resv_valid after the atomic op), shadow replay by ordinal MFC pairing (cmd/lsa/ea/size/tag must match; 128 KiB cap + list-element GETs = inconclusive; a shadow GET-sequence divergence = `replay` mismatch), plus `spu_rdch` capture/compare and replay of SPU_RdDec + SPU_RdEventStat (reference pre-read AND post-poll event_status/resv_valid snapshot; event wrch log for SPU_WrEventAck/SPU_WrEventMask; mismatches `rdch_count`/`rdch@i`/`rdch_state`/`evw_count`/`evw@i`); fixes the old `!bad_reg` bug that hid mfc/rdch log differences on a clean GPR compare. **Proven**: image 65 `ls@0x258FD` is a GET bounce-buffer race (fixed). Image 70 `ls@0x2D101` is an SPU_RdDec time-accumulator divergence (addressed by time-input replay, expected fixed; not yet re-run in-game). Image 86 `ls@0x27035` (spu_0022, no DMA, lifted==interp in 2,000 + 1.4M random cross-SIMD/scalar states) remains **unexplained**; `PS3_FMOD_LIFT_DUMP=<N>` (1=16) prints pre-entry GPR args + first N differing LS bytes (interp vs lifted) on mismatch for the next real run. Extends `tools/fmod_gate_test.c` (72 checks in verify pass) with guest-RAM-change GET replay, corrupted-consumer negative, GETLLAR+PUTLLC replay, GET pairing-guard negatives (extra/missing/reordered/mis-sized/wrong EA/LSA/tag with unchanged RAM), RdDec/EventStat replay + legitimate-WrEventAck positive + extra/reordered/wrong-WrEventAck negatives + isolated guards (direct event_status flip = rdch_state only; extra non-pending ack = evw_count only) + >64-ack overflow-inconclusive/refund checks, and links `win32_compat.c` for the live-fallback VirtualQuery. See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
@@ -2466,3 +2467,90 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   gate negatives for each guard + overflow-inconclusive) now addressed and
   mutation-verified. Merge-ready after NSBuild checks. Risk: low-to-medium
   (opt-in self-check only; defaults OFF; new dump diagnostics off by default).
+
+## ps3recomp-lbp-usleepprecise (patch 45; precise timed usleep behind `PS3_USLEEP_PRECISE=1` + `o1000*` overshoot monitoring; APPLIED LAST AFTER 39 fmodreplay)
+
+- **Files:** `docker/patches/ps3recomp-lbp-usleepprecise.patch` modifies
+  `runtime/syscalls/sys_timer.c` and adds `tests/test_usleep_precise.c` +
+  `tools/test_usleep_precise.py`; applied last in the ps3recomp list (after
+  slot 39 `fmodreplay`), both backends.
+- **Problem (measured in the owner log `logs/errors-20402353-22733.log`):**
+  the FMOD mixer thread (tid 19, `func_0047FA5C` -> LV2 syscall 141) sleeps
+  `ms * 1000` us; `[THREADS]` `blocked=Nms/s poll=M/s` gives **1.20-1.28 ms
+  actual per 1000 us request** (104 rows: median 1.266, mean 1.281 ms; newer
+  `logs/errors-23161382-3685.log`: mean 1.204 ms) = **~0.20-0.28 ms overshoot**
+  per request, and the `[USLEEP] b1000p` bucket is 200-1150/s. In heavy play
+  the thread sleeps ~50-61x/s (`[GPROF2]` ~8-9% in `0x0047FA5C`) and the SPU
+  task parks in the SPURS WAIT_SIGNAL stub 0xA70 0.68-0.71 ms/block (see
+  `.tmp/n5/audio/report.md`). Cause: the Windows path used the reusable
+  `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` waitable timer with a relative due
+  of exactly 1 ms, i.e. at/above the 1 ms system timer period raised by
+  `timeBeginPeriod(1)` (`boot_main.cpp`), where high-resolution waitable
+  timers round up to the next tick and add scheduler wake latency; the POSIX
+  path used relative `nanosleep()`.
+- **Knob / behaviour:** `PS3_USLEEP_PRECISE=1` (runtime default OFF;
+  `ps3_env_flag_on` semantics: unset/empty/`0...` = off). **Off = byte-identical
+  old path** (sub-ms QPC spin/yield, waitable-timer / `nanosleep` for >= 1 ms).
+  On = requests whose real sleep is >= 1000 us take the precise path; sub-ms
+  polls and backoff-escalated short sleeps are untouched (backoff still
+  routes them as before).
+  - **Windows:** `sleep_precise_timer()` arms the same per-thread
+    high-resolution waitable timer for `min(remaining - tail, 900 us)` from an
+    absolute QPC deadline (each arm stays below the 1 ms timer period; long
+    sleeps are chunked without stretching the deadline) and finishes with a
+    **bounded QPC spin (`YieldProcessor`) only when `remaining <= 200 us`**
+    (`SLEEP_PRECISE_TAIL_US`, hard cap; never an unbounded spin, no
+    `SwitchToThread` in the spin). The loop re-reads QPC and never returns
+    before the deadline. Missing timer handle falls back to the existing
+    `Sleep()` loop. Uses only the existing platform seam (`#ifdef _WIN32`).
+  - **POSIX:** `sleep_precise_posix()` waits on an absolute `CLOCK_MONOTONIC`
+    deadline with `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` (EINTR
+    repeats the same absolute deadline); macOS falls back to a `nanosleep()`
+    remainder loop. No spin on POSIX (kernel hrtimer is already precise).
+- **Monitoring (`PS3_USLEEP_HIST=1` only):** the `[USLEEP]` line is extended
+  with `o1000n=<n> o1000p50=<us> o1000p99=<us>`: count and nearest-rank
+  p50/p99 of the overshoot (`actual wall time - 1000 us`, microseconds) of
+  exact 1000 us requests in the window (0/0/0 when none). Fixed 4096-sample
+  relaxed-atomic table (16 KiB), copy/sort once per printed second under the
+  existing `uh_lock`; off = no clock read, no counters, old line unchanged
+  except the appended fields when enabled. Lets the owner A/B
+  `PS3_USLEEP_PRECISE=0` vs `=1` with the same log knob and see the real
+  distribution before/after.
+- **Tests / evidence (this MR; 2026-12-18; worktree `agent/usleep1ms-1`):**
+  - `tools/test_usleep_precise.py` + `tests/test_usleep_precise.c` (new, run
+    by `make ci-tests`): **PASS** -- knob default OFF and flag parsing;
+    o1000 sample table/p50/p99 nearest-rank/reset/overflow; 50 x 1000 us
+    sleeps off vs on never return early (assert `dt + 1 us >= 1000 us`,
+    generous 200 ms ceiling; on Linux measured p50/p99 54/55 us on vs 55/64 us
+    off -- no exact timing assert); other lengths 100/999/1000/1500/2000/5000
+    us; `PS3_USLEEP_HIST=1` line carries `o1000n=20 o1000p50=.. o1000p99=..`.
+  - `make patch-check` (fresh origin/lbp snapshot): **PASS** (patch applied
+    last; reverse-check, targets, sentinels incl. 6 new markers, docs OK).
+  - `nice -n 19 make ci-tests`: **PASS 83 pass / 0 fail / 4 skip (87 total)**
+    (includes `test_usleep_precise.py` + `test_usleep_backoff.py`).
+  - `make fmod-gate-test`: **PASS** (72 checks, 0 fail).
+  - `nice -n 19 make linux-vk-patched` + `MODE=compile`: **PASS** (patched
+    tree built; see out/vk-patched/summary.txt).
+  - `bash -n` clean on `docker/scripts/container/dist-win.sh` and
+    `docker/scripts/patchstack-lib.sh`; `clang --target=x86_64-pc-windows-msvc
+    -fsyntax-only` (xwin headers) rc=0 on `runtime/syscalls/sys_timer.c`;
+    `clang -fsyntax-only` rc=0 on it for Linux; `python3 -m py_compile` OK.
+  - NOT run: `make pkg`, `make wine-test`, no Windows/RTX game run (the
+    Windows tail-spin filter / benefit and the real o1000p50/p99 numbers are
+    to be measured by the owner's A/B run; the Linux host test cannot measure
+    the Windows waitable-timer path). Risk: low-to-medium (opt-in knob,
+    default off = old path; bounded 200 us spin only in the opt-in path;
+    sub-ms/backoff unchanged).
+- **How to disable / roll back:** runtime: leave `PS3_USLEEP_PRECISE` unset/0
+  (no behaviour change; `PS3_USLEEP_HIST` line still gains the o1000 fields
+  but only with the histogram enabled). Full rollback: remove the
+  `ps3recomp-lbp-usleepprecise.patch` `apply_patch` line and its preflight
+  entry from `docker/scripts/container/dist-win.sh`, its file/sentinel
+  markers from `docker/scripts/patchstack-lib.sh`, the patch file, this
+  row/section; slot 39/42 remain valid (no hunk dependencies).
+- **Order / hashes:** runtime-only, all backends; no lifter, lifted-output or
+  compile-flag change, so NOT in `PATCH_HASH` or `VK_PATCH_HASH` and no
+  relift. Applied last after slot 39 `fmodreplay` (`36 spufp -> 40 spufp2 ->
+  34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 42 spuchan -> 39 fmodreplay
+  -> 45 usleepprecise`); only `sys_timer.c` overlaps earlier slots (last edit
+  was slot 26 `paceknobs`), hunks disjoint from 39.
