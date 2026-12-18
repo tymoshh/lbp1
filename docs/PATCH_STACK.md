@@ -2191,11 +2191,14 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   patch 41 `spursarg9`; both backends; order `36 spufp -> 40 spufp2 ->
   34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 39 fmodreplay`) updates `runtime/spu/spu_fmod_lift.c` (GET
   replay + post-execution capture hooks, `spu_rdch` channel log/replay,
-  `PS3_FMOD_LIFT_DUMP` mismatch dump, `bad_reg < 0` log-compare fix),
-  `runtime/spu/spu_fmod_lift.h` (capture hook declarations),
+  PRE-read + post EventStat state guard, `SPU_WrEventAck`/`SPU_WrEventMask`
+  wrch log compare, `PS3_FMOD_LIFT_DUMP` mismatch dump, `bad_reg < 0`
+  log-compare fix), `runtime/spu/spu_fmod_lift.h` (capture hook declarations),
   `runtime/spu/spu_dma.h` (POST-GET capture call in `mfc_do_transfer`, incl.
   the skip-null zeroing branch), `runtime/spu/spu_channels.c` (POST-atomic
-  capture call in `spu_wrch`; `spu_fmod_verify_note_rdch` calls in `spu_rdch`),
+  capture call in `spu_wrch`; `spu_fmod_verify_note_event_wrch` on
+  `SPU_WrEventAck`/`SPU_WrEventMask`; `spu_fmod_verify_note_rdch` calls plus
+  pre-read event/reservation snapshot in `spu_rdch`),
   `runtime/spu/tests/test_mfc_resume_elements.c` (inert `g_spu_fmod_verify_active`
   + hook stubs for the fixture that includes `spu_dma.h` with a hand-written
   stub list) and `tools/test_spu_ls_writers.py` (two allowlist entries for the
@@ -2203,7 +2206,8 @@ run, so no gate decision has ever been made on the bytes the game really loads a
 - **Order / wiring:** base preflight `for _p` list and `apply_patch "$PS3"`
   list after patch 41 (`ps3recomp-lbp-spursarg9.patch`); sentinels in
   `docker/scripts/patchstack-lib.sh` cover replay cap, GET/atomic/RdDec hooks,
-  `FMOD_CH_LOG_MAX`, `rdch_count`, `bad_reg < 0` and `PS3_FMOD_LIFT_DUMP`.
+  event-wrch hooks / `pre_event_status`, `FMOD_CH_LOG_MAX`, `rdch_count`,
+  `rdch_state`, `evw_count`, `bad_reg < 0` and `PS3_FMOD_LIFT_DUMP`.
   Runtime/tooling only, **not in `PATCH_HASH` or `VK_PATCH_HASH`**: no lifter
   or lifted-output change, no relift; `PS3_FMOD_LIFT` stays default OFF and
   the Windows launcher still ships it OFF.
@@ -2218,7 +2222,8 @@ run, so no gate decision has ever been made on the bytes the game really loads a
      thread changed the live GET source before the shadow GET. GET replay
      fixes it.
   2. **image 70 (spu_0006) `ls@0x2D101` — NOT a GET race; was an RdDec
-     (time-input) divergence, FIXED by channel replay:** base `0x2A500`,
+     (time-input) divergence, addressed by channel replay (expected fixed;
+     not yet re-run in-game):** base `0x2A500`,
      offset `0x2C01` = byte 1 of the 16-byte float slot `base+0x2C00`, the
      persistent time accumulator updated in func `0x17C8` (reachable via
      `0x468 -> ... -> 0x960 -> 0x1998 -> 0x17C8`): it reads `SPU_RdDec`
@@ -2282,15 +2287,18 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `PS3_FMOD_LIFT_VERIFY=N` (default 0); new diagnostic
   `PS3_FMOD_LIFT_DUMP=<N>` (default off, `1`=16, up to 256). Launcher defaults
   unchanged.
-- **Tests / evidence (this fix round):** `make patch-check`
-  PASS (all patches incl. 39 after 38, sentinels/docs); `make fmod-gate-test`
+- **Tests / evidence (round-3 re-review fix; includes merge of main 919d094
+  with patches 40/41, order 36 -> 40 -> 34 -> 38 -> 41 -> 39):**
+  `make patch-check` PASS (all patches incl. 39 after 41, sentinels/docs);
+  `make fmod-gate-test`
   PASS 8 passes, verify pass 68 checks / 0 fail (total 242 checks / 0 fail),
   incl. GET/GETLLAR/PUTLLC replay, extra/missing/reordered/mis-sized GET and
   wrong EA/LSA/tag pairing negatives with unchanged guest RAM, RdDec/EventStat
   replay positive (legitimate WrEventAck) and extra/reordered/wrong-ack
-  negatives, and the harness now links
-  `runtime/platform/win32_compat.c -lpthread -lm` so live-fallback VirtualQuery
-  works; `make ci-tests` PASS 80 pass / 0 fail / 4 skip (84 total);
+  negatives (wrong `SPU_WrEventAck(1)` then EventStat), and the harness now
+  links `runtime/platform/win32_compat.c -lpthread -lm` so live-fallback
+  VirtualQuery works; `make ci-tests` PASS 81 pass / 0 fail / 4 skip
+  (85 total);
   `make linux-vk-patched` PASS MODE=full, ctest 11/11; `bash -n` clean;
   Windows `clang --target=x86_64-pc-windows-msvc -fsyntax-only` rc 0 for
   `spu_fmod_lift.c`, `spu_channels.c`, `test_mfc_resume_elements.c`.
@@ -2301,6 +2309,7 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `PS3_FMOD_LIFT_VERIFY=0`; no behavior change when off. Remove the patch's
   `apply_patch` + preflight entry, its sentinels, this row/section, and the
   gate/README/script wording; patch 38/34 remain valid. No relift required.
-- **Review state:** **unreviewed** — shared SPU runtime (fmod_lift, DMA,
-  channels); NSSub+ review required before merge. Risk: low-to-medium (opt-in
-  self-check only; defaults OFF; new dump diagnostics off by default).
+- **Review state:** round-2 blocker fix committed on the branch; **awaiting
+  round-3 NSSub+ re-review** (shared SPU runtime fmod_lift/DMA/channels).
+  Risk: low-to-medium (opt-in self-check only; defaults OFF; new dump
+  diagnostics off by default).
