@@ -39,7 +39,10 @@
  *      and an extra/reordered RdDec read is still a mismatch; the pairing
  *      guards reject extra/missing/reordered/mis-sized GETs and wrong
  *      EA/LSA/tag even with unchanged guest data (live-fallback path linked
- *      against runtime/platform/win32_compat.c);
+ *      against runtime/platform/win32_compat.c); isolated negatives test the
+ *      EventStat pre-read state guard alone (direct event_status flip) and
+ *      the WrEventAck/WrEventMask wrch log guard alone (extra non-pending
+ *      ack), plus >64-ack overflow inconclusive + refunded slot;
  *  12. each bisect/verify knob is read once and cached.
  *
  * Only spu_workload_fingerprint() and the gate/verify paths are exercised, so
@@ -76,7 +79,7 @@ static int s_interp_calls;
  * after the reference read, modelling the call's own later PUT or another
  * host thread. A shadow that re-read live guest RAM would mismatch. */
 uint8_t* vm_base;
-static int s_ref_sim;              /* 0 none, 1 plain GET, 2 GETLLAR+PUTLLC, 3 time reads, 4 two GETs */
+static int s_ref_sim;              /* 0 none, 1 plain GET, 2 GETLLAR+PUTLLC, 3 time reads, 4 two GETs, 5 event plain, 6 ack overflow */
 static int s_ref_no_mutate;        /* adversarial guard tests: leave live guest RAM unchanged */
 static uint32_t s_ref_get_lsa, s_ref_get_ea, s_ref_get_size;
 static uint32_t s_get2_lsa[2], s_get2_ea[2];
@@ -147,6 +150,16 @@ static void ref_sim_time_reads(spu_context* ctx)
 /* Reference EventStat-only read (no ack): reviewer wrong-WrEventAck probe. */
 static void ref_sim_event_plain(spu_context* ctx)
 {
+    uint32_t pre = ctx->event_status;
+    uint32_t prv = ctx->resv_valid ? 1u : 0u;
+    spu_fmod_verify_note_rdch(ctx, SPU_RdEventStat, pre, pre, prv);
+}
+
+/* Reference 70 zero acks (event-wrch log overflows 64) then one EventStat. */
+static void ref_sim_ack_overflow(spu_context* ctx)
+{
+    for (int i = 0; i < 70; i++)
+        spu_fmod_verify_note_event_wrch(ctx, SPU_WrEventAck, 0u);
     uint32_t pre = ctx->event_status;
     uint32_t prv = ctx->resv_valid ? 1u : 0u;
     spu_fmod_verify_note_rdch(ctx, SPU_RdEventStat, pre, pre, prv);
@@ -232,10 +245,11 @@ uint32_t spu_interp_run_until_budget(spu_context* ctx, uint32_t start_lsa,
     else if (s_ref_sim == 3) ref_sim_time_reads(ctx);
     else if (s_ref_sim == 4) ref_sim_two_gets(ctx);
     else if (s_ref_sim == 5) ref_sim_event_plain(ctx);
+    else if (s_ref_sim == 6) ref_sim_ack_overflow(ctx);
     if (s_ref_sim == 3) {
         ctx->gpr[3]._u32[0] = s_ref_dec_value;
         ctx->gpr[4]._u32[0] = ctx->event_status;
-    } else if (s_ref_sim == 5) {
+    } else if (s_ref_sim == 5 || s_ref_sim == 6) {
         ctx->gpr[3]._u32[0] = ctx->event_status;
     } else {
         ctx->gpr[3]._u32[0] = s_interp_gpr3;
@@ -362,6 +376,37 @@ static void lifted_wrong_ack(spu_context* ctx)
     ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
 }
 
+/* Advisory isolation 1: direct event_status flip, NO wrch write, so the
+ * wrch log matches and only the EventStat pre-read state guard can catch it. */
+static void lifted_direct_event_corrupt(spu_context* ctx)
+{
+    ctx->event_status ^= 1u;
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Advisory isolation 2: legitimate ack + an extra ack of non-pending bit 2
+ * (state unchanged, registers/LS match, pre-read state matches): only the
+ * WrEventAck/WrEventMask wrch log compare can catch it. */
+static void lifted_extra_nopending_ack(spu_context* ctx)
+{
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdDec);
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x400u);
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x4u);
+    ctx->gpr[4]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Advisory isolation 3: 70 acks on both passes overflow the 64-entry event
+ * wrch log; the call must be inconclusive (no mismatch, no verified). */
+static void lifted_ack_overflow(spu_context* ctx)
+{
+    for (int i = 0; i < 70; i++)
+        shadow_event_wrch(ctx, SPU_WrEventAck, 0u);
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
 /* ---- test helpers ------------------------------------------------------- */
 static int checks, fails;
 static void ck(int cond, const char* what)
@@ -383,7 +428,7 @@ static void put_code(spu_context* ctx, uint32_t code_start, const uint8_t* code,
 }
 
 static uint8_t s_codeA[64], s_codeB[64], s_codeC[512], s_codeD[64], s_codeE[64];
-static uint8_t s_codeF[64], s_codeG[64], s_codeR[64], s_codeH[12][64];
+static uint8_t s_codeF[64], s_codeG[64], s_codeR[64], s_codeH[16][64];
 #define ENTRY_NAT 0x90u
 #define CODE_VA   0x80u
 
@@ -423,7 +468,7 @@ int main(void)
     fill_pattern(s_codeF, sizeof s_codeF, 11);
     fill_pattern(s_codeG, sizeof s_codeG, 13);
     fill_pattern(s_codeR, sizeof s_codeR, 15);
-    for (int i = 0; i < 12; i++)
+    for (int i = 0; i < 16; i++)
         fill_pattern(s_codeH[i], sizeof s_codeH[i], 17 + i * 3);
 
     /* Register metadata + functions for the synthetic plugins. Id 65 = A (good
@@ -446,6 +491,9 @@ int main(void)
     reg_plugin(80, s_codeH[8], sizeof s_codeH[8], ENTRY_NAT, lifted_time_extra, "time_extra");
     reg_plugin(81, s_codeH[9], sizeof s_codeH[9], ENTRY_NAT, lifted_time_reorder, "time_reorder");
     reg_plugin(82, s_codeH[10], sizeof s_codeH[10], ENTRY_NAT, lifted_wrong_ack, "wrong_ack");
+    reg_plugin(83, s_codeH[11], sizeof s_codeH[11], ENTRY_NAT, lifted_direct_event_corrupt, "direct_event_corrupt");
+    reg_plugin(84, s_codeH[12], sizeof s_codeH[12], ENTRY_NAT, lifted_extra_nopending_ack, "extra_nopending_ack");
+    reg_plugin(85, s_codeH[13], sizeof s_codeH[13], ENTRY_NAT, lifted_ack_overflow, "ack_overflow");
 
     if (!spu_fmod_lift_on()) {
         /* Pass 1/2: knob unset or 0 -> every hook must be inert. */
@@ -891,6 +939,8 @@ int main(void)
                 { 80, "extra RdDec read", 3, 0 },
                 { 81, "reordered RdDec/EventStat", 3, 0 },
                 { 82, "wrong WrEventAck(1) then RdEventStat", 5, 0 },
+                { 83, "pre-read state guard alone (direct event_status flip)", 5, 0 },
+                { 84, "evw log guard alone (extra non-pending ack)", 3, 0 },
             };
             for (unsigned ci = 0; ci < sizeof tcases / sizeof tcases[0]; ci++) {
                 uint32_t rbase = 0x34000 + (uint32_t)ci * 0x800u;
@@ -928,6 +978,35 @@ int main(void)
                        ctx.gpr[3]._u32[0] == want_g3, what);
                 }
             }
+        }
+
+        /* Advisory: event-wrch log overflow (>64 acks on both passes) is
+         * inconclusive only: no mismatch, no verified increment, plugin stays
+         * enabled, verify slot refunded so the next call re-verifies. */
+        {
+            uint32_t rbase = 0x37800;
+            spu_context_init(&ctx, 0);
+            ctx.image_id = 4; ctx.status = SPU_STATUS_RUNNING;
+            ctx.gpr[0]._u32[0] = gpr0;
+            ctx.event_status = s_ref_event_init;
+            ctx.resv_valid = 0;
+            stage(&ctx, 85, s_codeH[13], sizeof s_codeH[0], rbase, 1);
+            s_ref_sim = 6;
+            ctx.gpr[3]._u32[0] = 0xDEAD;
+            unsigned long long m0 = spu_fmod_counter(2), v0 = spu_fmod_counter(3);
+            spu_fmod_fn fn = NULL;
+            int rr = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+            ck(rr == 2 && spu_fmod_counter(2) == m0 &&
+               spu_fmod_counter(3) == v0 && spu_fmod_plugin_disabled(85) == 0 &&
+               ctx.gpr[3]._u32[0] == s_ref_event_init,
+               "evw log overflow: inconclusive (no mismatch, not verified, plugin enabled)");
+            ctx.gpr[0]._u32[0] = gpr0;
+            ctx.gpr[3]._u32[0] = 0xDEAD;
+            int rr2 = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+            s_ref_sim = 0;
+            ck(rr2 == 2 && spu_fmod_counter(2) == m0 &&
+               spu_fmod_counter(3) == v0 && spu_fmod_plugin_disabled(85) == 0,
+               "evw log overflow: verify slot refunded (re-verified inconclusively)");
         }
     }
 
