@@ -185,7 +185,11 @@ patchstack_verify_sentinels() {
              "g_spu_interp_shadow_mode:runtime/spu/spu_interp.h" \
              "spu_fmod_halt_assert:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_halt_assert:tools/spu_lifter.py" \
-             "plugin_base_rel:tools/spu_lifter.py"; do
+             "plugin_base_rel:tools/spu_lifter.py" \
+             "spurs_workload_arg9_maxcont:libs/spurs/cellSpurs.c" \
+             "PS3_SPURS_LANES:libs/spurs/cellSpurs.c" \
+             "hle_cellSpursWorkloadAttributeInitialize:runtime/ppu/ppu_sysprx.cpp" \
+             "spurs_workload_arg9_maxcont:tests/test_spurs_scheduler.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

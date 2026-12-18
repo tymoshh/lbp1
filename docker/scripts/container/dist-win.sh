@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-fmodlift2.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-spursarg9.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -460,6 +460,17 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp.patch"
 # LBP_DIST_REUSE=1 tree from before this patch must relift (registration and
 # halt-helper ABI changed).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift2.patch"
+# SLOT 41: ps3recomp-lbp-spursarg9 -- SPURS workload maxContention recovery
+# (9th arg at guest SP+0x70, big-endian doubleword) behind the default-OFF
+# knobs PS3_SPURS_WK_ARG9=1, PS3_SPURS_PM_MAXCONT=1..8, PS3_SPURS_PM_PRIO_ALL=1
+# and the [SPURSLANES] per-lane diagnostic (PS3_SPURS_LANES=1 or implied by
+# PS3_SPUJOB_PROF/PS3_HOSTPROF). Also fixes the non-underscore attr-init NID
+# 0xFD4204D7 same dropped-arg9 class. Runtime-only, all backends: it changes
+# no lifter or lifted-output tooling, so it must NOT enter the lift
+# PATCH_HASH (nor VK_PATCH_HASH, like 23/25-36/34). Applied after the whole
+# current stack (34 fmodlift2 is last today; later runtime-only patches 38/39
+# keep their own order and do not touch these files' hunks).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spursarg9.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \

@@ -1,0 +1,655 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 5b0be7b..1f26a5f 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -75,6 +75,108 @@ static SpursWorkload s_workloads[CELL_SPURS_MAX_WORKLOAD];
+ static SpursTask     s_tasks[CELL_SPURS_MAX_TASK];
+ static u32           s_next_task_id = 0;
+ 
++/* ---------------------------------------------------------------------------
++ * SPURS workload maxContention recovery + A/B knobs (patch 41 spursarg9)
++ *
++ * _cellSpursWorkloadAttributeInitialize (NID 0xEFEB2679) and
++ * cellSpursWorkloadAttributeInitialize (NID 0xFD4204D7) take NINE arguments;
++ * the generic 8-GPR HLE adapter only forwards r3..r10, so the ninth
++ * (maxContention) was dropped and the attribute initializer hardcoded 1.
++ * PPC64 ELFv1 puts arg9 in the caller's parameter save area at SP+0x70
++ * (48-byte linkage + 8 doubleword shadow slots); LBP's lifted call site emits
++ * `std r0, 0x70(r1)` with r0 = 5, i.e. a BIG-ENDIAN DOUBLEWORD whose value is
++ * right-justified in the low 32 bits. Reading vm_read32(SP+0x70) therefore
++ * returns the zero high half, not 5; read the full slot with vm_read64.
++ *
++ * Knobs, all default OFF (unset or "0" = legacy behaviour):
++ *   PS3_SPURS_WK_ARG9=1       read the real 9th argument from SP+0x70 for
++ *                             both workload-attribute initializers.
++ *   PS3_SPURS_PM_MAXCONT=1..8 A/B override of the effective maxContention
++ *                             (attribute initializers, AddWorkload, and a
++ *                             non-zero SetMaxContention; 0 stays disabled).
++ *   PS3_SPURS_PM_PRIO_ALL=1   A/B: ignore zero per-lane priority bytes in
++ *                             coordinator admission (legacy: lane ineligible).
++ *   PS3_SPURS_LANES=1         per-second [SPURSLANES] per-lane idle/busy ms;
++ *                             also implied by PS3_SPUJOB_PROF / PS3_HOSTPROF.
++ * -----------------------------------------------------------------------*/
++static int spurs_env_flag(const char* name)
++{
++    const char* e = getenv(name);
++    return (e && *e && *e != '0') ? 1 : 0;
++}
++
++static int spurs_pm_maxcont_override(void)
++{
++    static int ov = -2;
++    int v = __atomic_load_n(&ov, __ATOMIC_ACQUIRE);
++    if (v != -2) return v > 0 ? v : 0;
++    int nv = 0;
++    { const char* e = getenv("PS3_SPURS_PM_MAXCONT");
++      if (e && *e) { long n = strtol(e, NULL, 0);
++          if (n >= 1 && n <= CELL_SPURS_MAX_SPU) nv = (int)n; } }
++    { int expected = -2;
++      __atomic_compare_exchange_n(&ov, &expected, nv, 0,
++                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); }
++    v = __atomic_load_n(&ov, __ATOMIC_ACQUIRE);
++    return v > 0 ? v : 0;
++}
++
++static int spurs_pm_prio_all(void)
++{
++    static int on = -1;
++    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++    if (v >= 0) return v;
++    int nv = spurs_env_flag("PS3_SPURS_PM_PRIO_ALL");
++    int expected = -1;
++    __atomic_compare_exchange_n(&on, &expected, nv, 0,
++                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++    return __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++}
++
++int spurs_wk_arg9_enabled(void)
++{
++    static int on = -1;
++    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++    if (v >= 0) return v;
++    int nv = spurs_env_flag("PS3_SPURS_WK_ARG9");
++    int expected = -1;
++    __atomic_compare_exchange_n(&on, &expected, nv, 0,
++                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++    return __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++}
++
++#define SPURS_WKARG9_SP_OFF 112u   /* PPC64 ELFv1: 0x30 linkage + 8*8 shadow */
++
++u64 spurs_workload_arg9_raw(u32 sp)
++{
++    return sp ? vm_read64(sp + SPURS_WKARG9_SP_OFF) : 0;
++}
++
++u32 spurs_workload_arg9_maxcont(u32 sp)
++{
++    u64 slot = spurs_workload_arg9_raw(sp);
++    u32 lo = (u32)slot, hi = (u32)(slot >> 32);
++    /* std r0,0x70(r1) of a zero-extended u32: value in the low word.
++     * stw at 0x70 (big-endian high word) is accepted as a fallback only when
++     * the low word is zero, so a stale low half can never win. */
++    if (lo >= 1u && lo <= CELL_SPURS_MAX_SPU) return lo;
++    if (hi >= 1u && hi <= CELL_SPURS_MAX_SPU && lo == 0) return hi;
++    return 1;
++}
++
++static int spurs_lanes_enabled(void)
++{
++    static int on = -1;
++    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++    if (v >= 0) return v;
++    int nv = (spurs_env_flag("PS3_SPURS_LANES") ||
++              spu_job_prof_enabled() || hostprof_enabled()) ? 1 : 0;
++    int expected = -1;
++    __atomic_compare_exchange_n(&on, &expected, nv, 0,
++                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++    return __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++}
++
+ /* ---------------------------------------------------------------------------
+  * Event flag sync side table
+  *
+@@ -444,6 +546,7 @@ struct SpursPmSlot {
+     const uint8_t* pm;
+     u64 data;
+     u64 admit_ns;   /* PS3_HOSTPROF=1: coordinator admit timestamp (wait phase) */
++    u64 free_ns;    /* [SPURSLANES] timestamp the worker last became free */
+     HANDLE thread;
+ };
+ static struct SpursInst {
+@@ -457,6 +560,12 @@ static struct SpursInst {
+     u8 active[16], idle[16];
+     u32 runs[16];   /* policy-module dispatches per workload (SPURS_KTRACE) */
+     u32 cursor, pass_no;
++    /* [SPURSLANES] per-lane accounting in nanoseconds since the last 1 s report
++     * (PS3_SPURS_LANES=1 or implicitly PS3_SPUJOB_PROF/PS3_HOSTPROF). */
++    unsigned long long lane_busy_ns[6], lane_nopend_ns[6], lane_maxcont_ns[6],
++                       lane_prio_ns[6], lane_nopm_ns[6];
++    unsigned long long lane_attr_ns[6];   /* last idle-interval attribution */
++    unsigned long long lane_report_ns;
+ } s_inst[MAX_SPURS_INST];
+ static SRWLOCK s_inst_directory_lock = SRWLOCK_INIT;
+ static SRWLOCK s_workload_registry_lock = SRWLOCK_INIT;
+@@ -679,6 +788,8 @@ s32 cellSpursSetMaxContention(CellSpurs* spurs, CellSpursWorkloadId wid,
+         spurs_api_unlock(si); return CELL_SPURS_CORE_ERROR_SRCH;
+     }
+ 
++    { u32 _ov = spurs_pm_maxcont_override();
++      if (_ov && maxContention) maxContention = _ov; }
+     s_workloads[wid].maxContention = maxContention;
+     vm_write8(si->ea + SPURS_WKL_MAXCONT + wid, (u8)maxContention);
+     spurs_api_unlock(si);
+@@ -1375,8 +1486,11 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
+             s_workloads[i].sizePm = sizePm;
+             s_workloads[i].data = data;
+             s_workloads[i].spurs_ea = spurs_ea;
++            u32 _eff_maxc = maxContention ? maxContention : 1;
++            if (_eff_maxc > CELL_SPURS_MAX_SPU) _eff_maxc = CELL_SPURS_MAX_SPU;
++            { u32 _ov = spurs_pm_maxcont_override(); if (_ov) _eff_maxc = _ov; }
+             s_workloads[i].minContention = minContention;
+-            s_workloads[i].maxContention = maxContention;
++            s_workloads[i].maxContention = _eff_maxc;
+             s_workloads[i].readyCount = 0;
+ 
+             if (priority_h)
+@@ -1396,7 +1510,7 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
+                 *(vm_base + info + 0x18 + b) = priority_h ? priority_h[b] : 1;
+             *(vm_base + spurs_ea + SPURS_WKL_STATE1  + i) = 2;   /* runnable */
+             *(vm_base + spurs_ea + SPURS_WKL_MINCONT + i) = (u8)(minContention ? minContention : 1);
+-            *(vm_base + spurs_ea + SPURS_WKL_MAXCONT + i) = (u8)(maxContention ? maxContention : 1);
++            *(vm_base + spurs_ea + SPURS_WKL_MAXCONT + i) = (u8)_eff_maxc;
+             vm_write32(spurs_ea + SPURS_WKL_ENABLED,
+                        vm_read32(spurs_ea + SPURS_WKL_ENABLED) | (0x80000000u >> i));
+             *(vm_base + spurs_ea + SPURS_SYSSRV_MSG) = 0xFF;
+@@ -1536,12 +1650,20 @@ s32 cellSpursAddWorkloadWithAttribute(CellSpurs* spurs,
+ 
+ /* The SDK-versioned workload-attribute initializer (the import the game links;
+  * NID differs from the non-underscore inline wrapper). Args arrive raw in
+- * r3..r10; writes the REAL BE layout so AddWorkloadWithAttribute round-trips. */
+-s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVersion,
+-                                          u64 pm_ea, u32 size, u64 data,
+-                                          u64 prio_ea, u32 minContention)
++ * r3..r10; writes the REAL BE layout so AddWorkloadWithAttribute round-trips.
++ * The 9th argument (maxContention) lives in the guest parameter save area at
++ * SP+0x70 and is invisible to the 8-GPR generic adapter: ppu_sysprx.cpp
++ * registers a ctx handler for this NID that recovers it (PS3_SPURS_WK_ARG9=1)
++ * and calls this 9-argument impl. The 8-argument entry below stays for direct
++ * callers and is the legacy fallback (maxContention forced to 1). */
++s32 spurs_workload_attr_initialize_impl(u64 attr_ea, u32 revision, u32 sdkVersion,
++                                        u64 pm_ea, u32 size, u64 data,
++                                        u64 prio_ea, u32 minContention,
++                                        u32 maxContention)
+ {
+     if (!attr_ea) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
++    if (maxContention < 1 || maxContention > CELL_SPURS_MAX_SPU) maxContention = 1;
++    { u32 _ov = spurs_pm_maxcont_override(); if (_ov) maxContention = _ov; }
+     vm_write32((u32)attr_ea + WKATTR_REVISION,   revision);
+     vm_write32((u32)attr_ea + WKATTR_SDKVERSION, sdkVersion);
+     vm_write32((u32)attr_ea + WKATTR_PM,         (u32)pm_ea);
+@@ -1551,16 +1673,41 @@ s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVers
+         *(vm_base + (u32)attr_ea + WKATTR_PRIORITY + i) =
+             prio_ea ? *(vm_base + (u32)prio_ea + i) : 0;
+     vm_write32((u32)attr_ea + WKATTR_MIN_CONT, minContention);
+-    vm_write32((u32)attr_ea + WKATTR_MAX_CONT, 1);   /* 9th arg is beyond the 8-GPR adapter */
++    vm_write32((u32)attr_ea + WKATTR_MAX_CONT, maxContention);
+     vm_write32((u32)attr_ea + WKATTR_NAME_CLASS, 0);
+     vm_write32((u32)attr_ea + WKATTR_NAME_INST,  0);
+     vm_write32((u32)attr_ea + WKATTR_HOOK,     0);
+     vm_write32((u32)attr_ea + WKATTR_HOOK_ARG, 0);
+-    printf("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u)\n",
+-           (u32)attr_ea, (u32)pm_ea, size, (unsigned long long)data, minContention);
++    if (maxContention > 1)
++        printf("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u maxC=%u)\n",
++               (u32)attr_ea, (u32)pm_ea, size, (unsigned long long)data, minContention, maxContention);
++    else
++        printf("[cellSpurs] _WorkloadAttributeInitialize(attr=0x%08X pm=0x%08X size=%u data=0x%llX minC=%u)\n",
++               (u32)attr_ea, (u32)pm_ea, size, (unsigned long long)data, minContention);
+     return CELL_OK;
+ }
+ 
++s32 _cellSpursWorkloadAttributeInitialize(u64 attr_ea, u32 revision, u32 sdkVersion,
++                                          u64 pm_ea, u32 size, u64 data,
++                                          u64 prio_ea, u32 minContention)
++{
++    return spurs_workload_attr_initialize_impl(attr_ea, revision, sdkVersion,
++        pm_ea, size, data, prio_ea, minContention, 1);
++}
++
++/* EA-shaped entry for the non-underscore NID 0xFD4204D7 ctx handler
++ * (ppu_sysprx.cpp): same 9-argument ABI, same arg9 recovery. */
++s32 spurs_workload_attr_initialize_public(u64 attr_ea, u32 revision, u32 sdkVersion,
++                                          u64 pm_ea, u32 sizePm, u64 data,
++                                          u64 priority_ea, u32 minContention,
++                                          u32 maxContention)
++{
++    return cellSpursWorkloadAttributeInitialize(
++        (CellSpursWorkloadAttribute*)(uintptr_t)attr_ea, revision, sdkVersion,
++        (const void*)(uintptr_t)pm_ea, sizePm, data,
++        (const u8*)(uintptr_t)priority_ea, minContention, maxContention);
++}
++
+ s32 cellSpursWorkloadAttributeSetName(u64 attr_ea, u64 nameClass_ea, u64 nameInstance_ea)
+ {
+     if (!attr_ea) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
+@@ -1608,6 +1755,7 @@ s32 cellSpursWorkloadAttributeInitialize(CellSpursWorkloadAttribute* attr,
+     attr = GUEST_PTR(attr, CellSpursWorkloadAttribute*);
+     const u8* priority_h = GUEST_PTR(priority, const u8*);
+ 
++    { u32 _ov = spurs_pm_maxcont_override(); if (_ov) maxContention = _ov; }
+     memset(attr, 0, sizeof(CellSpursWorkloadAttribute));
+     attr->revision = revision;
+     attr->sdkVersion = sdkVersion;
+@@ -1690,12 +1838,19 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
+                     hostprof_job_add_wait(_hp_now - (uint64_t)_hp_admit);
+             }
+         }
++        const int _lanes_on = spurs_lanes_enabled();
++        const u64 _run_t0 = _lanes_on ? hostprof_now_ns() : 0;
+         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
+                               slot->data, slot->wid, slot->ea, slot->spu_num);
++        const u64 _run_t1 = _lanes_on ? hostprof_now_ns() : 0;
+         if (_hp_on) hostprof_job_end();
+         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
+         unsigned polls = g_spurs_pm_polls;
+         AcquireSRWLockExclusive(&si->lock);
++        if (_lanes_on && slot->spu_num < 6) {
++            si->lane_busy_ns[slot->spu_num] += (unsigned long long)(_run_t1 - _run_t0);
++            slot->free_ns = _run_t1;
++        }
+         u32 wid = slot->wid;
+         if (si->active[wid]) si->active[wid]--;
+         spu_lockline_lock();
+@@ -1723,6 +1878,14 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+         u32 ea = si->ea;
+         AcquireSRWLockExclusive(&s_workload_registry_lock);
+         si->pass_no++;
++        const int _lanes_on = spurs_lanes_enabled();
++        const unsigned long long _lane_now_ns =
++            _lanes_on ? (unsigned long long)hostprof_now_ns() : 0;
++        if (_lanes_on && si->lane_report_ns == 0) {
++            si->lane_report_ns = _lane_now_ns;
++            for (u32 s = 0; s < 6; s++) si->lane_attr_ns[s] = _lane_now_ns;
++        }
++        const int _prio_all = spurs_pm_prio_all();
+         u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
+         if (spu_job_prof_enabled()) {
+             /* queue_depth: enabled workloads with state 2 that are ready or
+@@ -1742,6 +1905,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+         for (u32 sn = 0; sn < si->nspus; sn++) {
+             struct SpursPmSlot* slot = &si->slots[sn];
+             if (slot->busy) continue;
++            int _saw_prio = 0, _saw_maxcont = 0, _saw_nopm = 0, _admitted = 0;
+             for (u32 checked = 0; checked < 16; checked++) {
+                 u32 wid = si->cursor;
+                 si->cursor = (wid + 1) & 15;
+@@ -1749,12 +1913,22 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                     vm_read8(ea + SPURS_WKL_STATE1 + wid) != 2 ||
+                     !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea)
+                     continue;
+-                if (!vm_read8(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 0x18 + sn))
++                int _kicked_acc = 0;
++                if (_lanes_on)
++                    _kicked_acc = vm_read8(ea + SPURS_WKL_READY1 + wid) ||
++                                  (vm_read16(ea + SPURS_WKL_SIGNAL1) & (0x8000u >> wid));
++                if (!_prio_all &&
++                    !vm_read8(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 0x18 + sn)) {
++                    if (_kicked_acc) _saw_prio = 1;
+                     continue; /* priority zero makes this physical lane ineligible */
++                }
+                 u32 maxcont = vm_read8(ea + SPURS_WKL_MAXCONT + wid);
+-                if (!maxcont || si->active[wid] >= maxcont) continue;
++                if (!maxcont || si->active[wid] >= maxcont) {
++                    if (_kicked_acc) _saw_maxcont = 1;
++                    continue;
++                }
+                 WklPm* pm = spurs_resolve_pm(wid);
+-                if (!pm) continue;
++                if (!pm) { if (_kicked_acc) _saw_nopm = 1; continue; }
+                 u32 signal = vm_read16(ea + SPURS_WKL_SIGNAL1);
+                 u32 ready = vm_read8(ea + SPURS_WKL_READY1 + wid);
+                 int kicked = ready || (signal & (0x8000u >> wid));
+@@ -1782,8 +1956,48 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                 si->runs[wid]++;
+                 if (spu_job_prof_enabled()) spu_job_prof_pm_admit();
+                 WakeAllConditionVariable(&si->wake);
++                _admitted = 1;
+                 break;
+             }
++            if (_lanes_on) {
++                if (!slot->busy || _admitted) {
++                    unsigned long long _start = si->lane_attr_ns[sn];
++                    if (slot->free_ns > _start) _start = slot->free_ns;
++                    if (_lane_now_ns > _start) {
++                        unsigned long long _dt = _lane_now_ns - _start;
++                        if (_admitted) si->lane_nopend_ns[sn] += _dt;
++                        else if (_saw_maxcont) si->lane_maxcont_ns[sn] += _dt;
++                        else if (_saw_prio) si->lane_prio_ns[sn] += _dt;
++                        else if (_saw_nopm) si->lane_nopm_ns[sn] += _dt;
++                        else si->lane_nopend_ns[sn] += _dt;
++                    }
++                }
++                si->lane_attr_ns[sn] = _lane_now_ns;
++            }
++        }
++        if (_lanes_on && _lane_now_ns - si->lane_report_ns >= 1000000000ull) {
++            fprintf(stderr, "[SPURSLANES] %s lanes=%u busy_ms=[", si->prefix, si->nspus);
++            for (u32 s = 0; s < si->nspus; s++)
++                fprintf(stderr, "%s%.1f", s ? "," : "", (double)si->lane_busy_ns[s] / 1e6);
++            fprintf(stderr, "] nopend_ms=[");
++            for (u32 s = 0; s < si->nspus; s++)
++                fprintf(stderr, "%s%.1f", s ? "," : "", (double)si->lane_nopend_ns[s] / 1e6);
++            fprintf(stderr, "] maxcont_ms=[");
++            for (u32 s = 0; s < si->nspus; s++)
++                fprintf(stderr, "%s%.1f", s ? "," : "", (double)si->lane_maxcont_ns[s] / 1e6);
++            fprintf(stderr, "] prio_ms=[");
++            for (u32 s = 0; s < si->nspus; s++)
++                fprintf(stderr, "%s%.1f", s ? "," : "", (double)si->lane_prio_ns[s] / 1e6);
++            fprintf(stderr, "] nopm_ms=[");
++            for (u32 s = 0; s < si->nspus; s++)
++                fprintf(stderr, "%s%.1f", s ? "," : "", (double)si->lane_nopm_ns[s] / 1e6);
++            fprintf(stderr, "]\n");
++            fflush(stderr);
++            si->lane_report_ns = _lane_now_ns;
++            for (u32 s = 0; s < 6; s++) {
++                si->lane_busy_ns[s] = si->lane_nopend_ns[s] = si->lane_maxcont_ns[s] = 0;
++                si->lane_prio_ns[s] = si->lane_nopm_ns[s] = 0;
++            }
+         }
+         /* SPURS_KTRACE=1: every ~2 s, one line per live workload -- whether the
+          * title kicked it and whether the kernel ran its policy module. */
+@@ -1809,6 +2023,13 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
+     si->stopping = 0; si->cursor = si->pass_no = 0;
+     memset(si->active, 0, sizeof(si->active));
+     memset(si->idle, 0, sizeof(si->idle));
++    memset(si->lane_busy_ns, 0, sizeof(si->lane_busy_ns));
++    memset(si->lane_nopend_ns, 0, sizeof(si->lane_nopend_ns));
++    memset(si->lane_maxcont_ns, 0, sizeof(si->lane_maxcont_ns));
++    memset(si->lane_prio_ns, 0, sizeof(si->lane_prio_ns));
++    memset(si->lane_nopm_ns, 0, sizeof(si->lane_nopm_ns));
++    memset(si->lane_attr_ns, 0, sizeof(si->lane_attr_ns));
++    si->lane_report_ns = 0;
+     for (u32 sn = 0; sn < si->nspus; sn++) {
+         struct SpursPmSlot* slot = &si->slots[sn];
+         memset(slot, 0, sizeof(*slot));
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 2c0eb2a..4490891 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -848,10 +848,70 @@ static void sys_spinlock_unlock(ppu_context* ctx)
+     _InterlockedExchange(spin_word(ea), 0);
+ }
+ 
++/* cellSpurs workload attribute init takes NINE arguments; the ninth
++ * (maxContention) is on the guest stack at SP+0x70 (PPC64 ELFv1 parameter
++ * save area: 48-byte linkage + 8 doubleword shadow slots for r3..r10 = 112
++ * bytes). The generic 8-GPR adapter cannot see it, so the legacy HLE forced
++ * maxContention=1 and serialized every WWS job-queue workload to ONE lane.
++ * The guest stores it with `std r0,0x70(r1)` (a big-endian doubleword, value
++ * right-justified): read the full 64-bit slot via spurs_workload_arg9_maxcont.
++ * PS3_SPURS_WK_ARG9=1 (default OFF for the owner A/B) reads the real value;
++ * with it unset both handlers keep the legacy maxContention=1 (and the
++ * PS3_SPURS_PM_MAXCONT=1..8 host override still applies inside cellSpurs.c). */
++extern "C" int      spurs_wk_arg9_enabled(void);
++extern "C" uint32_t spurs_workload_arg9_maxcont(uint32_t sp);
++extern "C" uint64_t spurs_workload_arg9_raw(uint32_t sp);
++extern "C" int32_t  spurs_workload_attr_initialize_impl(
++    uint64_t attr_ea, uint32_t revision, uint32_t sdkVersion, uint64_t pm_ea,
++    uint32_t size, uint64_t data, uint64_t prio_ea, uint32_t minContention,
++    uint32_t maxContention);
++extern "C" int32_t  spurs_workload_attr_initialize_public(
++    uint64_t attr_ea, uint32_t revision, uint32_t sdkVersion, uint64_t pm_ea,
++    uint32_t sizePm, uint64_t data, uint64_t priority_ea, uint32_t minContention,
++    uint32_t maxContention);
++
++static uint32_t spurs_ctx_arg9_maxcont(ppu_context* ctx, const char* which)
++{
++    if (!spurs_wk_arg9_enabled()) return 1;
++    uint32_t sp = (uint32_t)ctx->gpr[1];
++    uint32_t maxCont = spurs_workload_arg9_maxcont(sp);
++    static int _log_n = 0;
++    if (_log_n++ < 24)
++        fprintf(stderr, "[cellSpurs] %s arg9(maxCont)=%u (SP+0x70 raw=0x%016llX sp=0x%08X)\n",
++                which, maxCont,
++                (unsigned long long)spurs_workload_arg9_raw(sp), sp);
++    return maxCont;
++}
++
++static void hle_cellSpursWorkloadAttributeInitialize(ppu_context* ctx)
++{
++    uint32_t maxCont = spurs_ctx_arg9_maxcont(ctx, "_WorkloadAttributeInitialize");
++    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)spurs_workload_attr_initialize_impl(
++        (uint64_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
++        (uint64_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint64_t)ctx->gpr[8],
++        (uint64_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], maxCont);
++}
++
++static void hle_cellSpursWorkloadAttributeInitializePublic(ppu_context* ctx)
++{
++    uint32_t maxCont = spurs_ctx_arg9_maxcont(ctx, "WorkloadAttributeInitialize");
++    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)spurs_workload_attr_initialize_public(
++        (uint64_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
++        (uint64_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint64_t)ctx->gpr[8],
++        (uint64_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], maxCont);
++}
++
+ extern "C" void ppu_sysprx_register(void)
+ {
+     ps3_hle_register_ctx(0x15BAE46Bu, "_cellGcmInitBody", hle_cellGcmInitBody);
+     ps3_hle_register_ctx(0xEBE5F72Fu, "_sys_spu_image_import", hle_sys_spu_image_import);
++    /* cellSpurs workload-attribute initializers (nine arguments, arg9
++     * maxContention at SP+0x70): underscore NID LBP imports plus the public
++     * wrapper NID (same dropped-arg9 class). */
++    ps3_hle_register_ctx(0xEFEB2679u, "_cellSpursWorkloadAttributeInitialize",
++                         hle_cellSpursWorkloadAttributeInitialize);
++    ps3_hle_register_ctx(0xFD4204D7u, "cellSpursWorkloadAttributeInitialize",
++                         hle_cellSpursWorkloadAttributeInitializePublic);
+ 
+     /* PS3_NET_ONLINE: real host sockets (libs/network/sysNet.c). Registered
+      * first because the first registration of a NID wins, so these shadow the
+diff --git a/tests/test_spurs_scheduler.c b/tests/test_spurs_scheduler.c
+index e86d791..6f1d074 100644
+--- a/tests/test_spurs_scheduler.c
++++ b/tests/test_spurs_scheduler.c
+@@ -132,9 +132,138 @@ static void register_pm(unsigned ea,unsigned byte,spu_lifted_entry_fn fn,int ima
+     memset(vm_base+ea,byte,16);
+     spu_workload_register_img(spu_workload_fingerprint(vm_base+ea,16),fn,image,"manufactured scheduler fixture");
+ }
++
++static int test_env_on(const char* name)
++{
++    const char* e=getenv(name);
++    return e && *e && *e!='0';
++}
++
++/* Workload maxContention (9th arg) recovery/override unit: SP+0x70 big-endian
++ * doubleword, attr layout, clamp/override, legacy 8-arg entry and the public
++ * non-underscore entry. Runs standalone under SPURS_TEST_ATTR_ONLY=1 so env
++ * variants exercise the cached knobs in separate processes. */
++static void attr_mode_test(void)
++{
++    memset(vm_base+0x5000,0,0x100);
++    vm_write64(0x5000+0x70,5);              /* LBP: std r0,0x70(r1) */
++    assert(spurs_workload_arg9_raw(0x5000)==5);
++    assert(spurs_workload_arg9_maxcont(0x5000)==5);
++    assert(vm_read32(0x5000+0x70)==0);      /* a 32-bit read sees the zero high half */
++    vm_write64(0x5000+0x70,0); assert(spurs_workload_arg9_maxcont(0x5000)==1);
++    vm_write64(0x5000+0x70,9); assert(spurs_workload_arg9_maxcont(0x5000)==1);
++    vm_write64(0x5000+0x70,0); vm_write32(0x5000+0x70,5);   /* stw high-word form */
++    assert(spurs_workload_arg9_raw(0x5000)==0x0000000500000000ull);
++    assert(spurs_workload_arg9_maxcont(0x5000)==5);
++    assert(spurs_workload_arg9_maxcont(0)==1);
++    assert((spurs_wk_arg9_enabled()!=0)==test_env_on("PS3_SPURS_WK_ARG9"));
++
++    u32 ov=0;
++    { const char* e=getenv("PS3_SPURS_PM_MAXCONT");
++      if(e && *e) ov=(u32)strtoul(e,NULL,0); }
++    assert((u32)spurs_pm_maxcont_override()==ov);
++    assert((spurs_pm_prio_all()!=0)==test_env_on("PS3_SPURS_PM_PRIO_ALL"));
++    u8 prio[8]={4,4,4,4,4,4,0,0};
++    memset(vm_base+0x8020,0,8); memcpy(vm_base+0x8020,prio,8);
++    memset(vm_base+0x8200,0,0x40);
++    assert(spurs_workload_attr_initialize_impl(0x8200,1,0x310000,0x9000,16,
++                                               0x1122334455667788ull,0x8020,1,5)==0);
++    assert(vm_read32(0x8200+0x00)==1);
++    assert(vm_read32(0x8200+0x04)==0x310000);
++    assert(vm_read32(0x8200+0x08)==0x9000);
++    assert(vm_read32(0x8200+0x0C)==16);
++    assert(vm_read64(0x8200+0x10)==0x1122334455667788ull);
++    for(int i=0;i<8;i++) assert(vm_base[0x8200+0x18+i]==prio[i]);
++    assert(vm_read32(0x8200+0x20)==1);
++    assert(vm_read32(0x8200+0x24)==(ov?ov:5));
++    assert(spurs_workload_attr_initialize_impl(0x8200,1,0x310000,0x9000,16,0,
++                                               0x8020,1,0)==0);
++    assert(vm_read32(0x8200+0x24)==(ov?ov:1));
++    assert(spurs_workload_attr_initialize_impl(0x8200,1,0x310000,0x9000,16,0,
++                                               0x8020,1,9)==0);
++    assert(vm_read32(0x8200+0x24)==(ov?ov:1));
++    assert(_cellSpursWorkloadAttributeInitialize(0x8200,1,0x310000,0x9000,16,0,
++                                                 0x8020,1)==0);
++    assert(vm_read32(0x8200+0x24)==(ov?ov:1));
++    memset(vm_base+0x8300,0,0x100);
++    assert(cellSpursWorkloadAttributeInitialize((CellSpursWorkloadAttribute*)(uintptr_t)0x8300,
++             2,0x310000,(void*)(uintptr_t)0x9000,16,0x12345678ull,
++             (const u8*)(uintptr_t)0x8020,1,5)==0);
++    { CellSpursWorkloadAttribute* ha=(CellSpursWorkloadAttribute*)(vm_base+0x8300);
++      assert(ha->revision==2 && ha->sdkVersion==0x310000);
++      assert(ha->sizePm==16 && ha->data==0x12345678ull);
++      assert(ha->minContention==1);
++      assert(ha->maxContention==(ov?ov:5)); }
++}
++
++/* Coordinator scheduling model: one workload, readyCount 8, five lanes and
++ * maxContention 1 vs 5. While admitted runs are held closed, readyCount must
++ * drop by exactly maxc (one credit per dispatch), active/peak must equal maxc
++ * and never exceed it; after release the remaining credits are consumed and
++ * the cap still holds. */
++static atomic_uint cap_active,cap_peak,cap_runs,cap_done,cap_gate,cap_lane_mask;
++static void cap_policy(spu_context* c)
++{
++    unsigned lane=spu_ls_read32(c,0x1C8);
++    assert(lane<5);
++    atomic_fetch_or(&cap_lane_mask,1u<<lane);
++    unsigned n=atomic_fetch_add(&cap_active,1)+1,peak=atomic_load(&cap_peak);
++    while(peak<n && !atomic_compare_exchange_weak(&cap_peak,&peak,n)) {}
++    atomic_fetch_add(&cap_runs,1);
++    while(!atomic_load(&cap_gate)) Sleep(1);
++    atomic_fetch_sub(&cap_active,1);
++    atomic_fetch_add(&cap_done,1);
++    c->pc=SPURS_PM_EXIT_TO_KERNEL_LS;spu_indirect_branch(c);
++}
++
++static void cap_scenario(unsigned maxc)
++{
++    atomic_store(&cap_active,0);atomic_store(&cap_peak,0);
++    atomic_store(&cap_runs,0);atomic_store(&cap_done,0);
++    atomic_store(&cap_gate,0);atomic_store(&cap_lane_mask,0);
++    memset(vm_base+0x8020,0,8);   /* priority zero blocks every lane on add */
++    assert(cellSpursInitialize((CellSpurs*)0x1000,5,0,0,0)==0);
++    assert(cellSpursAddWorkload((CellSpurs*)0x1000,(u32*)0x8000,(void*)0x9800,16,0,
++                                (u8*)0x8020,1,maxc)==0);
++    assert(cellSpursReadyCountStore((CellSpurs*)0x1000,0,8)==0);
++    Sleep(15);
++    assert(atomic_load(&cap_runs)==0);
++    assert(vm_read8(0x1000+SPURS_WKL_READY1)==8);
++    memset(vm_base+0x8020,1,8);
++    assert(cellSpursSetPriorities((CellSpurs*)0x1000,0,(u8*)0x8020)==0);
++    unsigned expect_ready=8-maxc;
++    for(unsigned i=0;i<3000;i++) {
++        if(vm_read8(0x1000+SPURS_WKL_READY1)==expect_ready)break;
++        Sleep(1);
++    }
++    assert(vm_read8(0x1000+SPURS_WKL_READY1)==expect_ready);
++    Sleep(30);
++    assert(vm_read8(0x1000+SPURS_WKL_READY1)==expect_ready);
++    assert(atomic_load(&cap_runs)==maxc);
++    assert(atomic_load(&cap_active)==maxc);
++    assert(atomic_load(&cap_peak)==maxc);
++    assert(vm_read8(0x1000+SPURS_WKL_CURCONT)==(u8)maxc);
++    atomic_store(&cap_gate,1);
++    for(unsigned i=0;i<3000;i++) {
++        if(vm_read8(0x1000+SPURS_WKL_READY1)==0)break;
++        Sleep(1);
++    }
++    assert(vm_read8(0x1000+SPURS_WKL_READY1)==0);
++    assert(atomic_load(&cap_runs)>=8);
++    assert(atomic_load(&cap_peak)==maxc);
++    Sleep(20);
++    finalize(0x1000);
++    assert(vm_read8(0x1000+SPURS_WKL_CURCONT)==0);
++}
++
+ int main(void)
+ {
+     vm_base=calloc(1,ppu_vm_size);assert(vm_base);
++    if(test_env_on("SPURS_TEST_ATTR_ONLY")) {
++        attr_mode_test();
++        puts("SPURS workload-attribute arg9/maxContention unit PASS");
++        free(vm_base);return 0;
++    }
+     register_pm(0x9000,0x11,consumer,77);register_pm(0x9100,0x22,producer,78);
+     assert((u32)cellSpursInitialize((CellSpurs*)0x1000,7,0,0,0)==CELL_SPURS_CORE_ERROR_INVAL);
+     assert(cellSpursInitialize((CellSpurs*)0x1000,2,0,0,0)==0);
+@@ -245,6 +374,11 @@ int main(void)
+     atomic_store(&gate,1);wait_for(&done[0],1,"surviving instance completion");finalize(0x1000);
+     puts("SPURS independent instance admission / stop return / queue ownership PASS");
+ 
++    register_pm(0x9800,0x88,cap_policy,85);
++    cap_scenario(1);
++    cap_scenario(5);
++    puts("SPURS coordinator maxContention 1 vs 5 cap + readyCount consumption PASS");
++
+     pthread_t a,b;
+     assert(!pthread_create(&a,NULL,direct,(void*)0));assert(!pthread_create(&b,NULL,direct,(void*)1));
+     pthread_join(a,NULL);pthread_join(b,NULL);
+@@ -255,5 +389,11 @@ int main(void)
+     pthread_join(a,NULL);pthread_join(b,NULL);assert(direct_rc[0]==-2 && direct_rc[1]==0);
+     spurs_policy_release_instance(0x11000);spurs_policy_release_instance(0x12000);
+     puts("SPURS same workload/lane across instances retains separate LS and TLS exit classification PASS");
++    if(test_env_on("PS3_SPURS_LANES")) {
++        assert(cellSpursInitialize((CellSpurs*)0x1000,1,0,0,0)==0);
++        Sleep(1150);   /* let the coordinator emit one [SPURSLANES] report */
++        finalize(0x1000);
++        puts("SPURS [SPURSLANES] report window PASS");
++    }
+     free(vm_base);return 0;
+ }
+diff --git a/tools/test_spurs_scheduler.py b/tools/test_spurs_scheduler.py
+index 4f21c35..dd5c7a1 100644
+--- a/tools/test_spurs_scheduler.py
++++ b/tools/test_spurs_scheduler.py
+@@ -28,13 +28,31 @@ with tempfile.TemporaryDirectory(prefix='spurs-scheduler-') as tmp:
+     # on (ps3recomp-lbp-spufast): PMWAIT counters with per-op site clocks off
+     # (default) and opt-in on, and hostprof on; behaviour must be identical.
+     base_env = {k: v for k, v in os.environ.items()
+-                if not k.startswith(('PS3_PM', 'PS3_HOSTPROF', 'PS3_SPUJOB_PROF'))}
++                if not k.startswith(('PS3_PM', 'PS3_HOSTPROF', 'PS3_SPUJOB_PROF',
++                                     'PS3_SPURS', 'SPURS_TEST'))}
+     variants = [
+         ('default', {}),
+         ('pmwait-sites-off', {'PS3_PMWAIT_PROF': '1'}),
+         ('pmwait-sites-on', {'PS3_PMWAIT_PROF': '1', 'PS3_PMWAIT_SITES': '1'}),
+         ('hostprof', {'PS3_HOSTPROF': '1'}),
++        # patch 41 spursarg9: monitoring line on only when requested/implied.
++        ('spurs-lanes', {'PS3_SPURS_LANES': '1'}),
++        # Workload attribute arg9/override unit in separate processes so the
++        # one-time cached env knobs are exercised.
++        ('spurs-attr-default', {'SPURS_TEST_ATTR_ONLY': '1'}),
++        ('spurs-attr-wkarg9', {'SPURS_TEST_ATTR_ONLY': '1', 'PS3_SPURS_WK_ARG9': '1'}),
++        ('spurs-attr-maxcont', {'SPURS_TEST_ATTR_ONLY': '1', 'PS3_SPURS_PM_MAXCONT': '5'}),
++        ('spurs-attr-prioall', {'SPURS_TEST_ATTR_ONLY': '1', 'PS3_SPURS_PM_PRIO_ALL': '1'}),
+     ]
+     for label, extra in variants:
+         env = dict(base_env); env.update(extra)
+-        subprocess.run([str(out)],check=True,timeout=20,env=env)
++        r = subprocess.run([str(out)], check=True, timeout=30, env=env,
++                           capture_output=True, text=True)
++        if label == 'spurs-lanes':
++            assert '[SPURSLANES]' in r.stderr, r.stderr
++            for field in ('busy_ms=[', 'nopend_ms=[', 'maxcont_ms=[',
++                          'prio_ms=[', 'nopm_ms=['):
++                assert field in r.stderr, r.stderr
++        elif label == 'default':
++            assert '[SPURSLANES]' not in r.stderr, r.stderr
++        print(f'{label}: PASS')
