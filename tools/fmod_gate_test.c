@@ -29,6 +29,20 @@
  *      passes (verified / interp counters), a deliberately wrong lifted
  *      function is detected, disables its plugin permanently and increments
  *      the mismatch counter (the real context stays on the interpreter);
+ *      patch 39 replay: guest memory changed after the reference GET (models
+ *      the call's own PUT / another thread) still passes because the shadow
+ *      replays the captured bytes, while a corrupted lifted function that
+ *      consumes the same replayed GET data is still detected; a GETLLAR +
+ *      PUTLLC sequence replays the line and the reference's PUTLLC success
+ *      outcome even after the guest line changes post-reference; RDEC
+ *      (SPU_RdDec/EventStat) reads are replayed with a channel-sequence guard
+ *      and an extra/reordered RdDec read is still a mismatch; the pairing
+ *      guards reject extra/missing/reordered/mis-sized GETs and wrong
+ *      EA/LSA/tag even with unchanged guest data (live-fallback path linked
+ *      against runtime/platform/win32_compat.c); isolated negatives test the
+ *      EventStat pre-read state guard alone (direct event_status flip) and
+ *      the WrEventAck/WrEventMask wrch log guard alone (extra non-pending
+ *      ack), plus >64-ack overflow inconclusive + refunded slot;
  *  12. each bisect/verify knob is read once and cached.
  *
  * Only spu_workload_fingerprint() and the gate/verify paths are exercised, so
@@ -60,6 +74,165 @@ uint32_t g_spu_pending_evt[3];
 static uint32_t s_interp_gpr3 = 0x1111;
 static int s_interp_calls;
 
+/* Patch-39 replay fixture: the reference interpreter stub simulates an MFC
+ * command (capture before, LS result after) and changes live guest memory
+ * after the reference read, modelling the call's own later PUT or another
+ * host thread. A shadow that re-read live guest RAM would mismatch. */
+uint8_t* vm_base;
+static int s_ref_sim;              /* 0 none, 1 plain GET, 2 GETLLAR+PUTLLC, 3 time reads, 4 two GETs, 5 event plain, 6 ack overflow */
+static int s_ref_no_mutate;        /* adversarial guard tests: leave live guest RAM unchanged */
+static uint32_t s_ref_get_lsa, s_ref_get_ea, s_ref_get_size;
+static uint32_t s_get2_lsa[2], s_get2_ea[2];
+static uint32_t s_ref_dec_value = 0x12345678u;
+static uint32_t s_ref_event_init = 0x00000401u;   /* bit 10 + bit 0 pending */
+static uint32_t s_ref_evstat_value = 0x00000001u; /* after legitimate 0x400 ack */
+static void shadow_mfc_stage(spu_context* ctx, uint32_t lsa, uint32_t eal,
+                             uint32_t size, uint32_t tag, uint32_t cmd);
+#define REPLAY_GET_OFF   0x200u
+#define REPLAY_GET_EA    0x3000u
+#define REPLAY_GET_SIZE  32u
+#define ATOM_EA          0x1000u
+
+static void ref_sim_plain_get(spu_context* ctx)
+{
+    uint32_t lsa = s_ref_get_lsa & SPU_LS_MASK;
+    ctx->mfc_lsa = s_ref_get_lsa;
+    ctx->mfc_eah = 0;
+    ctx->mfc_eal = s_ref_get_ea;
+    ctx->mfc_size = s_ref_get_size;
+    ctx->mfc_tag = 0;
+    spu_fmod_verify_capture_cmd(ctx, MFC_GET_CMD);
+    memcpy(ctx->ls + lsa, vm_base + s_ref_get_ea, s_ref_get_size);
+    if (!s_ref_no_mutate)
+        for (uint32_t i = 0; i < s_ref_get_size; i++)
+            vm_base[s_ref_get_ea + i] ^= 0x5Au;   /* guest moves after reference read */
+    spu_fmod_verify_note_get(ctx, s_ref_get_lsa, s_ref_get_size);
+}
+
+static void ref_sim_two_gets(spu_context* ctx)
+{
+    for (int i = 0; i < 2; i++) {
+        uint32_t lsa = s_get2_lsa[i] & SPU_LS_MASK;
+        ctx->mfc_lsa = s_get2_lsa[i];
+        ctx->mfc_eah = 0;
+        ctx->mfc_eal = s_get2_ea[i];
+        ctx->mfc_size = REPLAY_GET_SIZE;
+        ctx->mfc_tag = 0;
+        spu_fmod_verify_capture_cmd(ctx, MFC_GET_CMD);
+        memcpy(ctx->ls + lsa, vm_base + s_get2_ea[i], REPLAY_GET_SIZE);
+        if (!s_ref_no_mutate)
+            for (uint32_t j = 0; j < REPLAY_GET_SIZE; j++)
+                vm_base[s_get2_ea[i] + j] ^= 0x33u;
+        spu_fmod_verify_note_get(ctx, s_get2_lsa[i], REPLAY_GET_SIZE);
+    }
+}
+
+/* Reference time/host-state reads: RdDec is host-clock derived and EventStat
+ * snapshots both pre- and post-read event/reservation state; the shadow must
+ * replay both and must match the pre-read state before applying the post. */
+static void ref_sim_event_wrch(spu_context* ctx, uint32_t channel, uint32_t value)
+{
+    spu_fmod_verify_note_event_wrch(ctx, channel, value);
+    if (channel == SPU_WrEventAck) ctx->event_status &= ~value;
+    else if (channel == SPU_WrEventMask) ctx->event_mask = value;
+}
+
+static void ref_sim_time_reads(spu_context* ctx)
+{
+    spu_fmod_verify_note_rdch(ctx, SPU_RdDec, s_ref_dec_value,
+                              ctx->event_status, ctx->resv_valid ? 1u : 0u);
+    /* legitimate ack of bit 10 (the 0x400 event), leaving bit 0 pending */
+    ref_sim_event_wrch(ctx, SPU_WrEventAck, 0x400u);
+    spu_fmod_verify_note_rdch(ctx, SPU_RdEventStat, ctx->event_status,
+                              ctx->event_status, ctx->resv_valid ? 1u : 0u);
+}
+
+/* Reference EventStat-only read (no ack): reviewer wrong-WrEventAck probe. */
+static void ref_sim_event_plain(spu_context* ctx)
+{
+    uint32_t pre = ctx->event_status;
+    uint32_t prv = ctx->resv_valid ? 1u : 0u;
+    spu_fmod_verify_note_rdch(ctx, SPU_RdEventStat, pre, pre, prv);
+}
+
+/* Reference 70 zero acks (event-wrch log overflows 64) then one EventStat. */
+static void ref_sim_ack_overflow(spu_context* ctx)
+{
+    for (int i = 0; i < 70; i++)
+        spu_fmod_verify_note_event_wrch(ctx, SPU_WrEventAck, 0u);
+    uint32_t pre = ctx->event_status;
+    uint32_t prv = ctx->resv_valid ? 1u : 0u;
+    spu_fmod_verify_note_rdch(ctx, SPU_RdEventStat, pre, pre, prv);
+}
+
+static void adv_finish(spu_context* ctx)
+{
+    ctx->gpr[3]._u32[0] = s_interp_gpr3;
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+static void adv_extra_get(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, REPLAY_GET_EA, REPLAY_GET_SIZE, 0, MFC_GET_CMD);
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, REPLAY_GET_EA, REPLAY_GET_SIZE, 0, MFC_GET_CMD);
+    adv_finish(ctx);
+}
+static void adv_missing_get(spu_context* ctx) { adv_finish(ctx); }
+static void adv_wrong_ea(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, REPLAY_GET_EA + 0x100, REPLAY_GET_SIZE, 0, MFC_GET_CMD);
+    adv_finish(ctx);
+}
+static void adv_wrong_lsa(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF + 0x10, REPLAY_GET_EA, REPLAY_GET_SIZE, 0, MFC_GET_CMD);
+    adv_finish(ctx);
+}
+static void adv_wrong_size(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, REPLAY_GET_EA, 16, 0, MFC_GET_CMD);
+    adv_finish(ctx);
+}
+static void adv_wrong_tag(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, REPLAY_GET_EA, REPLAY_GET_SIZE, 1, MFC_GET_CMD);
+    adv_finish(ctx);
+}
+static void adv_reordered(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF + 0x20, REPLAY_GET_EA + 0x100, REPLAY_GET_SIZE, 0, MFC_GET_CMD);
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, REPLAY_GET_EA, REPLAY_GET_SIZE, 0, MFC_GET_CMD);
+    adv_finish(ctx);
+}
+
+static void ref_sim_atomic_ops(spu_context* ctx)
+{
+    uint32_t lsa = s_ref_get_lsa & SPU_LS_MASK;
+    ctx->mfc_lsa = s_ref_get_lsa;
+    ctx->mfc_eah = 0;
+    ctx->mfc_eal = ATOM_EA;
+    ctx->mfc_size = MFC_ATOMIC_LINE;
+    ctx->mfc_tag = 0;
+    /* GETLLAR: line -> LS, reservation set, stat 4 */
+    spu_fmod_verify_capture_cmd(ctx, MFC_GETLLAR_CMD);
+    memcpy(ctx->ls + lsa, vm_base + ATOM_EA, MFC_ATOMIC_LINE);
+    memcpy(ctx->resv_line, ctx->ls + lsa, MFC_ATOMIC_LINE);
+    ctx->resv_ea = ATOM_EA;
+    ctx->resv_valid = 1;
+    ctx->atomic_stat = 4;
+    ctx->dbg_getllar++;
+    spu_fmod_verify_note_atomic(ctx, MFC_GETLLAR_CMD);
+    /* PUTLLC succeeds against the reservation snapshot, writes guest RAM */
+    spu_fmod_verify_capture_cmd(ctx, MFC_PUTLLC_CMD);
+    memcpy(vm_base + ATOM_EA, ctx->ls + lsa, MFC_ATOMIC_LINE);
+    ctx->resv_valid = 0;
+    ctx->atomic_stat = 0;
+    spu_fmod_verify_note_atomic(ctx, MFC_PUTLLC_CMD);
+    /* The committed line changes right after the reference pass: a shadow
+     * that re-evaluated PUTLLC against live RAM would report failure (stat 1). */
+    for (uint32_t i = 0; i < MFC_ATOMIC_LINE; i++)
+        vm_base[ATOM_EA + i] ^= 0xA5u;
+}
+
 uint32_t spu_interp_run_until_budget(spu_context* ctx, uint32_t start_lsa,
                                      uint32_t stop_lsa, uint64_t max_steps,
                                      int no_rejoin, int* exceeded)
@@ -67,7 +240,20 @@ uint32_t spu_interp_run_until_budget(spu_context* ctx, uint32_t start_lsa,
     (void)start_lsa; (void)max_steps; (void)no_rejoin;
     if (exceeded) *exceeded = 0;
     s_interp_calls++;
-    ctx->gpr[3]._u32[0] = s_interp_gpr3;
+    if (s_ref_sim == 1) ref_sim_plain_get(ctx);
+    else if (s_ref_sim == 2) ref_sim_atomic_ops(ctx);
+    else if (s_ref_sim == 3) ref_sim_time_reads(ctx);
+    else if (s_ref_sim == 4) ref_sim_two_gets(ctx);
+    else if (s_ref_sim == 5) ref_sim_event_plain(ctx);
+    else if (s_ref_sim == 6) ref_sim_ack_overflow(ctx);
+    if (s_ref_sim == 3) {
+        ctx->gpr[3]._u32[0] = s_ref_dec_value;
+        ctx->gpr[4]._u32[0] = ctx->event_status;
+    } else if (s_ref_sim == 5 || s_ref_sim == 6) {
+        ctx->gpr[3]._u32[0] = ctx->event_status;
+    } else {
+        ctx->gpr[3]._u32[0] = s_interp_gpr3;
+    }
     ctx->pc = stop_lsa;
     ctx->status = SPU_STATUS_RUNNING;
     ctx->stop_code = 0;
@@ -82,6 +268,142 @@ static void lifted_good(spu_context* ctx)
 static void lifted_bad(spu_context* ctx)
 {
     ctx->gpr[3]._u32[0] = 0x2222;      /* deliberate mismatch vs interpreter */
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+static void shadow_mfc_stage(spu_context* ctx, uint32_t lsa, uint32_t eal,
+                             uint32_t size, uint32_t tag, uint32_t cmd)
+{
+    u128 v;
+    memset(&v, 0, sizeof v);
+    v._u32[0] = lsa;  spu_fmod_shadow_wrch(ctx, MFC_LSA, v);
+    v._u32[0] = 0;    spu_fmod_shadow_wrch(ctx, MFC_EAH, v);
+    v._u32[0] = eal;  spu_fmod_shadow_wrch(ctx, MFC_EAL, v);
+    v._u32[0] = size; spu_fmod_shadow_wrch(ctx, MFC_Size, v);
+    v._u32[0] = tag;  spu_fmod_shadow_wrch(ctx, MFC_TagID, v);
+    v._u32[0] = cmd;  spu_fmod_shadow_wrch(ctx, MFC_Cmd, v);
+}
+
+/* Good lifted consumer of a plain GET: stages the same GET command and uses
+ * the shadow LS result. Replay must feed it the reference's bytes although
+ * live guest RAM changed after the reference pass. */
+static void lifted_get_good(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, REPLAY_GET_EA,
+                     REPLAY_GET_SIZE, 0, MFC_GET_CMD);
+    ctx->gpr[3]._u32[0] = 0x1111;
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Corrupted lifted consumer: issues the same replayed GET but then damages one
+ * byte of the replayed buffer. Replay must NOT mask this mismatch. */
+static void lifted_get_bad(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, REPLAY_GET_EA,
+                     REPLAY_GET_SIZE, 0, MFC_GET_CMD);
+    ctx->ls[(ctx->ls_base + REPLAY_GET_OFF + 7u) & SPU_LS_MASK] ^= 0xFFu;
+    ctx->gpr[3]._u32[0] = 0x1111;
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Good lifted GETLLAR+PUTLLC sequence: GETLLAR line and reference PUTLLC
+ * outcome are replayed even though the guest line changed post-reference. */
+static void lifted_atomic_good(spu_context* ctx)
+{
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, ATOM_EA,
+                     MFC_ATOMIC_LINE, 0, MFC_GETLLAR_CMD);
+    shadow_mfc_stage(ctx, ctx->ls_base + REPLAY_GET_OFF, ATOM_EA,
+                     MFC_ATOMIC_LINE, 0, MFC_PUTLLC_CMD);
+    ctx->gpr[3]._u32[0] = 0x1111;
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+static uint32_t shadow_rdch_u32(spu_context* ctx, uint32_t channel)
+{
+    u128 v = spu_fmod_shadow_rdch(ctx, channel);
+    return v._u32[0];
+}
+static void shadow_event_wrch(spu_context* ctx, uint32_t channel, uint32_t value)
+{
+    u128 v;
+    memset(&v, 0, sizeof v);
+    v._u32[0] = value;
+    spu_fmod_shadow_wrch(ctx, channel, v);
+}
+
+/* Good time-input consumer: reads SPU_RdDec, performs the same legitimate
+ * WrEventAck(0x400) as the reference, then reads SPU_RdEventStat; replay must
+ * return the reference's host-clock/event values and mirror its state. */
+static void lifted_time_good(spu_context* ctx)
+{
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdDec);
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x400u);
+    ctx->gpr[4]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Negative: an extra RdDec read after the matching pair must trip the rdch
+ * sequence guard (rdch_count) even though registers/LS match. */
+static void lifted_time_extra(spu_context* ctx)
+{
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdDec);
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x400u);
+    ctx->gpr[4]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    (void)shadow_rdch_u32(ctx, SPU_RdDec);
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Negative: reading the time channels in swapped order must trip the
+ * per-index channel pairing guard (rdch@i). */
+static void lifted_time_reorder(spu_context* ctx)
+{
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x400u);
+    uint32_t ev = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    uint32_t dec = shadow_rdch_u32(ctx, SPU_RdDec);
+    ctx->gpr[3]._u32[0] = dec;
+    ctx->gpr[4]._u32[0] = ev;
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Reviewer round-2 probe: a corrupted lifted function acks bit 0 (which the
+ * reference did not ack) and then reads EventStat. Without the pre-read state
+ * check/wrch log, the post-state replay would erase the wrong ack and this
+ * would verify OK; it must MISMATCH and disable the plugin. */
+static void lifted_wrong_ack(spu_context* ctx)
+{
+    shadow_event_wrch(ctx, SPU_WrEventAck, 1u);   /* wrong: reference acks nothing */
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Advisory isolation 1: direct event_status flip, NO wrch write, so the
+ * wrch log matches and only the EventStat pre-read state guard can catch it. */
+static void lifted_direct_event_corrupt(spu_context* ctx)
+{
+    ctx->event_status ^= 1u;
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Advisory isolation 2: legitimate ack + an extra ack of non-pending bit 2
+ * (state unchanged, registers/LS match, pre-read state matches): only the
+ * WrEventAck/WrEventMask wrch log compare can catch it. */
+static void lifted_extra_nopending_ack(spu_context* ctx)
+{
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdDec);
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x400u);
+    shadow_event_wrch(ctx, SPU_WrEventAck, 0x4u);
+    ctx->gpr[4]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
+    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+}
+
+/* Advisory isolation 3: 70 acks on both passes overflow the 64-entry event
+ * wrch log; the call must be inconclusive (no mismatch, no verified). */
+static void lifted_ack_overflow(spu_context* ctx)
+{
+    for (int i = 0; i < 70; i++)
+        shadow_event_wrch(ctx, SPU_WrEventAck, 0u);
+    ctx->gpr[3]._u32[0] = shadow_rdch_u32(ctx, SPU_RdEventStat);
     ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
 }
 
@@ -106,6 +428,7 @@ static void put_code(spu_context* ctx, uint32_t code_start, const uint8_t* code,
 }
 
 static uint8_t s_codeA[64], s_codeB[64], s_codeC[512], s_codeD[64], s_codeE[64];
+static uint8_t s_codeF[64], s_codeG[64], s_codeR[64], s_codeH[16][64];
 #define ENTRY_NAT 0x90u
 #define CODE_VA   0x80u
 
@@ -131,6 +454,8 @@ static void stage(spu_context* ctx, int id, const uint8_t* code, uint32_t n,
 int main(void)
 {
     static spu_context ctx;
+    static uint8_t guest_mem[0x40000];
+    vm_base = guest_mem;
     spu_context_init(&ctx, 0);
     ctx.image_id = 4;
     ctx.status = SPU_STATUS_RUNNING;
@@ -140,6 +465,11 @@ int main(void)
     fill_pattern(s_codeC, sizeof s_codeC, 5);
     fill_pattern(s_codeD, sizeof s_codeD, 7);
     fill_pattern(s_codeE, sizeof s_codeE, 9);
+    fill_pattern(s_codeF, sizeof s_codeF, 11);
+    fill_pattern(s_codeG, sizeof s_codeG, 13);
+    fill_pattern(s_codeR, sizeof s_codeR, 15);
+    for (int i = 0; i < 16; i++)
+        fill_pattern(s_codeH[i], sizeof s_codeH[i], 17 + i * 3);
 
     /* Register metadata + functions for the synthetic plugins. Id 65 = A (good
      * lifted), 66 = B, 67 = C (512-byte segment), 68 = D (bad lifted). */
@@ -147,6 +477,23 @@ int main(void)
     reg_plugin(66, s_codeB, sizeof s_codeB, 0xA8, lifted_good, "synthetic_B");
     reg_plugin(67, s_codeC, sizeof s_codeC, ENTRY_NAT, lifted_good, "synthetic_C");
     reg_plugin(68, s_codeD, sizeof s_codeD, ENTRY_NAT, lifted_bad, "synthetic_D");
+    reg_plugin(69, s_codeE, sizeof s_codeE, ENTRY_NAT, lifted_get_good, "synthetic_get");
+    reg_plugin(70, s_codeF, sizeof s_codeF, ENTRY_NAT, lifted_get_bad, "synthetic_get_bad");
+    reg_plugin(71, s_codeG, sizeof s_codeG, ENTRY_NAT, lifted_atomic_good, "synthetic_atomic");
+    reg_plugin(72, s_codeH[0], sizeof s_codeH[0], ENTRY_NAT, adv_extra_get, "adv_extra_get");
+    reg_plugin(73, s_codeH[1], sizeof s_codeH[1], ENTRY_NAT, adv_missing_get, "adv_missing_get");
+    reg_plugin(74, s_codeH[2], sizeof s_codeH[2], ENTRY_NAT, adv_wrong_ea, "adv_wrong_ea");
+    reg_plugin(75, s_codeH[3], sizeof s_codeH[3], ENTRY_NAT, adv_wrong_lsa, "adv_wrong_lsa");
+    reg_plugin(76, s_codeH[4], sizeof s_codeH[4], ENTRY_NAT, adv_wrong_size, "adv_wrong_size");
+    reg_plugin(77, s_codeH[5], sizeof s_codeH[5], ENTRY_NAT, adv_wrong_tag, "adv_wrong_tag");
+    reg_plugin(78, s_codeH[6], sizeof s_codeH[6], ENTRY_NAT, adv_reordered, "adv_reordered");
+    reg_plugin(79, s_codeH[7], sizeof s_codeH[7], ENTRY_NAT, lifted_time_good, "time_good");
+    reg_plugin(80, s_codeH[8], sizeof s_codeH[8], ENTRY_NAT, lifted_time_extra, "time_extra");
+    reg_plugin(81, s_codeH[9], sizeof s_codeH[9], ENTRY_NAT, lifted_time_reorder, "time_reorder");
+    reg_plugin(82, s_codeH[10], sizeof s_codeH[10], ENTRY_NAT, lifted_wrong_ack, "wrong_ack");
+    reg_plugin(83, s_codeH[11], sizeof s_codeH[11], ENTRY_NAT, lifted_direct_event_corrupt, "direct_event_corrupt");
+    reg_plugin(84, s_codeH[12], sizeof s_codeH[12], ENTRY_NAT, lifted_extra_nopending_ack, "extra_nopending_ack");
+    reg_plugin(85, s_codeH[13], sizeof s_codeH[13], ENTRY_NAT, lifted_ack_overflow, "ack_overflow");
 
     if (!spu_fmod_lift_on()) {
         /* Pass 1/2: knob unset or 0 -> every hook must be inert. */
@@ -328,16 +675,17 @@ int main(void)
 
     }
 
-    /* 9. Runtime-namespace image ids are refused at registration. */
+    /* 9. Runtime-namespace image ids are refused at registration. Use a
+     * dedicated content pattern so no valid plugin matches it instead. */
     {
-        uint64_t sig = spu_fmod_signature_fp(s_codeE, sizeof s_codeE);
-        uint64_t gate = spu_workload_fingerprint(s_codeE, sizeof s_codeE);
+        uint64_t sig = spu_fmod_signature_fp(s_codeR, sizeof s_codeR);
+        uint64_t gate = spu_workload_fingerprint(s_codeR, sizeof s_codeR);
         spu_fmod_register_plugin(SPU_RESOLVER_ONLY_IMAGE_ID, CODE_VA,
-                                 sizeof s_codeE, sig, gate, "reserved_ns");
+                                 sizeof s_codeR, sig, gate, "reserved_ns");
         spu_fmod_begin_register(SPU_RESOLVER_ONLY_IMAGE_ID);
         spu_fmod_register_function(ENTRY_NAT, lifted_good);
         uint32_t base = 0x33000;
-        stage(&ctx, SPU_RESOLVER_ONLY_IMAGE_ID, s_codeE, sizeof s_codeE, base, 1);
+        stage(&ctx, SPU_RESOLVER_ONLY_IMAGE_ID, s_codeR, sizeof s_codeR, base, 1);
         ck(spu_fmod_resolve(&ctx, base + ENTRY_NAT) == NULL,
            "runtime-namespace id (< 64) is refused even when its bytes match");
     }
@@ -423,6 +771,243 @@ int main(void)
         r = spu_fmod_dispatch(&ctx, pbase + ENTRY_NAT, &fn);
         ck(r == 0 && spu_fmod_plugin_disabled(68) == 1,
            "verify: disabled plugin stays on the interpreter");
+
+        /* Patch 39 replay: guest RAM changes after the reference GET (own
+         * later PUT / another host thread). The shadow replays the captured
+         * reference bytes, so the entry verifies instead of false-mismatching. */
+        {
+            uint32_t rbase = 0x2C000;
+            spu_context_init(&ctx, 0);
+            ctx.image_id = 4;
+            ctx.status = SPU_STATUS_RUNNING;
+            ctx.gpr[0]._u32[0] = gpr0;
+            stage(&ctx, 69, s_codeE, sizeof s_codeE, rbase, 1);
+            for (uint32_t i = 0; i < REPLAY_GET_SIZE; i++)
+                vm_base[REPLAY_GET_EA + i] = (uint8_t)(0x10u + i);
+            s_ref_sim = 1;
+            s_ref_get_lsa = rbase + REPLAY_GET_OFF;
+            s_ref_get_ea = REPLAY_GET_EA;
+            s_ref_get_size = REPLAY_GET_SIZE;
+            s_interp_gpr3 = 0x1111;
+            ctx.gpr[3]._u32[0] = 0xDEAD;
+            unsigned long long m0 = spu_fmod_counter(2), v0 = spu_fmod_counter(3);
+            spu_fmod_fn fn = NULL;
+            int rr = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+            s_ref_sim = 0;
+            ck(rr == 2 && ctx.gpr[3]._u32[0] == 0x1111,
+               "replay GET: reference result kept; shadow matches via captured bytes");
+            ck(spu_fmod_counter(2) == m0 && spu_fmod_counter(3) - v0 == 1,
+               "replay GET: verified with no false mismatch after guest RAM changed");
+            ck(spu_fmod_plugin_disabled(69) == 0, "replay GET: plugin stays enabled");
+            ck(vm_base[REPLAY_GET_EA] != 0x10u &&
+               ctx.ls[(rbase + REPLAY_GET_OFF) & SPU_LS_MASK] == 0x10u,
+               "replay GET: live guest changed (trap armed), LS holds reference bytes");
+        }
+
+        /* Negative control: the same replayed GET followed by a corrupted
+         * byte must still be detected and disable the plugin. */
+        {
+            uint32_t rbase = 0x2E000;
+            spu_context_init(&ctx, 0);
+            ctx.image_id = 4;
+            ctx.status = SPU_STATUS_RUNNING;
+            ctx.gpr[0]._u32[0] = gpr0;
+            stage(&ctx, 70, s_codeF, sizeof s_codeF, rbase, 1);
+            for (uint32_t i = 0; i < REPLAY_GET_SIZE; i++)
+                vm_base[REPLAY_GET_EA + i] = (uint8_t)(0x50u + i);
+            s_ref_sim = 1;
+            s_ref_get_lsa = rbase + REPLAY_GET_OFF;
+            s_ref_get_ea = REPLAY_GET_EA;
+            s_ref_get_size = REPLAY_GET_SIZE;
+            s_interp_gpr3 = 0x1111;
+            ctx.gpr[3]._u32[0] = 0xDEAD;
+            unsigned long long m0 = spu_fmod_counter(2), v0 = spu_fmod_counter(3);
+            spu_fmod_fn fn = NULL;
+            int rr = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+            s_ref_sim = 0;
+            ck(rr == 2 && ctx.gpr[3]._u32[0] == 0x1111,
+               "replay negative control: mismatch keeps the interpreter result");
+            ck(spu_fmod_counter(2) - m0 == 1 && spu_fmod_counter(3) == v0,
+               "replay negative control: corrupted replayed consumer is a mismatch");
+            ck(spu_fmod_plugin_disabled(70) == 1,
+               "replay negative control: corrupted plugin disabled permanently");
+        }
+
+        /* Patch 39 atomics: GETLLAR line and the reference PUTLLC success are
+         * replayed even though the guest line changes after the reference. */
+        {
+            uint32_t rbase = 0x32000;
+            spu_context_init(&ctx, 0);
+            ctx.image_id = 4;
+            ctx.status = SPU_STATUS_RUNNING;
+            ctx.gpr[0]._u32[0] = gpr0;
+            stage(&ctx, 71, s_codeG, sizeof s_codeG, rbase, 1);
+            for (uint32_t i = 0; i < MFC_ATOMIC_LINE; i++)
+                vm_base[ATOM_EA + i] = (uint8_t)(i * 3u + 1u);
+            s_ref_sim = 2;
+            s_ref_get_lsa = rbase + REPLAY_GET_OFF;
+            s_ref_get_ea = ATOM_EA;
+            s_ref_get_size = MFC_ATOMIC_LINE;
+            s_interp_gpr3 = 0x1111;
+            ctx.gpr[3]._u32[0] = 0xDEAD;
+            unsigned long long m0 = spu_fmod_counter(2), v0 = spu_fmod_counter(3);
+            spu_fmod_fn fn = NULL;
+            int rr = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+            s_ref_sim = 0;
+            ck(rr == 2 && ctx.gpr[3]._u32[0] == 0x1111,
+               "replay atomics: GETLLAR+PUTLLC sequence verifies via replay");
+            ck(spu_fmod_counter(2) == m0 && spu_fmod_counter(3) - v0 == 1,
+               "replay atomics: mirrored PUTLLC outcome avoids false mismatch");
+            ck(spu_fmod_plugin_disabled(71) == 0 && ctx.atomic_stat == 0,
+               "replay atomics: plugin enabled and reference success kept");
+            ck(vm_base[ATOM_EA] != 1u,
+               "replay atomics: guest line moved after reference commit (trap armed)");
+        }
+
+        /* Patch 39 blocker-2 negative controls: pairing guards reject
+         * adversarial GET sequences even with unchanged live guest RAM and
+         * identical final LS (no replay = live fallback exercises VirtualQuery
+         * via win32_compat on Linux). */
+        {
+            struct { int id; const char* name; int twoget; } cases[] = {
+                { 72, "extra GET", 0 },
+                { 73, "missing GET", 0 },
+                { 74, "wrong EA", 0 },
+                { 75, "wrong LSA", 0 },
+                { 76, "mis-sized GET", 0 },
+                { 77, "wrong tag", 0 },
+                { 78, "reordered GETs", 1 },
+            };
+            for (unsigned ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+                uint32_t rbase = 0x3C000 + (uint32_t)ci * 0x800u;
+                spu_context_init(&ctx, 0);
+                ctx.image_id = 4; ctx.status = SPU_STATUS_RUNNING;
+                ctx.gpr[0]._u32[0] = gpr0;
+                stage(&ctx, cases[ci].id, s_codeH[cases[ci].id - 72],
+                      sizeof s_codeH[0], rbase, 1);
+                for (uint32_t i = 0; i < REPLAY_GET_SIZE; i++) {
+                    uint8_t b = 0x5Au;   /* uniform so any shifted copy is identical */
+                    vm_base[REPLAY_GET_EA + i] = b;
+                    vm_base[REPLAY_GET_EA + 0x100 + i] = b;
+                    vm_base[REPLAY_GET_EA + 0x200 + i] = b;
+                    /* prefill destinations so even a wrong LSA/EA/size or
+                     * reorder leaves final LS bytes identical: only the
+                     * pairing guard/op-log compare can flag these cases. */
+                    ctx.ls[(rbase + REPLAY_GET_OFF + i) & SPU_LS_MASK] = b;
+                    ctx.ls[(rbase + REPLAY_GET_OFF + 0x10 + i) & SPU_LS_MASK] = b;
+                    ctx.ls[(rbase + REPLAY_GET_OFF + 0x20 + i) & SPU_LS_MASK] = b;
+                }
+                s_ref_get_lsa = rbase + REPLAY_GET_OFF;
+                s_ref_get_ea = REPLAY_GET_EA;
+                s_ref_get_size = REPLAY_GET_SIZE;
+                /* pre-stage the same MFC registers as the reference GET so a
+                 * missing GET differs only in the command log (mfc_count), not
+                 * in the ctx-staging state compare. */
+                ctx.mfc_lsa = s_ref_get_lsa;
+                ctx.mfc_eah = 0;
+                ctx.mfc_eal = s_ref_get_ea;
+                ctx.mfc_size = s_ref_get_size;
+                ctx.mfc_tag = 0;
+                s_get2_lsa[0] = rbase + REPLAY_GET_OFF;
+                s_get2_lsa[1] = rbase + REPLAY_GET_OFF + 0x20;
+                s_get2_ea[0] = REPLAY_GET_EA;
+                s_get2_ea[1] = REPLAY_GET_EA + 0x100;
+                s_ref_no_mutate = 1;
+                s_ref_sim = cases[ci].twoget ? 4 : 1;
+                s_interp_gpr3 = 0x1111;
+                ctx.gpr[3]._u32[0] = 0xDEAD;
+                unsigned long long m0 = spu_fmod_counter(2), v0 = spu_fmod_counter(3);
+                spu_fmod_fn fn = NULL;
+                int rr = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+                s_ref_sim = 0;
+                s_ref_no_mutate = 0;
+                char what[128];
+                snprintf(what, sizeof what, "pairing guard %s: MISMATCH", cases[ci].name);
+                ck(rr == 2 && spu_fmod_counter(2) - m0 == 1 &&
+                   spu_fmod_counter(3) == v0 && spu_fmod_plugin_disabled(cases[ci].id) == 1,
+                   what);
+            }
+        }
+
+        /* Patch 39: SPU_RdDec / SPU_RdEventStat replay via channel-sequence
+         * pairing (value/state replayed; extra/reordered reads fail), with a
+         * legitimate WrEventAck positive and the wrong-WrEventAck probe
+         * negative (round-2 blocker: pre-read state + wrch-log guard). */
+        {
+            struct { int id; const char* name; int mode; int expect_ok; } tcases[] = {
+                { 79, "legit WrEventAck + RdDec/EventStat replay", 3, 1 },
+                { 80, "extra RdDec read", 3, 0 },
+                { 81, "reordered RdDec/EventStat", 3, 0 },
+                { 82, "wrong WrEventAck(1) then RdEventStat", 5, 0 },
+                { 83, "pre-read state guard alone (direct event_status flip)", 5, 0 },
+                { 84, "evw log guard alone (extra non-pending ack)", 3, 0 },
+            };
+            for (unsigned ci = 0; ci < sizeof tcases / sizeof tcases[0]; ci++) {
+                uint32_t rbase = 0x34000 + (uint32_t)ci * 0x800u;
+                spu_context_init(&ctx, 0);
+                ctx.image_id = 4; ctx.status = SPU_STATUS_RUNNING;
+                ctx.gpr[0]._u32[0] = gpr0;
+                ctx.event_status = s_ref_event_init;
+                ctx.resv_valid = 0;
+                stage(&ctx, tcases[ci].id, s_codeH[7 + ci],
+                      sizeof s_codeH[0], rbase, 1);
+                s_ref_sim = tcases[ci].mode;
+                s_interp_gpr3 = 0x1111;
+                ctx.gpr[3]._u32[0] = 0xDEAD;
+                ctx.gpr[4]._u32[0] = 0xBEEF;
+                unsigned long long m0 = spu_fmod_counter(2), v0 = spu_fmod_counter(3);
+                spu_fmod_fn fn = NULL;
+                int rr = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+                s_ref_sim = 0;
+                if (tcases[ci].expect_ok) {
+                    ck(rr == 2 && ctx.gpr[3]._u32[0] == s_ref_dec_value &&
+                       ctx.gpr[4]._u32[0] == s_ref_evstat_value &&
+                       spu_fmod_counter(2) == m0 && spu_fmod_counter(3) - v0 == 1 &&
+                       spu_fmod_plugin_disabled(tcases[ci].id) == 0 &&
+                       ctx.event_status == s_ref_evstat_value,
+                       "RdDec/EventStat replay: legitimate ack + reference values reused (no false mismatch)");
+                } else {
+                    uint32_t want_g3 = tcases[ci].mode == 3 ? s_ref_dec_value : s_ref_event_init;
+                    char what[160];
+                    snprintf(what, sizeof what,
+                             "RdDec/EventStat negative control (%s): MISMATCH detected/disabled",
+                             tcases[ci].name);
+                    ck(rr == 2 && spu_fmod_counter(2) - m0 == 1 &&
+                       spu_fmod_counter(3) == v0 &&
+                       spu_fmod_plugin_disabled(tcases[ci].id) == 1 &&
+                       ctx.gpr[3]._u32[0] == want_g3, what);
+                }
+            }
+        }
+
+        /* Advisory: event-wrch log overflow (>64 acks on both passes) is
+         * inconclusive only: no mismatch, no verified increment, plugin stays
+         * enabled, verify slot refunded so the next call re-verifies. */
+        {
+            uint32_t rbase = 0x37800;
+            spu_context_init(&ctx, 0);
+            ctx.image_id = 4; ctx.status = SPU_STATUS_RUNNING;
+            ctx.gpr[0]._u32[0] = gpr0;
+            ctx.event_status = s_ref_event_init;
+            ctx.resv_valid = 0;
+            stage(&ctx, 85, s_codeH[13], sizeof s_codeH[0], rbase, 1);
+            s_ref_sim = 6;
+            ctx.gpr[3]._u32[0] = 0xDEAD;
+            unsigned long long m0 = spu_fmod_counter(2), v0 = spu_fmod_counter(3);
+            spu_fmod_fn fn = NULL;
+            int rr = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+            ck(rr == 2 && spu_fmod_counter(2) == m0 &&
+               spu_fmod_counter(3) == v0 && spu_fmod_plugin_disabled(85) == 0 &&
+               ctx.gpr[3]._u32[0] == s_ref_event_init,
+               "evw log overflow: inconclusive (no mismatch, not verified, plugin enabled)");
+            ctx.gpr[0]._u32[0] = gpr0;
+            ctx.gpr[3]._u32[0] = 0xDEAD;
+            int rr2 = spu_fmod_dispatch(&ctx, rbase + ENTRY_NAT, &fn);
+            s_ref_sim = 0;
+            ck(rr2 == 2 && spu_fmod_counter(2) == m0 &&
+               spu_fmod_counter(3) == v0 && spu_fmod_plugin_disabled(85) == 0,
+               "evw log overflow: verify slot refunded (re-verified inconclusively)");
+        }
     }
 
     /* 12. Knob accessors match the environment (read once, cached). */

@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -530,6 +530,28 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spursarg9.patch"
 # 42; 38 also edits spu_channels.c; hunks disjoint, regenerated against the
 # post-38 stack). See docs/PATCH_STACK.md.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuchan.patch"
+# SLOT 39: ps3recomp-lbp-fmodreplay -- FMOD self-check input replay
+# (applied AFTER patch 42 spuchan, i.e. 36 spufp -> 40 spufp2 ->
+# 34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 42 spuchan -> 39 fmodreplay; touches spu_fmod_lift.c/.h, spu_dma.h and
+# spu_channels.c). The PS3_FMOD_LIFT_VERIFY shadow now replays the exact GET
+# bytes the reference interpreter pass read post-transfer (incl. GETLLAR
+# lines) + the reference GETLLAR/PUTLLC atomic outcome, and records/replays
+# spu_rdch SPU_RdDec + SPU_RdEventStat time/host-state inputs with a
+# channel-sequence pairing guard (rdch_count / rdch@i mismatches), with
+# EventStat pre-read event/reservation state compared against the reference
+# plus WrEventAck/WrEventMask wrch log compare (evw_count/evw@i/rdch_state)
+# so a wrong ack cannot be erased by the post-state replay. Proven
+# case: image 65 GET bounce buffer (ls@0x258FD); image 70 is an SPU_RdDec
+# time-accumulator divergence (ls@0x2D101); image 86 (ls@0x27035, no DMA,
+# lifted==interp in random differentials) remains unexplained - the dump
+# knob PS3_FMOD_LIFT_DUMP=<N> prints pre-entry GPR args + first N differing
+# LS bytes on mismatch for the next real run. 128 KiB GET cap/overflow and
+# list-element GETs are inconclusive, never a mismatch; op-log compare also
+# fixes the old `!bad_reg` bug that hid mfc/rdch log diffs on a clean GPR
+# compare. Runtime only, off by default (PS3_FMOD_LIFT unset/0, VERIFY 0);
+# not in PATCH_HASH or VK_PATCH_HASH (no lifter/lifted output change, no
+# relift).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodreplay.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \

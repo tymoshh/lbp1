@@ -89,7 +89,9 @@ patchstack_patch_targets() {
 # Prints one SENTINEL FAIL line per missing marker; returns non-zero if any.
 # Slot 34 is tools/test_spu_fmod_lift.py + tools/test_spu_ls_writers.py plus
 # the spu_fmod_lift.c/context/interp/lifter patterns below (after the patch 32
-# spumon / 33 lsnoprobe ones).
+# spumon / 33 lsnoprobe ones). Slot 39 fmodreplay adds the GET-replay +
+# RdDec/EventStat channel-replay + dump-limit markers in spu_fmod_lift.c/.h,
+# spu_dma.h and spu_channels.c.
 patchstack_verify_sentinels() {
   local base="$1" fail=0 f fpath pat
   for f in libs/video/rsx_shader_cache.c \
@@ -211,7 +213,28 @@ patchstack_verify_sentinels() {
              "PS3_GPROF_TOP:runtime/diag/hostprof.c" \
              "hostprof_gprof_top:runtime/diag/hostprof.h" \
              "HOSTPROF_TOP_MAX 64:runtime/diag/hostprof.h" \
-             "hostprof_gprof_top:runtime/ppu/tests/boot_main.cpp"; do
+             "hostprof_gprof_top:runtime/ppu/tests/boot_main.cpp" \
+             "FMOD_VERIFY_REPLAY_MAX:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_get:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_atomic:runtime/spu/spu_fmod_lift.c" \
+             "replay_bad:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_get:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_verify_note_atomic:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_verify_note_get:runtime/spu/spu_dma.h" \
+             "spu_fmod_verify_note_atomic:runtime/spu/spu_channels.c" \
+             "FMOD_CH_LOG_MAX:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_rdch:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_rdch:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_verify_note_rdch:runtime/spu/spu_channels.c" \
+             "spu_fmod_verify_note_event_wrch:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_event_wrch:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_verify_note_event_wrch:runtime/spu/spu_channels.c" \
+             "pre_event_status:runtime/spu/spu_fmod_lift.c" \
+             "rdch_count:runtime/spu/spu_fmod_lift.c" \
+             "rdch_state:runtime/spu/spu_fmod_lift.c" \
+             "evw_count:runtime/spu/spu_fmod_lift.c" \
+             "bad_reg < 0:runtime/spu/spu_fmod_lift.c" \
+             "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
