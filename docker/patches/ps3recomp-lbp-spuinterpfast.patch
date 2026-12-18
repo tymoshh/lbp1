@@ -1,8 +1,20 @@
 diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
-index 8e9880e..479a0df 100644
+index 8e9880e..be97aaf 100644
 --- a/runtime/spu/spu_interp.c
 +++ b/runtime/spu/spu_interp.c
-@@ -99,6 +99,8 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
+@@ -11,6 +11,11 @@
+ #include "../diag/hostprof.h" /* PS3_HOSTPROF=1 [AUDIO] interp img+PC buckets */
+ #include <stdio.h>
+ #include <stdlib.h>
++#if defined(_WIN32)
++#include <windows.h>            /* FlsAlloc destructor for the per-thread decode cache */
++#else
++#include <pthread.h>            /* pthread_key destructor for the per-thread decode cache */
++#endif
+ 
+ /* Channel ABI (runtime/spu/spu_channels.c); the lifter emits these same protos
+  * into each generated spu_recomp.h — declared here to stay header-independent. */
+@@ -99,6 +104,8 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
  /* spu_lifted_lookup() is defined by spu_fn_registry.c (the single owner of the
   * lifted-function table + eviction). Declared in spu_interp.h. */
  
@@ -11,7 +23,7 @@ index 8e9880e..479a0df 100644
  /* ---- execute one instruction; returns 1 if the SPU stopped ---- */
  #define A   (ctx->gpr[d.ra])
  #define B   (ctx->gpr[d.rb])
-@@ -387,11 +389,759 @@ void spu_trace_dump(uint32_t at) {
+@@ -387,11 +394,792 @@ void spu_trace_dump(uint32_t at) {
      }
  }
  
@@ -43,21 +55,28 @@ index 8e9880e..479a0df 100644
 + *      keyed by (ctx, lsa, instruction word): the live word is re-fetched and
 + *      compared every step, so self-modifying code and DMA writes are honoured
 + *      exactly like a fresh decode (no invalidation hooks needed);
-+ *   2. the per-step "is this pc a lifted entry?" probe (spu_lifted_lookup) is
-+ *      cached the same way, with an epoch bumped on every entry/exit and after
-+ *      every channel instruction (the only points where registry/residency
-+ *      state can change during a run);
++ *   2. the per-step "is this pc a lifted entry?" probe stays EXACTLY like the
++ *      legacy loop: stop_lsa wins, otherwise spu_lifted_lookup(ctx, pc) is
++ *      called every step (no cached rejoin answer / epoch: a cached negative
++ *      could go stale on a registry/residency/image change, including from
++ *      another host thread, and a rejoin is an architectural handoff point);
 + *   3. the execute switch is inlined into the loop and dispatched with a
 + *      threaded computed-goto table (no per-step static call; one indirect
 + *      jump per instruction), with fast local-store quadword accessors valid
 + *      only while no LS probe/watchpoint is armed (checked once at run entry;
 + *      if anything is armed the legacy loop runs);
 + *   4. steps/status bookkeeping is kept identical.
++ * The decode cache is allocated lazily on the first fast-path entry of a host
++ * thread and freed by a thread-exit destructor (FLS on Windows, pthread key
++ * elsewhere), so detached per-job threads cannot leak it.  8192 entries x 32
++ * bytes = 256 KiB per LIVE interpreting thread; only the main/worker/audio
++ * threads that actually reach the fast loop hold one.
 + * Everything diagnostic that would change per-step output (YDKJ_SPU_TRACE/
 + * SPU_STEPCAP/YDKJ_CRI_GATE1TRACE, the LS probes, policy-mode WWS probes)
 + * falls back to the legacy loop so that output is byte-for-byte what it was.
 + * PS3_SPUJOB_PROF / PS3_HOSTPROF are per-entry hooks and are called at the
-+ * same exits (rejoin and stop) as the legacy loop, once per entry.
++ * same exits (rejoin, stop, and the stepcap exit) as the legacy loop, once per
++ * entry.
 + * ===========================================================================*/
 +#if defined(__GNUC__) || defined(__clang__)
 +#define SPU_INTERP_FAST_OK 1
@@ -74,16 +93,73 @@ index 8e9880e..479a0df 100644
 +    uint32_t word;              /* guest word, re-fetched and compared every step  */
 +    uint32_t tgt;
 +    int32_t  imm;
-+    uint32_t chk_epoch;         /* epoch of the cached rejoin-lookup answer        */
 +    uint16_t op;
 +    uint8_t  rt, ra, rb, rc, ch;
-+    uint8_t  lifted;            /* cached rejoin answer for chk_epoch              */
-+    uint8_t  chan_op;           /* wrch/rdch/rchcnt: bumps the epoch after running */
-+    uint8_t  pad;
++    uint8_t  pad;               /* 32 bytes: 8192 entries = 256 KiB per live thread */
 +} spu_icache_ent;
 +
++/* Per-thread decode cache, freed when the thread exits (B3).  The pointer
++ * itself is a fast TLS variable; a platform TLS-slot destructor owns the
++ * free so detached per-job OS threads cannot leak the 256 KiB cache.  The
++ * two counters are only for tests/diagnostics (allocated caches, live ones). */
++static int s_spu_ic_live;
++static int s_spu_ic_allocs;
 +static SPU_THREAD_LOCAL spu_icache_ent* s_spu_ic;
-+static SPU_THREAD_LOCAL uint32_t s_spu_ic_epoch;
++#if defined(_WIN32)
++static DWORD     s_spu_ic_fls = FLS_OUT_OF_INDEXES;
++static INIT_ONCE s_spu_ic_once = INIT_ONCE_STATIC_INIT;
++static void WINAPI spu_ic_thread_exit(PVOID p)
++{
++    if (!p) return;
++    free(p);
++    __atomic_sub_fetch(&s_spu_ic_live, 1, __ATOMIC_RELAXED);
++}
++static BOOL CALLBACK spu_ic_init_once(PINIT_ONCE once, PVOID param, PVOID* ctx)
++{
++    (void)once; (void)param; (void)ctx;
++    s_spu_ic_fls = FlsAlloc(spu_ic_thread_exit);
++    return TRUE;
++}
++static int spu_ic_tls_register(void* p)
++{
++    InitOnceExecuteOnce(&s_spu_ic_once, spu_ic_init_once, NULL, NULL);
++    if (s_spu_ic_fls == FLS_OUT_OF_INDEXES) return 0;
++    return FlsSetValue(s_spu_ic_fls, p) != 0;
++}
++#else
++static pthread_key_t  s_spu_ic_key;
++static pthread_once_t s_spu_ic_once = PTHREAD_ONCE_INIT;
++static int            s_spu_ic_key_ok;
++static void spu_ic_thread_exit(void* p)
++{
++    if (!p) return;
++    free(p);
++    __atomic_sub_fetch(&s_spu_ic_live, 1, __ATOMIC_RELAXED);
++}
++static void spu_ic_key_init(void)
++{
++    if (pthread_key_create(&s_spu_ic_key, spu_ic_thread_exit) == 0) s_spu_ic_key_ok = 1;
++}
++static int spu_ic_tls_register(void* p)
++{
++    pthread_once(&s_spu_ic_once, spu_ic_key_init);
++    if (!s_spu_ic_key_ok) return 0;
++    return pthread_setspecific(s_spu_ic_key, p) == 0;
++}
++#endif
++
++/* Lazily allocate + register this thread's decode cache.  NULL means fall back
++ * to the legacy loop (allocation or TLS-slot failure leaves no leak). */
++static spu_icache_ent* spu_ic_alloc_cache(void)
++{
++    spu_icache_ent* p = (spu_icache_ent*)calloc(SPU_IC_N, sizeof(spu_icache_ent));
++    if (!p) return NULL;
++    if (!spu_ic_tls_register(p)) { free(p); return NULL; }
++    s_spu_ic = p;
++    __atomic_add_fetch(&s_spu_ic_live, 1, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&s_spu_ic_allocs, 1, __ATOMIC_RELAXED);
++    return p;
++}
 +
 +/* Fast LS quadword accessors: identical masking and byte order to
 + * spu_ls_read128/write128 with every diagnostic probe provably disabled. */
@@ -164,15 +240,8 @@ index 8e9880e..479a0df 100644
 +    ctx->pc = pc;
 +    ctx->status = SPU_STATUS_RUNNING;
 +    uint64_t steps = 0;
-+    if (!s_spu_ic) {
-+        s_spu_ic = (spu_icache_ent*)calloc(SPU_IC_N, sizeof(spu_icache_ent));
-+        if (!s_spu_ic) return spu_interp_run_legacy(ctx, start_lsa, stop_lsa);
-+    }
-+    spu_icache_ent* const ic = s_spu_ic;
-+    uint32_t epoch = ++s_spu_ic_epoch;
-+    if (!epoch) epoch = ++s_spu_ic_epoch;
-+    int rejoin = ctx->image_id >= 0;
-+    uint32_t stop_at = (rejoin && stop_lsa) ? stop_lsa : 0xFFFFFFFFu;
++    spu_icache_ent* const ic = s_spu_ic ? s_spu_ic : spu_ic_alloc_cache();
++    if (!ic) return spu_interp_run_legacy(ctx, start_lsa, stop_lsa);
 +
 +#if defined(__clang__)
 +#pragma clang diagnostic push
@@ -405,15 +474,17 @@ index 8e9880e..479a0df 100644
 +                ctx->image_id = _save;
 +                pc = gpr[0]._u32[0] & SPU_LS_MASK;
 +                ctx->pc = pc;
-+                rejoin = ctx->image_id >= 0;
-+                stop_at = (rejoin && stop_lsa) ? stop_lsa : 0xFFFFFFFFu;
-+                if (++epoch == 0) epoch = 1;
 +                continue;
 +            }
 +        }
-+        /* Rejoin / drain-return point: checked BEFORE the instruction runs, like
-+         * the legacy loop (stop_lsa wins, so the lookup is skipped). */
-+        if (pc == stop_at) {
++        /* Rejoin the compiled fast path only for images that HAVE lifted
++         * functions (ctx->image_id >= 0); image_id < 0 = pure interpretation.
++         * Checked BEFORE the instruction runs, exactly like the legacy loop:
++         * the stop_lsa test wins, so spu_lifted_lookup is skipped there, and
++         * otherwise the lookup runs on every step (no cached answer). */
++        if (__builtin_expect(ctx->image_id >= 0, 1) &&
++            ((stop_lsa && pc == stop_lsa) ||
++             __builtin_expect(spu_lifted_lookup(ctx, pc) != NULL, 0))) {
 +            ctx->pc = pc;
 +            g_spu_interp_last_pc = pc;
 +            g_spu_interp_steps = steps;
@@ -421,6 +492,7 @@ index 8e9880e..479a0df 100644
 +            hostprof_interp_done(ctx->image_id, _hp_entry, steps);
 +            return pc;
 +        }
++        g_spu_interp_last_pc = pc;
 +
 +        /* Fetch + predecoded lookup.  The guest word is always re-read and
 +         * compared, so LS writes (stqd, DMA, PPU/raw SPU) are seen at once. */
@@ -436,17 +508,6 @@ index 8e9880e..479a0df 100644
 +            op = (spu_op)e->op;
 +            frt = e->rt; fra = e->ra; frb = e->rb; frc = e->rc; fch = e->ch;
 +            fimm = e->imm; ftgt = e->tgt;
-+            if (__builtin_expect(e->chk_epoch != epoch, 0)) {
-+                if (rejoin && __builtin_expect(spu_lifted_lookup(ctx, pc) != NULL, 0)) {
-+                    e->chk_epoch = epoch; e->lifted = 1; ctx->pc = pc;
-+                    g_spu_interp_last_pc = pc;
-+                    g_spu_interp_steps = steps;
-+                    if (spu_job_prof_enabled()) spu_job_prof_interp_steps(ctx->image_id, steps);
-+                    hostprof_interp_done(ctx->image_id, _hp_entry, steps);
-+                    return pc;
-+                }
-+                e->chk_epoch = epoch; e->lifted = 0;
-+            }
 +        } else {
 +            spu_ins dec;
 +            spu_decode1(insn, pc, &dec);
@@ -455,19 +516,7 @@ index 8e9880e..479a0df 100644
 +            e->owner = ctx; e->lsa = pc; e->word = insn; e->op = (uint16_t)op;
 +            e->rt = frt; e->ra = fra; e->rb = frb; e->rc = frc; e->ch = fch;
 +            e->imm = fimm; e->tgt = ftgt;
-+            e->chk_epoch = epoch; e->lifted = 0;
-+            e->chan_op = (uint8_t)(op == SPU_wrch || op == SPU_rdch || op == SPU_rchcnt);
-+            if (rejoin && __builtin_expect(spu_lifted_lookup(ctx, pc) != NULL, 0)) {
-+                e->lifted = 1; ctx->pc = pc;
-+                g_spu_interp_last_pc = pc;
-+                g_spu_interp_steps = steps;
-+                if (spu_job_prof_enabled()) spu_job_prof_interp_steps(ctx->image_id, steps);
-+                hostprof_interp_done(ctx->image_id, _hp_entry, steps);
-+                return pc;
-+            }
 +        }
-+        const uint8_t chan_op = e->chan_op;
-+        g_spu_interp_last_pc = pc;
 +        steps++;
 +        uint32_t next = (pc + 4) & 0x3FFFC;
 +        int stopped = 0;
@@ -711,12 +760,15 @@ index 8e9880e..479a0df 100644
 +                    : (op==SPU_hgt||op==SPU_hgti)   ? ((int32_t)a > (int32_t)rhs)
 +                    :                                     (a > rhs);      /* hlgt/hlgti */
 +            if (hit) { extern void spu_trace_dump(uint32_t); spu_trace_dump(pc);
-+                       ctx->pc = pc; ctx->stop_code = 0x1000; ctx->status = SPU_STATUS_STOPPED_BY_HALT; stopped = 1; goto L_done; }
++                       ctx->pc = pc; next = pc; ctx->stop_code = 0x1000; ctx->status = SPU_STATUS_STOPPED_BY_HALT; stopped = 1; goto L_done; }
 +            goto L_done; }
 +        L_default:
 +            fprintf(stderr, "[spu_interp] unimplemented op '%s' (0x%08X) at LS 0x%05X\n",
 +                    op < SPU_OP_COUNT ? spu_op_name[op] : "?", insn, pc);
-+            ctx->pc = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; stopped = 1; goto L_done;
++            /* Like spu_step's default case: halt with ctx->pc == pc (do NOT
++             * advance past the bad word; a stale stop_code==0x110 + pending
++             * event must service at the same pc, exactly as the legacy loop). */
++            ctx->pc = pc; next = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; stopped = 1; goto L_done;
 +
 +
 +    L_done:
@@ -731,20 +783,13 @@ index 8e9880e..479a0df 100644
 +                g_spu_pending_evt_valid = 0;
 +                ctx->status = SPU_STATUS_RUNNING;
 +                pc = next;
-+                rejoin = ctx->image_id >= 0;
-+                stop_at = (rejoin && stop_lsa) ? stop_lsa : 0xFFFFFFFFu;
-+                if (++epoch == 0) epoch = 1;
++                ctx->pc = pc;
 +                continue;
 +            }
 +            g_spu_interp_steps = steps;
 +            if (spu_job_prof_enabled()) spu_job_prof_interp_steps(ctx->image_id, steps);
 +            hostprof_interp_done(ctx->image_id, _hp_entry, steps);
 +            return ctx->stop_code;
-+        }
-+        if (__builtin_expect(chan_op != 0, 0)) {
-+            if (++epoch == 0) epoch = 1;
-+            rejoin = ctx->image_id >= 0;
-+            stop_at = (rejoin && stop_lsa) ? stop_lsa : 0xFFFFFFFFu;
 +        }
 +        pc = next;
 +        ctx->pc = next;
@@ -774,10 +819,10 @@ index 8e9880e..479a0df 100644
      ctx->status = SPU_STATUS_RUNNING;
 diff --git a/tools/test_spu_interp_fast.py b/tools/test_spu_interp_fast.py
 new file mode 100644
-index 0000000..828047a
+index 0000000..fec734b
 --- /dev/null
 +++ b/tools/test_spu_interp_fast.py
-@@ -0,0 +1,897 @@
+@@ -0,0 +1,1369 @@
 +#!/usr/bin/env python3
 +"""Bit-exact differential test of the fast SPU interpreter
 +(ps3recomp-lbp-spuinterpfast, PS3_SPU_INTERP_FAST).
@@ -785,21 +830,33 @@ index 0000000..828047a
 +Compiles the real patched runtime/spu/spu_interp.c twice (same source, global
 +symbols renamed per TU): the reference TU calls the unchanged legacy loop
 +(spu_interp_run_legacy / spu_step), the fast TU calls spu_interp_run_fast.
-+Deterministic corpus (fixed seed 0xC0FFEE, reduced exhaustive subset):
-+  * every decoded opcode form plus special/immediate-edge/random/invalid words
-+    over 4 fixed random architectural states (ints, +-0/denormal/extended/NaN
-+    floats, flags, irq, events, pc 0/0x100/0x1234/0x3FFFC, image_id 77/-1/3/0);
-+  * random multi-instruction programs (loads/stores/float/shuffles/forward
-+    branches/counted loops/channels);
-+  * self-modifying-code slot rewrite with a pre-warmed decode cache;
-+  * rejoin (lifted lookup), stop_lsa, wrch-epoch registry change, 0xA70 syscall
-+    and 0x110 stop-event service paths;
-+  * legacy dispatch equality on a program subset.
-+Compares 128 GPRs, all 256 KB LS, pc/status/stop_code, int_enable, irq_*,
-+event_*, srr0, image_id, rcv_evt, channel call log, step count and the
-+PS3_HOSTPROF per-entry exit-hook count.  No game data.
++The corpus is deterministic (fixed seeds) and includes the reviewer's random
++differential plus explicit regression phases (no game data):
++  * single: 24,824 instruction words x 25 random architectural states = 620,600
++    cases (all opcode forms, exhaustive i7/i8, edge i10/i16/i18, bin/bisl/
++    bisled E/D sweeps, channels, invalid .word, random words; ints, +-0/
++    denormal/extended/NaN floats, random flags/srr0/irq/events, varied pc and
++    image_id) plus a 79,000-case targeted sweep;
++  * programs: 5,000 random multi-instruction programs (branches, counted loops,
++    lq/st wraparound + unaligned, SMC islands + write-ahead stores, channels,
++    stop_lsa and lifted-entry variants, negative image_id, policy mode);
++  * B1 exact regression: run1 wrch;nop;stop then run2 at 0x04 with a lifted
++    entry there -> both return 0x04 in 0 steps (no cached negative rejoin);
++  * B2 exact regression: stale stop_code==0x110 + pending event + invalid op
++    -> both return 0x110 at pc 0 HALT after 2 steps;
++  * B3: 4 rounds x 32 threads each enter the fast interpreter and exit; the
++    per-thread decode cache must be freed at thread exit (live == 0, allocs ==
++    128);
++  * control/targeted: rejoin/stop_lsa, wrch registry/image changes, 0xA70
++    syscall, 0x110 service, hostprof/jobprof hook args+steps+counts (per entry,
++    not per step), legacy-name equality.
++Compares 128 GPRs, full 256 KB LS, pc/status/stop_code, int_enable, irq_*,
++event_*, srr0, image_id, rcv_evt, channel call log, step count and lookup/hook
++observations bit-for-bit.
 +"""
 +import os
++import random
++import struct
 +import subprocess
 +import sys
 +import tempfile
@@ -811,357 +868,407 @@ index 0000000..828047a
 +
 +ROOT = Path(__file__).resolve().parents[1]
 +SPU = ROOT / 'runtime/spu'
++TOOLS = ROOT / 'tools'
++sys.path.insert(0, str(TOOLS))
++import spu_disasm as D
 +
-+def gen_inputs(out_words, out_progs, tools_dir):
-+    import random
-+    sys.path.insert(0, str(tools_dir))
-+    import spu_disasm as D
++whole = {v: k for k, v in D.SPU_RR.items()}
++RRR = {v: k for k, v in D.RRR_TABLE.items()}
++RI10 = {v: k for k, v in D.RI10_TABLE.items()}
++RI16 = {v: k for k, v in D.RI16_TABLE.items()}
++RI18 = {v: k for k, v in D.RI18_TABLE.items()}
++RI7 = {0x078: "roti", 0x079: "rotmi", 0x07a: "rotmai", 0x07b: "shli",
++       0x07c: "rothi", 0x07d: "rothmi", 0x07e: "rotmahi", 0x07f: "shlhi",
++       0x1f4: "cbd", 0x1f5: "chd", 0x1f6: "cwd", 0x1f7: "cdd",
++       0x1f8: "rotqbii", 0x1f9: "rotqmbii", 0x1fb: "shlqbii",
++       0x1fc: "rotqbyi", 0x1fd: "rotqmbyi", 0x1ff: "shlqbyi"}
++RI7 = {v: k for k, v in RI7.items()}
++RI8 = {0x1d8: "cflts", 0x1d9: "cfltu", 0x1da: "csflt", 0x1db: "cuflt"}
++RI8 = {v: k for k, v in RI8.items()}
 +
-+    whole = {v: k for k, v in D.SPU_RR.items()}
-+    RRR = {v: k for k, v in D.RRR_TABLE.items()}
-+    RI10 = {v: k for k, v in D.RI10_TABLE.items()}
-+    RI16 = {v: k for k, v in D.RI16_TABLE.items()}
-+    RI18 = {v: k for k, v in D.RI18_TABLE.items()}
-+    RI7 = {0x078: "roti", 0x079: "rotmi", 0x07a: "rotmai", 0x07b: "shli",
-+           0x07c: "rothi", 0x07d: "rothmi", 0x07e: "rotmahi", 0x07f: "shlhi",
-+           0x1f4: "cbd", 0x1f5: "chd", 0x1f6: "cwd", 0x1f7: "cdd",
-+           0x1f8: "rotqbii", 0x1f9: "rotqmbii", 0x1fb: "shlqbii",
-+           0x1fc: "rotqbyi", 0x1fd: "rotqmbyi", 0x1ff: "shlqbyi"}
-+    RI7 = {v: k for k, v in RI7.items()}
-+    RI8 = {0x1d8: "cflts", 0x1d9: "cfltu", 0x1da: "csflt", 0x1db: "cuflt"}
-+    RI8 = {v: k for k, v in RI8.items()}
++def word(m, rt=0, ra=0, rb=0, rc=0, imm=0):
++    if m in RRR:
++        return (RRR[m] << 28) | ((rc & 127) << 21) | ((rb & 127) << 14) | ((ra & 127) << 7) | (rt & 127)
++    if m in RI18:
++        return (RI18[m] << 25) | ((imm & 0x3ffff) << 7) | (rt & 127)
++    if m in RI16:
++        return (RI16[m] << 23) | ((imm & 0xffff) << 7) | (rt & 127)
++    if m in RI10:
++        return (RI10[m] << 24) | ((imm & 0x3ff) << 14) | ((ra & 127) << 7) | (rt & 127)
++    if m in RI7:
++        return (RI7[m] << 21) | ((imm & 0x7f) << 14) | ((ra & 127) << 7) | (rt & 127)
++    if m in RI8:
++        return (RI8[m] << 21) | ((imm & 0xff) << 14) | ((ra & 127) << 7) | (rt & 127)
++    if m in whole:
++        return (whole[m] << 21) | ((rb & 127) << 14) | ((ra & 127) << 7) | (rt & 127)
++    raise KeyError(m)
 +
-+    def word(m, rt=0, ra=0, rb=0, rc=0, imm=0):
-+        if m in RRR:
-+            return (RRR[m] << 28) | ((rc & 127) << 21) | ((rb & 127) << 14) | ((ra & 127) << 7) | (rt & 127)
-+        if m in RI18:
-+            return (RI18[m] << 25) | ((imm & 0x3ffff) << 7) | (rt & 127)
-+        if m in RI16:
-+            return (RI16[m] << 23) | ((imm & 0xffff) << 7) | (rt & 127)
-+        if m in RI10:
-+            return (RI10[m] << 24) | ((imm & 0x3ff) << 14) | ((ra & 127) << 7) | (rt & 127)
-+        if m in RI7:
-+            return (RI7[m] << 21) | ((imm & 0x7f) << 14) | ((ra & 127) << 7) | (rt & 127)
-+        if m in RI8:
-+            return (RI8[m] << 21) | ((imm & 0xff) << 14) | ((ra & 127) << 7) | (rt & 127)
-+        if m in whole:
-+            return (whole[m] << 21) | ((rb & 127) << 14) | ((ra & 127) << 7) | (rt & 127)
-+        raise KeyError(m)
++def edges(bits):
++    mx = (1 << bits) - 1
++    return [0, 1, 2, mx, mx - 1, 1 << (bits - 1), (1 << (bits - 1)) - 1, (1 << (bits - 1)) + 1]
 +
-+    rng = random.Random(0xC0FFEE)
++STORE_MN = {'stqd', 'stqx', 'stqa', 'stqr'}
++
++def gen_single():
++    rng = random.Random(0x51ED51ED)
 +    mnems = sorted(set(list(whole) + list(RRR) + list(RI10) + list(RI16) + list(RI18) + list(RI7) + list(RI8) + ["rdch", "wrch", "rchcnt"]))
 +    single = []
-+    def edges(bits):
-+        mx = (1 << bits) - 1
-+        return [0, 1, 2, mx, mx - 1, 1 << (bits - 1), (1 << (bits - 1)) - 1, (1 << (bits - 1)) + 1]
++    def add(w):
++        mn = D.spu_decode(w).mnemonic
++        single.append((w & 0xFFFFFFFF, 1 if mn in STORE_MN else 0))
++    regpool = [0, 1, 2, 3, 5, 7, 8, 9, 15, 30, 31, 32, 42, 63, 64, 65, 67, 126, 127]
 +    for m in mnems:
 +        if m in ("rdch", "wrch", "rchcnt"):
 +            op = {"rdch": 0x00D, "wrch": 0x10D, "rchcnt": 0x00F}[m]
-+            for _ in range(40):
-+                ch = rng.choice(list(range(0, 32)) + list(range(32, 64)) + [64, 127])
++            for _ in range(80):
++                ch = rng.choice(list(range(0, 32)) + list(range(32, 64)) + [64, 96, 127])
 +                rt = rng.randint(0, 127); ra = rng.choice([ch, rng.randint(0, 127)])
-+                single.append((op << 21) | ((rng.randint(0, 127)) << 14) | ((ra & 127) << 7) | rt)
++                add((op << 21) | ((rng.randint(32, 95)) << 14) | ((ra & 127) << 7) | rt)
 +            continue
-+        # random register/immediate variants
-+        n = 48 if m not in ("stop", "stopd") else 24
-+        for k in range(n):
-+            def reg(): return rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 15, 31, 63, 64, 126, 127, rng.randint(0, 127)])
++        for _ in range(60):
++            def reg(): return rng.choice(regpool + [rng.randint(0, 127)])
 +            rt, ra, rb, rc = reg(), reg(), reg(), reg()
 +            if m in RRR: raw = word(m, rt=rt, ra=ra, rb=rb, rc=rc)
 +            elif m in RI18: raw = word(m, rt=rt, imm=rng.choice(edges(18) + [rng.randint(0, 0x3ffff)]))
 +            elif m in RI16: raw = word(m, rt=rt, imm=rng.choice(edges(16) + [rng.randint(0, 0xffff)]))
-+            elif m in RI10: raw = word(m, rt=rt, ra=ra, imm=rng.choice(edges(10) + [rng.randint(0, 0x3ff)]))
++            elif m in RI10: raw = word(m, rt=rt, ra=ra, imm=rng.choice(edges(10) + [rng.randint(-512, 511)]))
 +            elif m in RI7: raw = word(m, rt=rt, ra=ra, imm=rng.randint(0, 127))
 +            elif m in RI8: raw = word(m, rt=rt, ra=ra, imm=rng.randint(0, 255))
 +            else: raw = word(m, rt=rt, ra=ra, rb=rb)
-+            single.append(raw)
-+        # exhaustive immediate sweep for the small formats
++            add(raw)
++        # distinct-register variants (operand-role coverage)
++        for k in range(10):
++            rt, ra, rb, rc = 5, 6, 7, 8
++            if m in RRR: raw = word(m, rt=rt, ra=ra, rb=rb, rc=rc)
++            elif m in RI18: raw = word(m, rt=rt, imm=rng.choice(edges(18)))
++            elif m in RI16: raw = word(m, rt=rt, imm=rng.choice(edges(16)))
++            elif m in RI10: raw = word(m, rt=rt, ra=ra, imm=rng.choice(edges(10)))
++            elif m in RI7: raw = word(m, rt=rt, ra=ra, imm=rng.choice([0, 1, 7, 8, 15, 16, 63, 64, 127]))
++            elif m in RI8: raw = word(m, rt=rt, ra=ra, imm=rng.choice([0, 1, 31, 127, 128, 255]))
++            else: raw = word(m, rt=rt, ra=ra, rb=rb)
++            add(raw)
 +        if m in RI7:
 +            for imm in range(128):
-+                single.append(word(m, rt=rng.randint(0,127), ra=rng.randint(0,127), imm=imm))
++                add(word(m, rt=rng.randint(0, 127), ra=rng.randint(0, 127), imm=imm))
 +        if m in RI8:
 +            for imm in range(256):
-+                single.append(word(m, rt=rng.randint(0,127), ra=rng.randint(0,127), imm=imm))
++                add(word(m, rt=rng.randint(0, 127), ra=rng.randint(0, 127), imm=imm))
 +        if m in ("il", "ilh", "ilhu", "iohl", "br", "bra", "brsl", "brasl", "brz", "brnz", "brhz", "brhnz", "lqa", "stqa", "lqr", "stqr", "fsmbi"):
 +            for imm in edges(16):
-+                single.append(word(m, rt=rng.randint(0,127), imm=imm))
++                add(word(m, rt=rng.randint(0, 127), imm=imm))
 +        if m in ("bi", "bisl", "bisled"):
-+            # E/D bits sit in rb bits 4/5 (word bits 18/19); sweep them
-+            for rb in [0, 16, 32, 48, rng.randint(0, 127)]:
-+                single.append(word(m, rt=rng.randint(0,127), ra=rng.randint(0,127), rb=rb))
-+    # invalid words
-+    ninval = 0
-+    while ninval < 250:
++            for rb in range(128):
++                add(word(m, rt=rng.randint(0, 127), ra=rng.randint(0, 127), rb=rb))
++        if m in ("lqd", "stqd"):
++            for imm in edges(10):
++                add(word(m, rt=5, ra=6, imm=imm))
++    # invalid + raw random
++    ninv = 0
++    while ninv < 3000:
 +        w = rng.getrandbits(32)
 +        if D.spu_decode(w).mnemonic == ".word":
-+            single.append(w); ninval += 1
-+    # random raw words too (most decode valid)
-+    for _ in range(1000):
-+        single.append(rng.getrandbits(32))
++            add(w); ninv += 1
++    for _ in range(4000):
++        add(rng.getrandbits(32))
++    return single
 +
-+    with open(out_words, 'w') as f:
-+        f.write('/* generated by gen_diff_inputs.py */\n')
-+        f.write('static const uint32_t DIFF_SINGLE[] = {\n')
-+        for i in range(0, len(single), 12):
-+            f.write('  ' + ','.join('0x%08Xu' % w for w in single[i:i+12]) + ',\n')
-+        f.write('};\n')
-+        f.write('#define DIFF_SINGLE_N %d\n' % len(single))
++# ---------------- programs ----------------
++SAFE_REG_OPS = [
++    "ai","ahi","sfi","sfhi","andi","ori","xori","andhi","orhi","andbi","orbi","xorhi","xorbi",
++    "a","sf","ah","sfh","and","or","xor","nand","nor","andc","orc","eqv","cg","bg",
++    "mpy","mpyu","mpyh","mpys","mpyhh","mpyhhu","mpyhhau","mpyhhau",
++    "addx","sfx","cgx","bgx","ceq","cgt","clgt","clz","cntb","xswd","xshw","xsbh",
++    "fa","fs","fm","fceq","fcgt","fcmeq","fcmgt","frest","frsqest","fesd","frds","fi",
++    "selb","shufb","fma","fms","fnms","mpya","mpya",
++    "rot","shl","roth","shlh","rotm","rotma","rothm","rotmah",
++    "rotqby","rotqmby","shlqby","rotqbybi","rotqmbybi","shlqbybi",
++    "rotqbi","rotqmbi","shlqbi","orx","fsm","fsmh","fsmb","gb","gbh","gbb",
++    "cbx","chx","cwx","cdx","avgb","absdb","sumb","cgtb","ceqb","clgtb","ceqh","cgth","clgth",
++    "rotqbyi","rotqmbyi","shlqbyi","rotqbii","rotqmbii","shlqbii",
++    "roti","rotmi","rotmai","shli","rothi","rothmi","rotmahi","shlhi",
++    "cbd","chd","cwd","cdd","ceqbi","cgtbi","clgtbi","ceqhi","cgthi","clgthi",
++    "cflts","cfltu","csflt","cuflt","nop","lnop","sync","dsync","mfspr","mtspr","fscrwr","fscrrd",
++    "dftsv","dfa","dfs","dfm","dfma","dfms","dfnms","dfnma","dfceq","dfcgt","dfcmeq","dfcmgt",
++]
++SAFE_REG_OPS = [m for m in SAFE_REG_OPS if m in whole or m in RRR or m in RI10 or m in RI16 or m in RI7 or m in RI8]
++SAFE_REG_OPS = list(dict.fromkeys(SAFE_REG_OPS))
 +
-+    # ---- random terminating programs ----
-+    # Only ops that do not touch PC; addresses from r1=0x8000 (data area),
-+    # control flow: forward conditional skips + counted loops + final stop.
-+    safe_ops_rr = ["a","sf","ah","sfh","and","or","xor","nand","nor","andc","orc","eqv",
-+                   "cg","bg","ceq","cgt","clgt","fa","fs","fm","fceq","fcgt","fcmeq","fcmgt",
-+                   "rot","shl","roth","shlh","rotm","rotma","rotqby","rotqmby","shlqby",
-+                   "lqx","stqx","mpy","mpyu","mpyh","mg" if False else "mpys",
-+                   "addx","sfx","cgx","bgx","clz","xswd","xshw","cntb","xsbh",
-+                   "gb","gbh","gbb","fsm","fsmh","fsmb","orx","rotqbi","rotqmbi","shlqbi",
-+                   "cbx","chx","cwx","cdx","avgb","absdb","sumb","sumb" if False else "cgtb","ceqb","clgtb"]
-+    safe_ops_rrr = ["selb","shufb","fma","fms","fnms","mpya"]
-+    safe_ops_ri10 = ["ai","sfi","ahi","sfhi","andi","ori","orhi","orbi","andhi","andbi",
-+                     "xori","xorhi","xorbi","ceqi","cgti","clgti","mpyi","mpyui","lqd","stqd"]
-+    safe_ops_ri16 = ["il","ilh","ilhu","iohl","fsmbi"]
-+    safe_ops_ri7 = list(RI7.keys())
-+    safe_ops_ri8 = list(RI8.keys())
-+    safe_ops_single = ["nop","lnop","sync","dsync","mfspr","fscrrd","mtspr","fscrwr","hbr",
-+                       "frest","frsqest","fesd","frds","fi"]
++SPECIAL_REGS = {1, 2, 7, 64, 65, 66, 67}
 +
-+    def rand_reg(avoid=()):
++def is_rrr(m): return m in RRR
++
++def enc_safe(rng, m, dest=None):
++    if dest is None:
 +        while True:
-+            r = rng.randint(3, 127) if rng.random() < 0.9 else rng.choice([0, 1, 2])
-+            if r not in (1, 2) and r not in avoid:
-+                return r
++            dest = rng.randint(0, 127)
++            if dest not in SPECIAL_REGS: break
++    def src(): return rng.randint(0, 127)
++    if is_rrr(m):
++        return word(m, rt=src(), ra=src(), rb=src(), rc=dest)
++    if m in RI18:
++        return word(m, rt=dest, imm=rng.randint(0, 0x3ffff))
++    if m in RI16:
++        imm = rng.randint(-32768, 32767) if m == "il" else rng.randint(0, 0xffff)
++        return word(m, rt=dest, imm=imm)
++    if m in RI10:
++        imm = rng.randint(-512, 511)
++        if m in ("rotmi","rotmai","shli","rothmi","rotmahi","shlhi"):
++            imm &= 0x3ff
++        return word(m, rt=dest, ra=src(), imm=imm)
++    if m in RI7:
++        return word(m, rt=dest, ra=src(), imm=rng.randint(0, 127))
++    if m in RI8:
++        return word(m, rt=dest, ra=src(), imm=rng.randint(0, 255))
++    return word(m, rt=dest, ra=src(), rb=src())
 +
-+    def gen_op(allow_branch=True, allow_chan=True, addr_safe=True):
-+        c = rng.random()
-+        if allow_chan and c < 0.01:
-+            return word(rng.choice(["rdch","wrch","rchcnt"]), rt=rand_reg(), ra=rng.randint(0,31))
-+        if allow_branch and c < 0.06:
-+            # forward conditional branch over 1..4 words, condition register random
-+            rt = rand_reg()
-+            skip = rng.randint(0, 3)
-+            m = rng.choice(["brz","brnz","brhz","brhnz"])
-+            return ('BR', m, rt, skip)
-+        if c < 0.35:
-+            m = rng.choice(safe_ops_rr)
-+            if m in ("lqx","stqx"):
-+                if m == "stqx": m = "lqx"   # avoid random writes over the program itself
-+                return word(m, rt=rand_reg(), ra=1, rb=rand_reg())
-+            return word(m, rt=rand_reg(), ra=rand_reg(), rb=rand_reg())
-+        if c < 0.47:
-+            m = rng.choice(safe_ops_rrr); return word(m, rt=rand_reg(), ra=rand_reg(), rb=rand_reg(), rc=rand_reg())
-+        if c < 0.62:
-+            m = rng.choice(safe_ops_ri10)
-+            if m in ("lqd","stqd"):
-+                # 16-byte aligned offset in the data area 0x8000..0x1F000
-+                off = rng.randint(0, 0x1000)
-+                return word(m, rt=rand_reg(), ra=1, imm=off)
-+            return word(m, rt=rand_reg(), ra=rand_reg(), imm=rng.choice(edges(10)+[rng.randint(-512,511)]))
-+        if c < 0.72:
-+            m = rng.choice(safe_ops_ri16)
-+            imm = rng.randint(0, 0xFFFF)
-+            if m == "il": imm = rng.randint(-32768, 32767)
-+            return word(m, rt=rand_reg(), imm=imm)
-+        if c < 0.82:
-+            m = rng.choice(safe_ops_ri7); return word(m, rt=rand_reg(), ra=rand_reg(), imm=rng.randint(0,127))
-+        if c < 0.86:
-+            m = rng.choice(safe_ops_ri8); return word(m, rt=rand_reg(), ra=rand_reg(), imm=rng.randint(0,255))
-+        m = rng.choice(safe_ops_single)
-+        if m in ("mtspr","fscrwr","frest","frsqest","fesd","frds","fi"):
-+            return word(m, rt=rand_reg(), ra=rand_reg(), rb=rand_reg())
-+        if m == "hbr":
-+            return word(m, rt=rand_reg(), ra=rand_reg(), rb=rand_reg())
-+        return word(m, rt=rand_reg(), ra=rand_reg(), rb=rand_reg())
++def gen_program(rng, pid):
++    body = []
++    patches = []
++    def emit(w): body.append(w)
 +
-+    def gen_program(maxlen=96, smc=False):
-+        body = []
-+        # r1 = data base, r2 = loop counter set by templates
-+        body.append(word("ila", rt=1, imm=0x8000))
-+        n = rng.randint(24, maxlen)
-+        i = 0
-+        while i < n:
-+            r = rng.random()
-+            if r < 0.08:
-+                # counted loop: il r2, K; body...; ai r2,-1; brnz r2, back
-+                k = rng.randint(2, 6)
-+                body.append(word("il", rt=2, imm=k))
-+                loop_start = len(body)
-+                for _ in range(rng.randint(1, 6)):
-+                    op = gen_op(allow_branch=False, allow_chan=False)
-+                    if isinstance(op, tuple): op = word("nop")
-+                    body.append(op)
-+                body.append(word("ai", rt=2, ra=2, imm=-1))
-+                back = loop_start - len(body)
-+                body.append(word("brnz", rt=2, imm=back & 0xffff))
-+                i += 8
-+                continue
-+            op = gen_op()
-+            if isinstance(op, tuple):
-+                _, m, rt, skip = op
-+                # emit branch with placeholder; target after skip nops
-+                idx_branch = len(body)
-+                body.append(0)  # placeholder
-+                for _ in range(skip):
-+                    o2 = gen_op(allow_branch=False, allow_chan=False)
-+                    body.append(word("nop") if isinstance(o2, tuple) else o2)
-+                target = len(body)
-+                imm = (target - idx_branch) & 0xffff
-+                body[idx_branch] = word(m, rt=rt, imm=imm)
++    emit(word('ila', rt=1, imm=0x8000))
++    emit(word('ila', rt=66, imm=rng.randrange(0, 0x10001, 0x10)))
++    emit(word('ila', rt=67, imm=(rng.randrange(0x6000, 0xC001, 0x10) | rng.randint(0, 15))))
++    smc_count = 0
++    wa_count = 0
++
++    def emit_smc():
++        nonlocal patches
++        A = 0x2000 + (rng.randint(0, 15) * 0x80)
++        W1 = enc_safe(rng, rng.choice(SAFE_REG_OPS), dest=rng.choice([28, 29, 30, 31, 40, 41]))
++        W2 = enc_safe(rng, rng.choice(SAFE_REG_OPS), dest=rng.choice([28, 29, 30, 31, 40, 41]))
++        emit(word('ila', rt=65, imm=A))
++        emit(word('ilhu', rt=64, imm=(W1 >> 16) & 0xffff))
++        emit(word('iohl', rt=64, imm=W1 & 0xffff))
++        emit(word('stqd', rt=64, ra=65, imm=0))
++        cont1_idx = len(body) + 2
++        emit(word('ila', rt=7, imm=(cont1_idx * 4) & 0x3ffff))
++        emit(word('bra', imm=(A >> 2) & 0xffff))
++        emit(word('ilhu', rt=64, imm=(W2 >> 16) & 0xffff))
++        emit(word('iohl', rt=64, imm=W2 & 0xffff))
++        emit(word('stqd', rt=64, ra=65, imm=0))
++        cont2_idx = len(body) + 2
++        emit(word('ila', rt=7, imm=(cont2_idx * 4) & 0x3ffff))
++        emit(word('bra', imm=(A >> 2) & 0xffff))
++        patches += [(A, W1), (A + 4, W1), (A + 8, W1), (A + 12, W1),
++                    (A + 16, word('bi', ra=7))]
++
++    def emit_write_ahead():
++        nonlocal patches
++        while len(body) % 4 != 0:
++            emit(word('nop'))
++        blk_idx = len(body) + 4
++        A = blk_idx * 4
++        W = enc_safe(rng, rng.choice(SAFE_REG_OPS), dest=rng.choice([28, 29, 30, 31, 40, 41]))
++        emit(word('ila', rt=65, imm=A))
++        emit(word('ilhu', rt=64, imm=(W >> 16) & 0xffff))
++        emit(word('iohl', rt=64, imm=W & 0xffff))
++        emit(word('stqd', rt=64, ra=65, imm=0))
++        for _ in range(4):
++            emit(W)
++
++    # optional early SMC template
++    if rng.random() < 0.35:
++        emit_smc(); smc_count += 1
++
++    target_len = rng.randint(22, 80)
++    while len(body) < target_len:
++        r = rng.random()
++        if r < 0.09:
++            # counted loop
++            K = rng.randint(2, 6)
++            emit(word('il', rt=2, imm=K))
++            loop_start = len(body)
++            for _ in range(rng.randint(1, 6)):
++                if rng.random() < 0.12:
++                    emit(word('lqx', rt=rng.randint(3, 63), ra=1, rb=66))
++                elif rng.random() < 0.12:
++                    emit(word('lqd', rt=rng.randint(3, 63), ra=67, imm=rng.randint(-20, 20)))
++                else:
++                    emit(enc_safe(rng, rng.choice(SAFE_REG_OPS)))
++            emit(word('ai', rt=2, ra=2, imm=-1))
++            delta = loop_start - len(body)
++            emit(word('brnz', rt=2, imm=delta & 0xffff))
++        elif r < 0.21:
++            # forward conditional branch over 0..4 instructions
++            cond = rng.randint(3, 127)
++            while cond in (7, 64, 65, 66, 67): cond = rng.randint(3, 127)
++            skip = rng.randint(0, 4)
++            m = rng.choice(["brz", "brnz", "brhz", "brhnz"])
++            emit(word(m, rt=cond, imm=1 + skip))
++            for _ in range(skip):
++                emit(enc_safe(rng, rng.choice(SAFE_REG_OPS)))
++        elif r < 0.28 and smc_count < 2:
++            emit_smc(); smc_count += 1
++        elif r < 0.34 and wa_count < 2:
++            emit_write_ahead(); wa_count += 1
++        elif r < 0.37:
++            # lqx/stqx data access
++            if rng.random() < 0.5:
++                emit(word('lqx', rt=rng.randint(3, 63), ra=1, rb=66))
 +            else:
-+                body.append(op)
-+            i += 1
-+        body.append(word("stop", rt=rng.randint(0, 0x3fff)))
-+        return body
++                emit(word('stqx', rt=rng.randint(3, 63), ra=1, rb=66))
++        elif r < 0.42:
++            # lqd/stqd data access
++            ra = 67
++            imm = rng.randint(-30, 30)
++            if rng.random() < 0.5:
++                emit(word('lqd', rt=rng.randint(3, 63), ra=ra, imm=imm))
++            else:
++                emit(word('stqd', rt=rng.randint(3, 63), ra=ra, imm=imm))
++        elif r < 0.45:
++            # channel ops
++            c = rng.random()
++            if c < 0.4:
++                emit(word('rdch', rt=rng.randint(3, 63), ra=rng.randint(0, 31)))
++            elif c < 0.8:
++                emit(word('wrch', rt=rng.randint(3, 63), ra=rng.randint(0, 31)))
++            else:
++                emit(word('rchcnt', rt=rng.randint(3, 63), ra=rng.randint(0, 31)))
++        else:
++            emit(enc_safe(rng, rng.choice(SAFE_REG_OPS)))
 +
-+    progs = []
-+    for k in range(400):
-+        progs.append(gen_program())
-+    # dedicated SMC templates (16-byte aligned slot at LS 0x1000):
-+    def smc_template_slot(w):
-+        # slot occupies LS 0x1000..0x100f: four copies of the same instruction
-+        return [w]
++    emit(word('stop', rt=rng.randint(0, 0x3fff)))
++    # trim to make sure program < 0x1800 bytes (no island/code collision)
++    if len(body) * 4 >= 0x1E00:
++        body = body[:0x1E00 // 4]
++        body[-1] = word('stop', rt=rng.randint(0, 0x3fff))
++        patches = [p for p in patches if p[0] >= 0x2000]
++    n = len(body)
++    img = -1 if pid % 7 == 0 else (3 if pid % 11 == 0 else 77)
++    policy = 1 if (pid % 17 == 0 and img == 3) else 0
++    stop_lsa = 0
++    if rng.random() < 0.34 and n > 2:
++        idx = rng.randint(1, n - 1)
++        stop_lsa = idx * 4
++    lifted = 0xFFFFFFFF
++    if rng.random() < 0.22 and n > 2:
++        idx = rng.randint(1, n - 1)
++        lifted = idx * 4
++    return body, patches, img, policy, stop_lsa, lifted
 +
-+    W1 = word("ai", rt=3, ra=3, imm=5)
-+    W2 = word("ai", rt=3, ra=3, imm=7)
-+    RET = word("bi", ra=7)   # branch to $r7 (word 0 preferred)
-+    with open(out_progs, 'w') as f:
-+        f.write('/* generated by gen_diff_inputs.py */\n')
-+        f.write('typedef struct { const uint32_t* w; int n; } diff_prog;\n')
-+        for pi, p in enumerate(progs):
-+            f.write('static const uint32_t DP%d[] = {' % pi)
-+            f.write(','.join('0x%08Xu' % x for x in p))
-+            f.write('};\n')
-+        f.write('static const diff_prog DIFF_PROGS[] = {\n')
-+        for pi, p in enumerate(progs):
-+            f.write('  { DP%d, %d },\n' % (pi, len(p)))
-+        f.write('};\n#define DIFF_PROGS_N %d\n' % len(progs))
-+        # SMC template slots
-+        p = []
-+        p.append(word("ila", rt=21, imm=0x1000))               # 0x00
-+        p.append(word("ilhu", rt=20, imm=(W1 >> 16) & 0xffff)) # 0x04
-+        p.append(word("iohl", rt=20, imm=W1 & 0xffff))         # 0x08
-+        p.append(word("stqd", rt=20, ra=21, imm=0))            # 0x0c slot = W1 x4
-+        p.append(word("ila", rt=7, imm=0x24))                  # 0x10
-+        p.append(word("bra", imm=(0x1000 >> 2) & 0xffff))      # 0x14
-+        p.append(word("nop"))                                  # 0x18
-+        p.append(word("nop"))                                  # 0x1c
-+        p.append(word("nop"))                                  # 0x20
-+        p.append(word("ilhu", rt=20, imm=(W2 >> 16) & 0xffff)) # 0x24
-+        p.append(word("iohl", rt=20, imm=W2 & 0xffff))         # 0x28
-+        p.append(word("stqd", rt=20, ra=21, imm=0))            # 0x2c slot = W2 x4
-+        p.append(word("ila", rt=7, imm=0x40))                  # 0x30
-+        p.append(word("bra", imm=(0x1000 >> 2) & 0xffff))      # 0x34
-+        p.append(word("nop"))                                  # 0x38
-+        p.append(word("nop"))                                  # 0x3c
-+        p.append(word("stop", rt=0x66))                        # 0x40
-+        assert len(p) == 17
-+        f.write('static const uint32_t DIFF_SMC_PROG[] = {' + ','.join('0x%08Xu' % x for x in p) + '};\n')
-+        f.write('#define DIFF_SMC_PROG_N %d\n' % len(p))
-+        f.write('static const uint32_t DIFF_SMC_SLOTW1 = 0x%08Xu, DIFF_SMC_SLOTW2 = 0x%08Xu;\n' % (W1, W2))
-+        f.write('static const uint32_t DIFF_SMC_SLOTRET = 0x%08Xu;\n' % RET)
-+    print('single words:', len(single), 'programs:', len(progs), file=sys.stderr)
 +
++def write_inputs(out_dir):
++    single = gen_single()
++    with open(out_dir / 'single.bin', 'wb') as f:
++        f.write(struct.pack('<I', len(single)))
++        for w, fl in single:
++            f.write(struct.pack('<II', w, fl))
++    print('single words:', len(single))
++    rng = random.Random(0xA11CE5EED)
++    nprogs = 5000
++    with open(out_dir / 'progs.bin', 'wb') as f:
++        f.write(struct.pack('<I', nprogs))
++        for pid in range(nprogs):
++            body, patches, img, policy, stop_lsa, lifted = gen_program(rng, pid)
++            f.write(struct.pack('<IIIIII', len(body), img & 0xffffffff, policy, stop_lsa,
++                                lifted & 0xffffffff, len(patches)))
++            f.write(struct.pack('<%dI' % len(body), *body))
++            if patches:
++                f.write(struct.pack('<%dI' % len(patches), *[a for a, w in patches]))
++                f.write(struct.pack('<%dI' % len(patches), *[(w & 0xffffffff) for a, w in patches]))
++    print('programs:', nprogs)
 +
 +HARNESS = r'''
-+/* Old-vs-new SPU interpreter differential test (scratch prototype).
-+ * Compares the legacy spu_step()/spu_interp_run_until() with the fast
-+ * interpreter bit-for-bit on:
-+ *   - every decoded opcode form plus random/invalid words, over random
-+ *     register files (ints, float specials, extended range, zeros), random
-+ *     architectural flags and pc positions (single-instruction compare);
-+ *   - 1500 random multi-instruction programs (loads/stores/float/branches/
-+ *     counted loops/channels) run to completion;
-+ *   - self-modifying code (icache invalidation);
-+ *   - rejoin (spu_lifted_lookup) / stop_lsa / channel-epoch / 0xA70 syscall /
-+ *     0x110 stop-event paths.
-+ */
++/* Independent differential review harness for ps3recomp-lbp-spuinterpfast.
++ * Compares legacy (spu_step / spu_interp_run_legacy) vs fast
++ * (spu_interp_run_fast) full architectural state over:
++ *   A: ~500k random single-instruction cases (random states/LS/pc/regs)
++ *   B: 5000 random multi-instruction programs (branches, loops, SMC stores)
++ *   C: explicit control-flow / rejoin / epoch / syscall / 0x110 tests
++ *   D: targeted exhaustive operand-role and float/shufb sweeps
++ * No game data.  */
 +#include "spu_context.h"
 +#include "spu_interp.h"
++#include <stddef.h>
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <pthread.h>
 +
-+/* ---- implementation wrappers (diff_old.c / diff_new.c) ---- */
-+int test_old_step(spu_context* c);
-+uint32_t test_old_run(spu_context* c, uint32_t s, uint32_t stop);
-+uint64_t test_old_steps(void);
-+void test_old_set_pending(uint32_t a, uint32_t b, uint32_t c);
-+int test_old_pending_valid(void);
-+uint32_t test_new_run_fast(spu_context* c, uint32_t s, uint32_t stop);
-+uint32_t test_new_run_legacy(spu_context* c, uint32_t s, uint32_t stop);
-+uint64_t test_new_steps(void);
-+void test_new_set_pending(uint32_t a, uint32_t b, uint32_t c);
-+int test_new_pending_valid(void);
++/* wrappers from the two TUs (each includes runtime/spu/spu_interp.c) */
++int      t_old_step(spu_context* c);
++uint32_t t_old_run(spu_context* c, uint32_t s, uint32_t stop);
++uint64_t t_old_steps(void);
++uint32_t t_old_last_pc(void);
++void     t_old_set_pending(uint32_t a, uint32_t b, uint32_t cc);
++void     t_old_clear_pending(void);
++uint32_t t_new_fast(spu_context* c, uint32_t s, uint32_t stop);
++uint32_t t_new_run(spu_context* c, uint32_t s, uint32_t stop);
++uint64_t t_new_steps(void);
++uint32_t t_new_last_pc(void);
++void     t_new_set_pending(uint32_t a, uint32_t b, uint32_t cc);
++void     t_new_clear_pending(void);
++int      t_new_live_caches(void);
++int      t_new_alloc_total(void);
 +
-+/* ---- stub runtime surface (shared by both TUs) ---- */
++/* ---- runtime stubs shared by both TUs ---- */
 +int g_spu_ls_watch_n = -1;
-+void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)l;(void)w;(void)p;(void)pc;(void)lr; }
-+int spu_job_prof_enabled(void) { return 0; }
-+void spu_job_prof_interp_steps(int image_id, uint64_t steps) { (void)image_id; (void)steps; }
-+/* ps3recomp-lbp-spuinterpfast: hostprof per-entry exit hook must be called the same way. */
-+static int g_hp_done_calls;
-+void hostprof_interp_done(int image_id, uint32_t entry_pc, uint64_t steps) { (void)image_id; (void)entry_pc; (void)steps; g_hp_done_calls++; }
++void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) {
++    (void)l;(void)w;(void)p;(void)pc;(void)lr;
++}
++static int g_jp_enabled;
++int spu_job_prof_enabled(void) { return g_jp_enabled; }
++
++struct prof_call { int img; uint64_t steps; };
++static struct prof_call g_jp[32]; static int g_jp_n;
++void spu_job_prof_interp_steps(int image_id, uint64_t steps) {
++    if (g_jp_n < 32) { g_jp[g_jp_n].img = image_id; g_jp[g_jp_n].steps = steps; }
++    g_jp_n++;
++}
++
++struct hp_call { int img; uint32_t entry; uint64_t steps; };
++static struct hp_call g_hp[32]; static int g_hp_n;
++void hostprof_interp_done(int image_id, uint32_t entry_pc, uint64_t steps) {
++    if (g_hp_n < 32) { g_hp[g_hp_n].img = image_id; g_hp[g_hp_n].entry = entry_pc; g_hp[g_hp_n].steps = steps; }
++    g_hp_n++;
++}
 +
 +struct ch_call { int op; uint32_t ch; u128 val; };
-+static struct ch_call g_ch[16]; static int g_ch_n;
++static struct ch_call g_ch[256]; static int g_ch_n;
 +static u128 g_rdch_val; static uint32_t g_rchcnt_val;
-+static void ch_reset(void) { g_ch_n = 0; }
++static void (*g_on_wrch)(spu_context*) = 0;
++static uint32_t g_wrch_add;
++static int g_wrch_new_img = -1000;
++static int g_wrch_disable;
 +u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c;
-+    if (g_ch_n < 16) { g_ch[g_ch_n].op = 1; g_ch[g_ch_n].ch = ch; memset(&g_ch[g_ch_n].val, 0, sizeof(u128)); }
++    if (g_ch_n < 256) { g_ch[g_ch_n].op = 1; g_ch[g_ch_n].ch = ch; memset(&g_ch[g_ch_n].val, 0, sizeof(u128)); }
 +    g_ch_n++; return g_rdch_val; }
-+void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c;
-+    if (g_ch_n < 16) { g_ch[g_ch_n].op = 2; g_ch[g_ch_n].ch = ch; g_ch[g_ch_n].val = v; }
++void spu_wrch(spu_context* c, uint32_t ch, u128 v) {
++    if (g_ch_n < 256) { g_ch[g_ch_n].op = 2; g_ch[g_ch_n].ch = ch; g_ch[g_ch_n].val = v; }
 +    g_ch_n++;
-+    extern void on_wrch_hook(void); on_wrch_hook(); }
++    if (g_on_wrch) g_on_wrch(c);
++}
 +uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c;
-+    if (g_ch_n < 16) { g_ch[g_ch_n].op = 3; g_ch[g_ch_n].ch = ch; memset(&g_ch[g_ch_n].val, 0, sizeof(u128)); }
++    if (g_ch_n < 256) { g_ch[g_ch_n].op = 3; g_ch[g_ch_n].ch = ch; memset(&g_ch[g_ch_n].val, 0, sizeof(u128)); }
 +    g_ch_n++; return g_rchcnt_val; }
 +
-+/* configurable lifted-entry registry for the rejoin probe */
-+static uint32_t g_lifted[8]; static int g_lifted_n;
-+static int g_lookup_calls;
++static uint32_t g_lifted[16]; static int g_lifted_n; static int g_lift_img = -1;
++static uint64_t g_lookup_calls;
 +static void fake_lifted(spu_context* c) { (void)c; }
 +spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t lsa) {
-+    (void)c; g_lookup_calls++;
-+    for (int i = 0; i < g_lifted_n; i++) if (g_lifted[i] == (lsa & 0x3FFFF)) return fake_lifted;
++    g_lookup_calls++;
++    for (int i = 0; i < g_lifted_n; i++)
++        if (g_lifted[i] == (lsa & 0x3FFFF) && (g_lift_img < 0 || c->image_id == g_lift_img))
++            return fake_lifted;
 +    return 0;
 +}
-+/* optional side effect from wrch: register a lifted address mid-run */
-+static int g_wrch_add_lifted = -1;
-+void on_wrch_hook(void) {
-+    if (g_wrch_add_lifted >= 0) { g_lifted[g_lifted_n++] = (uint32_t)g_wrch_add_lifted; g_wrch_add_lifted = -1; }
-+}
-+static int g_syscall_calls;
++
++static int g_sys_calls; static uint32_t g_sys_r0_a = 0x40, g_sys_r0_b = 0x44;
 +void spu_spurs_taskset_syscall(spu_context* c) {
-+    g_syscall_calls++;
-+    /* observable state change + continue at a fixed LS address */
++    g_sys_calls++;
 +    c->gpr[40]._u32[0] += 0x100;
-+    c->gpr[0]._u32[0] = g_syscall_calls & 1 ? 0x40 : 0x44;
-+}
-+/* weak gates from spu_context.h are included by the TUs; silence them */
-+extern int g_spu_ls_probe, g_spu_smc_watch, g_wws_code_probe, g_wws_read_probe;
-+
-+#include "diff_inputs.h"
-+#include "diff_programs.h"
-+
-+static spu_context g_old, g_new;
-+static int g_fail;
-+static const char* g_phase;
-+
-+static uint32_t rd32(const uint8_t* p) {
-+    return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
-+}
-+static void wr32(uint8_t* p, uint32_t w) {
-+    p[0]=(uint8_t)(w>>24); p[1]=(uint8_t)(w>>16); p[2]=(uint8_t)(w>>8); p[3]=(uint8_t)w;
++    c->gpr[0]._u32[0] = (g_sys_calls & 1) ? g_sys_r0_a : g_sys_r0_b;
 +}
 +
++/* ---- deterministic PRNG ---- */
 +static uint64_t rng_state;
 +static uint32_t rnd(void) {
 +    uint64_t x = rng_state;
-+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
++    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
 +    rng_state = x;
-+    return (uint32_t)(x >> 16);
++    return (uint32_t)((x * 0x2545F4914F6CDD1Dull) >> 32);
 +}
 +static void seed_rng(uint64_t s) { rng_state = s ? s : 0x9E3779B97F4A7C15ull; }
 +
@@ -1170,6 +1277,13 @@ index 0000000..828047a
 +    0x3F800000u, 0xBF800000u, 0x40490FDBu, 0x7FC00001u, 0x7FFFFFFEu,
 +    0xFFFFFFFFu, 0x0000FFFFu, 0x00010000u, 0x7F7FFFFFu, 0x00800000u,
 +    0x34000000u, 0xC0000000u, 0x12345678u, 0xDEADBEEFu, 0x80000001u,
++    0x7F000000u, 0x807FFFFFu, 0x3FC00000u, 0x7FA00000u, 0xFF800000u,
++};
++static const uint32_t PTRS[] = {
++    0x00000000u, 0x00000004u, 0x00000010u, 0x0003FFF0u, 0x0003FFF4u,
++    0x0003FFFCu, 0x0003FFFFu, 0x00040000u, 0x00010000u, 0x00010010u,
++    0xFFFFFFF0u, 0xFFFFFFFCu, 0xFFFFFFE3u, 0xFFFF0000u, 0x00008000u,
++    0x00008003u, 0x0002FFF8u, 0x7FFFFFF0u,
 +};
 +static uint32_t rnd_word(void) {
 +    uint32_t r = rnd();
@@ -1177,436 +1291,838 @@ index 0000000..828047a
 +    return rnd();
 +}
 +
-+/* Fill the common initial state identically into both contexts (deterministic
-+ * from seed).  LS is NOT touched here. */
-+static void fill_state(spu_context* c, uint64_t seed, int image_id, int policy_mode) {
++/* ---- contexts ---- */
++static spu_context ctx_old, ctx_new;
++static uint8_t* ls_old;
++static uint8_t* ls_new;
++static uint8_t ls_base[SPU_LS_SIZE];
++static uint8_t* ls_zero;
++static int g_dirty_ls;
++
++#define OFF_LS ((size_t)offsetof(spu_context, ls_store))
++#define TAIL_OFF (OFF_LS + SPU_LS_SIZE)
++#define TAIL_LEN (sizeof(spu_context) - TAIL_OFF)
++
++static void ctx_struct_zero(spu_context* c) {
++    memset(c, 0, OFF_LS);
++    memset((char*)c + TAIL_OFF, 0, TAIL_LEN);
++}
++
++static void apply_state(spu_context* c, uint64_t seed, int image_id, int policy) {
++    uint8_t* buf = c->ls;
++    ctx_struct_zero(c);
++    c->ls = buf;
 +    seed_rng(seed ^ 0xA5A5A5A5A5A5A5A5ull);
-+    for (int i = 0; i < 128; i++) for (int j = 0; j < 4; j++) c->gpr[i]._u32[j] = rnd_word();
++    for (int i = 0; i < 128; i++)
++        for (int j = 0; j < 4; j++) c->gpr[i]._u32[j] = rnd_word();
++    /* inject pointer-ish values into some preferred slots (wraparound/unaligned) */
++    for (int k = 0; k < 10; k++) {
++        int i = (int)(rnd() & 127);
++        c->gpr[i]._u32[0] = PTRS[rnd() % (sizeof PTRS / sizeof PTRS[0])];
++    }
 +    c->int_enable = rnd() & 1;
 +    c->event_status = rnd();
 +    c->event_mask = rnd();
 +    c->srr0 = rnd() & 0x3FFFC;
 +    c->irq_saved = rnd() & 1;
 +    c->irq_resume_pc = rnd() & 0x3FFFC;
-+    for (int i = 0; i < 128; i++) for (int j = 0; j < 4; j++) c->irq_gpr[i]._u32[j] = rnd_word();
++    for (int i = 0; i < 128; i++)
++        for (int j = 0; j < 4; j++) c->irq_gpr[i]._u32[j] = rnd_word();
 +    c->status = SPU_STATUS_RUNNING;
 +    c->stop_code = rnd() & 0x3FFF;
 +    c->image_id = image_id;
-+    c->policy_mode = policy_mode;
++    c->policy_mode = policy;
 +    c->pc = 0;
 +    c->resident_ovl = 0;
 +    c->resident_task = 0;
 +    memset(c->resident_code, 0, sizeof c->resident_code);
-+    memset(&c->rcv_evt, 0, sizeof c->rcv_evt);
++    memset(c->rcv_evt, 0, sizeof c->rcv_evt);
 +    c->rcv_evt_n = 0; c->rcv_evt_i = 0;
++    c->host_depth = 0;
 +}
 +
-+static void init_ctx(spu_context* c) {
-+    memset(c, 0, sizeof *c);
-+    c->ls = c->ls_store;
++static uint32_t rd32(const uint8_t* p) {
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++static void wr32(uint8_t* p, uint32_t w) {
++    p[0] = (uint8_t)(w >> 24); p[1] = (uint8_t)(w >> 16);
++    p[2] = (uint8_t)(w >> 8);  p[3] = (uint8_t)w;
 +}
 +
-+/* ---- comparison helpers ---- */
-+static int failf(const char* what, uint64_t idx) {
-+    if (g_fail < 25)
-+        fprintf(stderr, "MISMATCH [%s] case %llu: %s\n", g_phase, (unsigned long long)idx, what);
++/* ---- captured results ---- */
++typedef struct {
++    uint32_t ret;
++    uint64_t steps;
++    uint32_t last_pc;
++    int hp_n; struct hp_call hp[32];
++    int jp_n; struct prof_call jp[32];
++    int ch_n; struct ch_call ch[256];
++    int sys_calls;
++} runres_t;
++
++typedef struct {
++    u128 gpr[128];
++    u128 irq_gpr[128];
++    uint32_t pc, status, stop_code, int_enable, event_status, event_mask, srr0, irq_resume_pc;
++    int irq_saved, image_id, policy_mode, host_depth;
++    uint32_t rcv_evt[4];
++    int rcv_evt_n, rcv_evt_i;
++} snap_t;
++
++static void take_snap(const spu_context* c, snap_t* s) {
++    memcpy(s->gpr, c->gpr, sizeof s->gpr);
++    memcpy(s->irq_gpr, c->irq_gpr, sizeof s->irq_gpr);
++    s->pc = c->pc; s->status = c->status; s->stop_code = c->stop_code;
++    s->int_enable = c->int_enable; s->event_status = c->event_status;
++    s->event_mask = c->event_mask; s->srr0 = c->srr0;
++    s->irq_resume_pc = c->irq_resume_pc; s->irq_saved = c->irq_saved;
++    s->image_id = c->image_id; s->policy_mode = c->policy_mode;
++    s->host_depth = c->host_depth;
++    memcpy(s->rcv_evt, c->rcv_evt, sizeof s->rcv_evt);
++    s->rcv_evt_n = c->rcv_evt_n; s->rcv_evt_i = c->rcv_evt_i;
++}
++
++static int g_fail;
++static int g_skips;
++static const char* g_phase;
++
++static int failf(const char* what, long long idx) {
++    if (g_fail < 30) fprintf(stderr, "MISMATCH [%s] case %lld: %s\n", g_phase, idx, what);
 +    g_fail++;
 +    return 0;
 +}
 +
-+static int cmp_common(const spu_context* o, const spu_context* n, uint64_t idx) {
-+    if (memcmp(o->gpr, n->gpr, sizeof o->gpr)) {
++static int cmp_res(const runres_t* a, const runres_t* b, long long idx) {
++    if (a->ret != b->ret) { if (g_fail < 30) fprintf(stderr, "  ret old=%X new=%X\n", a->ret, b->ret); return failf("return differs", idx); }
++    if (a->steps != b->steps) { if (g_fail < 30) fprintf(stderr, "  steps old=%llu new=%llu\n", (unsigned long long)a->steps, (unsigned long long)b->steps); return failf("steps differ", idx); }
++    if (a->last_pc != b->last_pc) { if (g_fail < 30) fprintf(stderr, "  last_pc old=%X new=%X\n", a->last_pc, b->last_pc); return failf("last_pc differs", idx); }
++    if (a->hp_n != b->hp_n) return failf("hostprof call count differs", idx);
++    for (int i = 0; i < a->hp_n && i < 32; i++)
++        if (a->hp[i].img != b->hp[i].img || a->hp[i].entry != b->hp[i].entry || a->hp[i].steps != b->hp[i].steps)
++            return failf("hostprof call args differ", idx);
++    if (a->jp_n != b->jp_n) return failf("jobprof call count differs", idx);
++    for (int i = 0; i < a->jp_n && i < 32; i++)
++        if (a->jp[i].img != b->jp[i].img || a->jp[i].steps != b->jp[i].steps)
++            return failf("jobprof call args differ", idx);
++    if (a->ch_n != b->ch_n) { if (g_fail < 30) fprintf(stderr, "  ch_n old=%d new=%d\n", a->ch_n, b->ch_n); return failf("channel call count differs", idx); }
++    for (int i = 0; i < a->ch_n && i < 256; i++)
++        if (a->ch[i].op != b->ch[i].op || a->ch[i].ch != b->ch[i].ch ||
++            memcmp(&a->ch[i].val, &b->ch[i].val, sizeof(u128)))
++            return failf("channel call args differ", idx);
++    if (a->sys_calls != b->sys_calls) return failf("syscall count differs", idx);
++    return 1;
++}
++
++static int cmp_ctx_fields(const spu_context* a, const spu_context* b, long long idx) {
++    if (memcmp(a->gpr, b->gpr, sizeof a->gpr)) {
 +        for (int i = 0; i < 128; i++)
-+            if (memcmp(&o->gpr[i], &n->gpr[i], sizeof(u128))) {
-+                if (g_fail < 25)
-+                    fprintf(stderr, "  gpr[%d]: old %08X.%08X.%08X.%08X new %08X.%08X.%08X.%08X\n", i,
-+                        o->gpr[i]._u32[0], o->gpr[i]._u32[1], o->gpr[i]._u32[2], o->gpr[i]._u32[3],
-+                        n->gpr[i]._u32[0], n->gpr[i]._u32[1], n->gpr[i]._u32[2], n->gpr[i]._u32[3]);
++            if (memcmp(&a->gpr[i], &b->gpr[i], sizeof(u128))) {
++                if (g_fail < 30)
++                    fprintf(stderr, "  gpr[%d] old %08X.%08X.%08X.%08X new %08X.%08X.%08X.%08X\n", i,
++                        a->gpr[i]._u32[0], a->gpr[i]._u32[1], a->gpr[i]._u32[2], a->gpr[i]._u32[3],
++                        b->gpr[i]._u32[0], b->gpr[i]._u32[1], b->gpr[i]._u32[2], b->gpr[i]._u32[3]);
 +                break;
 +            }
 +        return failf("gpr differs", idx);
 +    }
-+    if (memcmp(o->ls, n->ls, SPU_LS_SIZE)) {
-+        for (uint32_t a = 0; a < SPU_LS_SIZE; a += 4)
-+            if (memcmp(o->ls + a, n->ls + a, 4)) {
-+                if (g_fail < 25) fprintf(stderr, "  ls[0x%05X]: old %08X new %08X\n", a, rd32(o->ls+a), rd32(n->ls+a));
++    if (memcmp(a->irq_gpr, b->irq_gpr, sizeof a->irq_gpr)) return failf("irq_gpr differs", idx);
++    if (a->pc != b->pc) return failf("pc differs", idx);
++    if (a->status != b->status) return failf("status differs", idx);
++    if (a->stop_code != b->stop_code) return failf("stop_code differs", idx);
++    if (a->int_enable != b->int_enable) return failf("int_enable differs", idx);
++    if (a->event_status != b->event_status) return failf("event_status differs", idx);
++    if (a->event_mask != b->event_mask) return failf("event_mask differs", idx);
++    if (a->srr0 != b->srr0) return failf("srr0 differs", idx);
++    if (a->irq_saved != b->irq_saved) return failf("irq_saved differs", idx);
++    if (a->irq_resume_pc != b->irq_resume_pc) return failf("irq_resume_pc differs", idx);
++    if (a->image_id != b->image_id) return failf("image_id differs", idx);
++    if (a->policy_mode != b->policy_mode) return failf("policy_mode differs", idx);
++    if (a->host_depth != b->host_depth) return failf("host_depth differs", idx);
++    if (a->rcv_evt_n != b->rcv_evt_n || a->rcv_evt_i != b->rcv_evt_i ||
++        memcmp(a->rcv_evt, b->rcv_evt, sizeof a->rcv_evt))
++        return failf("rcv_evt differs", idx);
++    return 1;
++}
++
++static void reset_logs(void) {
++    g_ch_n = 0; g_hp_n = 0; g_jp_n = 0; g_sys_calls = 0;
++}
++static void take_res(runres_t* r, uint32_t ret, uint64_t steps, uint32_t last_pc) {
++    r->ret = ret; r->steps = steps; r->last_pc = last_pc;
++    r->hp_n = g_hp_n; memcpy(r->hp, g_hp, sizeof r->hp);
++    r->jp_n = g_jp_n; memcpy(r->jp, g_jp, sizeof r->jp);
++    r->ch_n = g_ch_n; memcpy(r->ch, g_ch, sizeof r->ch);
++    r->sys_calls = g_sys_calls;
++}
++
++/* ---- single-instruction phase ---- */
++typedef struct { uint32_t w, flags; } single_t;
++#define KF_STORE 1u
++
++static void phase_single(const char* path) {
++    g_phase = "single";
++    g_on_wrch = 0; g_wrch_add = 0; g_wrch_new_img = -1000; g_wrch_disable = 1;
++    g_lifted_n = 0; g_lift_img = -1; g_jp_enabled = 0;
++    FILE* f = fopen(path, "rb");
++    if (!f) { perror(path); exit(2); }
++    uint32_t n = 0;
++    if (fread(&n, 4, 1, f) != 1) exit(2);
++    single_t* items = malloc((size_t)n * sizeof(single_t));
++    if (fread(items, sizeof(single_t), n, f) != n) exit(2);
++    fclose(f);
++    /* random base LS (deterministic) */
++    seed_rng(0x0BADF00DCAFEBABEull);
++    for (uint32_t a = 0; a < SPU_LS_SIZE; a += 4) wr32(ls_base + a, rnd_word());
++    memcpy(ls_old, ls_base, SPU_LS_SIZE);
++    memcpy(ls_new, ls_base, SPU_LS_SIZE);
++    g_dirty_ls = 0;
++
++    const int NSTATES = 25;
++    long long cases = 0, skipped = 0;
++    for (uint32_t i = 0; i < n; i++) {
++        uint32_t insn = items[i].w;
++        int is_store = (items[i].flags & KF_STORE) != 0;
++        for (int s = 0; s < NSTATES; s++) {
++            uint64_t seed = ((uint64_t)insn * 0x9E3779B97F4A7C15ull) ^
++                            ((uint64_t)s * 0xD1B54A32D192ED03ull) ^ ((uint64_t)i << 17) ^ 0x51ED51ED51ED51EDull;
++            seed_rng(seed ^ 0x11111111u);
++            uint32_t pc = ((rnd() & 0xFFFFu) << 2) & 0x3FFFCu;
++            if (pc == 0xA70u) pc = 0xA74u;
++            int image_id = (s % 5 == 0) ? -1 : ((s % 5 == 1) ? 3 : ((s % 5 == 2) ? 0 : 77));
++            int policy = 0;
++            cases++;
++            long long idx = cases;
++
++            if (g_dirty_ls) {
++                memcpy(ls_old, ls_base, SPU_LS_SIZE);
++                memcpy(ls_new, ls_base, SPU_LS_SIZE);
++                g_dirty_ls = 0;
++            }
++            uint32_t old_w_pc = rd32(ls_base + pc);
++            wr32(ls_old + pc, insn);
++            wr32(ls_new + pc, insn);
++
++            apply_state(&ctx_old, seed, image_id, policy);
++            ctx_old.pc = pc;
++            reset_logs();
++            int n_old = t_old_step(&ctx_old);
++            snap_t snap; take_snap(&ctx_old, &snap);
++            uint32_t pc1 = ctx_old.pc & 0x3FFFCu;
++
++            if (is_store) {
++                /* restore ctx_old LS to base + insn for the loop run */
++                memcpy(ls_old, ls_base, SPU_LS_SIZE);
++                wr32(ls_old + pc, insn);
++            }
++
++            if (pc1 == pc) { skipped++; g_dirty_ls = is_store; continue; }
++            if (!n_old && (pc1 == 0xA70u)) { skipped++; g_dirty_ls = is_store; continue; }
++
++            int has_stop = 0, trap = 0;
++            uint32_t stop_lsa = 0;
++            uint32_t old_w_pc1 = 0;
++            if (!n_old && image_id >= 0 && pc1 != 0) {
++                has_stop = 1; stop_lsa = pc1;
++            } else if (n_old) {
++                has_stop = 0; stop_lsa = 0; /* halt/stop instruction returns stop_code */
++            } else {
++                /* image_id < 0 or pc1 == 0: legacy ignores stop_lsa; plant a stop trap at pc1 */
++                if (is_store) { skipped++; g_dirty_ls = 1; continue; }
++                trap = 1;
++                old_w_pc1 = rd32(ls_base + pc1);
++                wr32(ls_old + pc1, 0);
++                wr32(ls_new + pc1, 0);
++                /* re-run the old single step with the trap planted in LS so the
++                 * snapshot reflects the same LS image the loop runs see */
++                apply_state(&ctx_old, seed, image_id, policy);
++                ctx_old.pc = pc;
++                reset_logs();
++                n_old = t_old_step(&ctx_old);
++                take_snap(&ctx_old, &snap);
++                if ((ctx_old.pc & 0x3FFFCu) != pc1) { skipped++; wr32(ls_old + pc1, old_w_pc1); wr32(ls_new + pc1, old_w_pc1); wr32(ls_old + pc, old_w_pc); wr32(ls_new + pc, old_w_pc); continue; }
++            }
++
++            apply_state(&ctx_old, seed, image_id, policy);
++            ctx_old.pc = pc;
++            apply_state(&ctx_new, seed, image_id, policy);
++            ctx_new.pc = pc;
++            t_old_clear_pending(); t_new_clear_pending();
++
++            reset_logs();
++            uint32_t r_old = t_old_run(&ctx_old, pc, stop_lsa);
++            runres_t res_old;
++            take_res(&res_old, r_old, t_old_steps(), t_old_last_pc());
++
++            reset_logs();
++            uint32_t r_new = t_new_fast(&ctx_new, pc, stop_lsa);
++            runres_t res_new;
++            take_res(&res_new, r_new, t_new_steps(), t_new_last_pc());
++
++            int ok = cmp_res(&res_old, &res_new, idx);
++            if (ok) ok = cmp_ctx_fields(&ctx_old, &ctx_new, idx);
++            if (ok && is_store) {
++                if (memcmp(ls_old, ls_new, SPU_LS_SIZE)) return (void)failf("LS differs (store)", idx);
++            }
++            if (!ok) {
++                if (g_fail < 10)
++                    fprintf(stderr, "  repro: word=%08X flags=%X pc=%05X seed=%llu image=%d policy=%d\n",
++                            insn, items[i].flags, pc, (unsigned long long)seed, image_id, policy);
 +                break;
 +            }
-+        return failf("LS differs", idx);
-+    }
-+    if (o->int_enable != n->int_enable) return failf("int_enable differs", idx);
-+    if (o->irq_saved != n->irq_saved) return failf("irq_saved differs", idx);
-+    if (o->irq_resume_pc != n->irq_resume_pc) return failf("irq_resume_pc differs", idx);
-+    if (o->event_status != n->event_status) return failf("event_status differs", idx);
-+    if (o->event_mask != n->event_mask) return failf("event_mask differs", idx);
-+    if (o->srr0 != n->srr0) return failf("srr0 differs", idx);
-+    if (o->image_id != n->image_id) return failf("image_id differs", idx);
-+    if (o->rcv_evt_n != n->rcv_evt_n || o->rcv_evt_i != n->rcv_evt_i || memcmp(o->rcv_evt, n->rcv_evt, sizeof o->rcv_evt))
-+        return failf("rcv_evt differs", idx);
-+    if (o->host_depth != n->host_depth) return failf("host_depth differs", idx);
-+    return 1;
-+}
-+
-+static int cmp_chlog(uint64_t idx, int ch_n_old, const struct ch_call* o) {
-+    if (g_ch_n != ch_n_old) return failf("channel call count differs", idx);
-+    for (int i = 0; i < ch_n_old && i < 16; i++) {
-+        if (g_ch[i].op != o[i].op || g_ch[i].ch != o[i].ch || memcmp(&g_ch[i].val, &o[i].val, sizeof(u128)))
-+            return failf("channel call args differ", idx);
-+    }
-+    return 1;
-+}
-+
-+/* ---- Phase A: single-instruction old spu_step vs new fast run ---- */
-+static void phase_single(void) {
-+    g_phase = "single";
-+    init_ctx(&g_old); init_ctx(&g_new);
-+    g_lifted_n = 0;
-+    uint32_t prev_pc = 0xFFFFFFFFu;
-+    int prev_store = 0;
-+    for (int i = 0; i < DIFF_SINGLE_N; i++) {
-+        uint32_t insn = DIFF_SINGLE[i];
-+        /* opcodes that can write arbitrary LS from random addresses */
-+        int maybe_store = (((insn >> 24) & 0xFF) == 0x24) ||            /* stqd */
-+                          (((insn >> 21) & 0x7FF) == 0x144) ||          /* stqx */
-+                          (((insn >> 23) & 0x1FF) == 0x041) ||          /* stqa */
-+                          (((insn >> 23) & 0x1FF) == 0x047);            /* stqr */
-+        for (int s = 0; s < 4; s++) {
-+            if (prev_store) {
-+                memset(g_old.ls, 0, SPU_LS_SIZE); memset(g_new.ls, 0, SPU_LS_SIZE);
-+                prev_store = 0; prev_pc = 0xFFFFFFFFu;
++            /* expected-value checks against the old single step */
++            if (n_old) {
++                if (res_old.ret != ctx_old.stop_code || res_old.steps != 1 ||
++                    ctx_old.pc != snap.pc || ctx_old.status != snap.status ||
++                    ctx_old.stop_code != snap.stop_code) failf("old-step halt expectation", idx);
++                if (memcmp(ctx_old.gpr, snap.gpr, sizeof snap.gpr)) failf("old-step halt gpr expectation", idx);
++            } else if (has_stop) {
++                if (res_old.ret != pc1 || res_old.steps != 1 || ctx_old.pc != pc1 ||
++                    ctx_old.status != SPU_STATUS_RUNNING)
++                    failf("old-step stop_lsa expectation", idx);
++                if (memcmp(ctx_old.gpr, snap.gpr, sizeof snap.gpr)) failf("old-step stop_lsa gpr expectation", idx);
++            } else if (trap) {
++                uint32_t exp_pc = (pc1 + 4) & 0x3FFFCu;
++                if (res_old.ret != 0 || res_old.steps != 2 || ctx_old.status != SPU_STATUS_STOPPED_BY_STOP ||
++                    ctx_old.stop_code != 0 || ctx_old.pc != exp_pc)
++                    failf("trap expectation", idx);
++                if (memcmp(ctx_old.gpr, snap.gpr, sizeof snap.gpr)) failf("trap gpr expectation", idx);
 +            }
-+            uint64_t idx = (uint64_t)i * 4 + s;
-+            static const uint32_t pcs[4] = { 0x100, 0x0, 0x3FFFC, 0x1234 };
-+            uint32_t pc = pcs[(i + s) & 3];
-+            int image_id = s == 0 ? 77 : s == 1 ? -1 : s == 2 ? 3 : 0;
-+            int policy = s == 2 ? 1 : 0;
-+            uint64_t seed = (uint64_t)insn * 0x9E3779B97F4A7C15ull + (uint64_t)s * 12345 + i;
-+            /* reset previous instruction word */
-+            if (prev_pc != 0xFFFFFFFFu) { wr32(g_old.ls + prev_pc, 0); wr32(g_new.ls + prev_pc, 0); }
-+            wr32(g_old.ls + pc, insn); wr32(g_new.ls + pc, insn);
-+            prev_pc = pc;
 +
-+            fill_state(&g_old, seed, image_id, policy);
-+            fill_state(&g_new, seed, image_id, policy);
-+            g_old.pc = pc; g_new.pc = pc;
-+            ch_reset();
-+            int n_old = test_old_step(&g_old);
-+            struct ch_call log[16]; int log_n = g_ch_n;
-+            memcpy(log, g_ch, sizeof log);
-+            /* guard: old next pc must not be the instruction itself (self loop)
-+             * and the trap word at next pc must still be a stop (0) */
-+            uint32_t old_pc = g_old.pc & SPU_LS_MASK;
-+            if ((n_old == 0 && old_pc == pc) ||
-+                (n_old == 0 && rd32(g_old.ls + old_pc) != 0)) {
-+                prev_store = maybe_store;
-+                continue;
-+            }
-+            g_lifted_n = 0;
-+            ch_reset();
-+            uint32_t ret_new = test_new_run_fast(&g_new, pc, 0);
-+            uint64_t st_new = test_new_steps();
-+            uint64_t ch_old_n = (uint64_t)log_n;
-+            if (!cmp_chlog(idx, (int)ch_old_n, log)) continue;
-+            if (n_old == 1) {
-+                /* halting instruction: old returned 1 from spu_step */
-+                if (!cmp_common(&g_old, &g_new, idx)) continue;
-+                if (g_old.pc != g_new.pc) { failf("halt pc differs", idx); continue; }
-+                if (g_old.status != g_new.status) { failf("halt status differs", idx); continue; }
-+                if (g_old.stop_code != g_new.stop_code || ret_new != g_old.stop_code) { failf("halt stop_code differs", idx); continue; }
-+                if (st_new != 1) { failf("halt steps != 1", idx); continue; }
++            if (is_store) {
++                g_dirty_ls = 1; /* buffers diverged (and modified); restore before next case */
 +            } else {
-+                /* new ran one instruction then hit the stop trap word */
-+                if (!cmp_common(&g_old, &g_new, idx)) continue;
-+                uint32_t exp_pc = (old_pc + 4) & 0x3FFFC;
-+                if (g_new.pc != exp_pc) { failf("new trap pc differs", idx); continue; }
-+                if (g_new.status != SPU_STATUS_STOPPED_BY_STOP) { failf("new trap status", idx); continue; }
-+                if (g_new.stop_code != 0 || ret_new != 0) { failf("new trap stop_code", idx); continue; }
-+                if (st_new != 2) { failf("single steps != 2", idx); continue; }
++                /* restore scratch words in both buffers */
++                if (trap) {
++                    wr32(ls_old + pc1, old_w_pc1);
++                    wr32(ls_new + pc1, old_w_pc1);
++                }
++                wr32(ls_old + pc, old_w_pc);
++                wr32(ls_new + pc, old_w_pc);
 +            }
-+            prev_store = maybe_store;
 +        }
 +    }
-+    fprintf(stderr, "phase single: %d words x 4 states done, failures so far %d\n", DIFF_SINGLE_N, g_fail);
++    fprintf(stderr, "phase single: %lld cases (%u words x %d states), skips=%lld, failures=%d\n",
++            cases, n, NSTATES, skipped, g_fail);
++    free(items);
 +}
 +
-+/* ---- Phase B: random multi-instruction programs ---- */
-+static void load_prog(spu_context* c, const uint32_t* w, int n) {
-+    for (int i = 0; i < n; i++) wr32(c->ls + i * 4, w[i]);
++/* ---- program binary ---- */
++typedef struct {
++    uint32_t len, image_id, policy, stop_lsa, lifted_addr, npatch;
++} prog_hdr_t;
++
++static void restore_ls_zero_both(void) {
++    memset(ls_old, 0, SPU_LS_SIZE);
++    memset(ls_new, 0, SPU_LS_SIZE);
 +}
-+static void phase_programs(void) {
++
++/* run one program with both loops and compare everything, ls_base_prog is the
++ * initial LS content used for both contexts (memcpy'd in). */
++static int run_prog_case(const uint8_t* ls_init, const uint32_t* words, uint32_t len,
++                         const uint32_t* patch_addr, const uint32_t* patch_word, uint32_t npatch,
++                         uint32_t start, uint32_t stop_lsa, uint64_t seed,
++                         int image_id, int policy, long long idx,
++                         int set_lifted, uint32_t lifted_addr, int lift_img,
++                         int pending_evt, int jp_on)
++{
++    memcpy(ls_old, ls_init, SPU_LS_SIZE);
++    memcpy(ls_new, ls_init, SPU_LS_SIZE);
++    for (uint32_t i = 0; i < len; i++) { wr32(ls_old + start + i * 4, words[i]); wr32(ls_new + start + i * 4, words[i]); }
++    for (uint32_t i = 0; i < npatch; i++) { wr32(ls_old + patch_addr[i], patch_word[i]); wr32(ls_new + patch_addr[i], patch_word[i]); }
++
++    /* legacy */
++    g_lifted_n = 0; g_lift_img = lift_img;
++    if (set_lifted) { g_lifted[0] = lifted_addr; g_lifted_n = 1; }
++    g_jp_enabled = jp_on;
++    apply_state(&ctx_old, seed, image_id, policy);
++    ctx_old.pc = start;
++    if (pending_evt) t_old_set_pending(0xAAu, 0xBBu, 0xCCu); else t_old_clear_pending();
++    reset_logs();
++    uint32_t r_old = t_old_run(&ctx_old, start, stop_lsa);
++    runres_t res_old;
++    take_res(&res_old, r_old, t_old_steps(), t_old_last_pc());
++
++    /* fast */
++    g_lifted_n = 0; g_lift_img = lift_img;
++    if (set_lifted) { g_lifted[0] = lifted_addr; g_lifted_n = 1; }
++    g_jp_enabled = jp_on;
++    apply_state(&ctx_new, seed, image_id, policy);
++    ctx_new.pc = start;
++    if (pending_evt) t_new_set_pending(0xAAu, 0xBBu, 0xCCu); else t_new_clear_pending();
++    reset_logs();
++    uint32_t r_new = t_new_fast(&ctx_new, start, stop_lsa);
++    runres_t res_new;
++    take_res(&res_new, r_new, t_new_steps(), t_new_last_pc());
++
++    if (!cmp_res(&res_old, &res_new, idx)) return 0;
++    if (!cmp_ctx_fields(&ctx_old, &ctx_new, idx)) return 0;
++    if (memcmp(ls_old, ls_new, SPU_LS_SIZE)) return failf("LS differs", idx);
++    return 1;
++}
++
++static int runp(const uint8_t* ls_init, const uint32_t* words, uint32_t len,
++                uint32_t start, uint32_t stop_lsa, uint64_t seed, int image_id, int policy,
++                long long idx, int set_lifted, uint32_t lifted_addr, int lift_img, int jp_on)
++{
++    return run_prog_case(ls_init, words, len, 0, 0, 0, start, stop_lsa, seed,
++                         image_id, policy, idx, set_lifted, lifted_addr, lift_img, 0, jp_on);
++}
++
++static uint8_t ls_prog_base[SPU_LS_SIZE];
++
++static void phase_programs(const char* path, int count_limit) {
 +    g_phase = "programs";
-+    g_lifted_n = 0;
-+    for (int p = 0; p < DIFF_PROGS_N; p++) {
-+        uint64_t idx = (uint64_t)p;
-+        uint64_t seed = 0x1234567ull * (uint64_t)(p + 1);
-+        init_ctx(&g_old); init_ctx(&g_new);
-+        /* LS zero, program at 0, random data in 0x8000..0x9000 */
-+        seed_rng(seed ^ 0x55AA55AAull);
-+        for (uint32_t a = 0x8000; a < 0x9000; a += 4) {
-+            uint32_t w = rnd_word();
-+            wr32(g_old.ls + a, w); wr32(g_new.ls + a, w);
++    FILE* f = fopen(path, "rb");
++    if (!f) { perror(path); exit(2); }
++    uint32_t n = 0;
++    if (fread(&n, 4, 1, f) != 1) exit(2);
++    if (count_limit > 0 && (uint32_t)count_limit < n) n = count_limit;
++    /* base LS: zeros, random data at 0x6000..0x10000 */
++    memset(ls_prog_base, 0, SPU_LS_SIZE);
++    seed_rng(0x600DDA7A600DDA7Aull);
++    for (uint32_t a = 0x6000; a < 0x10000; a += 4) wr32(ls_prog_base + a, rnd_word());
++
++    uint32_t* wbuf = malloc(0x40000);
++    uint32_t* paddr = malloc(0x1000);
++    uint32_t* pword = malloc(0x1000);
++    long long done = 0;
++    for (uint32_t p = 0; p < n; p++) {
++        prog_hdr_t h;
++        if (fread(&h, sizeof h, 1, f) != 1) exit(2);
++        if (h.len > 0x10000 || h.npatch > 0x400) { fprintf(stderr, "bad prog hdr\n"); exit(2); }
++        if (fread(wbuf, 4, h.len, f) != h.len) exit(2);
++        if (fread(paddr, 4, h.npatch, f) != h.npatch) exit(2);
++        FILE* dummy = NULL; (void)dummy;
++        if (fread(pword, 4, h.npatch, f) != h.npatch) exit(2);
++        uint64_t seed = 0x70000000ull + (uint64_t)p * 0x9E3779B97F4A7C15ull;
++        int set_lifted = h.lifted_addr != 0xFFFFFFFFu;
++        int jp_on = (p % 13 == 0);
++        int pending = 0;
++        run_prog_case(ls_prog_base, wbuf, h.len, paddr, pword, h.npatch,
++                      0, h.stop_lsa, seed, (int)h.image_id, (int)h.policy, (long long)p,
++                      set_lifted, h.lifted_addr, -1, pending, jp_on);
++        done++;
++        if (g_fail && g_fail < 5) {
++            fprintf(stderr, "  program %u len=%u img=%d policy=%u stop=%05X lifted=%05X\n",
++                    p, h.len, h.image_id, h.policy, h.stop_lsa, h.lifted_addr);
++            fprintf(stderr, "  words:");
++            for (uint32_t i = 0; i < h.len && i < 64; i++) fprintf(stderr, " %08X", wbuf[i]);
++            fprintf(stderr, "\n");
 +        }
-+        load_prog(&g_old, DIFF_PROGS[p].w, DIFF_PROGS[p].n);
-+        load_prog(&g_new, DIFF_PROGS[p].w, DIFF_PROGS[p].n);
-+        int image_id = (p % 7 == 0) ? -1 : 77;
-+        fill_state(&g_old, seed, image_id, 0);
-+        fill_state(&g_new, seed, image_id, 0);
-+        g_hp_done_calls = 0;
-+        ch_reset();
-+        uint32_t r_old = test_old_run(&g_old, 0, 0);
-+        int old_hp = g_hp_done_calls;
-+        struct ch_call log[16]; int log_n = g_ch_n; memcpy(log, g_ch, sizeof log);
-+        uint64_t st_old = test_old_steps();
-+        g_hp_done_calls = 0;
-+        ch_reset();
-+        uint32_t r_new = test_new_run_fast(&g_new, 0, 0);
-+        int new_hp = g_hp_done_calls;
-+        uint64_t st_new = test_new_steps();
-+        if (old_hp != new_hp) { failf("hostprof exit hook count differs", idx); continue; }
-+        if (!cmp_chlog(idx, log_n, log)) continue;
-+        if (!cmp_common(&g_old, &g_new, idx)) continue;
-+        if (r_old != r_new) { failf("return stop_code differs", idx); continue; }
-+        if (g_old.pc != g_new.pc) { failf("final pc differs", idx); continue; }
-+        if (g_old.status != g_new.status) { failf("final status differs", idx); continue; }
-+        if (g_old.stop_code != g_new.stop_code) { failf("final stop_code differs", idx); continue; }
-+        if (st_old != st_new) { failf("steps count differs", idx); continue; }
 +    }
-+    fprintf(stderr, "phase programs: %d programs done, failures so far %d\n", DIFF_PROGS_N, g_fail);
++    fclose(f);
++    fprintf(stderr, "phase programs: %lld programs, failures=%d\n", done, g_fail);
++    free(wbuf); free(paddr); free(pword);
 +}
 +
-+/* ---- Phase C: SMC (predecoded cache invalidation) ---- */
-+static void phase_smc(void) {
-+    g_phase = "smc";
-+    for (int run = 0; run < 2; run++) {
-+        init_ctx(&g_old); init_ctx(&g_new);
-+        load_prog(&g_old, DIFF_SMC_PROG, DIFF_SMC_PROG_N);
-+        load_prog(&g_new, DIFF_SMC_PROG, DIFF_SMC_PROG_N);
-+        for (int k = 0; k < 4; k++) {
-+            wr32(g_old.ls + 0x1000 + k * 4, DIFF_SMC_SLOTW1);
-+            wr32(g_new.ls + 0x1000 + k * 4, DIFF_SMC_SLOTW1);
-+        }
-+        wr32(g_old.ls + 0x1010, DIFF_SMC_SLOTRET);
-+        wr32(g_new.ls + 0x1010, DIFF_SMC_SLOTRET);
-+        fill_state(&g_old, 0xABCDEF01 + run, 77, 0);
-+        fill_state(&g_new, 0xABCDEF01 + run, 77, 0);
-+        uint32_t init3_old = g_old.gpr[3]._u32[0];
-+        uint32_t init3_new = g_new.gpr[3]._u32[0];
-+        if (run == 1) {
-+            /* warm the new cache with W1 at 0x1000..0x100c first */
-+            fill_state(&g_new, 0x123456789ull, 77, 0);
-+            test_new_run_fast(&g_new, 0, 0);
-+            fill_state(&g_new, 0xABCDEF01 + run, 77, 0);
-+            init3_new = g_new.gpr[3]._u32[0];
-+        }
-+        g_lifted_n = 0;
-+        g_hp_done_calls = 0;
-+        uint32_t r_old = test_old_run(&g_old, 0, 0);
-+        int old_hp = g_hp_done_calls;
-+        uint64_t st_old = test_old_steps();
-+        g_hp_done_calls = 0;
-+        uint32_t r_new = test_new_run_fast(&g_new, 0, 0);
-+        int new_hp = g_hp_done_calls;
-+        uint64_t st_new = test_new_steps();
-+        if (old_hp != new_hp) { failf("hostprof exit hook count differs", run); continue; }
-+        if (!cmp_common(&g_old, &g_new, run)) continue;
-+        if (r_old != r_new || st_old != st_new || g_old.pc != g_new.pc || g_old.stop_code != g_new.stop_code)
-+            failf("smc final state differs", run);
-+        if (g_new.pc != 0x44 || g_new.stop_code != 0x66) failf("smc end state", run);
-+        if (g_new.gpr[3]._u32[0] - init3_new != 48u) {
-+            fprintf(stderr, "  smc dbg: r3 delta %u (want 48)\n", g_new.gpr[3]._u32[0] - init3_new);
-+            failf("smc result delta != 48", run);
-+        }
-+        (void)init3_old;
-+    }
-+    fprintf(stderr, "phase smc: done, failures so far %d\n", g_fail);
++/* ---- control phase ---- */
++static const uint32_t NOPW = 0x40200000u; /* nop */
++static uint32_t w_bra(uint32_t target) { return (0x30u << 24) | (((target >> 2) & 0xFFFFu) << 7); }
++static uint32_t w_bi(uint32_t ra) { return (0x1A8u << 21) | (((uint32_t)ra & 0x7F) << 7); }
++static uint32_t w_il(uint32_t rt, int32_t imm) { return (0x081u << 23) | (((uint32_t)imm & 0xFFFFu) << 7) | (rt & 0x7Fu); }
++static uint32_t w_ila(uint32_t rt, uint32_t imm18) { return (0x21u << 25) | ((imm18 & 0x3FFFFu) << 7) | (rt & 0x7Fu); }
++static uint32_t w_rdch(uint32_t rt, uint32_t ch) { return (0x00Du << 21) | ((ch & 0x7Fu) << 7) | (rt & 0x7Fu); }
++static uint32_t w_wrch(uint32_t ch, uint32_t rt) { return (0x10Du << 21) | ((ch & 0x7Fu) << 7) | (rt & 0x7Fu); }
++static uint32_t w_rchcnt(uint32_t rt, uint32_t ch) { return (0x00Fu << 21) | ((ch & 0x7Fu) << 7) | (rt & 0x7Fu); }
++static uint32_t w_stop(uint32_t code) { return code & 0x3FFFu; }
++
++/* setup wrappers for stateful stub tests */
++static void lst_add(uint32_t addr) { g_lifted[g_lifted_n++] = addr; }
++static void on_wrch_ctl(spu_context* c) {
++    if (g_wrch_disable) return;
++    if (g_wrch_add) { g_lifted[g_lifted_n++] = g_wrch_add; g_wrch_add = 0; }
++    if (g_wrch_new_img != -1000) c->image_id = g_wrch_new_img;
 +}
 +
-+/* ---- Phase D: rejoin / stop_lsa / channel epoch / syscall / event stop ---- */
-+static void run_compare(const char* what, uint32_t start, uint32_t stop_lsa, uint64_t seed,
-+                        const uint32_t* prog, int n, int image_id, int policy, uint64_t idx) {
-+    init_ctx(&g_old); init_ctx(&g_new);
-+    load_prog(&g_old, prog, n); load_prog(&g_new, prog, n);
-+    fill_state(&g_old, seed, image_id, policy);
-+    fill_state(&g_new, seed, image_id, policy);
-+    g_syscall_calls = 0;
-+    g_hp_done_calls = 0;
-+    uint32_t r_old = test_old_run(&g_old, start, stop_lsa);
-+    int old_hp = g_hp_done_calls;
-+    uint32_t old_pc = g_old.pc;
-+    uint64_t st_old = test_old_steps();
-+    g_syscall_calls = 0;
-+    g_hp_done_calls = 0;
-+    uint32_t r_new = test_new_run_fast(&g_new, start, stop_lsa);
-+    int new_hp = g_hp_done_calls;
-+    uint64_t st_new = test_new_steps();
-+    if (old_hp != new_hp) { failf("hostprof exit hook count differs", idx); return; }
-+    if (!cmp_common(&g_old, &g_new, idx)) return;
-+    if (r_old != r_new || old_pc != g_new.pc || st_old != st_new || g_old.status != g_new.status) {
-+        if (g_fail < 25)
-+            fprintf(stderr, "  [%s] idx=%llu: old ret=%X pc=%X steps=%llu status=%X | new ret=%X pc=%X steps=%llu status=%X\n",
-+                    what, (unsigned long long)idx, r_old, old_pc, (unsigned long long)st_old, g_old.status,
-+                    r_new, g_new.pc, (unsigned long long)st_new, g_new.status);
-+        failf(what, idx);
-+    }
-+}
++static void snapshot_logs_reset(void) { reset_logs(); }
 +
 +static void phase_control(void) {
 +    g_phase = "control";
-+    const uint32_t nopw = 0x40200000u; /* nop */
-+
-+    /* program: 4 nops, lifted entry at 0x10 (fallthrough) */
++    g_on_wrch = 0; g_wrch_disable = 1; g_wrch_add = 0; g_wrch_new_img = -1000;
++    g_lifted_n = 0; g_lift_img = -1; g_jp_enabled = 0;
++    /* --- entry is a lifted function --- */
 +    {
-+        uint32_t p[16]; for (int i = 0; i < 16; i++) p[i] = nopw;
-+        p[4] = 0x00000000u; /* stop 0 at 0x10 */
-+        g_lifted[0] = 0x10; g_lifted_n = 1;
-+        run_compare("rejoin-fallthrough", 0, 0, 1, p, 8, 77, 0, 0);
-+        run_compare("stop-before-lifted", 0, 0x08, 1, p, 8, 77, 0, 1);
-+        run_compare("pure-interp-no-rejoin", 0, 0, 1, p, 8, -1, 0, 2);
-+        /* twice: second entry comes from cache with same epoch -> must still rejoin */
-+        init_ctx(&g_new); load_prog(&g_new, p, 8); fill_state(&g_new, 1, 77, 0);
-+        uint32_t r1 = test_new_run_fast(&g_new, 0, 0);
-+        fill_state(&g_new, 1, 77, 0);
-+        uint32_t r2 = test_new_run_fast(&g_new, 0, 0);
-+        if (r1 != 0x10 || r2 != 0x10) failf("rejoin cached epoch across runs", 3);
++        uint32_t p[8]; for (int i = 0; i < 8; i++) p[i] = NOPW; p[2] = w_stop(0x33);
++        g_lifted[0] = 0x04; g_lifted_n = 1; g_lift_img = -1;
++        runp(ls_prog_base, p, 4, 0, 0, 111, 77, 0, 100, 1, 0x04, -1, 0);
++        /* stop_lsa == lifted address: stop wins, 0 steps */
++        runp(ls_prog_base, p, 4, 0, 0x04, 111, 77, 0, 101, 1, 0x04, -1, 0);
++        /* stop_lsa with image_id < 0: ignored by both */
++        runp(ls_prog_base, p, 4, 0, 0x04, 111, -1, 0, 102, 1, 0x04, -1, 0);
 +        g_lifted_n = 0;
 +    }
-+    /* branch to lifted entry */
++    /* --- rejoin after sequential instructions / branch --- */
 +    {
-+        uint32_t p[16]; for (int i = 0; i < 16; i++) p[i] = nopw;
-+        p[0] = 0x30000000u | (4u << 7); /* bra 0x10: i16 = 4 -> 4*4=0x10 */
-+        p[4] = 0x00000000u;
-+        g_lifted[0] = 0x10; g_lifted_n = 1;
-+        run_compare("rejoin-branch", 0, 0, 2, p, 8, 77, 0, 4);
++        uint32_t p[16]; for (int i = 0; i < 16; i++) p[i] = NOPW;
++        p[6] = w_stop(0x44);
++        g_lifted[0] = 0x10; g_lifted_n = 1; g_lift_img = -1;
++        runp(ls_prog_base, p, 8, 0, 0, 222, 77, 0, 103, 1, 0x10, -1, 0);
++        p[0] = w_bra(0x10);
++        runp(ls_prog_base, p, 8, 0, 0, 222, 77, 0, 104, 1, 0x10, -1, 0);
++        /* stop_lsa before lifted address */
++        p[0] = NOPW; p[2] = NOPW;
++        runp(ls_prog_base, p, 8, 0, 0x0C, 222, 77, 0, 1055, 1, 0x10, -1, 0);
 +        g_lifted_n = 0;
 +    }
-+    /* channel op clears epoch: lifted entry reached after rdch must rejoin */
++    /* --- rejoin lookup depends on image id; warm cache cross-image --- */
 +    {
-+        uint32_t p[16]; for (int i = 0; i < 16; i++) p[i] = nopw;
-+        p[0] = 0x01A0000Fu | (0u << 7); /* rdch $0, ch0? op11=0x00d<<21 */
-+        p[0] = (0x00Du << 21) | (0u << 7) | 0u;
-+        p[2] = 0x00000000u; /* stop at 0x08 */
-+        g_lifted[0] = 0x08; g_lifted_n = 1;
-+        run_compare("rejoin-after-rdch", 0, 0, 3, p, 8, 77, 0, 5);
++        uint32_t p[16]; for (int i = 0; i < 16; i++) p[i] = NOPW;
++        p[2] = w_il(3, 0x1234);
++        p[4] = w_stop(0x55);
++        runp(ls_prog_base, p, 8, 0, 0, 333, 5, 0, 105, 1, 0x08, 5, 0);
++        runp(ls_prog_base, p, 8, 0, 0, 333, 77, 0, 106, 1, 0x08, 5, 0);
++        runp(ls_prog_base, p, 8, 0, 0, 334, 77, 0, 107, 1, 0x08, 5, 0);
++        runp(ls_prog_base, p, 8, 0, 0, 334, 5, 0, 108, 1, 0x08, 5, 0);
 +        g_lifted_n = 0;
 +    }
-+    /* lifted registry changes inside wrch: epoch bump after channel op catches it */
++    /* --- wrch registers lifted address mid-run; warm cache repeated --- */
 +    {
-+        uint32_t p[16]; for (int i = 0; i < 16; i++) p[i] = nopw;
-+        p[0] = (0x10Du << 21) | (0u << 7) | 3u;  /* wrch ch0, $3 */
-+        p[2] = 0x00000000u; /* stop at 0x08 */
-+        g_lifted_n = 0;
-+        g_wrch_add_lifted = 0x08;
-+        run_compare("rejoin-after-wrch-reg", 0, 0, 4, p, 8, 77, 0, 6);
-+        g_wrch_add_lifted = -1;
-+        g_lifted_n = 0;
-+        /* repeat on the same (warm) new icache */
-+        g_wrch_add_lifted = 0x08;
-+        run_compare("rejoin-after-wrch-reg-warm", 0, 0, 4, p, 8, 77, 0, 7);
-+        g_wrch_add_lifted = -1;
++        uint32_t seq[8]; for (int i = 0; i < 8; i++) seq[i] = NOPW;
++        seq[0] = w_wrch(2, 3);
++        seq[4] = w_stop(0x66);
++        for (int rpt = 0; rpt < 3; rpt++) {
++            memcpy(ls_old, ls_zero, SPU_LS_SIZE);
++            memcpy(ls_new, ls_zero, SPU_LS_SIZE);
++            for (int i = 0; i < 8; i++) { wr32(ls_old + i * 4, seq[i]); wr32(ls_new + i * 4, seq[i]); }
++            g_on_wrch = on_wrch_ctl;
++            g_wrch_new_img = -1000;
++            g_lifted_n = 0; g_lift_img = -1; g_wrch_add = 0x10; g_wrch_disable = 0;
++            apply_state(&ctx_old, 500 + rpt, 77, 0); ctx_old.pc = 0;
++            reset_logs();
++            uint32_t r_old = t_old_run(&ctx_old, 0, 0);
++            runres_t ro; take_res(&ro, r_old, t_old_steps(), t_old_last_pc());
++            g_lifted_n = 0; g_lift_img = -1; g_wrch_add = 0x10; g_wrch_disable = 0;
++            apply_state(&ctx_new, 500 + rpt, 77, 0); ctx_new.pc = 0;
++            reset_logs();
++            uint32_t r_new = t_new_fast(&ctx_new, 0, 0);
++            runres_t rn; take_res(&rn, r_new, t_new_steps(), t_new_last_pc());
++            cmp_res(&ro, &rn, 110 + rpt);
++            cmp_ctx_fields(&ctx_old, &ctx_new, 110 + rpt);
++            if (memcmp(ls_old, ls_new, SPU_LS_SIZE)) failf("wrch-reg LS", 110 + rpt);
++            if (ro.ret != 0x10 || ro.steps != 4) failf("wrch-reg expected", 110 + rpt);
++        }
++        g_on_wrch = 0; g_wrch_new_img = -1000; g_wrch_add = 0; g_wrch_disable = 1;
++    }
++    /* --- rdch/rchcnt bump epoch like wrch --- */
++    {
++        uint32_t seq[8];
++        for (int which = 0; which < 2; which++) {
++            for (int i = 0; i < 8; i++) seq[i] = NOPW;
++            seq[0] = which ? w_rchcnt(3, 1) : w_rdch(3, 1);
++            seq[4] = w_stop(0x31);
++            memcpy(ls_old, ls_zero, SPU_LS_SIZE); memcpy(ls_new, ls_zero, SPU_LS_SIZE);
++            for (int i = 0; i < 8; i++) { wr32(ls_old + i * 4, seq[i]); wr32(ls_new + i * 4, seq[i]); }
++            g_lifted[0] = 0x10; g_lifted_n = 1; g_lift_img = -1;
++            apply_state(&ctx_old, 600, 7, 0); ctx_old.pc = 0;
++            reset_logs(); uint32_t r_old = t_old_run(&ctx_old, 0, 0); runres_t ro; take_res(&ro, r_old, t_old_steps(), t_old_last_pc());
++            apply_state(&ctx_new, 600, 7, 0); ctx_new.pc = 0;
++            reset_logs(); uint32_t r_new = t_new_fast(&ctx_new, 0, 0); runres_t rn; take_res(&rn, r_new, t_new_steps(), t_new_last_pc());
++            cmp_res(&ro, &rn, 120 + which);
++            cmp_ctx_fields(&ctx_old, &ctx_new, 120 + which);
++            if (ro.ret != 0x10 || ro.steps != 4) failf("rdch/rchcnt epoch expected", 120 + which);
++        }
 +        g_lifted_n = 0;
 +    }
-+    /* stop_lsa reached sequentially and via branch */
++    /* --- wrch changes image_id: rejoin/stop_at recompute after channel op --- */
 +    {
-+        uint32_t p[16]; for (int i = 0; i < 16; i++) p[i] = nopw;
-+        p[8] = 0x00000000u;
-+        run_compare("stop-lsa-seq", 0, 0x0C, 5, p, 8, 77, 0, 8);
-+        p[0] = 0x30000000u | (3u << 7); /* bra 0x0C */
-+        run_compare("stop-lsa-branch", 0, 0x0C, 5, p, 8, 77, 0, 9);
++        uint32_t seq[16]; for (int i = 0; i < 16; i++) seq[i] = NOPW;
++        seq[0] = w_wrch(2, 3);
++        seq[8] = w_stop(0x41);
++        g_on_wrch = on_wrch_ctl; g_wrch_disable = 0;
++        for (int icase = 0; icase < 4; icase++) {
++            int img0, img1; uint32_t stop_lsa; int do_lift;
++            switch (icase) {
++            case 0: img0 = 77; img1 = -1; stop_lsa = 0x10; do_lift = 0; break;
++            case 1: img0 = -1; img1 = 77; stop_lsa = 0x10; do_lift = 0; break;
++            case 2: img0 = 77; img1 = -1; stop_lsa = 0;    do_lift = 1; break;
++            default: img0 = -1; img1 = 77; stop_lsa = 0;   do_lift = 1; break;
++            }
++            memcpy(ls_old, ls_zero, SPU_LS_SIZE); memcpy(ls_new, ls_zero, SPU_LS_SIZE);
++            for (int i = 0; i < 12; i++) { wr32(ls_old + i * 4, seq[i]); wr32(ls_new + i * 4, seq[i]); }
++            g_wrch_add = 0; g_wrch_new_img = img1;
++            g_lifted_n = 0; g_lift_img = -1;
++            if (do_lift) { g_lifted[0] = 0x0C; g_lifted_n = 1; }
++            apply_state(&ctx_old, 700 + icase, img0, 0); ctx_old.pc = 0;
++            reset_logs(); uint32_t ro_r = t_old_run(&ctx_old, 0, stop_lsa); runres_t ro; take_res(&ro, ro_r, t_old_steps(), t_old_last_pc());
++            apply_state(&ctx_new, 700 + icase, img0, 0); ctx_new.pc = 0;
++            reset_logs(); uint32_t rn_r = t_new_fast(&ctx_new, 0, stop_lsa); runres_t rn; take_res(&rn, rn_r, t_new_steps(), t_new_last_pc());
++            /* note: img1 mutation happens inside each loop run via stub */
++            cmp_res(&ro, &rn, 125 + icase);
++            cmp_ctx_fields(&ctx_old, &ctx_new, 125 + icase);
++            if (icase == 0 && (ro.ret != 0x41 || ctx_old.image_id != -1)) failf("img change 0", 125);
++            if (icase == 1 && (ro.ret != 0x10 || ctx_old.image_id != 77)) failf("img change 1", 126);
++            if (icase == 2 && ro.ret != 0x41) failf("img change 2", 127);
++            if (icase == 3 && ro.ret != 0x0C) failf("img change 3", 128);
++        }
++        g_on_wrch = 0; g_wrch_new_img = -1000; g_wrch_disable = 1; g_lifted_n = 0;
 +    }
-+    /* 0x110 stop event service: pending event set -> services and continues to next stop */
++    /* --- 0x110 stop event service --- */
 +    {
-+        uint32_t p[8]; for (int i = 0; i < 8; i++) p[i] = nopw;
-+        p[0] = 0x00000110u; /* stop 0x110 */
-+        p[1] = 0x00000055u; /* stop 0x55 */
-+        run_compare("stop110-noevt", 0, 0, 6, p, 8, 77, 0, 10);
-+        init_ctx(&g_old); init_ctx(&g_new);
-+        load_prog(&g_old, p, 8); load_prog(&g_new, p, 8);
-+        fill_state(&g_old, 6, 77, 0); fill_state(&g_new, 6, 77, 0);
-+        /* SPU callee: stop 0x110 requires a pending event, set on both sides */
-+        test_old_set_pending(0xAA, 0xBB, 0xCC);
-+        test_new_set_pending(0xAA, 0xBB, 0xCC);
-+        uint32_t r_old = test_old_run(&g_old, 0, 0);
-+        uint64_t st_old = test_old_steps();
-+        int pv_old = test_old_pending_valid();
-+        uint32_t r_new = test_new_run_fast(&g_new, 0, 0);
-+        uint64_t st_new = test_new_steps();
-+        int pv_new = test_new_pending_valid();
-+        if (!cmp_common(&g_old, &g_new, 11) || r_old != r_new || st_old != st_new || pv_old != pv_new)
-+            failf("stop110-service", 11);
-+        if (r_new != 0x55 || g_new.stop_code != 0x55) failf("stop110-service final code", 11);
++        uint32_t seq[8]; for (int i = 0; i < 8; i++) seq[i] = NOPW;
++        seq[0] = 0x00000110u;   /* stop 0x110 */
++        seq[1] = w_stop(0x55);
++        for (int pend = 0; pend < 2; pend++) {
++            for (int rpt = 0; rpt < 2; rpt++) {
++                memcpy(ls_old, ls_zero, SPU_LS_SIZE); memcpy(ls_new, ls_zero, SPU_LS_SIZE);
++                for (int i = 0; i < 8; i++) { wr32(ls_old + i * 4, seq[i]); wr32(ls_new + i * 4, seq[i]); }
++                g_lifted_n = 0;
++                apply_state(&ctx_old, 800 + pend * 2 + rpt, 77, 0); ctx_old.pc = 0;
++                if (pend) t_old_set_pending(0xA1, 0xB2, 0xC3);
++                reset_logs(); uint32_t ro_r = t_old_run(&ctx_old, 0, 0); runres_t ro; take_res(&ro, ro_r, t_old_steps(), t_old_last_pc());
++                apply_state(&ctx_new, 800 + pend * 2 + rpt, 77, 0); ctx_new.pc = 0;
++                if (pend) t_new_set_pending(0xA1, 0xB2, 0xC3);
++                reset_logs(); uint32_t rn_r = t_new_fast(&ctx_new, 0, 0); runres_t rn; take_res(&rn, rn_r, t_new_steps(), t_new_last_pc());
++                cmp_res(&ro, &rn, 130 + pend * 2 + rpt);
++                cmp_ctx_fields(&ctx_old, &ctx_new, 130 + pend * 2 + rpt);
++                if (memcmp(ls_old, ls_new, SPU_LS_SIZE)) failf("stop110 LS", 130 + pend * 2 + rpt);
++                if (pend && (ctx_old.rcv_evt[1] != 0xA1 || ro.ret != 0x55 || ro.steps != 2))
++                    failf("stop110 service expectation", 130 + pend * 2 + rpt);
++                if (!pend && ro.ret != 0x110) failf("stop110 noevt expectation", 130 + pend * 2 + rpt);
++                t_old_clear_pending(); t_new_clear_pending();
++            }
++        }
 +    }
-+    /* 0xA70 spurs taskset syscall path */
++    /* --- 0xA70 spurs taskset syscall --- */
 +    {
 +        static uint32_t p[2560];
-+        for (unsigned i = 0; i < 2560; i++) p[i] = nopw;
-+        p[0x40 / 4] = 0x00000042u; /* stop 0x42 at 0x40 */
-+        p[0x44 / 4] = 0x00000043u; /* stop 0x43 at 0x44 */
-+        p[0x0A70 / 4] = nopw;
-+        p[0x0A74 / 4] = 0x00000077u; /* stop 0x77 after the 0xA70 word */
-+        /* LS 0x27C4 = 0x0A70 (bytes BE: 00 00 0A 70) */
++        for (unsigned i = 0; i < 2560; i++) p[i] = NOPW;
++        p[0x40 / 4] = w_stop(0x42);
++        p[0x44 / 4] = w_stop(0x43);
++        p[0x0A70 / 4] = NOPW;
++        p[0x0A74 / 4] = w_stop(0x77);
 +        p[0x27C4 / 4] = 0x00000A70u;
-+        g_lifted_n = 0;
-+        /* image_id 22 */
-+        run_compare("syscall-0xA70-img22", 0x0A70, 0, 7, p, 2560, 22, 0, 12);
-+        /* policy_mode with sc == 0xA70 */
-+        run_compare("syscall-0xA70-policy", 0x0A70, 0, 7, p, 2560, 3, 1, 13);
-+        /* policy_mode with sc != 0xA70: falls through to next instruction (stop) */
++        runp(ls_prog_base, p, 2560, 0x0A70, 0, 901, 22, 0, 140, 0, 0, -1, 0);
++        runp(ls_prog_base, p, 2560, 0x0A70, 0, 902, 3, 1, 141, 0, 0, -1, 0);
 +        p[0x27C4 / 4] = 0x00000A71u;
-+        run_compare("syscall-0xA70-policy-nomatch", 0x0A70, 0, 7, p, 2560, 3, 1, 14);
++        runp(ls_prog_base, p, 2560, 0x0A70, 0, 903, 3, 1, 142, 0, 0, -1, 0);
 +        p[0x27C4 / 4] = 0x00000A70u;
++        runp(ls_prog_base, p, 2560, 0x0A70, 0, 904, 77, 0, 143, 0, 0, -1, 0);
 +    }
-+    fprintf(stderr, "phase control: done, failures so far %d\n", g_fail);
++    /* --- jobprof + hostprof hook args/steps at rejoin and stop_lsa --- */
++    {
++        uint32_t p[16]; for (int i = 0; i < 16; i++) p[i] = NOPW;
++        p[2] = w_il(3, 0x99);
++        p[5] = w_stop(0x21);
++        g_lifted_n = 0; g_lift_img = -1;
++        runp(ls_prog_base, p, 8, 0, 0, 1001, 77, 0, 150, 0, 0, -1, 1);
++        runp(ls_prog_base, p, 8, 0, 0, 1002, 77, 0, 151, 1, 0x0C, -1, 1);
++        runp(ls_prog_base, p, 8, 0, 0x0C, 1003, 77, 0, 152, 1, 0x0C, -1, 1);
++        /* image <0 with jobprof enabled */
++        runp(ls_prog_base, p, 8, 0, 0, 1004, -1, 0, 153, 0, 0, -1, 1);
++        g_lifted_n = 0;
++    }
++    fprintf(stderr, "phase control: failures=%d\n", g_fail);
 +}
 +
-+/* ---- Phase E: legacy path is byte-identical to old (knob-off guarantee) ---- */
-+static void phase_legacy(void) {
-+    g_phase = "legacy";
++/* ---- secondary: stale stop_code==0x110 + unimplemented op with pending event ---- */
++static void phase_stale110(void) {
++    g_phase = "stale110";
++    uint32_t p[8]; for (int i = 0; i < 8; i++) p[i] = NOPW;
++    p[0] = 0x3B4AE6AAu; /* invalid .word -> spu_step default halt (leaves stop_code) */
++    p[1] = w_stop(0x55);
++    memcpy(ls_old, ls_zero, SPU_LS_SIZE); memcpy(ls_new, ls_zero, SPU_LS_SIZE);
++    for (int i = 0; i < 8; i++) { wr32(ls_old + i * 4, p[i]); wr32(ls_new + i * 4, p[i]); }
++    g_lifted_n = 0; g_lift_img = -1; g_on_wrch = 0; g_wrch_disable = 1;
++    apply_state(&ctx_old, 0x5110, 77, 0); ctx_old.stop_code = 0x110; ctx_old.pc = 0;
++    apply_state(&ctx_new, 0x5110, 77, 0); ctx_new.stop_code = 0x110; ctx_new.pc = 0;
++    t_old_set_pending(0xA1, 0xB2, 0xC3); t_new_set_pending(0xA1, 0xB2, 0xC3);
++    reset_logs();
++    uint32_t ro_r = t_old_run(&ctx_old, 0, 0); runres_t ro; take_res(&ro, ro_r, t_old_steps(), t_old_last_pc());
++    reset_logs();
++    uint32_t rn_r = t_new_fast(&ctx_new, 0, 0); runres_t rn; take_res(&rn, rn_r, t_new_steps(), t_new_last_pc());
++    fprintf(stderr, "[stale110] legacy ret=%X steps=%llu pc=%X status=%X | fast ret=%X steps=%llu pc=%X status=%X\n",
++            ro.ret, (unsigned long long)ro.steps, ctx_old.pc, ctx_old.status,
++            rn.ret, (unsigned long long)rn.steps, ctx_new.pc, ctx_new.status);
++    if (!cmp_res(&ro, &rn, 902) || !cmp_ctx_fields(&ctx_old, &ctx_new, 902))
++        failf("stale stop_code 0x110 + pending event + invalid op", 902);
++    t_old_clear_pending(); t_new_clear_pending();
++}
++
++/* ---- minimal reproducer: per-thread epoch not monotonic across entries ---- */
++static void phase_epoch_repro(void) {
++    g_phase = "epoch-repro";
++    uint32_t p[8]; for (int i = 0; i < 8; i++) p[i] = NOPW;
++    p[0] = w_wrch(2, 3);
++    p[2] = w_stop(0x55);
++    g_on_wrch = 0; g_wrch_disable = 1; g_wrch_add = 0; g_wrch_new_img = -1000;
++    g_lift_img = -1; g_jp_enabled = 0;
++    /* run 1: no lifted function; channel op bumps the local epoch once, so the
++     * cache entry decoded at pc=0x04 carries chk_epoch = S+2 while the thread's
++     * persistent s_spu_ic_epoch stays S+1. */
++    memcpy(ls_old, ls_zero, SPU_LS_SIZE); memcpy(ls_new, ls_zero, SPU_LS_SIZE);
++    for (int i = 0; i < 4; i++) { wr32(ls_old + i * 4, p[i]); wr32(ls_new + i * 4, p[i]); }
 +    g_lifted_n = 0;
-+    for (int p = 0; p < 30; p++) {
-+        uint64_t seed = 0x77AA0000ull + p;
-+        init_ctx(&g_old); init_ctx(&g_new);
-+        seed_rng(seed ^ 0x55AA55AAull);
-+        for (uint32_t a = 0x8000; a < 0x9000; a += 4) {
-+            uint32_t w = rnd_word();
-+            wr32(g_old.ls + a, w); wr32(g_new.ls + a, w);
-+        }
-+        load_prog(&g_old, DIFF_PROGS[p].w, DIFF_PROGS[p].n);
-+        load_prog(&g_new, DIFF_PROGS[p].w, DIFF_PROGS[p].n);
-+        fill_state(&g_old, seed, 77, 0);
-+        fill_state(&g_new, seed, 77, 0);
-+        uint32_t r_old = test_old_run(&g_old, 0, 0);
-+        uint32_t r_new = test_new_run_legacy(&g_new, 0, 0);
-+        if (!cmp_common(&g_old, &g_new, p) || r_old != r_new || g_old.pc != g_new.pc ||
-+            test_old_steps() != test_new_steps())
-+            failf("legacy differs from old", p);
-+    }
-+    fprintf(stderr, "phase legacy: done, failures so far %d\n", g_fail);
++    apply_state(&ctx_old, 0xE0E0, 77, 0); ctx_old.pc = 0;
++    reset_logs(); uint32_t r1o = t_old_run(&ctx_old, 0, 0);
++    runres_t ro; take_res(&ro, r1o, t_old_steps(), t_old_last_pc());
++    apply_state(&ctx_new, 0xE0E0, 77, 0); ctx_new.pc = 0;
++    reset_logs(); uint32_t r1n = t_new_fast(&ctx_new, 0, 0);
++    runres_t rn; take_res(&rn, r1n, t_new_steps(), t_new_last_pc());
++    cmp_res(&ro, &rn, 900);
++    cmp_ctx_fields(&ctx_old, &ctx_new, 900);
++    if (ro.ret != 0x55) failf("repro run1 expectation", 900);
++    /* run 2: a lifted function now exists at pc=0x04 and we start there (no
++     * channel op before pc=0x04). Legacy rejoins immediately (0 steps); fast
++     * hits the stale chk_epoch (S+2 == current epoch) and skips the lookup. */
++    memcpy(ls_old, ls_zero, SPU_LS_SIZE); memcpy(ls_new, ls_zero, SPU_LS_SIZE);
++    for (int i = 0; i < 4; i++) { wr32(ls_old + i * 4, p[i]); wr32(ls_new + i * 4, p[i]); }
++    g_lifted[0] = 0x04; g_lifted_n = 1; g_lift_img = -1;
++    apply_state(&ctx_old, 0xE0E1, 77, 0); ctx_old.pc = 0x04;
++    reset_logs(); uint32_t r2o = t_old_run(&ctx_old, 0x04, 0); take_res(&ro, r2o, t_old_steps(), t_old_last_pc());
++    apply_state(&ctx_new, 0xE0E1, 77, 0); ctx_new.pc = 0x04;
++    reset_logs(); uint32_t r2n = t_new_fast(&ctx_new, 0x04, 0); take_res(&rn, r2n, t_new_steps(), t_new_last_pc());
++    fprintf(stderr, "[epoch-repro] run2: legacy ret=%X steps=%llu | fast ret=%X steps=%llu (expected 4/0 for both)\n",
++            r2o, (unsigned long long)ro.steps, r2n, (unsigned long long)rn.steps);
++    if (!cmp_res(&ro, &rn, 901) || !cmp_ctx_fields(&ctx_old, &ctx_new, 901))
++        failf("epoch collision: fast skipped rejoin lookup for a lifted entry", 901);
++    if (r2o != 0x04 || ro.steps != 0) failf("repro legacy expectation", 901);
++    g_lifted_n = 0;
 +}
 +
-+int main(void) {
-+    phase_single();
-+    phase_programs();
-+    phase_smc();
++/* ---- targeted phase ---- */
++static void phase_targeted(void) {
++    g_phase = "targeted";
++    /* shufb: every selector byte splatted across all 16 lanes */
++    uint32_t words[6000]; uint32_t flags[6000]; int nw = 0;
++    for (int v = 0; v < 256; v++) {
++        /* shufb: RRR opcode 0b1011; rt(3rd src), ra, rb, rc(dest) */
++        words[nw] = (0xBu << 28) | (8u << 21) | (7u << 14) | (6u << 7) | 5u;
++        flags[nw] = 0; nw++;
++        (void)v;
++    }
++    /* encode all opcode/imm edge variants for select mnemonics using raw patterns */
++    for (int imm = 0; imm < 128; imm++) {
++        /* rotqbyi rt=5, ra=6, imm */
++        words[nw] = (0x1FCu << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++        /* rotqmbii */
++        words[nw] = (0x1F9u << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++        /* cbd/chd/cwd/cdd */
++        words[nw] = (0x1F4u << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++        words[nw] = (0x1F5u << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++        words[nw] = (0x1F6u << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++        words[nw] = (0x1F7u << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++    }
++    for (int imm = 0; imm < 256; imm++) {
++        /* cflts/cfltu/csflt/cuft */
++        words[nw] = (0x1D8u << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++        words[nw] = (0x1D9u << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++        words[nw] = (0x1DAu << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++        words[nw] = (0x1DBu << 21) | ((uint32_t)imm << 14) | (6u << 7) | 5u; flags[nw] = 0; nw++;
++    }
++    /* bi/bisl/bisled E/D bit sweeps and ra==rt link aliasing */
++    for (uint32_t rb = 0; rb < 128; rb++) {
++        words[nw] = (0x1A8u << 21) | (rb << 14) | (9u << 7) | 0u; flags[nw] = 0; nw++; /* bi */
++        words[nw] = (0x1A9u << 21) | (rb << 14) | (9u << 7) | 9u; flags[nw] = 0; nw++; /* bisl ra==rt */
++        words[nw] = (0x1ABu << 21) | (rb << 14) | (9u << 7) | 4u; flags[nw] = 0; nw++; /* bisled */
++        words[nw] = (0x1AAu << 21) | (rb << 14) | (0u << 7) | 0u; flags[nw] = 0; nw++; /* iret */
++    }
++    /* fma/fms/fnms RRR with dest=8, srcs 6,7,5 */
++    uint32_t fma_ops[3] = { 0xEu, 0xFu, 0xDu };
++    for (int k = 0; k < 3; k++)
++        for (int r = 0; r < 200; r++) {
++            words[nw] = (fma_ops[k] << 28) | (8u << 21) | (7u << 14) | (6u << 7) | 5u;
++            flags[nw] = 0; nw++;
++        }
++    (void)flags;
++    /* write a temp single file and run a compact loop in-process */
++    const char* tmp = "targeted_single.bin";
++    FILE* f = fopen(tmp, "wb");
++    if (!f) { perror(tmp); exit(2); }
++    uint32_t n = (uint32_t)nw;
++    fwrite(&n, 4, 1, f);
++    for (int i = 0; i < nw; i++) { single_t it = { words[i], flags[i] }; fwrite(&it, sizeof it, 1, f); }
++    fclose(f);
++    /* reuse phase_single with fewer states via a direct small loop */
++    /* simply call phase_single on the file but that uses 25 states; ~65k cases ok */
++    phase_single(tmp);
++    remove(tmp);
++    fprintf(stderr, "phase targeted done, failures=%d\n", g_fail);
++}
++
++/* ---- B3: per-thread decode cache is freed when threads exit ---- */
++typedef struct { int ok; uint32_t ret; } thr_res;
++static void* thr_run(void* arg) {
++    thr_res* tr = (thr_res*)arg;
++    spu_context* c = (spu_context*)calloc(1, sizeof *c);
++    if (!c) return NULL;
++    spu_context_init(c, 0);
++    c->image_id = 77; c->status = SPU_STATUS_RUNNING;
++    static const uint32_t prog[3] = { 0x40200000u, 0x40200000u, 0x00000033u }; /* nop; nop; stop 0x33 */
++    for (int i = 0; i < 3; i++) {
++        uint32_t w = prog[i];
++        c->ls[i*4] = (uint8_t)(w >> 24); c->ls[i*4+1] = (uint8_t)(w >> 16);
++        c->ls[i*4+2] = (uint8_t)(w >> 8); c->ls[i*4+3] = (uint8_t)w;
++    }
++    uint32_t r = t_new_fast(c, 0, 0);
++    tr->ret = r;
++    tr->ok = (r == 0x33 && c->stop_code == 0x33 && c->status == SPU_STATUS_STOPPED_BY_STOP);
++    free(c);
++    return NULL;
++}
++static void phase_threads(void) {
++    g_phase = "threads";
++    const int NTH = 32, ROUNDS = 4;
++    /* The main thread already entered the fast interpreter in the phases
++     * above, so it holds its own live cache (base_live); worker threads must
++     * each allocate one and free it at exit, returning to base_live. */
++    int base_live = t_new_live_caches();
++    int base_alloc = t_new_alloc_total();
++    for (int round = 0; round < ROUNDS; round++) {
++        pthread_t th[NTH]; thr_res res[NTH];
++        for (int i = 0; i < NTH; i++) {
++            res[i].ok = 0; res[i].ret = 0;
++            if (pthread_create(&th[i], NULL, thr_run, &res[i]) != 0) failf("pthread_create", round*NTH+i);
++        }
++        for (int i = 0; i < NTH; i++) {
++            pthread_join(th[i], NULL);
++            if (!res[i].ok) failf("per-thread fast run failed", (uint64_t)round*NTH+i);
++        }
++        int live = t_new_live_caches();
++        if (live != base_live) {
++            fprintf(stderr, "thread round %d live=%d (expected %d = main thread only)\n", round, live, base_live);
++            failf("per-thread decode cache leaked after thread exit", round);
++        }
++    }
++    int alloc = t_new_alloc_total() - base_alloc;
++    fprintf(stderr, "phase threads: %d threads/round x %d rounds, live=%d (base %d) allocs=%d failures=%d\n",
++            NTH, ROUNDS, t_new_live_caches(), base_live, alloc, g_fail);
++    if (alloc != NTH * ROUNDS) failf("unexpected per-thread cache allocation count", 0);
++}
++
++int main(int argc, char** argv) {
++    if (argc < 3) { fprintf(stderr, "usage: %s single.bin progs.bin [limit]\n", argv[0]); return 2; }
++    ls_old = malloc(SPU_LS_SIZE);
++    ls_new = malloc(SPU_LS_SIZE);
++    ls_zero = calloc(1, SPU_LS_SIZE);
++    if (!ls_old || !ls_new || !ls_zero) return 2;
++    ctx_struct_zero(&ctx_old); ctx_old.ls = ls_old;
++    ctx_struct_zero(&ctx_new); ctx_new.ls = ls_new;
++
++    phase_single(argv[1]);
++    phase_programs(argv[2], argc > 3 ? atoi(argv[3]) : 0);
++    phase_epoch_repro();
++    phase_stale110();
++    phase_threads();
 +    phase_control();
-+    phase_legacy();
-+    if (g_fail) { printf("SPU_INTERP_FAST DIFF: FAIL (%d mismatches)\n", g_fail); return 1; }
-+    printf("SPU_INTERP_FAST DIFF: PASS\n");
++    phase_targeted();
++
++    if (g_fail) { printf("MYDIFF: FAIL (%d mismatches)\n", g_fail); return 1; }
++    printf("MYDIFF: PASS\n");
 +    return 0;
 +}
 +
 +'''
 +
-+
 +WRAP = r"""
-+#define spu_interp_run fast_test_%(p)s_spu_interp_run
-+#define spu_interp_run_until fast_test_%(p)s_spu_interp_run_until
-+#define spu_dispatch fast_test_%(p)s_spu_dispatch
-+#define g_spu_interp_last_pc fast_test_%(p)s_last_pc
-+#define g_spu_interp_steps fast_test_%(p)s_steps
-+#define g_spu_pending_evt fast_test_%(p)s_pending_evt
-+#define g_spu_pending_evt_valid fast_test_%(p)s_pending_evt_valid
-+#define spu_trace_call fast_test_%(p)s_trace_call
-+#define spu_trace_dump fast_test_%(p)s_trace_dump
++#define spu_interp_run rv_%(p)s_spu_interp_run
++#define spu_interp_run_until rv_%(p)s_spu_interp_run_until
++#define spu_dispatch rv_%(p)s_spu_dispatch
++#define g_spu_interp_last_pc rv_%(p)s_last_pc
++#define g_spu_interp_steps rv_%(p)s_steps
++#define g_spu_pending_evt rv_%(p)s_pending_evt
++#define g_spu_pending_evt_valid rv_%(p)s_pending_evt_valid
++#define spu_trace_call rv_%(p)s_trace_call
++#define spu_trace_dump rv_%(p)s_trace_dump
 +#include "%(src)s"
 +#undef spu_interp_run
 +#undef spu_interp_run_until
@@ -1620,58 +2136,59 @@ index 0000000..828047a
 +
 +%(body)s
 +
-+uint64_t test_%(p)s_steps(void) { return fast_test_%(p)s_steps; }
-+void test_%(p)s_set_pending(uint32_t a, uint32_t b, uint32_t cc) {
-+    fast_test_%(p)s_pending_evt[0] = a; fast_test_%(p)s_pending_evt[1] = b; fast_test_%(p)s_pending_evt[2] = cc;
-+    fast_test_%(p)s_pending_evt_valid = 1;
++uint64_t t_%(p)s_steps(void) { return rv_%(p)s_steps; }
++uint32_t t_%(p)s_last_pc(void) { return rv_%(p)s_last_pc; }
++void t_%(p)s_set_pending(uint32_t a, uint32_t b, uint32_t cc) {
++    rv_%(p)s_pending_evt[0] = a; rv_%(p)s_pending_evt[1] = b; rv_%(p)s_pending_evt[2] = cc;
++    rv_%(p)s_pending_evt_valid = 1;
 +}
-+int test_%(p)s_pending_valid(void) { return fast_test_%(p)s_pending_evt_valid; }
++void t_%(p)s_clear_pending(void) { rv_%(p)s_pending_evt_valid = 0; }
 +"""
-+
 +BODY_OLD = r"""
-+int test_old_step(spu_context* c) { return spu_step(c); }
-+uint32_t test_old_run(spu_context* c, uint32_t s, uint32_t stop) { return spu_interp_run_legacy(c, s, stop); }
++int t_old_step(spu_context* c) { return spu_step(c); }
++uint32_t t_old_run(spu_context* c, uint32_t s, uint32_t stop) { return spu_interp_run_legacy(c, s, stop); }
 +"""
-+
 +BODY_NEW = r"""
-+uint32_t test_new_run_fast(spu_context* c, uint32_t s, uint32_t stop) { return spu_interp_run_fast(c, s, stop); }
-+uint32_t test_new_run_legacy(spu_context* c, uint32_t s, uint32_t stop) { return spu_interp_run_legacy(c, s, stop); }
++uint32_t t_new_fast(spu_context* c, uint32_t s, uint32_t stop) { return spu_interp_run_fast(c, s, stop); }
++uint32_t t_new_run(spu_context* c, uint32_t s, uint32_t stop) { return spu_interp_run_legacy(c, s, stop); }
++int t_new_live_caches(void) { return __atomic_load_n(&s_spu_ic_live, __ATOMIC_RELAXED); }
++int t_new_alloc_total(void) { return __atomic_load_n(&s_spu_ic_allocs, __ATOMIC_RELAXED); }
 +"""
-+
 +
 +def main():
-+    with tempfile.TemporaryDirectory(prefix='spu-interp-fast-') as tmp:
-+        tmp = Path(tmp)
-+        gen_inputs(tmp / 'diff_inputs.h', tmp / 'diff_programs.h', ROOT / 'tools')
++    with tempfile.TemporaryDirectory(prefix='spu-interp-fast-') as tmpdir:
++        tmp = Path(tmpdir)
++        write_inputs(tmp)
++        (tmp / 'myharness.c').write_text(HARNESS)
 +        src = str(SPU / 'spu_interp.c')
-+        # Both TUs compile the same real runtime/spu/spu_interp.c source with
-+        # only its exported globals renamed: the reference TU calls the legacy
-+        # loop (and spu_step for single-instruction checks), the fast TU calls
-+        # spu_interp_run_fast.
-+        (tmp / 'diff_old.c').write_text(WRAP % {'p': 'old', 'src': src, 'body': BODY_OLD})
-+        (tmp / 'diff_new.c').write_text(WRAP % {'p': 'new', 'src': src, 'body': BODY_NEW})
-+        (tmp / 'harness.c').write_text(HARNESS)
++        (tmp / 'w_old.c').write_text(WRAP % {'p': 'old', 'src': src, 'body': BODY_OLD})
++        (tmp / 'w_new.c').write_text(WRAP % {'p': 'new', 'src': src, 'body': BODY_NEW})
 +        cc = os.environ.get('CC', 'cc')
-+        flags = ['-std=gnu17', '-O2', '-fno-strict-aliasing', '-ffp-contract=off', '-w',
-+                 '-I' + str(tmp), '-I' + str(ROOT / 'include'), '-I' + str(SPU)]
++        flags = ['-std=gnu17', '-O2', '-fno-strict-aliasing', '-fwrapv', '-ffp-contract=off',
++                 '-w', '-pthread', '-I' + str(ROOT / 'include'), '-I' + str(SPU)]
 +        objs = []
-+        for name in ['diff_old.c', 'diff_new.c', 'harness.c']:
++        for name in ('w_old.c', 'w_new.c', 'myharness.c'):
 +            obj = tmp / (name + '.o')
 +            subprocess.run([cc, *flags, '-c', str(tmp / name), '-o', str(obj)], check=True)
 +            objs.append(str(obj))
-+        binary = tmp / 'test'
-+        subprocess.run([cc, *objs, '-lm', '-o', str(binary)], check=True)
++        binary = tmp / 'mytest'
++        subprocess.run([cc, '-pthread', *objs, '-lm', '-o', str(binary)], check=True)
 +        env = {k: v for k, v in os.environ.items()
 +               if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
-+        result = subprocess.run([str(binary)], capture_output=True, text=True,
-+                                timeout=60, cwd=tmp, env=env)
-+        sys.stdout.write(result.stdout)
-+        sys.stderr.write(result.stderr[-4000:])
-+        if result.returncode:
-+            raise SystemExit(result.returncode)
-+        if 'SPU_INTERP_FAST DIFF: PASS' not in result.stdout:
++        r = subprocess.run([str(binary), str(tmp / 'single.bin'), str(tmp / 'progs.bin')],
++                           capture_output=True, text=True, timeout=120, cwd=tmp, env=env)
++        sys.stdout.write(r.stdout)
++        # Keep ci logs readable: print only the phase summaries on success.
++        if r.returncode:
++            sys.stderr.write(r.stderr[-8000:])
++        else:
++            for ln in r.stderr.splitlines():
++                if ln.startswith(('phase ', '[epoch-repro]', '[stale110]')):
++                    sys.stderr.write(ln + '\n')
++        if r.returncode:
++            raise SystemExit(r.returncode)
++        if 'MYDIFF: PASS' not in r.stdout:
 +            raise SystemExit('FAILED: differential test did not report PASS')
-+
 +
 +if __name__ == '__main__':
 +    main()
