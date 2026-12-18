@@ -47,7 +47,12 @@ typedef void (*spu_fn)(spu_context*);
 /* ---- minimal runtime stubs for the self-check path ---------------------- */
 SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = 0;
 void spu_drain_call(spu_context* ctx, uint32_t return_pc) { (void)ctx; (void)return_pc; }
-
+void spu_indirect_branch(spu_context* ctx) { (void)ctx; }
+void spu_halt(spu_context* ctx) { (void)ctx; }
+/* global pending-event state read by the self-check snapshot (spu_channels.c
+ * is not linked into this fixture). */
+int g_spu_pending_evt_valid = 0;
+uint32_t g_spu_pending_evt[3];
 static uint32_t s_interp_gpr3 = 0x1111;
 static int s_interp_calls;
 
@@ -299,6 +304,22 @@ int main(void)
            "multi-context: mismatching LS in other context refused");
         ck(spu_fmod_resolve(&ctx, base + 0xA8) == lifted_good,
            "multi-context: other context's mismatch cannot poison owner verdict");
+    }
+
+    /* 8c. Unaligned 4-byte store straddling the global range lo (code_start):
+     * the packed range guard must test the full [lsa, lsa+4) span, not just
+     * the start byte, or it bypasses invalidation. */
+    {
+        uint32_t base = 0x10000, cs = base + CODE_VA;
+        stage(&ctx, 65, s_codeA, sizeof s_codeA, base, 1);
+        ck(spu_fmod_resolve(&ctx, base + ENTRY_NAT) == lifted_good,
+           "unaligned-boundary setup: A served at range lo");
+        spu_ls_write32(&ctx, cs - 2u, 0x11223344u);
+        ck(spu_fmod_resolve(&ctx, base + ENTRY_NAT) == NULL,
+           "spu_ls_write32 straddling range lo invalidates the cached verdict");
+        stage(&ctx, 65, s_codeA, sizeof s_codeA, base, 1);
+        ck(spu_fmod_resolve(&ctx, base + ENTRY_NAT) == lifted_good,
+           "unaligned-boundary restore: A served again");
     }
 
     }

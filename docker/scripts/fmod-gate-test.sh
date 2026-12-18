@@ -13,7 +13,8 @@
 #                                    full-segment gate, partial/PUT/LS invalidation,
 #                                    content-resolved overlaps, per-context
 #                                    no-serve/no-poison, real spu_ls_write128 /
-#                                    spu_ls_write32 direct stores)
+#                                    spu_ls_write32 direct stores incl. unaligned
+#                                    range-boundary straddle; patch 34 round-2 B1)
 #   4 + PS3_FMOD_LIFT_ONLY=65      (the allowlist: only the listed image is served)
 #   5 + PS3_FMOD_LIFT_MAX=1        (the cap: at most one lifted dispatch)
 #   6 + PS3_FMOD_LIFT_CONFIRM=0    (content scan without a confirming GET)
