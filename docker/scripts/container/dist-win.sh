@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -427,8 +427,9 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufast.patch"
 # PATCH_HASH or VK_PATCH_HASH and the lift cache stays valid. Slot 36,
 # applied after slot 35 spufast. Slot 40 spufp2 applies right after 36; patch
 # 34 fmodlift2 applies after 40 (authoritative order 33 -> 35 -> 36 -> 40 ->
-# 34; order is disjoint because 36/40 touch only runtime/spu/spu_helpers.h +
-# their own tests, while 34 touches other SPU runtime files).
+# 34 -> 38 -> 41; order is disjoint because 36/40 touch only
+# runtime/spu/spu_helpers.h + their own tests, while 34 touches other SPU
+# runtime files).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp.patch"
 # SLOT 40: ps3recomp-lbp-spufp2 -- follow-up to slot 36 spufp in
 # runtime/spu/spu_helpers.h: out-of-line FP wrappers take/return a 16-byte
@@ -449,7 +450,8 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp2.patch"
 # SLOT 34: ps3recomp-lbp-fmodlift2 -- corrected FMOD DSP plugin lift
 # (APPLY ORDER: after slot 40 spufp2; patch numbers are labels, apply order is
-# 33 lsnoprobe -> 35 spufast -> 36 spufp -> 40 spufp2 -> 34 fmodlift2; 34 is
+# 33 lsnoprobe -> 35 spufast -> 36 spufp -> 40 spufp2 -> 34 fmodlift2 -> 38
+# negrejoin -> 41 spursarg9; 34 is
 # rebased on 35's context/drain; slots 36/40 only touch spu_helpers.h + their
 # own tests, so no source overlap) (replaces
 # the body of patch 23's spu_fmod_lift.c/.h): natural-base base-relative lift
@@ -478,6 +480,35 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp2.patch"
 # LBP_DIST_REUSE=1 tree from before this patch must relift (registration and
 # halt-helper ABI changed).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift2.patch"
+# SLOT 38: ps3recomp-lbp-negrejoin -- negative rejoin cache for the fast SPU
+# interpreter (PS3_SPU_INTERP_FAST): a per-fiber/thread 256-entry direct-mapped
+# table caches PCs that have NO lifted function for the current
+# registry/residency generation (g_spu_lifted_gen) and ctx->image_id, so the
+# fast loop stops paying a full spu_lifted_lookup() probe every step (measured
+# 11.10 -> 5.92 ns/step on the real FMOD plugin loop, ~0.18-0.20 core saved).
+# Every mutator that can change a lookup answer bumps the generation:
+# spu_register_function, overlay source/sig/region registration, overlay
+# note_get + resident_code/ovl/task residency in spu_channels.c, and FMOD
+# plugin/function/instance registration, gate invalidation and disable in
+# spu_fmod_lift.c. Kill switch PS3_SPU_NEGREJOIN=0 (default ON; bit-exact
+# differential test runs both). Runtime-only, all backends, not lift-hashed
+# (not in PATCH_HASH or VK_PATCH_HASH). APPLY ORDER: after slot 34 fmodlift2
+# (33 -> 35 -> 36 -> 40 -> 34 -> 38); patch 34 rewrites spu_fmod_lift.c and updates
+# spu_interp.c/.h + tools/test_spu_interp_fast.py, so a pre-34 slot would
+# conflict with it. See docs/PATCH_STACK.md.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-negrejoin.patch"
+# SLOT 41: ps3recomp-lbp-spursarg9 -- SPURS workload maxContention recovery
+# (9th arg at guest SP+0x70, big-endian doubleword) behind the default-OFF
+# knobs PS3_SPURS_WK_ARG9=1, PS3_SPURS_PM_MAXCONT=1..8, PS3_SPURS_PM_PRIO_ALL=1
+# and the [SPURSLANES] per-lane diagnostic (PS3_SPURS_LANES=1 or implied by
+# PS3_SPUJOB_PROF/PS3_HOSTPROF). Also fixes the non-underscore attr-init NID
+# 0xFD4204D7 same dropped-arg9 class. Runtime-only, all backends: it changes
+# no lifter or lifted-output tooling, so it must NOT enter the lift
+# PATCH_HASH (nor VK_PATCH_HASH, like 23/25-36/34/38). Applied after slot 38
+# negrejoin (order 33 -> 35 -> 36 -> 40 -> 34 -> 38 -> 41; patch 38 applies after 34
+# and touches spu_interp/spu_channels/spu_fmod_lift; patch 41 touches
+# cellSpurs/ppu_sysprx/tests, disjoint hunks).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spursarg9.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \

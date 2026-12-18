@@ -1,5 +1,5 @@
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index ee00113..cf58d65 100644
+index ee00113..aeab9de 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
 @@ -385,6 +385,15 @@ static inline u128 spu_selb_ref(u128 a, u128 b, u128 c) {
@@ -18,17 +18,16 @@ index ee00113..cf58d65 100644
  #else
  static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b, c); }
  #endif
-@@ -399,18 +408,25 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b,
+@@ -399,18 +408,23 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b,
   * as the byte loop). SPU byte P lives at host byte SPU_W(P), i.e. the bytes
   * of each 32-bit word reversed, so swap into SPU order, select, swap back. */
  static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+-    const __m128i sw = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
 +    /* Host-byte-order formulation (ps3recomp-lbp-spufp2): result host byte h
 +     * is SPU byte h^3, and its selector is C_host[h] directly (SPU byte t of
 +     * the result reads control SPU byte t = C_host[t^3] = C_host[h]), so
 +     * neither the control nor the result needs a byte-swap; the source index
 +     * (sel & 0x0F)^3 is folded into one XOR of the control. */
-     const __m128i sw = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
-+    (void)sw;
      __m128i A, B, C; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
 -    A = _mm_shuffle_epi8(A, sw); B = _mm_shuffle_epi8(B, sw); C = _mm_shuffle_epi8(C, sw);
 -    const __m128i idx = _mm_and_si128(C, _mm_set1_epi8(0x0F));
@@ -54,7 +53,7 @@ index ee00113..cf58d65 100644
      u128 out; memcpy(&out, &r, 16); return out;
  }
  #elif defined(__ARM_NEON)
-@@ -910,12 +926,14 @@ SPU__X86_INLINE __m128d spu__x86_hi_d(__m128i x) {
+@@ -910,12 +924,14 @@ SPU__X86_INLINE __m128d spu__x86_hi_d(__m128i x) {
  SPU__X86_INLINE __m128i spu__x86_trunc0(__m128d d, __m128i* ok, __m128i* zm, const __m128d* err) {
      const __m128i u = _mm_castpd_si128(d);
      const __m128i zero = _mm_setzero_si128();
@@ -75,7 +74,7 @@ index ee00113..cf58d65 100644
      if (err) {
          const __m128i nz = _mm_xor_si128(
              _mm_cmpeq_epi64(_mm_and_si128(u, _mm_set1_epi64x(0x1FFFFFFF)), zero),
-@@ -923,6 +941,7 @@ SPU__X86_INLINE __m128i spu__x86_trunc0(__m128d d, __m128i* ok, __m128i* zm, con
+@@ -923,6 +939,7 @@ SPU__X86_INLINE __m128i spu__x86_trunc0(__m128d d, __m128i* ok, __m128i* zm, con
          good = _mm_and_si128(good, _mm_or_si128(nz,
              _mm_castpd_si128(_mm_cmpeq_pd(*err, _mm_setzero_pd()))));
      }
@@ -83,7 +82,7 @@ index ee00113..cf58d65 100644
      *zm = az;
      *ok = _mm_or_si128(good, az);
      const __m128i tr = _mm_and_si128(u, _mm_set1_epi64x(~0x1FFFFFFFll));
-@@ -966,13 +985,21 @@ SPU__X86_SLOW __m128i spu__x86_fma_fix(__m128i r, __m128i ok, __m128i a, __m128i
+@@ -966,13 +983,21 @@ SPU__X86_SLOW __m128i spu__x86_fma_fix(__m128i r, __m128i ok, __m128i a, __m128i
      for (int i = 0; i < 4; i++) if (!m[i]) o[i] = spu__fma_any(x[i], y[i], z[i], negp, negc);
      return _mm_loadu_si128((const __m128i*)o);
  }
@@ -108,7 +107,7 @@ index ee00113..cf58d65 100644
      __m128i oklo, okhi, zm_lo, zm_hi;
      const __m128i lo = spu__x86_trunc0(_mm_add_pd(spu__x86_lo_d(x), spu__x86_lo_d(y)),
                                         &oklo, &zm_lo, NULL);
-@@ -989,8 +1016,9 @@ SPU__X86_INLINE __m128i spu__x86_fm(__m128i x, __m128i y) {
+@@ -989,8 +1014,9 @@ SPU__X86_INLINE __m128i spu__x86_fm(__m128i x, __m128i y) {
                                         &oklo, &zm_lo, NULL);
      const __m128i hi = spu__x86_trunc0(_mm_mul_pd(spu__x86_hi_d(x), spu__x86_hi_d(y)),
                                         &okhi, &zm_hi, NULL);
@@ -120,7 +119,7 @@ index ee00113..cf58d65 100644
      __m128i r = spu__x86_pos0(spu__x86_combine(lo, hi), spu__x86_pack4(zm_lo, zm_hi));
      if (!spu__x86_all4(ok)) r = spu__x86_fm_fix(r, ok, x, y);
      return r;
-@@ -1014,9 +1042,11 @@ SPU__X86_INLINE __m128i spu__x86_fma(__m128i xa, __m128i y, __m128i zc,
+@@ -1014,9 +1040,11 @@ SPU__X86_INLINE __m128i spu__x86_fma(__m128i xa, __m128i y, __m128i zc,
      __m128i oklo, okhi, zm_lo, zm_hi;
      const __m128i lo = spu__x86_trunc0(slo, &oklo, &zm_lo, &elo);
      const __m128i hi = spu__x86_trunc0(shi, &okhi, &zm_hi, &ehi);
@@ -135,7 +134,7 @@ index ee00113..cf58d65 100644
      __m128i r = spu__x86_pos0(spu__x86_combine(lo, hi), spu__x86_pack4(zm_lo, zm_hi));
      if (!spu__x86_all4(ok)) r = spu__x86_fma_fix(r, ok, xa, y, zc, negp, negc);
      return r;
-@@ -1028,6 +1058,66 @@ SPU__X86_INLINE __m128i spu__x86_fma(__m128i xa, __m128i y, __m128i zc,
+@@ -1028,6 +1056,66 @@ SPU__X86_INLINE __m128i spu__x86_fma(__m128i xa, __m128i y, __m128i zc,
   * and lost to instruction-cache pressure (a forced-inline attempt regressed
   * ~45% on both Bink loops). The inner fast path stays always_inline from
   * load to store, so each out-of-line wrapper is one compact vector body. */
@@ -202,7 +201,7 @@ index ee00113..cf58d65 100644
  static __attribute__((noinline, unused)) u128 spu_fa(u128 a, u128 b) {
      return spu__x86_st(spu__x86_fa(spu__x86_ld(a), spu__x86_ld(b), 0));
  }
-@@ -1046,6 +1136,7 @@ static __attribute__((noinline, unused)) u128 spu_fms(u128 a, u128 b, u128 c) {
+@@ -1046,6 +1134,7 @@ static __attribute__((noinline, unused)) u128 spu_fms(u128 a, u128 b, u128 c) {
  static __attribute__((noinline, unused)) u128 spu_fnms(u128 a, u128 b, u128 c) {
      return spu__x86_st(spu__x86_fma(spu__x86_ld(a), spu__x86_ld(b), spu__x86_ld(c), 0x80000000u, 0));
  }
