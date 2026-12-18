@@ -1,0 +1,97 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 84ab838..34afcdc 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -957,32 +957,17 @@ static int channel_is_mfc(uint32_t ch)
+ /* ===========================================================================
+  * Channel write
+  * ===========================================================================*/
+-void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
++/* Out-of-line MFC_Cmd / tag-update / stall-ack handler for spu_wrch. It
++ * inlines mfc_channel_write -> mfc_submit -> mfc_do_transfer, whose locals
++ * previously forced a ~1.2 KB stack frame and a 6-register save/restore on
++ * EVERY channel write, including the six plain MFC parameter-register stores
++ * a DMA sequence issues per command. Keeping it out of line leaves spu_wrch
++ * small; the simple register stores take the early switch below. Semantics
++ * are unchanged (same order of atomic check, submit, hostprof events, pmwait
++ * notes and the WrTagUpdate event raise). */
++static __attribute__((noinline)) void spu_wrch_mfc_op(spu_context* ctx, uint32_t channel,
++                                                      uint32_t v, int _hp_on)
+ {
+-    if (__builtin_expect(g_spu_fmod_verify_active != 0, 0)) {
+-        if (spu_fmod_shadow_ctx(ctx)) {
+-            spu_fmod_shadow_wrch(ctx, channel, value);
+-            return;
+-        }
+-        if (channel == MFC_Cmd && spu_fmod_verify_capture_ctx(ctx))
+-            spu_fmod_verify_capture_cmd(ctx, value._u32[0]);
+-    }
+-    /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
+-     * worker that never issues an MFC command is either not being handed its
+-     * work descriptor or is waiting on a channel we never satisfy; the channel
+-     * mix distinguishes those. */
+-    { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
+-      if (s_c) { static unsigned long long w[128]; static unsigned long long n;
+-          w[channel & 127]++;
+-          if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chw] %llu writes:%c", n, 10);
+-              for (int i = 0; i < 128; i++) if (w[i])
+-                  fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
+-    uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
+-    const int _hp_on = hostprof_is_on();
+-    spu_hp_channel_tick(ctx, _hp_on);
+-    if (__builtin_expect(g_spu_pmwait_on, 0)) spu_pmwait_note_wrch(channel);
+-
+-    if (channel_is_mfc(channel)) {
+         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
+          * not the plain GET/PUT the DMA engine would do. */
+         const int _pmw_cnt = (channel == MFC_Cmd) && g_spu_pmwait_on && spu_pmwait_selected();
+@@ -1023,6 +1008,49 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+             spu_ch_wake(ctx);
+         }
+         return;
++}
++
++void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
++{
++    if (__builtin_expect(g_spu_fmod_verify_active != 0, 0)) {
++        if (spu_fmod_shadow_ctx(ctx)) {
++            spu_fmod_shadow_wrch(ctx, channel, value);
++            return;
++        }
++        if (channel == MFC_Cmd && spu_fmod_verify_capture_ctx(ctx))
++            spu_fmod_verify_capture_cmd(ctx, value._u32[0]);
++    }
++    /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
++     * worker that never issues an MFC command is either not being handed its
++     * work descriptor or is waiting on a channel we never satisfy; the channel
++     * mix distinguishes those. */
++    { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
++      if (s_c) { static unsigned long long w[128]; static unsigned long long n;
++          w[channel & 127]++;
++          if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chw] %llu writes:%c", n, 10);
++              for (int i = 0; i < 128; i++) if (w[i])
++                  fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
++    uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
++    const int _hp_on = hostprof_is_on();
++    spu_hp_channel_tick(ctx, _hp_on);
++    if (__builtin_expect(g_spu_pmwait_on, 0)) spu_pmwait_note_wrch(channel);
++
++    /* Fast path for the MFC parameter registers: six of the nine channel ops
++     * per DMA command. The hooks above have already run; these channels only
++     * store a field, so no other side effect applies (MFC_Cmd, WrTagUpdate and
++     * the remaining MFC channels go to the out-of-line handler). */
++    switch (channel) {
++    case MFC_LSA:       ctx->mfc_lsa = v;       return;
++    case MFC_EAH:       ctx->mfc_eah = v;       return;
++    case MFC_EAL:       ctx->mfc_eal = v;       return;
++    case MFC_Size:      ctx->mfc_size = v;      return;
++    case MFC_TagID:     ctx->mfc_tag = v & 0x1F; return;
++    case MFC_WrTagMask: ctx->mfc_tag_mask = v;  return;
++    default: break;
++    }
++    if (channel_is_mfc(channel)) {
++        spu_wrch_mfc_op(ctx, channel, v, _hp_on);
++        return;
+     }
+ 
+     switch (channel) {

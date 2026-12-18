@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spuchan.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -477,6 +477,26 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift2.patch"
 # spu_interp.c/.h + tools/test_spu_interp_fast.py, so a pre-34 slot would
 # conflict with it. See docs/PATCH_STACK.md.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-negrejoin.patch"
+# SLOT 42: ps3recomp-lbp-spuchan -- SPU hot-channel/DMA/profile fast paths,
+# runtime-only (three separable parts in one patch, each with its own
+# sentinel in patchstack-lib.sh):
+#   A. spu_channels.c: out-of-line noinline spu_wrch_mfc_op for MFC_Cmd /
+#      WrTagUpdate / stall-ack / other MFC channels and an early inline
+#      switch for the six plain MFC parameter registers (MFC_LSA, MFC_EAH,
+#      MFC_EAL, MFC_Size, MFC_TagID masked 0x1F, MFC_WrTagMask) after the
+#      unchanged fmod-verify / SPU_CHHIST / hostprof / pmwait hooks.
+#      Removes the ~1.2 KB frame/6-register save from every channel write.
+#   B. spu_dma.h: spu_dma_has_poison() SIMD POISON-DMA scan (SSE2 16 B per
+#      compare + scalar tail; identical result/log) and g_spu_ls_watch_n
+#      fast gate skipping spu_ls_watch_list on ordinary GETs.
+#   C. hostprof.[ch] + boot_main.cpp: PS3_GPROF_TOP=<1..64> (default 8)
+#      knob for [GPROF2] top-N rows, HOSTPROF_TOP_MAX 8 -> 64, and
+#      hostprof_gprof_top() (garbage warns once and uses 8).
+# Runtime-only, all backends, no lifter/lifted-output/compile-flag change:
+# NOT in PATCH_HASH or VK_PATCH_HASH (no relift). APPLY ORDER: last, after
+# slot 38 negrejoin (38 also edits spu_channels.c; hunks disjoint, this
+# patch was regenerated against the post-38 stack). See docs/PATCH_STACK.md.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuchan.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \
