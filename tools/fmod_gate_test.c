@@ -55,6 +55,10 @@ SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = 0;
 void spu_drain_call(spu_context* ctx, uint32_t return_pc) { (void)ctx; (void)return_pc; }
 void spu_indirect_branch(spu_context* ctx) { (void)ctx; }
 void spu_halt(spu_context* ctx) { (void)ctx; }
+/* ps3recomp-lbp-negrejoin: registry/residency generation counter referenced
+ * by spu_fmod_lift.c (spu_channels.c is not linked into this fixture). */
+uint32_t g_spu_lifted_gen = 1;
+void spu_lifted_bump(void) { g_spu_lifted_gen++; }
 /* global pending-event state read by the self-check snapshot (spu_channels.c
  * is not linked into this fixture). */
 int g_spu_pending_evt_valid = 0;
