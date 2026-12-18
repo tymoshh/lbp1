@@ -1,3 +1,29 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8a0c302..d6c3242 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -658,6 +658,21 @@ if(UNIX)
+     # C++ driver must do the final link or the standard library goes missing.
+     set_target_properties(ps3recomp_host PROPERTIES LINKER_LANGUAGE CXX)
+ 
++    # ps3recomp-lbp-metrics (patch 43): run the patched Vulkan backend on the
++    # headless lavapipe device with the metrics knobs on, so the [FRAMETIME],
++    # gpu(...), [RSX vulkan][DRAW] and shutdown [DRAW] total paths execute on
++    # every Vulkan gate instead of being compile-only. --shader drives guest
++    # programs through the draw engine + batched path; --metrics-hold waits
++    # ~1.15 s and presents once more so the 1 Hz STATS/DRAW window emits.
++    if(PS3RECOMP_BUILD_TESTS AND PS3RECOMP_RSX_VULKAN_ENABLED)
++        add_test(NAME vk_host_metrics
++                 COMMAND ps3recomp_host --shader --frames=2 --metrics-hold)
++        set_tests_properties(vk_host_metrics PROPERTIES
++            TIMEOUT 90
++            ENVIRONMENT "PS3_FRAMETIME=1;PS3_VK_GPU_TIME=1;PS3RECOMP_VK_STATS=1;PS3_VK_DRAW_PHASES=1;PS3RECOMP_VK_GUEST_PROGRAMS=1"
++            PASS_REGULAR_EXPRESSION "\\[RSX vulkan\\]\\[DRAW\\] t=.*\\[FRAMETIME\\] t=1s.*\\[RSX vulkan\\]\\[DRAW\\] total n=[1-9].*\\[FRAMETIME\\]\\[TOTAL\\].*gpu\\(n=[1-9]")
++    endif()
++
+     # Guest shader translation, decompilers -> HLSL -> MSL, with no GPU: the
+     # regression net for the Metal backend's shader path on every platform.
+     if(PS3RECOMP_MSL_TRANSLATION)
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 index b514b36..1720df8 100644
 --- a/libs/video/cellGcmSys.c
@@ -31,7 +57,7 @@ index b514b36..1720df8 100644
      /* Invoke the guest flip handler via OPD resolution -- s_flip_handler holds
       * the raw guest OPD (e.g. 0x530D70); calling it as a host function pointer
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index 780062d..1b6bfbc 100644
+index 780062d..108d4f9 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -74,6 +74,7 @@
@@ -53,7 +79,7 @@ index 780062d..1b6bfbc 100644
  /* Window-system entry points, loaded only when a window was requested, so a
   * headless run never depends on a driver that can present. */
  #ifdef _WIN32
-@@ -268,6 +271,18 @@ typedef struct vk_state {
+@@ -268,6 +271,19 @@ typedef struct vk_state {
      int              present_rb;       /* F1: per-present full-frame readback
                                          * opt-in (PS3RECOMP_VK_PRESENT_READBACK);
                                          * PS3RECOMP_VK_DUMP consumes too */
@@ -68,23 +94,35 @@ index 780062d..1b6bfbc 100644
 +    int              gpu_pair_cur;     /* pair of the CB being recorded */
 +    int              gpu_cur_valid;    /* gpu_pair_cur got its end timestamp */
 +    double           gpu_ns_per_tick;  /* VkPhysicalDeviceLimits.timestampPeriod */
++    u32              gpu_ts_bits;      /* queue family timestampValidBits (1..64) */
 +    double           gpu_acc_ms;       /* resolved GPU ms since the last present */
  } vk_state;
  
  static vk_state s_vk;
-@@ -308,6 +323,19 @@ static int vk_stats_on(void)
+@@ -308,6 +324,30 @@ static int vk_stats_on(void)
      return s_stats_env;
  }
  
 +/* ps3recomp-lbp-metrics: PS3_VK_DRAW_PHASES=1 enables the per-draw phase
-+ * sub-timers in vkstats (off by default; also requires PS3RECOMP_VK_STATS).
-+ * Cached once; one int check per draw when off. */
++ * sub-timers in vkstats. Off by default; it also requires
++ * PS3RECOMP_VK_STATS=1 (the [DRAW] line lives in the STATS window and the
++ * phases are recorded only while it is on), so requesting it alone logs once
++ * and stays off. Cached; one int check per draw when off. */
 +static int s_dp_env = -1;
 +static int vk_draw_phases_on(void)
 +{
 +    if (s_dp_env < 0) {
 +        const char* e = getenv("PS3_VK_DRAW_PHASES");
-+        s_dp_env = (e && e[0] && e[0] != '0' && vk_stats_on()) ? 1 : 0;
++        if (e && e[0] && e[0] != '0') {
++            if (vk_stats_on()) {
++                s_dp_env = 1;
++            } else {
++                ps3_log_errf("[RSX vulkan] PS3_VK_DRAW_PHASES=1 ignored: requires PS3RECOMP_VK_STATS=1\n");
++                s_dp_env = 0;
++            }
++        } else {
++            s_dp_env = 0;
++        }
 +    }
 +    return s_dp_env;
 +}
@@ -92,7 +130,7 @@ index 780062d..1b6bfbc 100644
  /* Provided by cellGcmSys.c: the whole-FIFO-drain ms accumulated in the
   * window (STATS drain=), snapshot-and-reset like rsx_draw_engine_perf_take.
   * Always 0 while PS3RECOMP_VK_STATS is off (the drain side gates too). */
-@@ -339,6 +367,15 @@ typedef struct {
+@@ -339,6 +379,18 @@ typedef struct {
      u64 bt_batches, bt_draws;          /* PS3RECOMP_VK_BATCH: submitted batches, draws in them */
      u64 bt_fl[10];                     /* flush count by reason (VK_FL_* below) */
      double vrec_ms;                    /* STATS v3: vk_eng_draw* recording ms/window */
@@ -105,10 +143,29 @@ index 780062d..1b6bfbc 100644
 +    u64 vd_draws, vd_sets, vd_upds, vd_rpbegins, vd_bars, vd_hist_n;
 +    u32 vd_hist[16];
 +    double vd_max_us;
++    /* Descriptor-cache hits/misses: zero-valued placeholders until a
++     * descriptor cache exists (the [DRAW] line keeps the column stable). */
++    u64 vd_dchit, vd_dcmiss;
  } vk_stats_win;
  
  /* Flush reasons for the batched draw path (PS3RECOMP_VK_BATCH). */
-@@ -387,6 +424,20 @@ typedef struct {
+@@ -351,6 +403,15 @@ static vk_stats_win s_win;
+ static double s_stats_t0, s_stats_last_print, s_stats_last_frame, s_stats_last_worst;
+ static u64 s_stats_frames_total;
+ 
++/* Whole-run totals for the shutdown [RSX vulkan][DRAW] total line
++ * (ps3recomp-lbp-metrics, PS3_VK_DRAW_PHASES=1): the per-second window resets
++ * s_win, so tests and A/B runs compare these instead of parsing windows. */
++typedef struct {
++    u64 draws, sets, upds, rpbeg, bars, dchit, dcmiss;
++    double vrec_ms;
++} vk_draw_phase_tot;
++static vk_draw_phase_tot s_dpt;
++
+ /* STATS v2: frame-interval ring for the fp50/90/99 percentiles. Written only
+  * by the present callback, qsort'ed and reset only in vk_stats_maybe_print --
+  * same thread, so no lock. Keeps the most recent VK_GAP_RING gaps; cleared
+@@ -387,6 +448,20 @@ typedef struct {
  
  static double vk_mb(u64 bytes) { return (double)bytes / (1024.0 * 1024.0); }
  
@@ -129,7 +186,7 @@ index 780062d..1b6bfbc 100644
  static void vk_stats_maybe_print(double now)
  {
      const double dt = now - s_stats_last_print;
-@@ -455,6 +506,38 @@ static void vk_stats_maybe_print(double now)
+@@ -455,6 +530,54 @@ static void vk_stats_maybe_print(double now)
              (double)s_win.present_rb_sum_ms / frames,
              fp50, fp90, fp99,
              ep.eng_total_ms, s_win.vrec_ms, drain_ms);
@@ -139,20 +196,34 @@ index 780062d..1b6bfbc 100644
 +             * (ms/s per phase), call counters, per-draw vrec log2-us
 +             * histogram percentiles, b_other (bind-textures minus hash and
 +             * zdepth round trip) and the engine texture-slot scan counters.
-+             * Diagnostic only: adds vk_now_ms() reads per batched draw. */
++             * Phase accounting: prep and upd are disjoint (prep = descriptor
++             * array build excluding vkUpdateDescriptorSets, upd = the
++             * vkUpdateDescriptorSets call itself), so res+alloc+prep+upd+mem+
++             * bar+rp+bind+draw partitions vrec; other = max(0, vrec - sum) is
++             * un-instrumented draw-entry work (fallback path, target/pipeline
++             * lookups) plus the timer's own vk_now_ms() calls; clamp is
++             * |vrec - sum| when timer overhead/rounding makes the sum exceed
++             * vrec (other stays non-negative). Diagnostic only. */
++            const double prep_x = s_win.vd_prep_ms > s_win.vd_upd_ms
++                                ? s_win.vd_prep_ms - s_win.vd_upd_ms : 0.0;
 +            const double vrec_sum = s_win.vd_res_ms + s_win.vd_alloc_ms +
-+                                    s_win.vd_prep_ms + s_win.vd_mem_ms +
++                                    prep_x + s_win.vd_upd_ms + s_win.vd_mem_ms +
 +                                    s_win.vd_bar_ms + s_win.vd_rp_ms +
 +                                    s_win.vd_bind_ms + s_win.vd_draw_ms;
++            const double raw_other = s_win.vrec_ms - vrec_sum;
++            const double other = raw_other > 0.0 ? raw_other : 0.0;
++            const double clamp = raw_other < 0.0 ? -raw_other : 0.0;
 +            ps3_log_errf(
-+                "[RSX vulkan][DRAW] t=%.0fs n=%llu vrec=%.1f other=%.1f res=%.1f alloc=%.1f "
-+                "prep=%.1f upd=%.1f mem=%.1f bar=%.1f rp=%.1f bind=%.1f draw=%.1f "
++                "[RSX vulkan][DRAW] t=%.0fs n=%llu vrec=%.1f other=%.1f clamp=%.1f "
++                "res=%.1f alloc=%.1f prep=%.1f upd=%.1f mem=%.1f bar=%.1f rp=%.1f "
++                "bind=%.1f draw=%.1f "
 +                "sets=%llu upds=%llu rpbeg=%llu bars=%llu "
 +                "p50=%.0f p90=%.0f p99=%.0f max=%.0f "
-+                "b_other=%.1f tslot_calls=%llu tslot_iters=%llu\n",
++                "b_other=%.1f tslot_calls=%llu tslot_iters=%llu "
++                "dchit=%llu dcmiss=%llu\n",
 +                (now - s_stats_t0) / 1000.0, (unsigned long long)s_win.vd_draws,
-+                s_win.vrec_ms, s_win.vrec_ms - vrec_sum,
-+                s_win.vd_res_ms, s_win.vd_alloc_ms, s_win.vd_prep_ms, s_win.vd_upd_ms,
++                s_win.vrec_ms, other, clamp,
++                s_win.vd_res_ms, s_win.vd_alloc_ms, prep_x, s_win.vd_upd_ms,
 +                s_win.vd_mem_ms, s_win.vd_bar_ms, s_win.vd_rp_ms, s_win.vd_bind_ms,
 +                s_win.vd_draw_ms,
 +                (unsigned long long)s_win.vd_sets, (unsigned long long)s_win.vd_upds,
@@ -163,12 +234,14 @@ index 780062d..1b6bfbc 100644
 +                s_win.vd_max_us,
 +                ep.bind_tex_ms - ep.tex_hash_ms - ep.zdepth_to_guest_ms,
 +                (unsigned long long)ep.tex_slot_calls,
-+                (unsigned long long)ep.tex_slot_iters);
++                (unsigned long long)ep.tex_slot_iters,
++                (unsigned long long)s_win.vd_dchit,
++                (unsigned long long)s_win.vd_dcmiss);
 +        }
          memset(&s_win, 0, sizeof s_win);
          s_gap_n = 0;
          s_stats_last_print = now;
-@@ -481,6 +564,109 @@ static void vk_stats_maybe_print(double now)
+@@ -481,6 +604,113 @@ static void vk_stats_maybe_print(double now)
               VK_LOG("%s failed (VkResult %d)\n", (what), (int)r_);         \
               return -1; } } while (0)
  
@@ -220,9 +293,10 @@ index 780062d..1b6bfbc 100644
 +        return;
 +    }
 +    s_vk.gpu_ns_per_tick = (double)lim->timestampPeriod;
++    s_vk.gpu_ts_bits = valid_bits;
 +    s_vk.gpu_time = 1;
-+    VK_LOG("GPU timestamps on: period=%.3f ns, %u query pairs\n",
-+           s_vk.gpu_ns_per_tick, (unsigned)VK_GPU_QUERY_PAIRS);
++    VK_LOG("GPU timestamps on: period=%.3f ns, %u valid bits, %u query pairs\n",
++           s_vk.gpu_ns_per_tick, s_vk.gpu_ts_bits, (unsigned)VK_GPU_QUERY_PAIRS);
 +}
 +
 +/* Stamp the start of the command buffer being recorded (outside any render
@@ -263,8 +337,11 @@ index 780062d..1b6bfbc 100644
 +        const VkResult r = pvkGetQueryPoolResults(s_vk.device, s_vk.gpu_qp,
 +            (u32)(s_vk.gpu_pair_pending * 2), 2, sizeof ts, ts, sizeof(uint64_t),
 +            VK_QUERY_RESULT_64_BIT);
-+        if (r == VK_SUCCESS && ts[1] >= ts[0]) {
-+            const double ms = (double)(ts[1] - ts[0]) * s_vk.gpu_ns_per_tick / 1e6;
++        if (r == VK_SUCCESS) {
++            /* timestampValidBits may be < 64 (the counter wraps at 2^bits and
++             * the high bits are undefined): mask and take the delta mod 2^bits. */
++            const double ms = ft_ts_delta_ms(ts[0], ts[1], s_vk.gpu_ts_bits,
++                                             s_vk.gpu_ns_per_tick);
 +            if (ms > 0.0) s_vk.gpu_acc_ms += ms;
 +        }
 +        s_vk.gpu_pair_pending = -1;
@@ -278,7 +355,7 @@ index 780062d..1b6bfbc 100644
  /* ---------------------------------------------------------------------------
   * Loading
   * -------------------------------------------------------------------------*/
-@@ -818,6 +1004,7 @@ static int vk_begin(void)
+@@ -818,6 +1048,7 @@ static int vk_begin(void)
                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
      VK_CHECK(pvkBeginCommandBuffer(s_vk.cmd, &bi), "vkBeginCommandBuffer");
      vk_snap_record_pending();
@@ -286,7 +363,7 @@ index 780062d..1b6bfbc 100644
      return 0;
  }
  
-@@ -829,8 +1016,10 @@ static int vk_submit_and_wait(void)
+@@ -829,8 +1060,10 @@ static int vk_submit_and_wait(void)
  {
      const int stats = vk_stats_on();
      double t0 = 0.0;
@@ -297,7 +374,7 @@ index 780062d..1b6bfbc 100644
          vk_bat_after_wait();                 /* never submitted: safe to reset */
          return -1;
      }
-@@ -838,12 +1027,14 @@ static int vk_submit_and_wait(void)
+@@ -838,12 +1071,14 @@ static int vk_submit_and_wait(void)
                          .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
      if (pvkResetFences(s_vk.device, 1, &s_vk.fence) != VK_SUCCESS) {
          VK_LOG("vkResetFences failed: the batched work is dropped\n");
@@ -312,7 +389,7 @@ index 780062d..1b6bfbc 100644
          vk_bat_after_wait();                 /* not executed: safe to reset */
          return -1;
      }
-@@ -863,6 +1054,7 @@ static int vk_submit_and_wait(void)
+@@ -863,6 +1098,7 @@ static int vk_submit_and_wait(void)
          s_win.waits++;
          s_win.wait_ms += vk_now_ms() - t0;
      }
@@ -320,7 +397,33 @@ index 780062d..1b6bfbc 100644
      vk_bat_after_wait();
      return 0;
  }
-@@ -2616,7 +2808,11 @@ static void vk_present_window(void)
+@@ -968,9 +1204,25 @@ static void vk_bat_end(void)
+     if (!vk_bat_enabled()) (void)vk_submit_and_wait();
+ }
+ 
++/* Whole-run DRAW phase summary at shutdown (ps3recomp-lbp-metrics,
++ * PS3_VK_DRAW_PHASES=1): printed only when the knob is on and draws ran. */
++static void vk_draw_phase_print_total(void)
++{
++    if (!vk_draw_phases_on()) return;
++    if (!s_dpt.draws && !s_dpt.sets && !s_dpt.rpbeg) return;
++    ps3_log_errf(
++        "[RSX vulkan][DRAW] total n=%llu sets=%llu upds=%llu rpbeg=%llu bars=%llu "
++        "dchit=%llu dcmiss=%llu vrec_ms=%.1f\n",
++        (unsigned long long)s_dpt.draws, (unsigned long long)s_dpt.sets,
++        (unsigned long long)s_dpt.upds, (unsigned long long)s_dpt.rpbeg,
++        (unsigned long long)s_dpt.bars, (unsigned long long)s_dpt.dchit,
++        (unsigned long long)s_dpt.dcmiss, s_dpt.vrec_ms);
++}
++
+ static void vk_bat_shutdown(void)
+ {
+     (void)vk_bat_flush(VK_FL_DESTROY);
++    vk_draw_phase_print_total();
+     if (vk_stats_on() && s_bat.tot_batches)
+         ps3_log_errf("[RSX vulkan][BATCH] batches=%llu draws=%llu fallback=%llu setfail=%llu fl=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                      (unsigned long long)s_bat.tot_batches, (unsigned long long)s_bat.tot_draws,
+@@ -2616,7 +2868,11 @@ static void vk_present_window(void)
      b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
      pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                            0, 0, NULL, 0, NULL, 1, &b);
@@ -333,7 +436,7 @@ index 780062d..1b6bfbc 100644
  
      VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
      VkSubmitInfo si = {
-@@ -2632,6 +2828,7 @@ static void vk_present_window(void)
+@@ -2632,6 +2888,7 @@ static void vk_present_window(void)
          double t0 = 0.0;
          if (stats) t0 = vk_now_ms();
          if (pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence) != VK_SUCCESS) {
@@ -341,7 +444,7 @@ index 780062d..1b6bfbc 100644
              VK_LOG("vkQueueSubmit (window) failed\n"); return;
          }
          if (stats) {
-@@ -2644,6 +2841,7 @@ static void vk_present_window(void)
+@@ -2644,6 +2901,7 @@ static void vk_present_window(void)
              s_win.waits++;
              s_win.wait_ms += vk_now_ms() - t0;
          }
@@ -349,7 +452,7 @@ index 780062d..1b6bfbc 100644
      }
  
      VkPresentInfoKHR pi = {
-@@ -2761,6 +2959,14 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+@@ -2761,6 +3019,14 @@ static void vk_cb_present(void* ud, u32 buffer_id)
      s_g.draws = 0;
      if (px && s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
      vk_present_window();
@@ -364,7 +467,7 @@ index 780062d..1b6bfbc 100644
      if (stats) {
          const double t_end = vk_now_ms();
          const double present_ms = t_end - t_present;
-@@ -4872,7 +5078,16 @@ static void vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescriptorSet se
+@@ -4872,7 +5138,17 @@ static void vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescriptorSet se
                .dstBinding = RSX_SPIRV_TEXTURE_BINDING, .descriptorCount = RSX_MAX_TEXTURES,
                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = ii };
      }
@@ -377,12 +480,13 @@ index 780062d..1b6bfbc 100644
 +        if (dp) {
 +            s_win.vd_upd_ms += vk_now_ms() - ut0;
 +            s_win.vd_upds++;
++            s_dpt.upds++;
 +        }
 +    }
  }
  
  static VkDescriptorSet vk_eng_write_descriptors(const vk_eng_pipe* P)
-@@ -4972,11 +5187,18 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+@@ -4972,11 +5248,18 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
      const VkDeviceSize ps_rng = s_e2.ps_bytes ? s_e2.ps_bytes : 16u;
      const VkDeviceSize ps_rel = (vs_rng + s_g.ubo_align - 1u) / s_g.ubo_align * s_g.ubo_align;
      const VkDeviceSize ublk = ps_rel + ps_rng;
@@ -401,13 +505,14 @@ index 780062d..1b6bfbc 100644
      VkDescriptorSet set = vk_bat_alloc_set(split);
      if (!set) {
          s_bat.tot_setfail++;
-@@ -4985,7 +5207,16 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+@@ -4985,7 +5268,17 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
          set = vk_bat_alloc_set(split);
          if (!set) return -1;
      }
 +    if (dp) {
 +        s_win.vd_alloc_ms += vk_now_ms() - dpt;
 +        s_win.vd_sets++;
++        s_dpt.sets++;
 +        dpt = vk_now_ms();
 +    }
      if (vk_bat_begin()) return -1;
@@ -418,7 +523,7 @@ index 780062d..1b6bfbc 100644
      /* Nothing below flushes: the space taken here stays valid until recorded. */
      const VkDeviceSize voff = vk_bat_take(&s_bat.vcur, vbytes, 16);
      memcpy((u8*)s_bat.vring.ptr + voff, vertices, (size_t)vbytes);
-@@ -4997,7 +5228,15 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+@@ -4997,7 +5290,15 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
      const VkDeviceSize ubase = vk_bat_take(&s_bat.ucur, ublk, s_g.ubo_align);
      memcpy((u8*)s_bat.uring.ptr + ubase, s_g.ubo.ptr, (size_t)vs_rng);
      memcpy((u8*)s_bat.uring.ptr + ubase + ps_rel, (u8*)s_g.ubo.ptr + s_g.ps_off, (size_t)ps_rng);
@@ -434,13 +539,14 @@ index 780062d..1b6bfbc 100644
  
      VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                             .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-@@ -5006,10 +5245,20 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+@@ -5006,10 +5307,22 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
      for (u32 i = 0; i < n; i++)
          vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
 +    if (dp) {
 +        s_win.vd_bar_ms += vk_now_ms() - dpt;
 +        s_win.vd_bars++;
++        s_dpt.bars++;
 +        dpt = vk_now_ms();
 +    }
      VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -450,12 +556,13 @@ index 780062d..1b6bfbc 100644
 +    if (dp) {
 +        s_win.vd_rp_ms += vk_now_ms() - dpt;
 +        s_win.vd_rpbegins++;
++        s_dpt.rpbeg++;
 +        dpt = vk_now_ms();
 +    }
      pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
      VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
      if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
-@@ -5029,6 +5278,10 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+@@ -5029,6 +5342,10 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
      pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
      if (s_vk.depth_bounds_ok)
          pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
@@ -466,7 +573,7 @@ index 780062d..1b6bfbc 100644
      pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               split ? s_e2.split_pipe_layout : s_g.pipe_layout,
                               0, 1, &set, 0, NULL);
-@@ -5046,6 +5299,7 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+@@ -5046,6 +5363,7 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
              pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
      }
      pvkCmdEndRenderPass(s_vk.cmd);
@@ -474,7 +581,7 @@ index 780062d..1b6bfbc 100644
      s_bat.ndraw++;
      s_vk.frame_draws++;
      if (vk_stats_on()) s_win.draws++;
-@@ -5169,7 +5423,20 @@ static void vk_eng_draw_stats(void* user, rsx_topology topology, const void* ver
+@@ -5169,7 +5487,22 @@ static void vk_eng_draw_stats(void* user, rsx_topology topology, const void* ver
      }
      t0 = vk_now_ms();
      vk_eng_draw(user, topology, vertices, vertex_count, stride, indices, index_count);
@@ -491,12 +598,14 @@ index 780062d..1b6bfbc 100644
 +            s_win.vd_hist_n++;
 +            s_win.vd_draws++;
 +            if (us > s_win.vd_max_us) s_win.vd_max_us = us;
++            s_dpt.draws++;
++            s_dpt.vrec_ms += dt;
 +        }
 +    }
  }
  
  static const rsx_draw_backend s_vk_engine_backend = {
-@@ -5324,6 +5591,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -5324,6 +5657,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
          vk_window_drop("the driver has no swapchain functions");
      pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
      vk_pipe_cache_create();
@@ -504,7 +613,7 @@ index 780062d..1b6bfbc 100644
  
      VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-@@ -5459,6 +5727,7 @@ void rsx_vulkan_backend_shutdown(void)
+@@ -5459,6 +5793,7 @@ void rsx_vulkan_backend_shutdown(void)
          vk_destroy_image(&s_vk.color);
          vk_destroy_buffer(&s_vk.vertices);
          vk_destroy_buffer(&s_vk.readback);
@@ -514,10 +623,10 @@ index 780062d..1b6bfbc 100644
          if (s_vk.pipe_cache) {
 diff --git a/runtime/diag/frametime.c b/runtime/diag/frametime.c
 new file mode 100644
-index 0000000..cf3b681
+index 0000000..6cdf1b1
 --- /dev/null
 +++ b/runtime/diag/frametime.c
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,301 @@
 +/*
 + * ps3recomp - frame-time percentile diagnostics (ps3recomp-lbp-metrics).
 + * See frametime.h. Self-contained: only stdio/stdlib/string and __atomic
@@ -610,6 +719,29 @@ index 0000000..cf3b681
 +    out->p50 = res[0];
 +    out->p95 = res[1];
 +    out->p99 = res[2];
++}
++
++/* ---- Vulkan timestampValidBits wrap helpers ------------------------------ */
++
++uint64_t ft_ts_mask(uint32_t valid_bits)
++{
++    if (valid_bits >= 64u) return ~(uint64_t)0;
++    if (!valid_bits) return 0;
++    return ((uint64_t)1 << valid_bits) - 1u;
++}
++
++uint64_t ft_ts_delta(uint64_t t0, uint64_t t1, uint32_t valid_bits)
++{
++    const uint64_t mask = ft_ts_mask(valid_bits);
++    if (!mask) return 0;
++    return ((t1 & mask) - (t0 & mask)) & mask;
++}
++
++double ft_ts_delta_ms(uint64_t t0, uint64_t t1, uint32_t valid_bits,
++                      double ns_per_tick)
++{
++    if (!(ns_per_tick > 0.0)) return 0.0;
++    return (double)ft_ts_delta(t0, t1, valid_bits) * ns_per_tick / 1e6;
 +}
 +
 +/* ---- state (single-process, relaxed atomics, no locks) ------------------- */
@@ -798,10 +930,10 @@ index 0000000..cf3b681
 +}
 diff --git a/runtime/diag/frametime.h b/runtime/diag/frametime.h
 new file mode 100644
-index 0000000..61a442a
+index 0000000..503dc4d
 --- /dev/null
 +++ b/runtime/diag/frametime.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,99 @@
 +/*
 + * ps3recomp - frame-time percentile diagnostics (ps3recomp-lbp-metrics).
 + *
@@ -884,11 +1016,68 @@ index 0000000..61a442a
 + * bucket [FT_HIST_N] reports max_us) and the exact max, as ms. */
 +void ft_hist_stats(const uint32_t* hist, uint32_t max_us, uint32_t n, ft_stats* out);
 +
++/* ---- Vulkan timestampValidBits wrap helpers (pure, host-testable) --------
++ * If timestampValidBits (bits) is not 64 the high bits of a timestamp are
++ * undefined and the counter wraps at 2^bits: mask both samples and take the
++ * delta modulo 2^bits. bits == 0 means no usable timestamps (mask/delta 0);
++ * bits >= 64 means a full 64-bit counter. */
++uint64_t ft_ts_mask(uint32_t valid_bits);
++uint64_t ft_ts_delta(uint64_t t0, uint64_t t1, uint32_t valid_bits);
++/* Delta in milliseconds given VkPhysicalDeviceLimits.timestampPeriod
++ * (ns per tick); 0.0 when valid_bits is 0 or ns_per_tick is not positive. */
++double ft_ts_delta_ms(uint64_t t0, uint64_t t1, uint32_t valid_bits,
++                      double ns_per_tick);
++
 +#ifdef __cplusplus
 +}
 +#endif
 +
 +#endif /* PS3_FRAMETIME_H */
+diff --git a/runtime/host/host_posix.c b/runtime/host/host_posix.c
+index 2aa47fc..1ead93d 100644
+--- a/runtime/host/host_posix.c
++++ b/runtime/host/host_posix.c
+@@ -74,6 +74,7 @@
+ 
+ #include "../syscalls/sys_ppu_thread.h"   /* --threads: the lv2 thread path */
+ #include "../../libs/audio/cellAudio.h"   /* --audio-pad: the SDL2 backends */
++#include "../diag/frametime.h"         /* ps3recomp-lbp-metrics: [FRAMETIME] lines */
+ #include "../../libs/input/cellPad.h"
+ 
+ #include <ps3emu/guest_call.h>
+@@ -1380,10 +1381,17 @@ int main(int argc, char** argv)
+ {
+     /* frames = 0 runs until the window is closed, which is what the .app
+      * bundle uses; a fixed count keeps the CI runs bounded. */
+-    int frames = 3, do_draw = 0, io_alias = 0;
++    int frames = 3, do_draw = 0, io_alias = 0, metrics_hold = 0;
++    frametime_init();   /* ps3recomp-lbp-metrics: arm atexit total when enabled */
+     for (int i = 1; i < argc; i++) {
+         if (strncmp(argv[i], "--frames=", 9) == 0) frames = atoi(argv[i] + 9);
+         else if (strcmp(argv[i], "--draw") == 0)   do_draw = 1;
++        /* ps3recomp-lbp-metrics runtime gate (ctest vk_host_metrics): after the
++         * flip loop wait >1 s, present once more so the 1 Hz [RSX vulkan]
++         * [STATS]/[DRAW] window emits on the backend, then print one
++         * [FRAMETIME] window line (this harness has no 1 Hz reporter thread;
++         * [FRAMETIME][TOTAL] follows from atexit). */
++        else if (strcmp(argv[i], "--metrics-hold") == 0) metrics_hold = 1;
+         /* --threads: no graphics at all, just the lv2 thread path. */
+         else if (strcmp(argv[i], "--threads") == 0) {
+             vm_base = host_vm_alloc();
+@@ -1573,6 +1581,13 @@ int main(int argc, char** argv)
+     }
+     printf("[host] presented %d frame(s)\n", presented);
+ 
++    if (metrics_hold) {
++        const struct timespec ts = { 1, 150000000L };  /* 1.15 s */
++        nanosleep(&ts, NULL);
++        host_backend_present();
++        if (frametime_enabled()) frametime_print_window(1.0);
++    }
++
+     u32 back = host_backend_center();
+     int rc = (got == clear_expect) ? 0 : 2;
+     if (back) {
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
 index 4bb49aa..ecedfb9 100644
 --- a/runtime/ppu/tests/boot_main.cpp
@@ -954,10 +1143,10 @@ index 4bb49aa..ecedfb9 100644
      CreateThread(NULL, 0, hang_watchdog, NULL, 0, NULL);
 diff --git a/tools/test_frametime.py b/tools/test_frametime.py
 new file mode 100644
-index 0000000..992a2c9
+index 0000000..f784c79
 --- /dev/null
 +++ b/tools/test_frametime.py
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,322 @@
 +#!/usr/bin/env python3
 +"""Synthetic checks for ps3recomp-lbp-metrics (runtime/diag/frametime.[ch]).
 +
@@ -1090,6 +1279,57 @@ index 0000000..992a2c9
 +    CHECK(h[FT_HIST_N] == 1);
 +}
 +
++static void check_ts_wrap(void)
++{
++    /* timestampValidBits masking/wrap: bits >= 64 is a plain 64-bit delta;
++     * bits < 64 masks both samples and subtracts modulo 2^bits; bits 0 = off. */
++    CHECK(ft_ts_mask(64) == ~(uint64_t)0);
++    CHECK(ft_ts_mask(80) == ~(uint64_t)0);
++    CHECK(ft_ts_mask(0) == 0);
++    CHECK(ft_ts_mask(1) == 1);
++    CHECK(ft_ts_mask(32) == 0xFFFFFFFFull);
++    CHECK(ft_ts_mask(48) == 0xFFFFFFFFFFFFull);
++    CHECK(ft_ts_mask(36) == 0xFFFFFFFFFull);
++
++    /* 64-bit: ordinary and large deltas, high bits significant */
++    CHECK(ft_ts_delta(1000, 1250, 64) == 250);
++    CHECK(ft_ts_delta(0xFFFFFFFFFFFFFF00ull, 0x0000000000000100ull, 64)
++          == 0x200ull);   /* unsigned 64-bit wrap (not expected in practice) */
++    CHECK(ft_ts_delta(500, 500, 64) == 0);
++
++    /* 48 bits: counter wraps at 2^48; high garbage bits are undefined */
++    const uint64_t m48 = (1ull << 48) - 1;
++    CHECK(ft_ts_delta(m48 - 4, 5, 48) == 10);
++    CHECK(ft_ts_delta(0xABCD000000000100ull, 0x1234000000000180ull, 48) == 0x80);
++    CHECK(ft_ts_delta(m48, 0, 48) == 1);
++
++    /* 36 bits (a common GPU valid-bits value): wrap and normal cases */
++    const uint64_t m36 = (1ull << 36) - 1;
++    CHECK(ft_ts_delta(m36 - 9, 6, 36) == 16);
++    CHECK(ft_ts_delta(m36, 0, 36) == 1);
++    CHECK(ft_ts_delta(123456, 123556, 36) == 100);
++    /* garbage above bit 36 must be masked away on both samples */
++    CHECK(ft_ts_delta((0xEC0Full << 36) | 1000, (0x0BEEull << 36) | 1100, 36)
++          == 100);
++    /* a timestamp that wrapped and carries garbage in its top bits */
++    CHECK(ft_ts_delta(m36 - 3, (0xAAAull << 36) | 4, 36) == 8);
++
++    /* 32 bits (wrap at 2^32) and 24 bits */
++    CHECK(ft_ts_delta(0xFFFFFFF0ull, 0x00000010ull, 32) == 32);
++    CHECK(ft_ts_delta(0xFFFFFFull, 0x000001ull, 24) == 2);
++    /* 0 valid bits: usable timestamps disabled -> delta/mask 0 */
++    CHECK(ft_ts_mask(0) == 0 && ft_ts_delta(5, 9, 0) == 0);
++    CHECK(ft_ts_delta_ms(5, 9, 0, 1.0) == 0.0);
++
++    /* ms conversion: timestampPeriod (ns/tick) 1.0, 20.0, 1000.0 */
++    CHECK(ft_ts_delta_ms(1000, 2000, 64, 1.0) == 0.001);
++    CHECK(NEAR(ft_ts_delta_ms(0, 50000, 64, 20.0), 1.0, 1e-12));
++    CHECK(ft_ts_delta_ms(0, 50000, 64, 1000.0) == 50.0);
++    CHECK(NEAR(ft_ts_delta_ms(m48 - 9, 1, 48, 4.0), 44.0 / 1e6, 1e-15));
++    CHECK(ft_ts_delta_ms(0, 100, 64, 0.0) == 0.0);
++    CHECK(ft_ts_delta_ms(0, 100, 64, -1.0) == 0.0);
++}
++
 +static void check_off(void)
 +{
 +    frametime_frame_tick_ns(1000000000ull);
@@ -1172,6 +1412,7 @@ index 0000000..992a2c9
 +    check_sort_pct();
 +    check_stats_from_us();
 +    check_hist();
++    check_ts_wrap();
 +    if (argc > 1 && strcmp(argv[1], "off") == 0) check_off();
 +    else if (argc > 1 && strcmp(argv[1], "on") == 0) check_on();
 +    else { fprintf(stderr, "usage: %s off|on\n", argv[0]); return 2; }

@@ -249,11 +249,20 @@ patchstack_verify_sentinels() {
              "vk_gpu_ts_begin:libs/video/rsx_vulkan_backend.c" \
              "vk_gpu_resolve_after_wait:libs/video/rsx_vulkan_backend.c" \
              "frametime_gpu_sample_ms:libs/video/rsx_vulkan_backend.c" \
+             "gpu_ts_bits:libs/video/rsx_vulkan_backend.c" \
+             "ft_ts_delta_ms:libs/video/rsx_vulkan_backend.c" \
              "PS3_VK_DRAW_PHASES:libs/video/rsx_vulkan_backend.c" \
              "[RSX vulkan][DRAW]:libs/video/rsx_vulkan_backend.c" \
              "vd_res_ms:libs/video/rsx_vulkan_backend.c" \
              "vk_hist_pct:libs/video/rsx_vulkan_backend.c" \
-             "frametime.c:tools/test_gcm_map_flags.py"; do
+             "vk_draw_phase_print_total:libs/video/rsx_vulkan_backend.c" \
+             "vd_dchit:libs/video/rsx_vulkan_backend.c" \
+             "frametime.c:tools/test_gcm_map_flags.py" \
+             "ft_ts_delta:runtime/diag/frametime.c" \
+             "ft_ts_mask:runtime/diag/frametime.h" \
+             "--metrics-hold:runtime/host/host_posix.c" \
+             "frametime_print_window:runtime/host/host_posix.c" \
+             "vk_host_metrics:CMakeLists.txt"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
