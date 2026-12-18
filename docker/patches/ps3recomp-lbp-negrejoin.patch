@@ -1,0 +1,473 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index ab4bbfd..1fda64d 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1601,6 +1601,12 @@ static inline uint32_t spu_fn_hash(uint32_t addr)
+ static int s_reg_image = 0;
+ void spu_begin_image(int image_id) { s_reg_image = image_id; }
+ 
++/* Registry/residency generation for the interpreter's negative rejoin cache
++ * (spu_interp.c). Bumped by every mutation that can change what
++ * spu_lifted_lookup() answers for an existing context. */
++uint32_t g_spu_lifted_gen = 1u;
++void spu_lifted_bump(void) { __atomic_fetch_add(&g_spu_lifted_gen, 1u, __ATOMIC_RELAXED); }
++
+ #if defined(SPU_LIFTED_NO_PROBES)
+ /* ps3recomp-lbp-lsnoprobe: the lifted SPU TUs are compiled with
+  * SPU_LS_NO_PROBES, so the per-LS-access probe hooks in spu_ls_read128/
+@@ -1659,6 +1665,7 @@ void spu_register_function(uint32_t addr, spu_fn fn)
+     else
+         s_hash_next[s_hash_tail[h] - 1] = i + 1;
+     s_hash_tail[h] = i + 1;
++    spu_lifted_bump();
+ }
+ 
+ /* Report a CROSS-IMAGE match: the registry served a function some other image
+@@ -1807,6 +1814,7 @@ static int s_ovl_src_count = 0;
+ 
+ void spu_overlay_register_source(uint32_t content_ea, int image_id)
+ {
++    spu_lifted_bump();
+     if (s_ovl_src_count < SPU_OVL_SRC_MAX) {
+         s_ovl_src[s_ovl_src_count].src_ea = content_ea;
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+@@ -1822,6 +1830,7 @@ void spu_overlay_register_region(uint32_t content_ea, uint32_t span, int image_i
+     if (!span || span > SPU_LS_SIZE || s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
+     spu_overlay_register_source(content_ea, image_id);
+     s_ovl_src[s_ovl_src_count - 1].span = span;
++    spu_lifted_bump();     /* span metadata completed after register_source's bump */
+ }
+ 
+ /* Register one-way runtime entries that replace the guest call stack.
+@@ -1870,6 +1879,7 @@ void spu_taskset_register_task_entry(uint32_t entry, int image_id)
+         s_task_entry[s_task_entry_count].entry = entry & SPU_LS_MASK;
+         s_task_entry[s_task_entry_count].image_id = image_id;
+         s_task_entry_count++;
++        spu_lifted_bump();
+     }
+ }
+ static int spu_taskset_task_image(uint32_t entry)
+@@ -1889,6 +1899,7 @@ void spu_taskset_register_task_elf(uint32_t elf_ea, int image_id, int policy_ima
+         s_task_elf[s_task_elf_count].elf_ea = elf_ea & ~7u;
+         s_task_elf[s_task_elf_count].image_id = image_id;
+         s_task_elf[s_task_elf_count++].policy_image_id = policy_image_id;
++        spu_lifted_bump();
+     }
+ }
+ static int spu_taskset_resident_image(const spu_context* ctx)
+@@ -1911,6 +1922,7 @@ static int spu_taskset_resident_image(const spu_context* ctx)
+  * time -- match the first 16 bytes of the streamed content instead. */
+ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
+ {
++    spu_lifted_bump();
+     if (s_ovl_src_count < SPU_OVL_SRC_MAX) {
+         s_ovl_src[s_ovl_src_count].src_ea = 0;
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+@@ -1977,6 +1989,7 @@ void spu_lockguard_check(spu_context* ctx, uint32_t ea, const uint8_t* src, uint
+ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
+ {
+     uint32_t lsa = (uint32_t)(ls - ctx->ls);
++    spu_lifted_bump();     /* residency/gate state may change below */
+     spu_ovl_dump(ctx, ea, lsa, ls, size);
+     /* opt-in FMOD plugin content-signature registration + gate invalidation */
+     if (__builtin_expect(g_spu_fmod_armed, 0))
+@@ -2548,7 +2561,7 @@ void spu_indirect_branch(spu_context* ctx)
+      * sharing an entry address cannot shadow one another. Keep the legacy
+      * entry-only mapping for runners that have not registered ELF metadata. */
+     if (ctx->pc < SPU_TASKSET_TASK_LO) {
+-        ctx->resident_task = 0;
++        if (ctx->resident_task) { ctx->resident_task = 0; spu_lifted_bump(); }
+     } else {
+         int ti = spu_taskset_resident_image(ctx);
+         if (ti && !ctx->resident_task && ctx->host_depth &&
+@@ -2558,11 +2571,12 @@ void spu_indirect_branch(spu_context* ctx)
+              * an earlier task invocation; none can satisfy this task's return.
+              * Resume at depth zero so SPU_RET follows the restored guest link. */
+             ctx->resident_task = ti;
++            spu_lifted_bump();
+             g_spu_trampoline_fn = 0;
+             longjmp(s_spu_halt_env, 2);
+         }
+         if (!ti && !ctx->resident_task) ti = spu_taskset_task_image(ctx->pc);
+-        if (ti) ctx->resident_task = ti;
++        if (ti && ctx->resident_task != ti) { ctx->resident_task = ti; spu_lifted_bump(); }
+     }
+     /* The launched task owns the shared task-code region: resolve it there FIRST
+      * so a co-resident task at the same LS base cannot shadow it. (resident_task
+@@ -2730,6 +2744,7 @@ void spu_indirect_branch(spu_context* ctx)
+             if (img) {
+                 if (ctx->resident_ovl != img) {
+                     ctx->resident_ovl = img;
++                    spu_lifted_bump();
+                     static int _n = 0; if (_n++ < 32)
+                         fprintf(stderr, "[spu-ovl] WWS job module resident: codeBase=0x%05X "
+                                 "pc=0x%05X -> overlay image %d\n", codeBase, ctx->pc & SPU_LS_MASK, img);
+diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
+index 5ec4749..2a88fac 100644
+--- a/runtime/spu/spu_fmod_lift.c
++++ b/runtime/spu/spu_fmod_lift.c
+@@ -385,6 +385,7 @@ void spu_fmod_register_plugin(int image_id, uint32_t code_va, uint32_t code_size
+     p->fn_count = 0;
+     p->disabled = 0;
+     if (spu_fmod_lift_on()) g_spu_fmod_armed = 1;
++    spu_lifted_bump();
+ }
+ 
+ void spu_fmod_begin_register(int image_id)
+@@ -412,6 +413,7 @@ void spu_fmod_register_function(uint32_t addr, spu_fmod_fn fn)
+     s_funcs[i].fn = fn;
+     s_funcs[i].verify_left = s_verify;
+     p->fn_count++;
++    spu_lifted_bump();
+ }
+ 
+ static const fmod_fn_entry* find_plugin_fn(int plugin_idx, uint32_t natural_addr, int* index_out)
+@@ -506,6 +508,7 @@ static void register_instance(spu_context* ctx, int plugin_idx, uint32_t base,
+     if (!p->registered) return;
+     if ((uint64_t)code_start + p->code_size > SPU_LS_SIZE) return;
+     if (code_start != base + p->code_va) return;      /* internal consistency */
++    spu_lifted_bump();     /* instance table/range/page mask may change below */
+     fmod_touch_ctx(ctx);
+ 
+     /* A fresh copy of a plugin's executable segment overwrites whatever
+@@ -633,8 +636,10 @@ static void fmod_invalidate_range(spu_context* ctx, uint32_t lsa, uint32_t size)
+     if (a >= SPU_LS_SIZE || !size) return;
+     uint64_t pm = fmod_pages_mask(a, size);
+     if (!pm) return;
+-    if (__atomic_load_n(&ctx->fmod_page_mask, __ATOMIC_RELAXED) & pm)
++    if (__atomic_load_n(&ctx->fmod_page_mask, __ATOMIC_RELAXED) & pm) {
+         __atomic_add_fetch(&ctx->fmod_ls_gen, 1u, __ATOMIC_RELAXED);
++        spu_lifted_bump();     /* cached gate verdict may flip on next lookup */
++    }
+ }
+ 
+ /* Find the plugin entry for lsa in ctx's own instance table. Overlapping
+@@ -755,6 +760,7 @@ static void disable_plugin(int plugin_idx)
+ {
+     if (plugin_idx < 0 || plugin_idx >= (int)s_plugin_count) return;
+     __atomic_store_n(&s_plugins[plugin_idx].disabled, 1, __ATOMIC_RELAXED);
++    spu_lifted_bump();
+ }
+ 
+ /* Record the MFC_Cmd fields of a reference or shadow run. Called from
+@@ -1639,6 +1645,7 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+         return;
+     if (ctx->ls != ctx->ls_store) return;      /* raw SPU: no instance ownership */
+     if (lsa >= SPU_LS_SIZE || (uint64_t)lsa + size > SPU_LS_SIZE) return;
++    spu_lifted_bump();     /* instance table / gate verdicts may change below */
+ 
+     /* Any write inside a gated instance's executable segment can change the
+      * bytes the gate proves: drop the cached verdict for the whole context. */
+@@ -1693,6 +1700,7 @@ void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
+     if (__atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0 &&
+         spu_fmod_shadow_ctx(ctx))
+         return;
++    spu_lifted_bump();     /* gate verdict may flip below */
+     fmod_invalidate_range((spu_context*)ctx, lsa, size);
+ }
+ 
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index e910993..fe703ce 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -474,6 +474,13 @@ uint64_t spu_interp_trace_state(void)
+ 
+ #if SPU_INTERP_FAST_OK
+ #define SPU_IC_N 8192u
++/* Negative rejoin-cache entries per fiber/thread (2 KiB direct-mapped table):
++ * a PC known to have NO lifted function for the current registry generation
++ * and image. Invalidated by the global registry/residency generation counter
++ * (spu_lifted_gen) and by any ctx->image_id change. */
++#define SPU_NEG_N 256u
++typedef struct spu_neg_ent { uint32_t lsa; uint32_t epoch; } spu_neg_ent;
++static uint32_t s_spu_neg_epoch;
+ 
+ typedef struct spu_icache_ent {
+     const spu_context* owner;   /* context the decode belongs to                    */
+@@ -625,7 +632,8 @@ static spu_icache_ent* spu_ic_get(void)
+     spu_ic_slot_init_dispatch();
+     spu_icache_ent* p = (spu_icache_ent*)spu_ic_slot_get_dispatch();
+     if (p) return p;
+-    p = (spu_icache_ent*)calloc(SPU_IC_N, sizeof(spu_icache_ent));
++    p = (spu_icache_ent*)calloc(1, SPU_IC_N * sizeof(spu_icache_ent) +
++                                    SPU_NEG_N * sizeof(spu_neg_ent));
+     if (!p) return NULL;
+     if (!spu_ic_slot_set_dispatch(p)) { free(p); return NULL; }
+     __atomic_add_fetch(&s_spu_ic_live, 1, __ATOMIC_RELAXED);
+@@ -683,6 +691,20 @@ static int spu_interp_fast_on(void)
+     return on;
+ }
+ 
++/* Negative rejoin-cache kill switch (ps3recomp-lbp-negrejoin): ON by default.
++ * PS3_SPU_NEGREJOIN=0 restores the pre-patch per-step spu_lifted_lookup probe
++ * (same answers, just slower in interpreted code). Cached once at launch like
++ * the other interpreter knobs. */
++static int spu_interp_negrejoin_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("PS3_SPU_NEGREJOIN");
++        on = (e && *e == '0') ? 0 : 1;
++    }
++    return on;
++}
++
+ /* Anything that changes the legacy loop's per-step diagnostics or LS-probe
+  * output keeps the legacy loop.  The env checks are cached once (env is fixed
+  * at launch, like every other SPU knob); an LS probe whose gate has not been
+@@ -716,6 +738,20 @@ static uint32_t spu_interp_run_fast_budget(spu_context* ctx, uint32_t start_lsa,
+     uint64_t steps = 0;
+     spu_icache_ent* const ic = spu_ic_get();
+     if (!ic) return spu_interp_run_legacy_budget(ctx, start_lsa, stop_lsa, max_steps, no_rejoin, exceeded);
++    spu_neg_ent* const neg = (spu_neg_ent*)(ic + SPU_IC_N);
++    const int neg_on = spu_interp_negrejoin_on();
++    uint32_t neg_epoch = 0;
++    uint32_t neg_gen = 0;
++    int neg_img = 0;
++    if (__builtin_expect(neg_on, 1)) {
++        neg_epoch = __atomic_add_fetch(&s_spu_neg_epoch, 1u, __ATOMIC_RELAXED);
++        if (neg_epoch == 0) {
++            memset(neg, 0, SPU_NEG_N * sizeof(spu_neg_ent));
++            neg_epoch = __atomic_add_fetch(&s_spu_neg_epoch, 1u, __ATOMIC_RELAXED);
++        }
++        neg_gen = __atomic_load_n(&g_spu_lifted_gen, __ATOMIC_RELAXED);
++        neg_img = ctx->image_id;
++    }
+ 
+ #if defined(__clang__)
+ #pragma clang diagnostic push
+@@ -949,6 +985,16 @@ static uint32_t spu_interp_run_fast_budget(spu_context* ctx, uint32_t start_lsa,
+                     ctx->image_id = _save;
+                     pc = gpr[0]._u32[0] & SPU_LS_MASK;
+                     ctx->pc = pc;
++                    if (neg_on) {
++                        /* HLE may have touched registry/residency: refresh the cache epoch. */
++                        neg_gen = __atomic_load_n(&g_spu_lifted_gen, __ATOMIC_RELAXED);
++                        neg_img = ctx->image_id;
++                        neg_epoch = __atomic_add_fetch(&s_spu_neg_epoch, 1u, __ATOMIC_RELAXED);
++                        if (neg_epoch == 0) {
++                            memset(neg, 0, SPU_NEG_N * sizeof(spu_neg_ent));
++                            neg_epoch = __atomic_add_fetch(&s_spu_neg_epoch, 1u, __ATOMIC_RELAXED);
++                        }
++                    }
+                     continue;
+                 }
+             }
+@@ -956,11 +1002,44 @@ static uint32_t spu_interp_run_fast_budget(spu_context* ctx, uint32_t start_lsa,
+         /* Rejoin the compiled fast path only for images that HAVE lifted
+          * functions (ctx->image_id >= 0); image_id < 0 = pure interpretation.
+          * Checked BEFORE the instruction runs, exactly like the legacy loop:
+-         * the stop_lsa test wins, so spu_lifted_lookup is skipped there, and
+-         * otherwise the lookup runs on every step (no cached answer). */
+-        if ((stop_lsa && pc == stop_lsa && (no_rejoin || ctx->image_id >= 0)) ||
+-            (__builtin_expect(!no_rejoin && ctx->image_id >= 0, 1) &&
+-             __builtin_expect(spu_lifted_lookup(ctx, pc) != NULL, 0))) {
++         * the stop_lsa test wins, so spu_lifted_lookup is skipped there.
++         * Otherwise the negative rejoin cache (ps3recomp-lbp-negrejoin, ON by
++         * default, PS3_SPU_NEGREJOIN=0 disables) remembers PCs already known
++         * to have no lifted function under the current registry/residency
++         * generation and image id, so the hot loop does not pay a full
++         * registry lookup per step. Every mutation that can change a lookup
++         * answer bumps g_spu_lifted_gen (spu_channels.c / spu_fmod_lift.c);
++         * a generation change, image_id change or new run invalidates it. */
++        int _rejoin = 0;
++        if (stop_lsa && pc == stop_lsa && (no_rejoin || ctx->image_id >= 0)) {
++            _rejoin = 1;
++        } else if (!no_rejoin && ctx->image_id >= 0) {
++            if (__builtin_expect(!neg_on, 0)) {
++                if (__builtin_expect(spu_lifted_lookup(ctx, pc) != NULL, 0)) _rejoin = 1;
++            } else {
++                /* Refresh on any registry/residency mutation (other host
++                 * threads included) or ctx image change, then consult the
++                 * negative cache before paying for the full lookup. */
++                uint32_t _g = __atomic_load_n(&g_spu_lifted_gen, __ATOMIC_RELAXED);
++                if (__builtin_expect(_g != neg_gen || ctx->image_id != neg_img, 0)) {
++                    neg_gen = _g; neg_img = ctx->image_id;
++                    neg_epoch = __atomic_add_fetch(&s_spu_neg_epoch, 1u, __ATOMIC_RELAXED);
++                    if (neg_epoch == 0) {
++                        memset(neg, 0, SPU_NEG_N * sizeof(spu_neg_ent));
++                        neg_epoch = __atomic_add_fetch(&s_spu_neg_epoch, 1u, __ATOMIC_RELAXED);
++                    }
++                }
++                spu_neg_ent* _ne = &neg[(pc >> 2) & (SPU_NEG_N - 1)];
++                if (__builtin_expect(_ne->lsa == pc && _ne->epoch == neg_epoch, 1)) {
++                    /* negative cache hit: no lifted function here */
++                } else if (__builtin_expect(spu_lifted_lookup(ctx, pc) != NULL, 0)) {
++                    _rejoin = 1;
++                } else {
++                    _ne->lsa = pc; _ne->epoch = neg_epoch;
++                }
++            }
++        }
++        if (__builtin_expect(_rejoin, 0)) {
+             ctx->pc = pc;
+             if (!g_spu_interp_shadow_mode) {
+                 g_spu_interp_last_pc = pc;
+diff --git a/runtime/spu/spu_interp.h b/runtime/spu/spu_interp.h
+index 9f17ac0..7b652d5 100644
+--- a/runtime/spu/spu_interp.h
++++ b/runtime/spu/spu_interp.h
+@@ -28,6 +28,15 @@ typedef void (*spu_lifted_fn)(spu_context*);
+  * overrides this so computed branches reach compiled code. */
+ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
+ 
++/* Generation counter over every state change that can alter a
++ * spu_lifted_lookup() answer for an existing context (shared function
++ * registry, overlay/task residency, resident code spans, FMOD plugin
++ * instances/gates). Defined in spu_channels.c; bumped from every mutator in
++ * spu_channels.c and spu_fmod_lift.c. The fast interpreter's negative rejoin
++ * cache (ps3recomp-lbp-negrejoin) is keyed on it. */
++extern uint32_t g_spu_lifted_gen;
++void spu_lifted_bump(void);
++
+ /* Interpret from `start_lsa` until the SPU stops (`stop`/`stopd`/halt) or a
+  * host-fatal decode. Handles all control flow internally. Returns the stop
+  * code (0 if none). ctx->pc holds the address that stopped execution. */
+diff --git a/runtime/spu/tests/spu_interp_diff_test.c b/runtime/spu/tests/spu_interp_diff_test.c
+index cad30ab..ee4c9cd 100644
+--- a/runtime/spu/tests/spu_interp_diff_test.c
++++ b/runtime/spu/tests/spu_interp_diff_test.c
+@@ -62,6 +62,9 @@ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }
+ void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
+ { (void)ctx; (void)lsa; (void)size; }
+ spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c;(void)a; return 0; }
++/* ps3recomp-lbp-negrejoin: negative rejoin-cache generation counter stub. */
++uint32_t g_spu_lifted_gen = 1;
++void spu_lifted_bump(void) { }
+ int (*g_spu_lv2_stop_hook)(spu_context*) = 0;   /* no lv2: stops end the step */
+ void spu_spurs_taskset_syscall(spu_context* c) { (void)c; }
+ void spu_trace_pc(spu_context* c, uint32_t pc) { (void)c; (void)pc; }
+diff --git a/runtime/spu/tests/spu_interp_selftest.c b/runtime/spu/tests/spu_interp_selftest.c
+index 1cae258..c2597b5 100644
+--- a/runtime/spu/tests/spu_interp_selftest.c
++++ b/runtime/spu/tests/spu_interp_selftest.c
+@@ -29,6 +29,9 @@ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }
+ void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
+ { (void)ctx; (void)lsa; (void)size; }
+ spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c;(void)a; return 0; }
++/* ps3recomp-lbp-negrejoin: negative rejoin-cache generation counter stub. */
++uint32_t g_spu_lifted_gen = 1;
++void spu_lifted_bump(void) { }
+ void spu_spurs_taskset_syscall(spu_context* c) { (void)c; }
+ void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)l;(void)w;(void)p;(void)pc;(void)lr; }
+ 
+diff --git a/runtime/spu/tests/test_spu_interpreter_ilh.c b/runtime/spu/tests/test_spu_interpreter_ilh.c
+index 37636f4..c3e58f6 100644
+--- a/runtime/spu/tests/test_spu_interpreter_ilh.c
++++ b/runtime/spu/tests/test_spu_interpreter_ilh.c
+@@ -21,6 +21,9 @@ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }
+ void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
+ { (void)ctx; (void)lsa; (void)size; }
+ spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c; (void)a; abort(); }
++/* ps3recomp-lbp-negrejoin: negative rejoin-cache generation counter stub. */
++uint32_t g_spu_lifted_gen = 1;
++void spu_lifted_bump(void) { }
+ void spu_spurs_taskset_syscall(spu_context* c) { (void)c; abort(); }
+ void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) {
+     (void)l; (void)w; (void)p; (void)pc; (void)lr; abort();
+diff --git a/tests/test_spu_fnms_zero_extended.c b/tests/test_spu_fnms_zero_extended.c
+index 35cbd4c..a4f148f 100644
+--- a/tests/test_spu_fnms_zero_extended.c
++++ b/tests/test_spu_fnms_zero_extended.c
+@@ -16,6 +16,9 @@ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }
+ void spu_fmod_note_ls_write(const spu_context*c,uint32_t lsa,uint32_t size)
+ {(void)c;(void)lsa;(void)size;}
+ spu_lifted_fn spu_lifted_lookup(const spu_context*c,uint32_t a){(void)c;(void)a;return NULL;}
++/* ps3recomp-lbp-negrejoin: negative rejoin-cache generation counter stub. */
++uint32_t g_spu_lifted_gen = 1;
++void spu_lifted_bump(void) { }
+ void spu_spurs_taskset_syscall(spu_context*c){(void)c;abort();}
+ void spu_ls_watch_slow(uint32_t l,int w,const uint8_t*p,uint32_t pc,uint32_t lr){(void)l;(void)w;(void)p;(void)pc;(void)lr;abort();}
+ 
+diff --git a/tools/test_spu_interp_fast.py b/tools/test_spu_interp_fast.py
+index 9e3f364..d110614 100644
+--- a/tools/test_spu_interp_fast.py
++++ b/tools/test_spu_interp_fast.py
+@@ -31,6 +31,10 @@ differential plus explicit regression phases (no game data):
+   * control/targeted: rejoin/stop_lsa, wrch registry/image changes, 0xA70
+     syscall, 0x110 service, hostprof/jobprof hook args+steps+counts (per entry,
+     not per step), legacy-name equality.
++  * negative rejoin cache (ps3recomp-lbp-negrejoin): the whole corpus runs
++    twice: default (cache ON) and PS3_SPU_NEGREJOIN=0 (kill switch, full
++    per-step lookup). The wrch stub bumps g_spu_lifted_gen like the runtime's
++    overlay note_get hook, so a lifted entry registered mid-run must be seen.
+ Compares 128 GPRs, full 256 KB LS, pc/status/stop_code, int_enable, irq_*,
+ event_*, srr0, image_id, rcv_evt, channel call log, step count and lookup/hook
+ observations bit-for-bit.
+@@ -427,9 +431,12 @@ static int g_wrch_disable;
+ u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c;
+     if (g_ch_n < 256) { g_ch[g_ch_n].op = 1; g_ch[g_ch_n].ch = ch; memset(&g_ch[g_ch_n].val, 0, sizeof(u128)); }
+     g_ch_n++; return g_rdch_val; }
++uint32_t g_spu_lifted_gen = 1;
++void spu_lifted_bump(void) { g_spu_lifted_gen++; }
+ void spu_wrch(spu_context* c, uint32_t ch, u128 v) {
+     if (g_ch_n < 256) { g_ch[g_ch_n].op = 2; g_ch[g_ch_n].ch = ch; g_ch[g_ch_n].val = v; }
+     g_ch_n++;
++    spu_lifted_bump();   /* runtime spu_wrch -> overlay note_get bumps the residency gen */
+     if (g_on_wrch) g_on_wrch(c);
+ }
+ uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c;
+@@ -995,6 +1002,25 @@ static void phase_control(void) {
+         }
+         g_on_wrch = 0; g_wrch_new_img = -1000; g_wrch_add = 0; g_wrch_disable = 1;
+     }
++    /* --- gen bump invalidates a cached negative from earlier in the run --- */
++    {
++        uint32_t seq[8]; for (int i = 0; i < 8; i++) seq[i] = NOPW;
++        seq[2] = w_wrch(2, 3);          /* at 0x08: registers 0x04 mid-run */
++        seq[3] = w_bra(0x04);           /* loop back to the cached pc 0x04 */
++        memcpy(ls_old, ls_zero, SPU_LS_SIZE); memcpy(ls_new, ls_zero, SPU_LS_SIZE);
++        for (int i = 0; i < 8; i++) { wr32(ls_old + i * 4, seq[i]); wr32(ls_new + i * 4, seq[i]); }
++        g_on_wrch = on_wrch_ctl; g_wrch_disable = 0; g_wrch_new_img = -1000;
++        g_wrch_add = 0x04; g_lifted_n = 0; g_lift_img = -1;
++        apply_state(&ctx_old, 520, 77, 0); ctx_old.pc = 0;
++        reset_logs(); uint32_t r_old = t_old_run(&ctx_old, 0, 0); runres_t ro; take_res(&ro, r_old, t_old_steps(), t_old_last_pc());
++        g_wrch_add = 0x04; g_lifted_n = 0; g_lift_img = -1;
++        apply_state(&ctx_new, 520, 77, 0); ctx_new.pc = 0;
++        reset_logs(); uint32_t r_new = t_new_fast(&ctx_new, 0, 0); runres_t rn; take_res(&rn, r_new, t_new_steps(), t_new_last_pc());
++        cmp_res(&ro, &rn, 112);
++        cmp_ctx_fields(&ctx_old, &ctx_new, 112);
++        if (ro.ret != 0x04 || ro.steps != 4) failf("gen-bump negative-cache invalidation", 112);
++        g_on_wrch = 0; g_wrch_new_img = -1000; g_wrch_disable = 1; g_lifted_n = 0;
++    }
+     /* --- rdch/rchcnt bump epoch like wrch --- */
+     {
+         uint32_t seq[8];
+@@ -1516,20 +1542,26 @@ def main():
+         subprocess.run([cc, '-pthread', *objs, '-lm', '-o', str(binary)], check=True)
+         env = {k: v for k, v in os.environ.items()
+                if not k.startswith(('SPU_', 'SPURS_', 'YDKJ_', 'LBP_', 'GH3_'))}
+-        r = subprocess.run([str(binary), str(tmp / 'single.bin'), str(tmp / 'progs.bin')],
+-                           capture_output=True, text=True, timeout=120, cwd=tmp, env=env)
+-        sys.stdout.write(r.stdout)
+-        # Keep ci logs readable: print only the phase summaries on success.
+-        if r.returncode:
+-            sys.stderr.write(r.stderr[-8000:])
+-        else:
++        runs = ((None, 'negative rejoin cache default ON'),
++                ('0', 'PS3_SPU_NEGREJOIN=0 kill switch'))
++        for neg, label in runs:
++            run_env = dict(env)
++            if neg is not None:
++                run_env['PS3_SPU_NEGREJOIN'] = neg
++            r = subprocess.run([str(binary), str(tmp / 'single.bin'), str(tmp / 'progs.bin')],
++                               capture_output=True, text=True, timeout=120, cwd=tmp, env=run_env)
++            if r.stdout:
++                sys.stdout.write(r.stdout)
++            # Keep ci logs readable: print only the phase summaries on success.
++            if r.returncode:
++                sys.stderr.write(r.stderr[-8000:])
++                raise SystemExit(r.returncode)
+             for ln in r.stderr.splitlines():
+                 if ln.startswith(('phase ', '[epoch-repro]', '[stale110]')):
+                     sys.stderr.write(ln + '\n')
+-        if r.returncode:
+-            raise SystemExit(r.returncode)
+-        if 'MYDIFF: PASS' not in r.stdout:
+-            raise SystemExit('FAILED: differential test did not report PASS')
++            if 'MYDIFF: PASS' not in r.stdout:
++                raise SystemExit('FAILED: differential test did not report PASS (' + label + ')')
++            sys.stderr.write('differential PASS: ' + label + '\n')
+ 
+ if __name__ == '__main__':
+     main()
