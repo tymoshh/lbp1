@@ -193,6 +193,10 @@ patchstack_verify_sentinels() {
              "g_spu_lifted_gen:runtime/spu/spu_interp.h" \
              "spu_lifted_bump:runtime/spu/spu_channels.c" \
              "spu_lifted_bump:runtime/spu/spu_fmod_lift.c" \
+             "spurs_workload_arg9_maxcont:libs/spurs/cellSpurs.c" \
+             "PS3_SPURS_LANES:libs/spurs/cellSpurs.c" \
+             "hle_cellSpursWorkloadAttributeInitialize:runtime/ppu/ppu_sysprx.cpp" \
+             "spurs_workload_arg9_maxcont:tests/test_spurs_scheduler.c" \
              "spu_wrch_mfc_op:runtime/spu/spu_channels.c" \
              "Fast path for the MFC parameter registers:runtime/spu/spu_channels.c" \
              "spu_dma_has_poison:runtime/spu/spu_dma.h" \

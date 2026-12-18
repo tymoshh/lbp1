@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spuchan.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -477,6 +477,18 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift2.patch"
 # spu_interp.c/.h + tools/test_spu_interp_fast.py, so a pre-34 slot would
 # conflict with it. See docs/PATCH_STACK.md.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-negrejoin.patch"
+# SLOT 41: ps3recomp-lbp-spursarg9 -- SPURS workload maxContention recovery
+# (9th arg at guest SP+0x70, big-endian doubleword) behind the default-OFF
+# knobs PS3_SPURS_WK_ARG9=1, PS3_SPURS_PM_MAXCONT=1..8, PS3_SPURS_PM_PRIO_ALL=1
+# and the [SPURSLANES] per-lane diagnostic (PS3_SPURS_LANES=1 or implied by
+# PS3_SPUJOB_PROF/PS3_HOSTPROF). Also fixes the non-underscore attr-init NID
+# 0xFD4204D7 same dropped-arg9 class. Runtime-only, all backends: it changes
+# no lifter or lifted-output tooling, so it must NOT enter the lift
+# PATCH_HASH (nor VK_PATCH_HASH, like 23/25-36/34/38). Applied after slot 38
+# negrejoin (order 33 -> 35 -> 36 -> 34 -> 38 -> 41 -> 42; patch 38 applies
+# after 34 and touches spu_interp/spu_channels/spu_fmod_lift; patch 41 touches
+# cellSpurs/ppu_sysprx/tests, disjoint hunks; patch 42 spuchan is applied last).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spursarg9.patch"
 # SLOT 42: ps3recomp-lbp-spuchan -- SPU hot-channel/DMA/profile fast paths,
 # runtime-only (three separable parts in one patch, each with its own
 # sentinel in patchstack-lib.sh):
@@ -494,8 +506,9 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-negrejoin.patch"
 #      hostprof_gprof_top() (garbage warns once and uses 8).
 # Runtime-only, all backends, no lifter/lifted-output/compile-flag change:
 # NOT in PATCH_HASH or VK_PATCH_HASH (no relift). APPLY ORDER: last, after
-# slot 38 negrejoin (38 also edits spu_channels.c; hunks disjoint, this
-# patch was regenerated against the post-38 stack). See docs/PATCH_STACK.md.
+# slots 38 negrejoin and 41 spursarg9 (33 -> 35 -> 36 -> 34 -> 38 -> 41 ->
+# 42; 38 also edits spu_channels.c; hunks disjoint, regenerated against the
+# post-38 stack). See docs/PATCH_STACK.md.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuchan.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
