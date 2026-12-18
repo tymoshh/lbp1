@@ -208,6 +208,24 @@ rem     version). Cost when on: <1% of a core at 500 Hz; set PS3_HOSTPROF=0
 rem     before launching to turn all of it off.
 if not defined PS3_HOSTPROF set "PS3_HOSTPROF=1"
 if not defined PS3_GPROF_HZ set "PS3_GPROF_HZ=500"
+rem PS3_PMWAIT_PROF / PS3_PM_NOWAKE_GUARD / PS3_PM_SLOTCACHE /
+rem PS3_LOCKLINE_BACKOFF: SPURS policy-module wait/compute split
+rem   (ps3recomp-lbp-pmwait). The runtime default is OFF (PS3_PMWAIT_PROF unset);
+rem   this launcher turns PS3_PMWAIT_PROF=1 on. Once per second stderr gets a
+rem   [PMWAIT] block: wall-vs-thread-CPU split for PM runs and dispatches (QPC /
+rem   CLOCK_MONOTONIC wall, QueryThreadCycleTime calibrated vs QPC on Windows,
+rem   CLOCK_THREAD_CPUTIME_ID on POSIX; cpu_ok=0 if unavailable), one site line
+rem   per active wait/yield/lock site (lockline, atomic, linehook, dma, chanwait,
+rem   polslot, polrel, smc) and one cnt line of channel/atomic/DMA/block counts.
+rem   Cost when on: a few clock reads + relaxed atomics per site, one block/s,
+rem   no new thread. Set PS3_PMWAIT_PROF=0 before launching to turn it off.
+if not defined PS3_PMWAIT_PROF set "PS3_PMWAIT_PROF=1"
+rem The three A/B knobs stay at their LEGACY default here (nothing set) so they
+rem can be tried one at a time in the cmd window; each prints one [PMWAIT] knob
+rem line when set: PS3_PM_NOWAKE_GUARD=1 (skip spu_ch_wake while channel
+rem blocking is off), PS3_PM_SLOTCACHE=1 (per-worker PmSlot cache; drops the
+rem directory SRW pairs while the directory is unchanged), PS3_LOCKLINE_BACKOFF=n
+rem (spin/pause budget before SwitchToThread in spu_lockline_lock; default 4096).
 rem PS3_WAIT_OBJ: set before launching to get the producer wait-object probe in
 rem   the log. 0037E994 (and 0037E9F4) match the game's usleep poll loop and add
 rem   the nested entry/obj/7-counter dump plus a ~50 ms delta (ps3recomp-lbp-
@@ -335,7 +353,7 @@ rem report it as stats/diagnostics instead of an error log. findstr /v prints li
 rem containing the literal prefix; errorlevel 1 = none = stats-only.
 set "STATS_ONLY="
 if exist "%ERRLOG%" (
-  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" "%ERRLOG%" >nul 2>&1
+  findstr /v /c:"[RSX vulkan][STATS]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" /c:"[PMWAIT]" "%ERRLOG%" >nul 2>&1
   if errorlevel 1 set "STATS_ONLY=1"
 )
 

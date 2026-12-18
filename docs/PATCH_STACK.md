@@ -43,6 +43,7 @@ so it is part of the base for the runtime patches below.
 | 27 | `ps3recomp-lbp-audiointerp.patch` | both | Unlifted-local-store log honesty and `SPU_INTERP_UNLIFTED` semantics (`unset` = interpret runtime-loaded code, `=0` = old loud stop; the decision is made before the log line, dedupe 16→64, dump cap 8) plus the always-on `[mfc0]` tally of rejected zero-size MFC GET/PUT transfers (still rejected, never legalised). Runtime-only, not lift-hashed. Applied after `diagcounters` (25) and `paceknobs` (26): 25 and 27 edit the unlifted-LS block in `runtime/spu/spu_channels.c`, and the hunks here are generated on top of 25 (`spu_job_prof_interp_entry` is kept in the new `if (interp)` block); 26 touches disjoint files (`cellGcmSys.c`, `boot_main.cpp`, `sys_timer.c`). See the section at the end. |
 | 28 | `ps3recomp-lbp-hostprof.patch` | both | Second-wave host profiling, runtime-only, all backends: `[GPROF2]` per-second top-8 sampled guest/SPU function addresses per interesting thread (main tid=1, JobManagerWorker*, spurs-pm*, spu-task, FMOD*, audio-mix) plus the thread's call-site lr, sampled at `PS3_GPROF_HZ` (default 500) by the existing 1 Hz reporter thread with a blocking waitable-timer wait; `[SPUJOBS]` `jobbin` per-job-binary table (key kind+img+`bin=0xADDR+SIZE` / PM job image id: runs/s, avg_ms, win_max_ms, busy_ms/s split into stage/compute/wait, top 8 per second; drop counter line); `[AUDIO]` per-second cellAudio health line (mix blocks, samples produced/consumed, device ring fill min/max, underruns/s, overrun samples/s) plus top-5 SPU interpreter entry buckets (img+pc, entries/s, steps/s); `[FRAMEBRK]` per-frame mean ms split (main sys:141 wait, other syscall waits, sampled HLE wall-time share clamped to main CPU ms, main CPU time from GetThreadTimes, remainder clamped at 0; wait fields only from main's own row); `[HOSTINFO]` one startup line (CPUs, priority class, timer resolution, power throttling, OS version). Master knob `PS3_HOSTPROF` default OFF in the runtime, ON in the launcher; while on it implies the thread registry and trow blocked-time accounting (without enabling the `[THREADS]`/`[GUEST]` printers). Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
 | 29 | `ps3recomp-lbp-spuinterpfast.patch` | both | Fast SPU interpreter behind `PS3_SPU_INTERP_FAST` (runtime default OFF; the Windows launcher sets it ON). Thread-local predecoded decode cache keyed by `(ctx, LS address, live instruction word)` (self-modifying code/DMA visible every step, no invalidation hooks), cached rejoin probe with a per-entry epoch, inlined execute switch with threaded computed-goto dispatch, fast LS quadword accessors; legacy loop unchanged and byte-identical when off (diagnostics/LS probes/policy WWS probes force legacy). Bit-exact differential host test `tools/test_spu_interp_fast.py`; `tools/test_spu_interpreter_handoff.py` extended to run each mode with the knob off and on. Only `runtime/spu/spu_interp.c` changes (plus tests); no fixture source lists change. Runtime-only, not lift-hashed, NOT in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
+| 30 | `ps3recomp-lbp-pmwait.patch` | both | SPURS policy-module wait/compute split, runtime-only, all backends: `PS3_PMWAIT_PROF=1` (runtime default OFF, launcher ON) brackets each `spu_run_policy_module` dispatch and `spu_run_with_halt` PM run with a QPC/CLOCK_MONOTONIC wall clock and a thread CPU clock (`QueryThreadCycleTime` calibrated once vs QPC on Windows, `CLOCK_THREAD_CPUTIME_ID` on POSIX, `cpu_ok=0` when unavailable) and prints one `[PMWAIT]` block per second: main line (`win`/`qpc`/`tick_ms`, `pm_runs`, `wall/cpu` totals+avg+max+`cpu_pct`, `disp_*`), one `site=<name>` line per active timed site (`lockline`, `atomic`, `linehook`, `dma`, `chanwait`, `polslot`, `polrel`, `smc`), and one `cnt` line of channel/atomic/DMA/block/yield/irq/smc rates. Three always-safe A/B knobs, each default LEGACY and independent of `PS3_PMWAIT_PROF`, each printing one `[PMWAIT] knob` line when set: `PS3_PM_NOWAKE_GUARD=1` (skip `spu_ch_wake` while channel blocking is off), `PS3_PM_SLOTCACHE=1` (per-worker `PmSlot` cache dropping the directory SRW pairs while the directory generation is unchanged), `PS3_LOCKLINE_BACKOFF=<n>` (spin/pause budget before `SwitchToThread`/`sched_yield`, default 4096, clamped 1..1048576, bounded exponential pause). Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -599,3 +600,142 @@ run, so no gate decision has ever been made on the bytes the game really loads a
 - **Sentinel:** `docker/scripts/patchstack-lib.sh`: file `tools/test_spu_interp_fast.py`; markers `PS3_SPU_INTERP_FAST` and `spu_interp_run_fast` in `runtime/spu/spu_interp.c`.
 - **How to disable / roll back:** set `PS3_SPU_INTERP_FAST=0` before launching (no rebuild; legacy loop byte-identical, diagnostics already force it). To remove the patch: delete its `apply_patch` line, its preflight `for _p` entry, the sentinel file/marker lines and this row/section; nothing else in the stack depends on it (patch 28 only adds the `hostprof_interp_done` hooks that are preserved in both loops).
 - **Review state:** unreviewed (shared SPU dispatch; NSSub+ review required). Verified: `bash -n` on `dist-win.sh`/`patchstack-lib.sh`; `make patch-check` PASS (29 patches in order, reverse-check + sentinels PASS); `nice -n 19 make ci-tests` PASS (expected 73 pass / 0 fail / 3 skip, up from 72 because `test_spu_interp_fast.py` is added); `python3 tools/test_spu_interp_fast.py` PASS; `test_spu_interpreter_handoff.py` PASS with knob off and on; `clang --target=x86_64-pc-windows-msvc -fsyntax-only` and `clang-cl /Zs /TC /std:c17` on `runtime/spu/spu_interp.c` against the xwin headers clean (only pre-existing `getenv` deprecation warnings, both default and `-msse4.1`); flags intact; bat CRLF-only. NOT run: `make pkg`, `make wine-test`, `make host-tests`, no Windows/RTX game run, no knob-enabled game run.
+
+## ps3recomp-lbp-pmwait (patch 30; runtime, SPURS PM wait/compute split + A/B knobs; `PS3_PMWAIT_PROF`, `PS3_PM_NOWAKE_GUARD`, `PS3_PM_SLOTCACHE`, `PS3_LOCKLINE_BACKOFF`)
+
+- **Slot / order:** slot 30, applied after slot 29 (`spuinterpfast`), which is
+  applied after slot 28 (`hostprof`): `dist-win.sh` preflight `for _p` entry and
+  `apply_patch` line after slot 29. The `spuinterpfast` source changes are confined
+  to `runtime/spu/spu_interp.c`, so the hunks here are disjoint from it.
+  Runtime-only for all backends, NOT in the lift `PATCH_HASH` nor in
+  `VK_PATCH_HASH`, no relift needed. Portable: Windows-only calls
+  (`QueryPerformanceCounter/Frequency`, `QueryThreadCycleTime`,
+  `SwitchToThread`, `GetTickCount64`) are inside `#ifdef _WIN32` / `_MSC_VER`;
+  POSIX uses `clock_gettime(CLOCK_MONOTONIC / CLOCK_THREAD_CPUTIME_ID)`,
+  `sched_yield`, and a portable pause hint (x86 PAUSE, aarch64 YIELD, else a
+  compiler fence). No new host threads, no malloc on the hot path.
+- **File:** `docker/patches/ps3recomp-lbp-pmwait.patch` (new
+  `runtime/spu/spu_pmwait.h`, new `tools/test_pmwait.py`; implementation
+  appended to `runtime/spu/spu_job_prof.c`, which every standalone SPU fixture
+  already links, so **no fixture source-list edits**; hooks in
+  `runtime/spu/spu_channels.c`, `runtime/spu/spu_coherency.c`,
+  `runtime/spu/spurs_policy.c`, `runtime/spu/spu_drain.c`; four inert stubs in
+  `runtime/spu/tests/test_spu_coherency.c`, which `#include`s
+  `spu_coherency.c` standalone).
+- **What `PS3_PMWAIT_PROF=1` measures (off = one cached-int + TLS-byte test per
+  hook):**
+  - **Wall vs CPU:** `spu_run_with_halt` outermost PM run (`is_pm =
+    ctx->policy_mode != 0`) and `spu_run_policy_module` dispatch (includes
+    slot acquire/setup/release). Thread CPU = `QueryThreadCycleTime`
+    converted with a one-time ~2 ms busy-spin calibration vs QPC on Windows
+    (per-thread cycles actually executed, not `GetThreadTimes` 15.6 ms tick
+    accounting), `CLOCK_THREAD_CPUTIME_ID` on POSIX; unavailable reports
+    `cpu_ok=0` and only wall/site numbers.
+  - **Per-second `[PMWAIT]` block** printed by one elected thread at
+    run/dispatch end:
+    `[PMWAIT] win=..ms qpc=..ms tick_ms=.. pm_runs=../s nested=../s wall_ms/s=..
+    wall_avg_ms=.. wall_max_ms=.. cpu_ms/s=.. cpu_avg_ms=.. cpu_max_ms=..
+    cpu_pct=.. cpu_ok=1 disp_runs=../s disp_wall_ms/s=.. disp_cpu_ms/s=..
+    disp_pct=.. disp_wall_max_ms=.. disp_cpu_max_ms=..` (`win` and `qpc` are
+    the same QPC/`CLOCK_MONOTONIC`-derived window; `tick_ms` is the
+    `GetTickCount64` delta on Windows, window ms on POSIX).
+    Site lines `[PMWAIT] site=<name> calls/s=.. total_ms/s=.. max_ms=..
+    avg_us=..` for `lockline` (`spu_lockline_lock` acquire wait),
+    `atomic` (`spu_mfc_atomic` total, includes `lockline`), `linehook`
+    (taskset/event commit hooks after PUTLLC/PUTLLUC), `dma` (non-atomic
+    `MFC_Cmd`), `chanwait` (`spu_ch_wait` park loop), `polslot`
+    (`policy_slot`), `polrel` (`policy_slot_release`), `smc`
+    (`spu_smc_microstep`). Count line `[PMWAIT] cnt rdch/s=.. evstat=..
+    tagstat=.. atomstat=.. dec=.. inmbox=.. sig=.. rchcnt/s=.. rch_evstat=..
+    rch_tagupd=.. wrch/s=.. mfccmd=.. evack=.. wrch_tagupd=.. dma_get/s=..
+    dma_put/s=.. dma_in_MB/s=.. dma_out_MB/s=.. getllar/s=.. putllc_ok/s=..
+    putllc_fail/s=.. putlluc/s=.. ch_skip/s=.. ch_park/s=.. yields/s=..
+    irq/s=.. smc/s=..` (`ch_skip` = blocking-style read that returned at once
+    because channel blocking is off; all labels are unique).
+  - **Snapshot:** `spu_pmwait_read(snap)` returns the cumulative counters
+    (relaxed loads; does not consume the report's window maxima).
+  - **Cost:** off = one cached test; on = clock reads per site/operation and
+    relaxed atomics flushed at run/dispatch end; report once per second, no
+    new thread.
+- **A/B knobs (each default LEGACY = pre-patch behaviour, independent of
+  `PS3_PMWAIT_PROF`; one `[PMWAIT] knob ...` stderr line on first read when
+  set):**
+  - `PS3_PM_NOWAKE_GUARD=1`: `spu_ch_wake` returns early while `yz_ch_block()`
+    is off. Behaviour-identical: only `spu_ch_wait` sleeps on `ch_wait_cv` and
+    it returns before sleeping when blocking is off, so no thread can be
+    parked there; removes a kernel `WakeAllConditionVariable` from
+    `spu_coh_notify_write`, `MFC_WrTagUpdate` and list-stall producers. Off =
+    old unconditional wake.
+  - `PS3_PM_SLOTCACHE=1`: `spurs_policy.c` caches the `PmSlot*` (and owner)
+    per worker thread in a TLS entry recorded at a sequentially consistent
+    directory generation. The fast path skips both `s_pm_directory_lock`
+    acquisitions per run (slot acquire + release) while the generation is
+    unchanged; the directory lock is still taken wherever the directory can
+    change (new instance admit, `spurs_policy_release_workload` bump before
+    its BUSY test, `spurs_policy_release_instance` retiring wait). User
+    refcounts (`users`/`workload_users`/`retiring`) are `__atomic`
+    everywhere; the fast path adds a ref, re-validates generation+retiring,
+    rolls back under the directory lock on a mismatch, and the release path
+    wakes `release_instance`'s CV under the lock only when its decrement
+    brings `users` to 0 while `retiring` is set. A thread holds one fast-path
+    lease at a time (nested dispatches take the legacy path); the slow path
+    records its result in the cache. Off = old double directory-SRW path.
+  - `PS3_LOCKLINE_BACKOFF=<n>`: pause/spin budget before `SwitchToThread()`
+    (Windows) / `sched_yield()` (POSIX) in `spu_lockline_lock`, default 4096
+    (today's count), clamped 1..1048576; invalid text warns once and falls
+    back to 4096. The pauses are a bounded exponential burst (1,2,...,64)
+    clamped to the remaining budget and interrupted as soon as the lock reads
+    free, so the default limit yields after exactly 4096 pauses with a
+    per-pause recheck (identical to the legacy loop). Lock semantics are
+    unchanged (only the exchange sets the lock). The POSIX branch also gains
+    the pause hint and `sched_yield` (previously a bare spin loop).
+- **Launcher (`docker/dist-win/LittleBigRecomp.bat`):** sets `if not defined
+  PS3_PMWAIT_PROF set "PS3_PMWAIT_PROF=1"` in section 5c after a documented
+  `rem` block (the three A/B knobs are left unset = LEGACY and documented for
+  the cmd window); adds `[PMWAIT]` to the stats-only `findstr /v` filter. CRLF
+  preserved.
+- **Sentinel:** `docker/scripts/patchstack-lib.sh`: files
+  `runtime/spu/spu_pmwait.h`, `tools/test_pmwait.py`; markers
+  `PS3_PMWAIT_PROF`/`PMW_SITE_LOCKLINE` in `runtime/spu/spu_pmwait.h`,
+  `spu_pmwait_note_rdch` in `runtime/spu/spu_job_prof.c`,
+  `PS3_PM_NOWAKE_GUARD` in `runtime/spu/spu_channels.c`,
+  `PS3_PM_SLOTCACHE` in `runtime/spu/spurs_policy.c`,
+  `spu_pmwait_lockline_spin` in `runtime/spu/spu_coherency.c`,
+  `spu_pmwait_note_interrupt` in `runtime/spu/spu_drain.c`.
+- **Fixture wiring / tests:** no source-list edits (implementation lives in
+  the already-linked `spu_job_prof.c`); `runtime/spu/tests/test_spu_coherency.c`
+  gains the `spu_pmwait_lockline_spin` stub next to the existing pmwait stubs.
+  `tools/test_pmwait.py` is a self-contained synthetic test compiling the real
+  `spu_job_prof.c`: knob OFF (all hooks inert, zero snapshot, no output),
+  knob ON (dispatch/run accounting, nested count, site call/ns/max histogram,
+  every channel/atomic/DMA/block/yield/irq/smc counter mapping, second window
+  printing the `[PMWAIT]` header/site/cnt block with unique labels),
+  `spu_pmwait_parse_spin` table, and the three getters in separate processes
+  (defaults, enable, clamp, invalid+warning, one-time knob line).
+- **How to disable / roll back:** `set "PS3_PMWAIT_PROF=0"` before launching
+  (no rebuild; hooks and output off); each A/B knob is opt-in, leave it unset
+  for legacy. To remove the patch: delete its `apply_patch` line, its preflight
+  `for _p` entry, the sentinel lines and this row/section; nothing else in the
+  stack depends on it.
+- **Review state:** reviewed by an independent NSSub+ session (2026-12-18):
+  verdict CONDITIONAL, 3 blockers + advisories, all addressed in fix round 1:
+  B1 `spu_pmwait_calibrate` now CASes 0->1 (a blind exchange could overwrite a
+  finished 2 with 1 and leave a late first caller spinning forever); B2 the
+  first printed `[PMWAIT]` window now initialises `s_pmw_prev_tick` so
+  `tick_ms` is the window delta instead of system uptime; B3
+  `spu_lockline_lock` clamps the exponential pause burst to the remaining
+  budget and rechecks `g_lockline` after every pause, so the default is
+  exactly the legacy 4096-pause/`SwitchToThread` cadence and release
+  visibility (POSIX uses an `atomic_int` exchange/store lock to allow the same
+  per-pause recheck). Advisories handled: A2 recycled-PmInstance rollback
+  accounting documented in the equivalence comment; A3
+  report timestamps and `s_pmw_prev_tick` use atomic loads/stores; A7 header
+  wording fixed. A1/A4/A5/A6 remain documented/unchanged (diagnostic-only,
+  opt-in knobs). Verified locally: `make patch-check` PASS (all patches in
+  order incl. pmwait, reverse-check + sentinels PASS); `make ci-tests` PASS
+  (72/0/3); `bash -n` on `dist-win.sh` and `patchstack-lib.sh`; `clang
+  --target=x86_64-pc-windows-msvc -fsyntax-only` on the touched C files vs
+  the xwin headers; `test_spu_coherency.c` standalone build+run PASS (195/0);
+  `test_spurs_scheduler.py` PASS with legacy and with `PS3_PM_SLOTCACHE=1`
+  (and with `PS3_PMWAIT_PROF=1`); bat CRLF-only. NOT run: `make pkg`,
+  `make wine-test`, `make host-tests`, no Windows/Wine or RTX game run.

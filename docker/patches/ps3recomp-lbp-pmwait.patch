@@ -1,0 +1,1742 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 6167ba4..2470d93 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -29,6 +29,7 @@
+ #endif
+ #include <time.h>
+ #include "../platform/win32_compat.h"
++#include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -243,6 +244,7 @@ void spu_stop(spu_context* ctx)
+ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+ {
+     int halted = 0;
++    spu_pmwait_run_enter(ctx->policy_mode != 0);
+     /* PS3_SPUJOB_PROF=1: one clock pair + relaxed atomics per run; off = one
+      * cached test, no clock read. TLS depth tells an outermost run (busy) from
+      * a nested one (a job dispatched from inside another SPU run). */
+@@ -332,6 +334,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+     yz_lockstep_unregister(ctx);   /* leave the ring; hand the token onward */
+     s_spu_halt_armed = outer_armed;
+     if (outer_armed) memcpy(s_spu_halt_env, outer_env, sizeof(jmp_buf));
++    spu_pmwait_run_exit();
+     if (_jp_on) {
+         const uint64_t _jp_dt = spu_host_ns() - _jp_t0;
+         const int _jp_outer = (--s_jp_depth == 0);
+@@ -814,8 +817,11 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+         ctx->resv_valid = 0;                           /* reservation consumed */
+         spu_lockline_unlock();
+         if (ctx->atomic_stat == 0) {
++            const int _pmw_on = spu_pmwait_selected();
++            const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
+             spu_taskset_line_committed(ea & ~127u);
+             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
++            if (_pmw_on) spu_pmwait_site_add(PMW_SITE_LINEHOOK, _pmw_t0);
+         }
+         return 1;
+ 
+@@ -833,8 +839,13 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+         spu_coh_notify_write(ea);
+         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
+         spu_lockline_unlock();
+-        spu_taskset_line_committed(ea & ~127u);
+-        if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
++        {
++            const int _pmw_on = spu_pmwait_selected();
++            const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
++            spu_taskset_line_committed(ea & ~127u);
++            if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
++            if (_pmw_on) spu_pmwait_site_add(PMW_SITE_LINEHOOK, _pmw_t0);
++        }
+         return 1;
+ 
+     default:
+@@ -872,13 +883,25 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+               for (int i = 0; i < 128; i++) if (w[i])
+                   fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
+     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
++    spu_pmwait_note_wrch(channel);
+ 
+     if (channel_is_mfc(channel)) {
+         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
+          * not the plain GET/PUT the DMA engine would do. */
+-        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
++        const int _pmw_on = (channel == MFC_Cmd) && spu_pmwait_selected();
++        const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
++        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v)) {
++            if (_pmw_on) {
++                spu_pmwait_note_atomic(v, ctx->atomic_stat);
++                spu_pmwait_site_add(PMW_SITE_ATOMIC, _pmw_t0);
++            }
+             return;
++        }
+         mfc_channel_write(mfc_for(ctx), ctx, channel, v);
++        if (_pmw_on) {
++            spu_pmwait_note_dma(v, ctx->mfc_size);
++            spu_pmwait_site_add(PMW_SITE_DMA, _pmw_t0);
++        }
+         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
+          * DMA completes synchronously, so the instant the program arms tag
+          * notification (MFC_WrTagUpdate with a non-zero mode = any/all), the
+@@ -1038,13 +1061,27 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
+ void spu_ch_wake(spu_context* ctx)
+ {
+     if (!ctx) return;
++    /* ps3recomp-lbp-pmwait PS3_PM_NOWAKE_GUARD=1 (default LEGACY = always
++     * wake): only spu_ch_wait sleeps on ch_wait_cv, and it returns before
++     * sleeping when yz_ch_block() is off, so while blocking is off no thread
++     * can be parked on this CV and the kernel WakeAll is a no-op. Skipping it
++     * is behaviour-identical; the switch stays off by default so the change
++     * can be A/B'd. */
++    if (!yz_ch_block() && spu_pmwait_nowake_guard()) return;
+     WakeAllConditionVariable((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
+ }
+ 
+ /* Block the calling SPU host thread until `channel` is readable. */
+ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+ {
+-    if (!yz_ch_block() || spu_ch_ready(ctx, channel)) return;
++    if (!yz_ch_block()) {
++        /* PS3_PMWAIT_PROF=1: count blocking-style reads that would have parked
++         * on hardware but return immediately in the default non-blocking mode. */
++        if (spu_pmwait_selected() && !spu_ch_ready(ctx, channel))
++            spu_pmwait_note_block(channel, 0);
++        return;
++    }
++    if (spu_ch_ready(ctx, channel)) return;
+ 
+     { static unsigned long bn = 0; unsigned long n = ++bn;
+       if (n <= 50 || (n % 512) == 0)
+@@ -1053,6 +1090,9 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+                 ctx->event_status, ctx->event_mask); }
+ 
+     ctx->status = SPU_STATUS_WAITING_CHANNEL;
++    const int _pmw_on = spu_pmwait_selected();
++    uint64_t _pmw_t0 = 0;
++    if (_pmw_on) { _pmw_t0 = spu_pmwait_now_ns(); spu_pmwait_note_block(channel, 1); }
+     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
+     {
+         unsigned long long start = GetTickCount64(), next_hb = 2000;
+@@ -1074,6 +1114,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+         }
+     }
+     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
++    if (_pmw_on) spu_pmwait_site_add(PMW_SITE_CHWAIT, _pmw_t0);
+     ctx->status = SPU_STATUS_RUNNING;
+ }
+ 
+@@ -1088,6 +1129,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+           if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chr] %llu reads:%c", n, 10);
+               for (int i = 0; i < 128; i++) if (r[i])
+                   fprintf(stderr, "   rdch ch%-3d %llu%c", i, r[i], 10); } } }
++    spu_pmwait_note_rdch(channel);
+     /* Block (never fabricate) on an empty producer-fed read channel (opt-in
+      * SPU_CH_BLOCK). RdEventStat now has a producer (the MFC tag-status event
+      * raise above), but only block it when the SPU has actually enabled events
+@@ -1309,6 +1351,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+                   (unsigned long long)s_cnt[0],(unsigned long long)s_cnt[1],(unsigned long long)s_cnt[2],
+                   (unsigned long long)s_cnt[3],(unsigned long long)s_cnt[4],(unsigned long long)s_cnt[5],
+                   (unsigned long long)s_cnt[6],(unsigned long long)s_cnt[7], channel); } }
++    spu_pmwait_note_rchcnt(channel);
+     switch (channel) {
+     case SPU_RdInMbox:
+         /* Synchronous persistent-worker park: after its handshake the SPU polls
+@@ -2765,8 +2808,15 @@ void spu_indirect_branch(spu_context* ctx)
+      * WWS jobmanager writes a save/restore stub above its static
+      * image and calls it). Interpret the live LS bytes; on success the next
+      * branch re-enters lifted code via the trampoline. */
+-    if (spu_smc_microstep(ctx))
+-        return;
++    {
++        const int _pmw_on = spu_pmwait_selected();
++        const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
++        if (_pmw_on) spu_pmwait_note_smc();
++        const int _smc_rc = spu_smc_microstep(ctx);
++        if (_pmw_on) spu_pmwait_site_add(PMW_SITE_SMC, _pmw_t0);
++        if (_smc_rc)
++            return;
++    }
+     /* Cap the unresolved-branch log PER IMAGE: a global cap let one noisy
+      * image (the FMOD mixer's overlay calls) exhaust it and silently hide
+      * every other image's misses -- LBP's loading jobs skipped their command
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 630310d..4639866 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -12,6 +12,7 @@
+ 
+ #include <stdlib.h>
+ #include "spu_coherency.h"
++#include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
+ 
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -37,23 +38,82 @@ static volatile long g_lockline = 0;
+ /* Test-and-test-and-set: spin on a plain read (no cache-line ping-pong) with a
+  * pause, and yield after a long wait. The bare exchange loop let GH3's four
+  * idle job-policy pollers saturate the line and delay every other SPU atomic
+- * -- FMOD's mixer task among them, 25-40 ms at a time. */
++ * -- FMOD's mixer task among them, 25-40 ms at a time.
++ *
++ * ps3recomp-lbp-pmwait PS3_LOCKLINE_BACKOFF=<n> (default 4096 = the old spin
++ * budget): the pause between plain-read rechecks is a bounded exponential
++ * burst (1, 2, ..., 64 pauses), clamped to the remaining budget and
++ * interrupted as soon as the lock reads free, so with the default limit this
++ * is exactly the legacy cadence: 4096 pauses then SwitchToThread, and
++ * g_lockline is still rechecked after every pause. Mutual exclusion is
++ * unchanged: only the _InterlockedExchange sets the lock; everything inside
++ * is a timing hint. */
+ void spu_lockline_lock(void)
+ {
+-    unsigned spins = 0;
++    const int _pmw_on = spu_pmwait_selected();
++    const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
++    const unsigned limit = spu_pmwait_lockline_spin();
++    unsigned spins = 0, backoff = 1;
+     while (_InterlockedExchange(&g_lockline, 1)) {
+         do {
+-            _mm_pause();
+-            if (++spins >= 4096) { spins = 0; SwitchToThread(); }
++            for (unsigned i = 0; i < backoff && spins < limit; i++) {
++                _mm_pause();
++                if (++spins >= limit) break;
++                if (!g_lockline) break;
++            }
++            if (backoff < 64) backoff <<= 1;
++            if (spins >= limit) {
++                spins = 0; backoff = 1;
++                if (_pmw_on) spu_pmwait_note_yield();
++                SwitchToThread();
++            }
+         } while (g_lockline);
+     }
++    if (_pmw_on) spu_pmwait_site_add(PMW_SITE_LOCKLINE, _pmw_t0);
+ }
+ void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+ #else
+ #include <stdatomic.h>
+-static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
+-void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
+-void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
++#include <sched.h>      /* sched_yield */
++/* atomic_flag has no plain load; an atomic_int exchange(acquire)/store(release)
++ * is the same test-and-set/clear lock and lets the spin recheck per pause. */
++static atomic_int g_lockline = 0;
++/* Portable pause hint: x86 PAUSE ("rep nop"), aarch64 YIELD, else a compiler
++ * fence. Same clamped bounded exponential pause burst + PS3_LOCKLINE_BACKOFF=<n>
++ * budget as the Windows path (default 4096 pauses before sched_yield, the
++ * POSIX equivalent of SwitchToThread), rechecking the lock after every pause.
++ * Lock semantics are unchanged. */
++#if defined(__x86_64__) || defined(__i386__)
++#  define PMW_CPU_RELAX() __builtin_ia32_pause()
++#elif defined(__aarch64__)
++#  define PMW_CPU_RELAX() __asm__ __volatile__("yield" ::: "memory")
++#else
++#  define PMW_CPU_RELAX() atomic_signal_fence(memory_order_seq_cst)
++#endif
++void spu_lockline_lock(void)
++{
++    const int _pmw_on = spu_pmwait_selected();
++    const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
++    const unsigned limit = spu_pmwait_lockline_spin();
++    unsigned spins = 0, backoff = 1;
++    while (atomic_exchange_explicit(&g_lockline, 1, memory_order_acquire)) {
++        do {
++            for (unsigned i = 0; i < backoff && spins < limit; i++) {
++                PMW_CPU_RELAX();
++                if (++spins >= limit) break;
++                if (!atomic_load_explicit(&g_lockline, memory_order_relaxed)) break;
++            }
++            if (backoff < 64) backoff <<= 1;
++            if (spins >= limit) {
++                spins = 0; backoff = 1;
++                if (_pmw_on) spu_pmwait_note_yield();
++                sched_yield();
++            }
++        } while (atomic_load_explicit(&g_lockline, memory_order_relaxed));
++    }
++    if (_pmw_on) spu_pmwait_site_add(PMW_SITE_LOCKLINE, _pmw_t0);
++}
++void spu_lockline_unlock(void) { atomic_store_explicit(&g_lockline, 0, memory_order_release); }
+ #endif
+ 
+ /* ===========================================================================
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 931d3b3..f90c753 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -6,6 +6,7 @@
+  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
+  * place -- later milestones only replace the bodies. */
+ #include "spu_context.h"
++#include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
+ #include <setjmp.h>
+ 
+ /* See spu_context.h `irq_frame`. */
+@@ -314,6 +315,7 @@ void (*spu_take_interrupt(spu_context* ctx,
+                 ctx->srr0 & SPU_LS_MASK, ctx->host_depth,
+                 ctx->gpr[13]._u32[0], ctx->gpr[15]._u32[0]); } }
+     ctx->pc = target & SPU_LS_MASK;
++    spu_pmwait_note_interrupt();
+     { static int _n = 0;
+       if (_n++ < 16) {
+           /* WWS Load->Run diagnosis: the job-manager interrupt handler advances
+diff --git a/runtime/spu/spu_job_prof.c b/runtime/spu/spu_job_prof.c
+index 059f111..31ed6dd 100644
+--- a/runtime/spu/spu_job_prof.c
++++ b/runtime/spu/spu_job_prof.c
+@@ -4,6 +4,8 @@
+  * the standalone SPU fixtures can add this TU directly to their source lists.
+  */
+ #include "spu_job_prof.h"
++#include "spu_pmwait.h"
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -233,3 +235,634 @@ void spu_job_prof_global_read(spu_job_global_snap* out)
+     out->async_disp      = __atomic_load_n(&s_g.async_disp, __ATOMIC_RELAXED);
+     out->async_spawn     = __atomic_load_n(&s_g.async_spawn, __ATOMIC_RELAXED);
+ }
++
++/* ===========================================================================
++ * PS3_PMWAIT_PROF=1 (ps3recomp-lbp-pmwait): SPURS policy-module wall-vs-CPU
++ * split and per-site wait/yield/lock attribution. Default OFF; when off every
++ * hook is one cached-int + TLS-byte test. Implementation lives here because
++ * this TU is already linked into every standalone SPU fixture.
++ *
++ * Wall clock: QPC (Windows) / CLOCK_MONOTONIC (POSIX), same source as
++ * spu_host_ns(). Thread CPU clock: QueryThreadCycleTime (Windows, per-thread
++ * cycles actually executed, NOT the 15.6 ms GetThreadTimes tick accounting)
++ * converted with a one-time 2 ms busy-spin calibration against QPC; on POSIX
++ * clock_gettime(CLOCK_THREAD_CPUTIME_ID). A platform without either reports
++ * cpu_ok=0 and only wall/site numbers.
++ * ===========================================================================*/
++#ifdef _WIN32
++#  define WIN32_LEAN_AND_MEAN
++#  include <windows.h>
++#else
++#  include <time.h>
++#endif
++
++#if defined(_MSC_VER)
++#  define PMW_TLS __declspec(thread)
++#else
++#  define PMW_TLS __thread
++#endif
++
++typedef struct pmw_tls_s {
++    int      depth;        /* spu_run_with_halt nesting on this host thread */
++    int      run_pm;       /* outermost run on this thread is a PM run */
++    int      active;       /* selected: inside a PM dispatch/run, sample sites */
++    int      disp_active;  /* inside spu_run_policy_module */
++    uint64_t run_w0, run_c0;
++    uint64_t disp_w0, disp_c0;
++    uint64_t site_calls[PMW_SITE_MAX];
++    uint64_t site_ns[PMW_SITE_MAX];
++    uint64_t site_max[PMW_SITE_MAX];
++    uint64_t cnt[PMW_CNT_MAX];
++} pmw_tls_s;
++
++static PMW_TLS pmw_tls_s s_pmw_tls;
++
++typedef struct pmw_globals_s {
++    uint64_t runs, nested;
++    uint64_t wall_ns, cpu_ns, wall_max_ns, cpu_max_ns;
++    uint64_t disp_runs, disp_wall_ns, disp_cpu_ns;
++    uint64_t disp_wall_max_ns, disp_cpu_max_ns;
++    uint64_t cpu_valid;
++    uint64_t site_calls[PMW_SITE_MAX];
++    uint64_t site_ns[PMW_SITE_MAX];
++    uint64_t site_max[PMW_SITE_MAX];
++    uint64_t cnt[PMW_CNT_MAX];
++} pmw_globals_s;
++
++static pmw_globals_s s_pmw_g;
++
++static void pmw_max(uint64_t* p, uint64_t v)
++{
++    uint64_t cur = __atomic_load_n(p, __ATOMIC_RELAXED);
++    while (v > cur && !__atomic_compare_exchange_n(p, &cur, v, 1,
++                                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
++}
++
++uint64_t spu_pmwait_now_ns(void)
++{
++#ifdef _WIN32
++    static uint64_t freq;   /* QPC frequency, cached atomically (idempotent init) */
++    LARGE_INTEGER c;
++    uint64_t f = __atomic_load_n(&freq, __ATOMIC_ACQUIRE);
++    if (!f) {
++        LARGE_INTEGER q;
++        QueryPerformanceFrequency(&q);
++        f = (uint64_t)q.QuadPart;
++        __atomic_store_n(&freq, f, __ATOMIC_RELEASE);
++    }
++    if (!f) return 0;
++    QueryPerformanceCounter(&c);
++    return ((uint64_t)c.QuadPart / f) * 1000000000ull
++         + ((uint64_t)c.QuadPart % f) * 1000000000ull / f;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++#endif
++}
++
++#if defined(_WIN32)
++static uint64_t s_pmw_cyc_per_s;
++static volatile long s_pmw_cal;   /* 0 uninit, 1 calibrating, 2 done */
++static void spu_pmwait_calibrate(void)
++{
++    if (__atomic_load_n(&s_pmw_cal, __ATOMIC_ACQUIRE) == 2) return;
++    {
++        /* CAS 0->1, never a blind exchange: a thread that read 0 before the
++         * winner finished must not overwrite the winner's 2 back to 1 (which
++         * would leave it spinning on "calibrating" forever with nobody left
++         * to store 2). A failed CAS means someone is calibrating (1) or done
++         * (2); wait for 2 in either case. */
++        long expected = 0;
++        if (!__atomic_compare_exchange_n(&s_pmw_cal, &expected, 1, 0,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            while (__atomic_load_n(&s_pmw_cal, __ATOMIC_ACQUIRE) != 2)
++                SwitchToThread();
++            return;
++        }
++    }
++    LARGE_INTEGER f, q0, q1;
++    ULONG64 c0 = 0, c1 = 0;
++    QueryPerformanceFrequency(&f);
++    QueryThreadCycleTime(GetCurrentThread(), &c0);
++    QueryPerformanceCounter(&q0);
++    do { QueryPerformanceCounter(&q1); }
++    while (f.QuadPart && (q1.QuadPart - q0.QuadPart) < f.QuadPart / 500); /* ~2 ms busy spin */
++    QueryThreadCycleTime(GetCurrentThread(), &c1);
++    if (f.QuadPart && c1 > c0) {
++        double secs = (double)(q1.QuadPart - q0.QuadPart) / (double)f.QuadPart;
++        double cps  = secs > 0.0 ? (double)(c1 - c0) / secs : 0.0;
++        if (cps > 1e6 && cps < 1e12)
++            __atomic_store_n(&s_pmw_cyc_per_s, (uint64_t)(cps + 0.5), __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&s_pmw_cal, 2, __ATOMIC_RELEASE);
++}
++#endif
++
++static uint64_t spu_pmwait_cpu_ns(void)
++{
++#ifdef _WIN32
++    ULONG64 cyc = 0;
++    const uint64_t cps = __atomic_load_n(&s_pmw_cyc_per_s, __ATOMIC_RELAXED);
++    if (!cps || !QueryThreadCycleTime(GetCurrentThread(), &cyc)) return 0;
++    return (uint64_t)((double)cyc * 1e9 / (double)cps);
++#elif defined(CLOCK_THREAD_CPUTIME_ID)
++    struct timespec ts;
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++#else
++    return 0;
++#endif
++}
++
++static int spu_pmwait_cpu_available(void)
++{
++#ifdef _WIN32
++    return __atomic_load_n(&s_pmw_cyc_per_s, __ATOMIC_RELAXED) != 0;
++#elif defined(CLOCK_THREAD_CPUTIME_ID)
++    return 1;
++#else
++    return 0;
++#endif
++}
++
++int spu_pmwait_enabled(void)
++{
++    static int on = -1;
++    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
++    if (v < 0) {
++        const char* e = getenv("PS3_PMWAIT_PROF");
++        v = (e && *e && *e != '0') ? 1 : 0;
++#ifdef _WIN32
++        if (v) spu_pmwait_calibrate();
++#endif
++        __atomic_store_n(&on, v, __ATOMIC_RELEASE);
++    }
++    return v;
++}
++
++int spu_pmwait_selected(void)
++{
++    if (!spu_pmwait_enabled()) return 0;
++    return s_pmw_tls.active != 0;
++}
++
++static void pmw_flush_tls(void)
++{
++    int i;
++    for (i = 0; i < PMW_SITE_MAX; i++) {
++        if (!s_pmw_tls.site_calls[i]) continue;
++        __atomic_fetch_add(&s_pmw_g.site_calls[i], s_pmw_tls.site_calls[i], __ATOMIC_RELAXED);
++        __atomic_fetch_add(&s_pmw_g.site_ns[i], s_pmw_tls.site_ns[i], __ATOMIC_RELAXED);
++        pmw_max(&s_pmw_g.site_max[i], s_pmw_tls.site_max[i]);
++        s_pmw_tls.site_calls[i] = 0;
++        s_pmw_tls.site_ns[i] = 0;
++        s_pmw_tls.site_max[i] = 0;
++    }
++    for (i = 0; i < PMW_CNT_MAX; i++) {
++        if (!s_pmw_tls.cnt[i]) continue;
++        __atomic_fetch_add(&s_pmw_g.cnt[i], s_pmw_tls.cnt[i], __ATOMIC_RELAXED);
++        s_pmw_tls.cnt[i] = 0;
++    }
++}
++
++static const char* const pmw_site_names[PMW_SITE_MAX] = {
++    "lockline", "atomic", "linehook", "dma", "chanwait", "polslot", "polrel", "smc"
++};
++
++/* Per-second [PMWAIT] report; one elected thread prints. */
++static uint64_t s_pmw_prev_t_ns, s_pmw_next_t_ns;
++static uint64_t s_pmw_prev_calls[PMW_SITE_MAX];
++static uint64_t s_pmw_prev_ns[PMW_SITE_MAX];
++static uint64_t s_pmw_prev_cnt[PMW_CNT_MAX];
++static uint64_t s_pmw_prev_runs, s_pmw_prev_nested;
++static uint64_t s_pmw_prev_wall, s_pmw_prev_cpu;
++static uint64_t s_pmw_prev_druns, s_pmw_prev_dwall, s_pmw_prev_dcpu;
++static uint64_t s_pmw_prev_cpu_valid;
++#ifdef _WIN32
++static uint64_t s_pmw_prev_tick;
++#endif
++static volatile long s_pmw_report_guard;
++
++static void pmw_report_maybe(void)
++{
++    uint64_t now = spu_pmwait_now_ns();
++    uint64_t prev_t = __atomic_load_n(&s_pmw_prev_t_ns, __ATOMIC_RELAXED);
++    if (!prev_t) {
++        __atomic_store_n(&s_pmw_prev_t_ns, now, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_pmw_next_t_ns, now + 1000000000ull, __ATOMIC_RELAXED);
++#ifdef _WIN32
++        /* Baseline for the GetTickCount64 cross-check: without this the first
++         * printed window would report tick_ms = system uptime instead of the
++         * window delta. */
++        __atomic_store_n(&s_pmw_prev_tick, GetTickCount64(), __ATOMIC_RELAXED);
++#endif
++        return;
++    }
++    if (now < __atomic_load_n(&s_pmw_next_t_ns, __ATOMIC_RELAXED)) return;
++    if (__atomic_exchange_n(&s_pmw_report_guard, 1, __ATOMIC_ACQUIRE)) return;
++    now = spu_pmwait_now_ns();
++    prev_t = __atomic_load_n(&s_pmw_prev_t_ns, __ATOMIC_RELAXED);
++    if (now < __atomic_load_n(&s_pmw_next_t_ns, __ATOMIC_RELAXED)) {
++        __atomic_store_n(&s_pmw_report_guard, 0, __ATOMIC_RELEASE);
++        return;
++    }
++    const uint64_t win_ns = now - prev_t;
++    const double win_s = win_ns > 0 ? (double)win_ns / 1e9 : 1.0;
++    __atomic_store_n(&s_pmw_prev_t_ns, now, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_pmw_next_t_ns, now + 1000000000ull, __ATOMIC_RELAXED);
++
++    const uint64_t runs = __atomic_load_n(&s_pmw_g.runs, __ATOMIC_RELAXED);
++    const uint64_t nested = __atomic_load_n(&s_pmw_g.nested, __ATOMIC_RELAXED);
++    const uint64_t wall = __atomic_load_n(&s_pmw_g.wall_ns, __ATOMIC_RELAXED);
++    const uint64_t cpu = __atomic_load_n(&s_pmw_g.cpu_ns, __ATOMIC_RELAXED);
++    const uint64_t wall_max = __atomic_exchange_n(&s_pmw_g.wall_max_ns, 0u, __ATOMIC_RELAXED);
++    const uint64_t cpu_max = __atomic_exchange_n(&s_pmw_g.cpu_max_ns, 0u, __ATOMIC_RELAXED);
++    const uint64_t druns = __atomic_load_n(&s_pmw_g.disp_runs, __ATOMIC_RELAXED);
++    const uint64_t dwall = __atomic_load_n(&s_pmw_g.disp_wall_ns, __ATOMIC_RELAXED);
++    const uint64_t dcpu = __atomic_load_n(&s_pmw_g.disp_cpu_ns, __ATOMIC_RELAXED);
++    const uint64_t dwall_max = __atomic_exchange_n(&s_pmw_g.disp_wall_max_ns, 0u, __ATOMIC_RELAXED);
++    const uint64_t dcpu_max = __atomic_exchange_n(&s_pmw_g.disp_cpu_max_ns, 0u, __ATOMIC_RELAXED);
++    const uint64_t cpu_valid = __atomic_load_n(&s_pmw_g.cpu_valid, __ATOMIC_RELAXED);
++    const uint64_t d_runs = runs - s_pmw_prev_runs;
++    const uint64_t d_nested = nested - s_pmw_prev_nested;
++    const uint64_t d_wall = wall - s_pmw_prev_wall;
++    const uint64_t d_cpu = cpu - s_pmw_prev_cpu;
++    const uint64_t d_druns = druns - s_pmw_prev_druns;
++    const uint64_t d_dwall = dwall - s_pmw_prev_dwall;
++    const uint64_t d_dcpu = dcpu - s_pmw_prev_dcpu;
++    const uint64_t d_cpu_valid = cpu_valid - s_pmw_prev_cpu_valid;
++    s_pmw_prev_runs = runs; s_pmw_prev_nested = nested;
++    s_pmw_prev_wall = wall; s_pmw_prev_cpu = cpu;
++    s_pmw_prev_druns = druns; s_pmw_prev_dwall = dwall; s_pmw_prev_dcpu = dcpu;
++    s_pmw_prev_cpu_valid = cpu_valid;
++
++#ifdef _WIN32
++    const uint64_t now_tick = GetTickCount64();
++    const uint64_t d_tick = now_tick - __atomic_load_n(&s_pmw_prev_tick, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_pmw_prev_tick, now_tick, __ATOMIC_RELAXED);
++#else
++    const uint64_t d_tick = win_ns / 1000000ull;
++#endif
++    fprintf(stderr,
++        "[PMWAIT] win=%.0fms qpc=%.0fms tick_ms=%llu pm_runs=%.1f/s nested=%.1f/s "
++        "wall_ms/s=%.1f wall_avg_ms=%.3f wall_max_ms=%.3f "
++        "cpu_ms/s=%.1f cpu_avg_ms=%.3f cpu_max_ms=%.3f cpu_pct=%.1f cpu_ok=%d "
++        "disp_runs=%.1f/s disp_wall_ms/s=%.1f disp_cpu_ms/s=%.1f disp_pct=%.1f "
++        "disp_wall_max_ms=%.3f disp_cpu_max_ms=%.3f\n",
++        (double)win_ns / 1e6, (double)win_ns / 1e6, (unsigned long long)d_tick,
++        (double)d_runs / win_s, (double)d_nested / win_s,
++        (double)d_wall / 1e6 / win_s,
++        d_runs ? (double)d_wall / 1e6 / (double)d_runs : 0.0,
++        (double)wall_max / 1e6,
++        (double)d_cpu / 1e6 / win_s,
++        d_runs ? (double)d_cpu / 1e6 / (double)d_runs : 0.0,
++        (double)cpu_max / 1e6,
++        d_wall ? 100.0 * (double)d_cpu / (double)d_wall : 0.0,
++        d_cpu_valid ? 1 : 0,
++        (double)d_druns / win_s,
++        (double)d_dwall / 1e6 / win_s,
++        (double)d_dcpu / 1e6 / win_s,
++        d_dwall ? 100.0 * (double)d_dcpu / (double)d_dwall : 0.0,
++        (double)dwall_max / 1e6, (double)dcpu_max / 1e6);
++
++    for (int i = 0; i < PMW_SITE_MAX; i++) {
++        const uint64_t c = __atomic_load_n(&s_pmw_g.site_calls[i], __ATOMIC_RELAXED);
++        const uint64_t ns = __atomic_load_n(&s_pmw_g.site_ns[i], __ATOMIC_RELAXED);
++        const uint64_t mx = __atomic_exchange_n(&s_pmw_g.site_max[i], 0u, __ATOMIC_RELAXED);
++        const uint64_t dc = c - s_pmw_prev_calls[i];
++        const uint64_t dn = ns - s_pmw_prev_ns[i];
++        s_pmw_prev_calls[i] = c; s_pmw_prev_ns[i] = ns;
++        if (!dc && !dn) continue;
++        fprintf(stderr,
++            "[PMWAIT] site=%-8s calls/s=%.1f total_ms/s=%.1f max_ms=%.3f avg_us=%.1f\n",
++            pmw_site_names[i], (double)dc / win_s, (double)dn / 1e6 / win_s,
++            (double)mx / 1e6, dc ? (double)dn / (double)dc / 1e3 : 0.0);
++    }
++
++    uint64_t dcnt[PMW_CNT_MAX];
++    int any = 0;
++    for (int i = 0; i < PMW_CNT_MAX; i++) {
++        const uint64_t c = __atomic_load_n(&s_pmw_g.cnt[i], __ATOMIC_RELAXED);
++        dcnt[i] = c - s_pmw_prev_cnt[i];
++        s_pmw_prev_cnt[i] = c;
++        if (dcnt[i]) any = 1;
++    }
++    if (any) {
++        fprintf(stderr,
++            "[PMWAIT] cnt rdch/s=%.0f evstat=%.0f tagstat=%.0f atomstat=%.0f dec=%.0f "
++            "inmbox=%.0f sig=%.0f rchcnt/s=%.0f rch_evstat=%.0f rch_tagupd=%.0f "
++            "wrch/s=%.0f mfccmd=%.0f evack=%.0f wrch_tagupd=%.0f "
++            "dma_get/s=%.0f dma_put/s=%.0f dma_in_MB/s=%.1f dma_out_MB/s=%.1f "
++            "getllar/s=%.0f putllc_ok/s=%.0f putllc_fail/s=%.0f putlluc/s=%.0f "
++            "ch_skip/s=%.0f ch_park/s=%.0f yields/s=%.0f irq/s=%.0f smc/s=%.0f\n",
++            dcnt[PMW_CNT_RDCH] / win_s, dcnt[PMW_CNT_RDCH_EVSTAT] / win_s,
++            dcnt[PMW_CNT_RDCH_TAGSTAT] / win_s, dcnt[PMW_CNT_RDCH_ATOMSTAT] / win_s,
++            dcnt[PMW_CNT_RDCH_DEC] / win_s, dcnt[PMW_CNT_RDCH_INMBOX] / win_s,
++            dcnt[PMW_CNT_RDCH_SIGNOTIFY] / win_s,
++            dcnt[PMW_CNT_RCHCNT] / win_s, dcnt[PMW_CNT_RCHCNT_EVSTAT] / win_s,
++            dcnt[PMW_CNT_RCHCNT_TAGUPD] / win_s,
++            dcnt[PMW_CNT_WRCH] / win_s, dcnt[PMW_CNT_WRCH_MFCCMD] / win_s,
++            dcnt[PMW_CNT_WRCH_EVACK] / win_s, dcnt[PMW_CNT_WRCH_TAGUPD] / win_s,
++            dcnt[PMW_CNT_DMA_CMD_GET] / win_s, dcnt[PMW_CNT_DMA_CMD_PUT] / win_s,
++            (double)dcnt[PMW_CNT_DMA_BYTES_GET] / 1048576.0 / win_s,
++            (double)dcnt[PMW_CNT_DMA_BYTES_PUT] / 1048576.0 / win_s,
++            dcnt[PMW_CNT_GETLLAR] / win_s, dcnt[PMW_CNT_PUTLLC_OK] / win_s,
++            dcnt[PMW_CNT_PUTLLC_FAIL] / win_s, dcnt[PMW_CNT_PUTLLUC] / win_s,
++            dcnt[PMW_CNT_CH_BLOCK_SKIP] / win_s, dcnt[PMW_CNT_CH_BLOCK_PARK] / win_s,
++            dcnt[PMW_CNT_LOCKLINE_YIELDS] / win_s, dcnt[PMW_CNT_INTERRUPTS] / win_s,
++            dcnt[PMW_CNT_SMC_CALLS] / win_s);
++    }
++    fflush(stderr);
++    __atomic_store_n(&s_pmw_report_guard, 0, __ATOMIC_RELEASE);
++}
++
++void spu_pmwait_dispatch_enter(void)
++{
++    if (!spu_pmwait_enabled()) return;
++    s_pmw_tls.disp_active = 1;
++    s_pmw_tls.active = 1;
++    s_pmw_tls.disp_w0 = spu_pmwait_now_ns();
++    s_pmw_tls.disp_c0 = spu_pmwait_cpu_ns();
++}
++
++void spu_pmwait_dispatch_exit(void)
++{
++    if (!spu_pmwait_enabled()) return;
++    if (s_pmw_tls.disp_active) {
++        const uint64_t w = spu_pmwait_now_ns() - s_pmw_tls.disp_w0;
++        const uint64_t c0 = spu_pmwait_cpu_ns();
++        const uint64_t c = c0 >= s_pmw_tls.disp_c0 ? c0 - s_pmw_tls.disp_c0 : 0;
++        __atomic_fetch_add(&s_pmw_g.disp_runs, 1u, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&s_pmw_g.disp_wall_ns, w, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&s_pmw_g.disp_cpu_ns, c, __ATOMIC_RELAXED);
++        pmw_max(&s_pmw_g.disp_wall_max_ns, w);
++        pmw_max(&s_pmw_g.disp_cpu_max_ns, c);
++        if (spu_pmwait_cpu_available()) __atomic_fetch_add(&s_pmw_g.cpu_valid, 1u, __ATOMIC_RELAXED);
++        s_pmw_tls.disp_active = 0;
++        s_pmw_tls.active = 0;
++        pmw_flush_tls();
++        pmw_report_maybe();
++    }
++}
++
++void spu_pmwait_run_enter(int is_pm)
++{
++    if (!spu_pmwait_enabled()) return;
++    if (s_pmw_tls.depth == 0) {
++        s_pmw_tls.run_pm = is_pm ? 1 : 0;
++        if (is_pm) {
++            s_pmw_tls.run_w0 = spu_pmwait_now_ns();
++            s_pmw_tls.run_c0 = spu_pmwait_cpu_ns();
++            if (!s_pmw_tls.disp_active) s_pmw_tls.active = 1;
++        }
++    } else {
++        __atomic_fetch_add(&s_pmw_g.nested, 1u, __ATOMIC_RELAXED);
++    }
++    s_pmw_tls.depth++;
++}
++
++void spu_pmwait_run_exit(void)
++{
++    if (!spu_pmwait_enabled()) return;
++    if (s_pmw_tls.depth <= 0) return;
++    if (--s_pmw_tls.depth == 0) {
++        if (s_pmw_tls.run_pm) {
++            const uint64_t w = spu_pmwait_now_ns() - s_pmw_tls.run_w0;
++            const uint64_t c0 = spu_pmwait_cpu_ns();
++            const uint64_t c = c0 >= s_pmw_tls.run_c0 ? c0 - s_pmw_tls.run_c0 : 0;
++            __atomic_fetch_add(&s_pmw_g.runs, 1u, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&s_pmw_g.wall_ns, w, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&s_pmw_g.cpu_ns, c, __ATOMIC_RELAXED);
++            pmw_max(&s_pmw_g.wall_max_ns, w);
++            pmw_max(&s_pmw_g.cpu_max_ns, c);
++            if (spu_pmwait_cpu_available()) __atomic_fetch_add(&s_pmw_g.cpu_valid, 1u, __ATOMIC_RELAXED);
++            s_pmw_tls.run_pm = 0;
++            s_pmw_tls.active = s_pmw_tls.disp_active ? 1 : 0;
++            pmw_flush_tls();
++            pmw_report_maybe();
++        } else {
++            s_pmw_tls.active = s_pmw_tls.disp_active ? 1 : 0;
++        }
++    }
++}
++
++void spu_pmwait_site_add(int site, uint64_t t0_ns)
++{
++    if (!spu_pmwait_selected() || site < 0 || site >= PMW_SITE_MAX) return;
++    {
++        const uint64_t dt = spu_pmwait_now_ns() - t0_ns;
++        s_pmw_tls.site_calls[site]++;
++        s_pmw_tls.site_ns[site] += dt;
++        if (dt > s_pmw_tls.site_max[site]) s_pmw_tls.site_max[site] = dt;
++    }
++}
++
++void spu_pmwait_note_rdch(uint32_t ch)
++{
++    if (!spu_pmwait_selected()) return;
++    s_pmw_tls.cnt[PMW_CNT_RDCH]++;
++    switch (ch) {
++    case 0:  s_pmw_tls.cnt[PMW_CNT_RDCH_EVSTAT]++; break;
++    case 24: s_pmw_tls.cnt[PMW_CNT_RDCH_TAGSTAT]++; break;
++    case 27: s_pmw_tls.cnt[PMW_CNT_RDCH_ATOMSTAT]++; break;
++    case 8:  s_pmw_tls.cnt[PMW_CNT_RDCH_DEC]++; break;
++    case 29: s_pmw_tls.cnt[PMW_CNT_RDCH_INMBOX]++; break;
++    case 3: case 4: s_pmw_tls.cnt[PMW_CNT_RDCH_SIGNOTIFY]++; break;
++    default: break;
++    }
++}
++
++void spu_pmwait_note_rchcnt(uint32_t ch)
++{
++    if (!spu_pmwait_selected()) return;
++    s_pmw_tls.cnt[PMW_CNT_RCHCNT]++;
++    if (ch == 0) s_pmw_tls.cnt[PMW_CNT_RCHCNT_EVSTAT]++;
++    else if (ch == 23) s_pmw_tls.cnt[PMW_CNT_RCHCNT_TAGUPD]++;
++}
++
++void spu_pmwait_note_wrch(uint32_t ch)
++{
++    if (!spu_pmwait_selected()) return;
++    s_pmw_tls.cnt[PMW_CNT_WRCH]++;
++    switch (ch) {
++    case 21: s_pmw_tls.cnt[PMW_CNT_WRCH_MFCCMD]++; break;
++    case 2:  s_pmw_tls.cnt[PMW_CNT_WRCH_EVACK]++; break;
++    case 23: s_pmw_tls.cnt[PMW_CNT_WRCH_TAGUPD]++; break;
++    default: break;
++    }
++}
++
++void spu_pmwait_note_atomic(uint32_t cmd, uint32_t stat)
++{
++    if (!spu_pmwait_selected()) return;
++    if (cmd == 0xD0u) s_pmw_tls.cnt[PMW_CNT_GETLLAR]++;
++    else if (cmd == 0xB4u) {
++        if (stat == 0u) s_pmw_tls.cnt[PMW_CNT_PUTLLC_OK]++;
++        else s_pmw_tls.cnt[PMW_CNT_PUTLLC_FAIL]++;
++    } else s_pmw_tls.cnt[PMW_CNT_PUTLLUC]++;
++}
++
++void spu_pmwait_note_dma(uint32_t cmd, uint32_t size)
++{
++    if (!spu_pmwait_selected()) return;
++    if (cmd & 0x40u) {
++        s_pmw_tls.cnt[PMW_CNT_DMA_CMD_GET]++;
++        s_pmw_tls.cnt[PMW_CNT_DMA_BYTES_GET] += size;
++    } else {
++        s_pmw_tls.cnt[PMW_CNT_DMA_CMD_PUT]++;
++        s_pmw_tls.cnt[PMW_CNT_DMA_BYTES_PUT] += size;
++    }
++}
++
++void spu_pmwait_note_block(uint32_t ch, int parked)
++{
++    (void)ch;
++    if (!spu_pmwait_selected()) return;
++    if (parked) s_pmw_tls.cnt[PMW_CNT_CH_BLOCK_PARK]++;
++    else s_pmw_tls.cnt[PMW_CNT_CH_BLOCK_SKIP]++;
++}
++
++void spu_pmwait_note_yield(void)
++{
++    if (!spu_pmwait_selected()) return;
++    s_pmw_tls.cnt[PMW_CNT_LOCKLINE_YIELDS]++;
++}
++
++void spu_pmwait_note_interrupt(void)
++{
++    if (!spu_pmwait_selected()) return;
++    s_pmw_tls.cnt[PMW_CNT_INTERRUPTS]++;
++}
++
++void spu_pmwait_note_smc(void)
++{
++    if (!spu_pmwait_selected()) return;
++    s_pmw_tls.cnt[PMW_CNT_SMC_CALLS]++;
++}
++
++void spu_pmwait_read(spu_pmwait_snap* out)
++{
++    int i;
++    if (!out) return;
++    memset(out, 0, sizeof(*out));
++    out->runs             = __atomic_load_n(&s_pmw_g.runs, __ATOMIC_RELAXED);
++    out->nested           = __atomic_load_n(&s_pmw_g.nested, __ATOMIC_RELAXED);
++    out->wall_ns          = __atomic_load_n(&s_pmw_g.wall_ns, __ATOMIC_RELAXED);
++    out->cpu_ns           = __atomic_load_n(&s_pmw_g.cpu_ns, __ATOMIC_RELAXED);
++    out->wall_max_ns      = __atomic_load_n(&s_pmw_g.wall_max_ns, __ATOMIC_RELAXED);
++    out->cpu_max_ns       = __atomic_load_n(&s_pmw_g.cpu_max_ns, __ATOMIC_RELAXED);
++    out->cpu_valid        = __atomic_load_n(&s_pmw_g.cpu_valid, __ATOMIC_RELAXED);
++    out->disp_runs        = __atomic_load_n(&s_pmw_g.disp_runs, __ATOMIC_RELAXED);
++    out->disp_wall_ns     = __atomic_load_n(&s_pmw_g.disp_wall_ns, __ATOMIC_RELAXED);
++    out->disp_cpu_ns      = __atomic_load_n(&s_pmw_g.disp_cpu_ns, __ATOMIC_RELAXED);
++    out->disp_wall_max_ns = __atomic_load_n(&s_pmw_g.disp_wall_max_ns, __ATOMIC_RELAXED);
++    out->disp_cpu_max_ns  = __atomic_load_n(&s_pmw_g.disp_cpu_max_ns, __ATOMIC_RELAXED);
++    for (i = 0; i < PMW_SITE_MAX; i++) {
++        out->site_calls[i] = __atomic_load_n(&s_pmw_g.site_calls[i], __ATOMIC_RELAXED);
++        out->site_ns[i]    = __atomic_load_n(&s_pmw_g.site_ns[i], __ATOMIC_RELAXED);
++        out->site_max[i]   = __atomic_load_n(&s_pmw_g.site_max[i], __ATOMIC_RELAXED);
++    }
++    for (i = 0; i < PMW_CNT_MAX; i++)
++        out->cnt[i] = __atomic_load_n(&s_pmw_g.cnt[i], __ATOMIC_RELAXED);
++}
++
++/* ===========================================================================
++ * A/B knobs (ps3recomp-lbp-pmwait), each default LEGACY and independent of
++ * PS3_PMWAIT_PROF. Read once per process; a knob set to a non-default value
++ * prints one [PMWAIT] knob line (the process-wide one-time print is elected by
++ * an atomic CAS, so concurrent first callers neither duplicate the line nor
++ * wait for each other). The flags use the same "set, non-empty, not starting
++ * with '0'" semantics as PS3_PMWAIT_PROF / the other diagnostic masters.
++ * ===========================================================================*/
++int spu_pmwait_nowake_guard(void)
++{
++    static int state;   /* 0 uninit, 2 ready */
++    static int value;
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
++        const char* e = getenv("PS3_PM_NOWAKE_GUARD");
++        const int v = (e && *e && *e != '0') ? 1 : 0;
++        int expected = 0;
++        if (__atomic_compare_exchange_n(&state, &expected, 1, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && v) {
++            fprintf(stderr, "[PMWAIT] knob PS3_PM_NOWAKE_GUARD=1: "
++                    "spu_ch_wake skipped while channel blocking is off\n");
++            fflush(stderr);
++        }
++        __atomic_store_n(&value, v, __ATOMIC_RELAXED);
++        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
++        return v;
++    }
++    return __atomic_load_n(&value, __ATOMIC_RELAXED);
++}
++
++int spu_pmwait_slotcache_enabled(void)
++{
++    static int state;
++    static int value;
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
++        const char* e = getenv("PS3_PM_SLOTCACHE");
++        const int v = (e && *e && *e != '0') ? 1 : 0;
++        int expected = 0;
++        if (__atomic_compare_exchange_n(&state, &expected, 1, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && v) {
++            fprintf(stderr, "[PMWAIT] knob PS3_PM_SLOTCACHE=1: "
++                    "per-worker PmSlot cache (directory SRW skipped while unchanged)\n");
++            fflush(stderr);
++        }
++        __atomic_store_n(&value, v, __ATOMIC_RELAXED);
++        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
++        return v;
++    }
++    return __atomic_load_n(&value, __ATOMIC_RELAXED);
++}
++
++unsigned spu_pmwait_parse_spin(const char* s, unsigned dflt, int* warned)
++{
++    const unsigned hi = 1u << 20;
++    unsigned long v = 0;
++    const char* p;
++    if (warned) *warned = 0;
++    if (!s || !*s) return dflt;
++    p = s;
++    if (*p < '0' || *p > '9') { if (warned) *warned = 1; return dflt; }
++    while (*p >= '0' && *p <= '9') {
++        if (v <= 100000000ul) {
++            v = v * 10ul + (unsigned long)(*p - '0');
++            if (v > 100000000ul) v = 100000001ul;   /* saturate; keep scanning */
++        }
++        p++;
++    }
++    if (*p != '\0') { if (warned) *warned = 1; return dflt; }
++    if (v < 1ul) v = 1ul;
++    if (v > (unsigned long)hi) v = (unsigned long)hi;
++    return (unsigned)v;
++}
++
++unsigned spu_pmwait_lockline_spin(void)
++{
++    static int state;
++    static unsigned value;
++    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
++        const char* e = getenv("PS3_LOCKLINE_BACKOFF");
++        int warned = 0;
++        const unsigned v = spu_pmwait_parse_spin(e, 4096u, &warned);
++        int expected = 0;
++        if (__atomic_compare_exchange_n(&state, &expected, 1, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            if (warned) {
++                fprintf(stderr, "[PMWAIT] knob PS3_LOCKLINE_BACKOFF='%s' invalid: "
++                        "using default %u spins\n", e ? e : "", v);
++                fflush(stderr);
++            } else if (e && *e) {
++                fprintf(stderr, "[PMWAIT] knob PS3_LOCKLINE_BACKOFF=%u: "
++                        "spin/pause budget before yield in spu_lockline_lock\n", v);
++                fflush(stderr);
++            }
++        }
++        __atomic_store_n(&value, v, __ATOMIC_RELAXED);
++        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
++        return v;
++    }
++    return __atomic_load_n(&value, __ATOMIC_RELAXED);
++}
+diff --git a/runtime/spu/spu_pmwait.h b/runtime/spu/spu_pmwait.h
+new file mode 100644
+index 0000000..8930ba7
+--- /dev/null
++++ b/runtime/spu/spu_pmwait.h
+@@ -0,0 +1,139 @@
++/*
++ * ps3recomp - SPURS policy-module wait/compute split (PS3_PMWAIT_PROF=1).
++ *
++ * Diagnostic only, default OFF. Splits the wall time of a policy-module (PM)
++ * dispatch/run into thread CPU time vs wall time and attributes time to every
++ * host wait/yield/lock site reachable from a PM run, plus channel/atomic/DMA
++ * counts, printed once per second as a [PMWAIT] block:
++ *
++ *   [PMWAIT] win=...ms pm_runs=.../s wall_ms/s=... cpu_ms/s=... cpu_pct=...
++ *   [PMWAIT] site=<name> calls/s=... total_ms/s=... max_ms=...
++ *   [PMWAIT] cnt rdch/s=... ...
++ *
++ * The same patch also carries three always-safe A/B knobs, each behind its
++ * own env and defaulting to LEGACY (the pre-patch behaviour), independent of
++ * PS3_PMWAIT_PROF; each prints one [PMWAIT] knob line when set:
++ *   PS3_PM_NOWAKE_GUARD=1   spu_ch_wake returns early while channel blocking
++ *                           is off (nothing can be parked on ch_wait_cv)
++ *   PS3_PM_SLOTCACHE=1      per-worker PmSlot cache in spurs_policy.c; drops
++ *                           the global directory SRW pairs while the mapping
++ *                           is unchanged (generation-checked)
++ *   PS3_LOCKLINE_BACKOFF=n  spin/pause budget before SwitchToThread/sched_yield
++ *                           in spu_lockline_lock (default 4096, 1..1048576)
++ *
++ * The implementation lives in spu_job_prof.c (that TU is already linked into
++ * every standalone SPU fixture) so no test source list changes.
++ */
++#ifndef PS3_SPU_PMWAIT_H
++#define PS3_SPU_PMWAIT_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Timed sites (inclusive durations; PMW_SITE_ATOMIC contains PMW_SITE_LOCKLINE
++ * waits, PMW_SITE_DMA contains the synchronous DMA memcpy). */
++enum {
++    PMW_SITE_LOCKLINE = 0,  /* spu_lockline_lock acquire wait (spin/SwitchToThread) */
++    PMW_SITE_ATOMIC,        /* spu_mfc_atomic total (GETLLAR/PUTLLC/PUTLLUC) */
++    PMW_SITE_LINEHOOK,      /* taskset + event-flag commit hooks after a line commit */
++    PMW_SITE_DMA,           /* non-atomic MFC_Cmd execution (synchronous memcpy) */
++    PMW_SITE_CHWAIT,        /* spu_ch_wait park loop (only when channel blocking is on) */
++    PMW_SITE_POLSLOT,       /* policy_slot: pm directory SRW + slot SRW (outside run) */
++    PMW_SITE_POLREL,        /* policy_slot_release (outside run) */
++    PMW_SITE_SMC,           /* spu_smc_microstep (unlifted-LS indirect branch) */
++    PMW_SITE_MAX
++};
++
++/* Plain counters, incremented per channel/atomic operation while a PM dispatch
++ * is active on this thread and flushed to globals at run/dispatch end. */
++enum {
++    PMW_CNT_RDCH = 0, PMW_CNT_RDCH_EVSTAT, PMW_CNT_RDCH_TAGSTAT,
++    PMW_CNT_RDCH_ATOMSTAT, PMW_CNT_RDCH_DEC, PMW_CNT_RDCH_INMBOX,
++    PMW_CNT_RDCH_SIGNOTIFY,
++    PMW_CNT_RCHCNT, PMW_CNT_RCHCNT_EVSTAT, PMW_CNT_RCHCNT_TAGUPD,
++    PMW_CNT_WRCH, PMW_CNT_WRCH_MFCCMD, PMW_CNT_WRCH_EVACK,
++    PMW_CNT_WRCH_TAGUPD,
++    PMW_CNT_DMA_CMD_GET, PMW_CNT_DMA_CMD_PUT,
++    PMW_CNT_DMA_BYTES_GET, PMW_CNT_DMA_BYTES_PUT,
++    PMW_CNT_GETLLAR, PMW_CNT_PUTLLC_OK, PMW_CNT_PUTLLC_FAIL,
++    PMW_CNT_PUTLLUC,
++    PMW_CNT_CH_BLOCK_SKIP, PMW_CNT_CH_BLOCK_PARK,
++    PMW_CNT_LOCKLINE_YIELDS, PMW_CNT_INTERRUPTS, PMW_CNT_SMC_CALLS,
++    PMW_CNT_MAX
++};
++
++/* Master knob PS3_PMWAIT_PROF: 1 when set non-empty and not starting with '0'.
++ * Cached once per process; the first thread that enables it calibrates the
++ * thread CPU clock on Windows with a 2 ms busy spin (any concurrent first
++ * callers wait for that calibration to finish). */
++int spu_pmwait_enabled(void);
++
++/* 1 while this thread is inside a PM dispatch (spurs_policy) and knob is on.
++ * Every hook calls this first: one cached-int + TLS-byte test when off. */
++int spu_pmwait_selected(void);
++
++/* Portable monotonic ns (QPC on Windows, CLOCK_MONOTONIC on POSIX). */
++uint64_t spu_pmwait_now_ns(void);
++
++/* spurs_policy.c: bracket one spu_run_policy_module dispatch (setup + run +
++ * release) so the site timers and PER-DISPATCH wall/cpu are attributed. */
++void spu_pmwait_dispatch_enter(void);
++void spu_pmwait_dispatch_exit(void);
++
++/* spu_channels.c spu_run_with_halt: bracket one lifted SPU run. Only the
++ * outermost run on a thread is sampled; is_pm = ctx->policy_mode != 0. */
++void spu_pmwait_run_enter(int is_pm);
++void spu_pmwait_run_exit(void);
++
++/* Site timer: caller stores now_ns() in t0 before the operation and calls
++ * site_add(site, t0) after it. Both cheap no-ops when not selected. */
++void spu_pmwait_site_add(int site, uint64_t t0_ns);
++
++/* Channel/atomic/DMA counters (raw channel numbers match spu_context.h). */
++void spu_pmwait_note_rdch(uint32_t ch);
++void spu_pmwait_note_rchcnt(uint32_t ch);
++void spu_pmwait_note_wrch(uint32_t ch);
++void spu_pmwait_note_atomic(uint32_t cmd, uint32_t stat);
++void spu_pmwait_note_dma(uint32_t cmd, uint32_t size);
++void spu_pmwait_note_block(uint32_t ch, int parked);
++void spu_pmwait_note_yield(void);
++void spu_pmwait_note_interrupt(void);
++void spu_pmwait_note_smc(void);
++
++/* A/B knobs (default LEGACY = old behaviour; read once per process, one
++ * [PMWAIT] knob line when set to a non-default value). */
++int spu_pmwait_nowake_guard(void);       /* PS3_PM_NOWAKE_GUARD=1 */
++int spu_pmwait_slotcache_enabled(void);  /* PS3_PM_SLOTCACHE=1 */
++
++/* PS3_LOCKLINE_BACKOFF=<n>: spin/pause budget before yielding in
++ * spu_lockline_lock (dflt 4096, clamped to [1, 1<<20]). Invalid text (empty
++ * is "unset": returns dflt with *warned=0) is rejected: returns dflt and sets
++ * *warned=1. spu_pmwait_parse_spin is pure so the synthetic test can drive
++ * every form; spu_pmwait_lockline_spin caches the parsed env value and prints
++ * the one-time knob/warning line. */
++unsigned spu_pmwait_parse_spin(const char* s, unsigned dflt, int* warned);
++unsigned spu_pmwait_lockline_spin(void);
++
++/* Read-only cumulative snapshot of the [PMWAIT] counters (relaxed loads; does
++ * not consume the report's window maxima). For the synthetic host test and
++ * external diagnostics. */
++typedef struct spu_pmwait_snap_s {
++    uint64_t runs, nested, wall_ns, cpu_ns, wall_max_ns, cpu_max_ns, cpu_valid;
++    uint64_t disp_runs, disp_wall_ns, disp_cpu_ns;
++    uint64_t disp_wall_max_ns, disp_cpu_max_ns;
++    uint64_t site_calls[PMW_SITE_MAX];
++    uint64_t site_ns[PMW_SITE_MAX];
++    uint64_t site_max[PMW_SITE_MAX];
++    uint64_t cnt[PMW_CNT_MAX];
++} spu_pmwait_snap;
++
++void spu_pmwait_read(spu_pmwait_snap* out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PS3_SPU_PMWAIT_H */
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+index 14e06ab..3ce08a2 100644
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -32,6 +32,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include "spu_pmwait.h"   /* PS3_PMWAIT_PROF=1 PM wait/compute split */
+ 
+ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+ 
+@@ -49,22 +50,131 @@ struct PmInstance;
+ struct PmSlot { SRWLOCK lock; spu_context* ctx; uint64_t data; struct PmInstance* owner;
+     const uint8_t* pm; uint32_t size, wid; spu_lifted_entry_fn entry; int image_id; };
+ static struct PmInstance {
+-    int used, retiring;
++    int used;
++    /* retiring/users/workload_users are also read by the PS3_PM_SLOTCACHE
++     * fast path without the directory lock: always access them with the
++     * __atomic builtins (plain under the lock is fine too, but keep one
++     * access kind everywhere so there is no mixed atomic/non-atomic race). */
++    int retiring;
+     unsigned users, workload_users[16];
+     uint32_t ea;
+     struct PmSlot slots[16][6];
+ } s_pm_instances[SPURS_PM_INSTANCES];
+ static SRWLOCK s_pm_directory_lock = SRWLOCK_INIT;
+ static CONDITION_VARIABLE s_pm_directory_wake;
++
++/* ps3recomp-lbp-pmwait PS3_PM_SLOTCACHE=1 (default LEGACY):
++ * Directory generation. Bumped (under s_pm_directory_lock, sequentially
++ * consistent) whenever a directory->slot mapping can change: a new instance is
++ * admitted (policy_slot), spurs_policy_release_workload resets a workload's
++ * slots, or spurs_policy_release_instance starts retiring an instance. A
++ * worker's cached PmSlot* is valid only while the generation it was recorded
++ * at is still current, so the lock is still taken wherever the directory can
++ * change and only the steady-state (ea, wid, lane) -> slot lookup skips it.
++ *
++ * Behaviour equivalence of the fast path (all of it holds while gen is
++ * unchanged, so no instance was admitted, reset or retired since the cache
++ * entry was recorded):
++ *  - policy_slot() under the directory lock returns &pi->slots[wid][lane] for
++ *    the pi with pi->used && pi->ea == ea && !pi->retiring, adds one user to
++ *    pi->users and pi->workload_users[wid], then acquires slot->lock. The
++ *    fast path returns the same slot after the same two reference adds and
++ *    the same slot->lock acquire; the adds are validated against retiring and
++ *    a re-read generation with sequentially consistent atomics, so a
++ *    concurrent release_instance/release_workload either observes the add
++ *    (BUSY / waits for users==0) or the worker observes the generation bump
++ *    and rolls the add back under the directory lock before falling back.
++ *  - policy_slot_release() releases slot->lock, decrements the same two
++ *    counters and wakes s_pm_directory_wake. Only release_instance ever waits
++ *    on that CV, and only for pi->users==0; the fast path wakes it (under the
++ *    directory lock, so no lost wakeup against its check-and-sleep) exactly
++ *    when its decrement brings users to 0 while pi->retiring is set, and
++ *    release_instance re-checks users under the lock when it wakes. The
++ *    legacy unconditional WakeAll with no waiter is a no-op.
++ *  - A thread holds at most one fast-path lease (s_pm_slot_cache.leased); a
++ *    nested/re-entrant dispatch takes the legacy path. The slow path still
++ *    records its result in the cache, so per-worker steady state stays cached.
++ *  - Orphan rollback vs a recycled PmInstance (documented, review advisory
++ *    A2): the candidate reference add is followed by validation and, on a
++ *    mismatch, subtracted from the same PmInstance under the directory lock.
++ *    Because the directory lock was not held between the add and the
++ *    rollback, release_instance could have seen users==0 only if it ran
++ *    before the add and then freed/cleared the instance; if a new instance is
++ *    admitted on that same PmInstance slot before the rollback acquires the
++ *    lock, the new incarnation transiently observes the orphan +1 in
++ *    users / workload_users[old_wid] (delaying its release_instance by that
++ *    microsecond or returning one spurious BUSY from release_workload(old_wid))
++ *    until the rollback subtracts it. The arithmetic nets to zero (no leak,
++ *    no underflow, no missed wakeup: the rollback takes the directory lock
++ *    and wakes when it brings users to 0 with retiring set), and the worker
++ *    falls back to the legacy lookup, so correctness is unaffected; only that
++ *    transient visibility on a recycled slot exists.
++ *  - Pinned to the legacy path when the knob is off (cache untouched).
++ */
++static uint64_t s_pm_directory_gen = 1;
++
++typedef struct pm_slot_cache_s {
++    uint64_t gen;
++    struct PmSlot* slot;
++    struct PmInstance* owner;
++    uint32_t ea, wid, lane;
++    int leased;              /* 1 = this thread holds the fast-path user ref */
++} pm_slot_cache_s;
++static SPU_THREAD_LOCAL pm_slot_cache_s s_pm_slot_cache;
++
++static void pm_directory_bump(void)   /* caller holds s_pm_directory_lock */
++{
++    const uint64_t g = __atomic_load_n(&s_pm_directory_gen, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_pm_directory_gen, g + 1u, __ATOMIC_SEQ_CST);
++}
++
++static struct PmSlot* policy_slot_cached(uint32_t ea, uint32_t wid, uint32_t lane)
++{
++    pm_slot_cache_s* c = &s_pm_slot_cache;
++    struct PmInstance* pi;
++    if (c->leased) return NULL;          /* nested dispatch: legacy path */
++    if (!c->slot || c->ea != ea || c->wid != wid || c->lane != lane) return NULL;
++    if (__atomic_load_n(&s_pm_directory_gen, __ATOMIC_SEQ_CST) != c->gen) return NULL;
++    pi = c->owner;
++    /* Reference first, validate after: a concurrent retirement that already
++     * set retiring/bumped gen either sees this add (and waits) or is seen by
++     * the re-validation below (and the add is rolled back). Both sides use
++     * sequentially consistent atomics so neither can miss the other. */
++    __atomic_fetch_add(&pi->users, 1u, __ATOMIC_SEQ_CST);
++    __atomic_fetch_add(&pi->workload_users[wid], 1u, __ATOMIC_SEQ_CST);
++    if (__atomic_load_n(&pi->retiring, __ATOMIC_SEQ_CST) ||
++        __atomic_load_n(&s_pm_directory_gen, __ATOMIC_SEQ_CST) != c->gen) {
++        unsigned u;
++        AcquireSRWLockExclusive(&s_pm_directory_lock);
++        __atomic_fetch_sub(&pi->workload_users[wid], 1u, __ATOMIC_SEQ_CST);
++        u = __atomic_sub_fetch(&pi->users, 1u, __ATOMIC_SEQ_CST);
++        if (u == 0 && __atomic_load_n(&pi->retiring, __ATOMIC_SEQ_CST))
++            WakeAllConditionVariable(&s_pm_directory_wake);
++        ReleaseSRWLockExclusive(&s_pm_directory_lock);
++        return NULL;
++    }
++    AcquireSRWLockExclusive(&c->slot->lock);
++    c->leased = 1;
++    return c->slot;
++}
++
+ static struct PmSlot* policy_slot(uint32_t ea, uint32_t wid, uint32_t lane)
+ {
++    const int cache_on = spu_pmwait_slotcache_enabled();
+     struct PmInstance* free_slot = NULL;
++    struct PmInstance* owner = NULL;
+     struct PmSlot* slot = NULL;
++    uint64_t gen;
++    if (cache_on) {
++        struct PmSlot* fast = policy_slot_cached(ea, wid, lane);
++        if (fast) return fast;
++    }
+     AcquireSRWLockExclusive(&s_pm_directory_lock);
+     for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++) {
+         struct PmInstance* pi = &s_pm_instances[i];
+         if (pi->used && pi->ea == ea) {
+-            if (!pi->retiring) slot = &pi->slots[wid][lane];
++            if (!__atomic_load_n(&pi->retiring, __ATOMIC_RELAXED))
++                slot = &pi->slots[wid][lane];
+             free_slot = NULL; break;
+         }
+         if (!pi->used && !free_slot) free_slot = pi;
+@@ -72,24 +182,57 @@ static struct PmSlot* policy_slot(uint32_t ea, uint32_t wid, uint32_t lane)
+     if (!slot && free_slot) {
+         free_slot->used = 1; free_slot->ea = ea;
+         slot = &free_slot->slots[wid][lane];
++        pm_directory_bump();             /* new mapping: invalidate caches */
+     }
+     if (slot) {
+         for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++)
+             if (s_pm_instances[i].used && s_pm_instances[i].ea == ea) {
+                 slot->owner = &s_pm_instances[i]; slot->wid = wid;
+-                slot->owner->users++;slot->owner->workload_users[wid]++; break;
++                owner = &s_pm_instances[i];
++                __atomic_fetch_add(&owner->users, 1u, __ATOMIC_SEQ_CST);
++                __atomic_fetch_add(&owner->workload_users[wid], 1u, __ATOMIC_SEQ_CST);
++                break;
+             }
+     }
++    gen = __atomic_load_n(&s_pm_directory_gen, __ATOMIC_RELAXED);
+     ReleaseSRWLockExclusive(&s_pm_directory_lock);
+-    if (slot) AcquireSRWLockExclusive(&slot->lock);
++    if (slot) {
++        AcquireSRWLockExclusive(&slot->lock);
++        if (cache_on && owner) {
++            pm_slot_cache_s* c = &s_pm_slot_cache;
++            if (!c->leased) {
++                c->gen = gen; c->slot = slot; c->owner = owner;
++                c->ea = ea; c->wid = wid; c->lane = lane;
++            }
++        }
++    }
+     return slot;
+ }
+ 
+ static void policy_slot_release(struct PmSlot* slot)
+ {
++    pm_slot_cache_s* c = &s_pm_slot_cache;
++    if (c->leased && c->slot == slot && spu_pmwait_slotcache_enabled()) {
++        struct PmInstance* pi = c->owner;
++        const uint32_t wid = c->wid;
++        unsigned u;
++        c->leased = 0;
++        ReleaseSRWLockExclusive(&slot->lock);
++        __atomic_fetch_sub(&pi->workload_users[wid], 1u, __ATOMIC_SEQ_CST);
++        u = __atomic_sub_fetch(&pi->users, 1u, __ATOMIC_SEQ_CST);
++        if (u == 0 && __atomic_load_n(&pi->retiring, __ATOMIC_SEQ_CST)) {
++            /* release_instance is waiting for users==0: wake it under the
++             * directory lock so its check-and-sleep cannot miss this. */
++            AcquireSRWLockExclusive(&s_pm_directory_lock);
++            WakeAllConditionVariable(&s_pm_directory_wake);
++            ReleaseSRWLockExclusive(&s_pm_directory_lock);
++        }
++        return;
++    }
+     ReleaseSRWLockExclusive(&slot->lock);
+     AcquireSRWLockExclusive(&s_pm_directory_lock);
+-    slot->owner->users--;slot->owner->workload_users[slot->wid]--;
++    __atomic_fetch_sub(&slot->owner->workload_users[slot->wid], 1u, __ATOMIC_SEQ_CST);
++    __atomic_sub_fetch(&slot->owner->users, 1u, __ATOMIC_SEQ_CST);
+     WakeAllConditionVariable(&s_pm_directory_wake);
+     ReleaseSRWLockExclusive(&s_pm_directory_lock);
+ }
+@@ -101,10 +244,15 @@ int spurs_policy_release_workload(uint32_t ea, uint32_t wid)
+ {
+     if (wid >= 16) return -1;
+     AcquireSRWLockExclusive(&s_pm_directory_lock);
++    /* Bump before the BUSY test so a cached fast-path user either rolls back
++     * (it re-reads the generation after adding its reference) or its add is
++     * visible to the check below (sequentially consistent on both sides). */
++    pm_directory_bump();
+     for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++) {
+         struct PmInstance* pi = &s_pm_instances[i];
+         if (!pi->used || pi->ea != ea) continue;
+-        if (pi->retiring || pi->workload_users[wid]) {
++        if (__atomic_load_n(&pi->retiring, __ATOMIC_RELAXED) ||
++            __atomic_load_n(&pi->workload_users[wid], __ATOMIC_SEQ_CST)) {
+             ReleaseSRWLockExclusive(&s_pm_directory_lock); return -1;
+         }
+         for (unsigned n = 0; n < 6; n++) {
+@@ -131,9 +279,10 @@ void spurs_policy_release_instance(uint32_t ea)
+     for (unsigned i = 0; i < SPURS_PM_INSTANCES; i++) {
+         struct PmInstance* pi = &s_pm_instances[i];
+         if (!pi->used || pi->ea != ea) continue;
+-        if (pi->retiring) break;
+-        pi->retiring = 1;
+-        while (pi->users)
++        if (__atomic_load_n(&pi->retiring, __ATOMIC_RELAXED)) break;
++        __atomic_store_n(&pi->retiring, 1, __ATOMIC_SEQ_CST);
++        pm_directory_bump();
++        while (__atomic_load_n(&pi->users, __ATOMIC_SEQ_CST) != 0)
+             SleepConditionVariableSRW(&s_pm_directory_wake, &s_pm_directory_lock, INFINITE, 0);
+         for (unsigned w = 0; w < 16; w++) for (unsigned n = 0; n < 6; n++) {
+             struct PmSlot* slot = &pi->slots[w][n];
+@@ -147,7 +296,9 @@ void spurs_policy_release_instance(uint32_t ea)
+             slot->data = 0; slot->pm = NULL; slot->size = 0; slot->entry = NULL; slot->image_id = 0;
+             ReleaseSRWLockExclusive(&slot->lock);
+         }
+-        pi->used = 0; pi->retiring = 0; pi->ea = 0;
++        pi->used = 0;
++        __atomic_store_n(&pi->retiring, 0, __ATOMIC_SEQ_CST);
++        pi->ea = 0;
+         break;
+     }
+     ReleaseSRWLockExclusive(&s_pm_directory_lock);
+@@ -180,8 +331,16 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+      * (possibly game-updated) kernel-context fields. */
+     enum { SPURS_PM_MAX_WKL = 16 };
+     if (wid >= SPURS_PM_MAX_WKL || spu_num >= 6) return -1;
+-    struct PmSlot* resident = policy_slot(spurs_ea, wid, spu_num);
+-    if (!resident) return -1;
++    struct PmSlot* resident;
++    spu_pmwait_dispatch_enter();
++    if (spu_pmwait_selected()) {
++        const uint64_t _pmw_t0 = spu_pmwait_now_ns();
++        resident = policy_slot(spurs_ea, wid, spu_num);
++        spu_pmwait_site_add(PMW_SITE_POLSLOT, _pmw_t0);
++    } else {
++        resident = policy_slot(spurs_ea, wid, spu_num);
++    }
++    if (!resident) { spu_pmwait_dispatch_exit(); return -1; }
+     spu_context* ctx = resident->ctx;
+     int first = 0;
+     /* SPURS_PM_FRESH=1: treat EVERY dispatch as first contact (zeroed LS, image
+@@ -204,7 +363,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+      * lanes {0,...} while the first drained fine). */
+     if (!ctx) {
+         ctx = (spu_context*)malloc(sizeof(spu_context));
+-        if (!ctx) { policy_slot_release(resident); return -1; }
++        if (!ctx) { policy_slot_release(resident); spu_pmwait_dispatch_exit(); return -1; }
+         resident->ctx = ctx;
+         first = 1;
+         /* SPU_CTX_LOG=1: policy-module contexts are PERSISTENT and there is one
+@@ -538,7 +697,14 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
+     }
+ 
+     int result = g_spurs_pm_exited ? 0 : -2;
+-    policy_slot_release(resident);
++    if (spu_pmwait_selected()) {
++        const uint64_t _pmw_t0 = spu_pmwait_now_ns();
++        policy_slot_release(resident);
++        spu_pmwait_site_add(PMW_SITE_POLREL, _pmw_t0);
++    } else {
++        policy_slot_release(resident);
++    }
++    spu_pmwait_dispatch_exit();
+     return result;
+ }
+ 
+diff --git a/runtime/spu/tests/test_spu_coherency.c b/runtime/spu/tests/test_spu_coherency.c
+index 5d74703..10f63b9 100644
+--- a/runtime/spu/tests/test_spu_coherency.c
++++ b/runtime/spu/tests/test_spu_coherency.c
+@@ -54,6 +54,16 @@ void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width)
+ static int g_wakes;
+ void spu_ch_wake(spu_context* ctx) { (void)ctx; g_wakes++; }
+ 
++/* spu_coherency.c calls the PS3_PMWAIT_PROF hooks and the
++ * PS3_LOCKLINE_BACKOFF getter (ps3recomp-lbp-pmwait); this fixture compiles
++ * it standalone, so the hooks are inert stubs here (the default 4096-spin
++ * budget keeps the lockline paths identical to the pre-patch timing). */
++int spu_pmwait_selected(void) { return 0; }
++uint64_t spu_pmwait_now_ns(void) { return 0; }
++void spu_pmwait_note_yield(void) { }
++void spu_pmwait_site_add(int site, uint64_t t0_ns) { (void)site; (void)t0_ns; }
++unsigned spu_pmwait_lockline_spin(void) { return 4096u; }
++
+ /* ---------------------------------------------------------------------------
+  * Harness
+  * -----------------------------------------------------------------------*/
+diff --git a/tools/test_pmwait.py b/tools/test_pmwait.py
+new file mode 100644
+index 0000000..aa7c353
+--- /dev/null
++++ b/tools/test_pmwait.py
+@@ -0,0 +1,343 @@
++#!/usr/bin/env python3
++"""Synthetic checks for ps3recomp-lbp-pmwait (runtime/spu/spu_job_prof.c +
++runtime/spu/spu_pmwait.h; no game data, no WWS/SPU image).
++
++Compiles the real runtime/spu/spu_job_prof.c into a small host program and
++drives the PS3_PMWAIT_PROF hooks directly:
++  * knob OFF: every hook is a no-op, the snapshot stays zero, the A/B knob
++    getters return their LEGACY defaults and nothing is printed;
++  * knob ON: dispatch/run wall+CPU accounting (nested run counted, outermost
++    run/dispatch recorded), per-site call/ns/max accumulation committed by the
++    TLS flush at run/dispatch end, channel/atomic/DMA/block/yield/irq/smc
++    counters (incl. the raw channel-number mapping), and the once-per-second
++    [PMWAIT] report block (header, site table, cnt line, unique labels);
++  * A/B knob getters: PS3_PM_NOWAKE_GUARD / PS3_PM_SLOTCACHE flags and
++    PS3_LOCKLINE_BACKOFF parsing (pure parser + cached getter in separate
++    processes: unset/valid/clamped/overflow/invalid, one-time knob line).
++"""
++import os
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic pmwait fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++
++HARNESS = r'''
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "spu_job_prof.h"
++#include "spu_pmwait.h"
++
++static int fails;
++#define CHECK(cond) do { if (!(cond)) { \
++    fprintf(stderr, "FAIL: %s (line %d)\n", #cond, __LINE__); fails++; } } while (0)
++
++static void check_parse(void)
++{
++    int w = 0;
++    unsigned v;
++    v = spu_pmwait_parse_spin(NULL, 4096u, &w);
++    CHECK(v == 4096u && w == 0);
++    v = spu_pmwait_parse_spin("", 4096u, &w);
++    CHECK(v == 4096u && w == 0);
++    v = spu_pmwait_parse_spin("1", 4096u, &w);
++    CHECK(v == 1u && w == 0);
++    v = spu_pmwait_parse_spin("4096", 4096u, &w);
++    CHECK(v == 4096u && w == 0);
++    v = spu_pmwait_parse_spin("1234", 4096u, &w);
++    CHECK(v == 1234u && w == 0);
++    v = spu_pmwait_parse_spin("0", 4096u, &w);
++    CHECK(v == 1u && w == 0);
++    v = spu_pmwait_parse_spin("1048576", 4096u, &w);
++    CHECK(v == 1048576u && w == 0);
++    v = spu_pmwait_parse_spin("99999999", 4096u, &w);
++    CHECK(v == 1048576u && w == 0);
++    v = spu_pmwait_parse_spin("999999999999999999999999", 4096u, &w);
++    CHECK(v == 1048576u && w == 0);
++    v = spu_pmwait_parse_spin("abc", 4096u, &w);
++    CHECK(v == 4096u && w == 1);
++    v = spu_pmwait_parse_spin("-5", 4096u, &w);
++    CHECK(v == 4096u && w == 1);
++    v = spu_pmwait_parse_spin("+5", 4096u, &w);
++    CHECK(v == 4096u && w == 1);
++    v = spu_pmwait_parse_spin("12x", 4096u, &w);
++    CHECK(v == 4096u && w == 1);
++    v = spu_pmwait_parse_spin(" 5", 4096u, &w);
++    CHECK(v == 4096u && w == 1);
++    CHECK(spu_pmwait_parse_spin("77", 123u, NULL) == 77u);
++}
++
++static void check_knobs(void)
++{
++    /* read twice: the one-time [PMWAIT] knob line must still print once */
++    int a1 = spu_pmwait_nowake_guard();
++    int a2 = spu_pmwait_nowake_guard();
++    int b1 = spu_pmwait_slotcache_enabled();
++    int b2 = spu_pmwait_slotcache_enabled();
++    unsigned c1 = spu_pmwait_lockline_spin();
++    unsigned c2 = spu_pmwait_lockline_spin();
++    CHECK(a1 == a2 && b1 == b2 && c1 == c2);
++    printf("KNOBS %d %d %u\n", a1, b1, c1);
++}
++
++static void check_off(void)
++{
++    spu_pmwait_snap s, z;
++    CHECK(spu_pmwait_enabled() == 0);
++    CHECK(spu_pmwait_selected() == 0);
++    spu_pmwait_dispatch_enter();
++    CHECK(spu_pmwait_selected() == 0);
++    spu_pmwait_site_add(PMW_SITE_LOCKLINE, spu_pmwait_now_ns() - 1000u);
++    spu_pmwait_note_rdch(29);
++    spu_pmwait_note_rchcnt(23);
++    spu_pmwait_note_wrch(21);
++    spu_pmwait_note_atomic(0xB4u, 0);
++    spu_pmwait_note_dma(0x40u, 4096u);
++    spu_pmwait_note_block(29, 0);
++    spu_pmwait_note_yield();
++    spu_pmwait_note_interrupt();
++    spu_pmwait_note_smc();
++    spu_pmwait_run_enter(1);
++    spu_pmwait_run_exit();
++    spu_pmwait_dispatch_exit();
++    memset(&z, 0, sizeof z);
++    spu_pmwait_read(&s);
++    CHECK(memcmp(&s, &z, sizeof s) == 0);
++}
++
++static void check_on(void)
++{
++    spu_pmwait_snap s;
++    uint64_t t;
++
++    CHECK(spu_pmwait_enabled() == 1);
++    CHECK(spu_pmwait_selected() == 0);
++    spu_pmwait_dispatch_enter();
++    CHECK(spu_pmwait_selected() == 1);
++
++    /* per-site accounting: two lockline samples with synthetic 1us/2us ages */
++    t = spu_pmwait_now_ns();
++    spu_pmwait_site_add(PMW_SITE_LOCKLINE, t - 1000u);
++    spu_pmwait_site_add(PMW_SITE_LOCKLINE, t - 2000u);
++    spu_pmwait_site_add(PMW_SITE_POLSLOT, t);
++    spu_pmwait_site_add(PMW_SITE_MAX, t);          /* invalid site: ignored */
++    spu_pmwait_site_add(-1, t);                    /* invalid site: ignored */
++
++    /* channel / atomic / DMA / block / yield / irq / smc counters */
++    spu_pmwait_note_rdch(29);                      /* inmbox */
++    spu_pmwait_note_rdch(0);                       /* evstat */
++    spu_pmwait_note_rdch(24);                      /* tagstat */
++    spu_pmwait_note_rdch(27);                      /* atomstat */
++    spu_pmwait_note_rdch(8);                       /* dec */
++    spu_pmwait_note_rdch(3);                       /* signotify */
++    spu_pmwait_note_rdch(4);                       /* signotify */
++    spu_pmwait_note_rdch(99);                      /* other */
++    spu_pmwait_note_rchcnt(0);                     /* evstat */
++    spu_pmwait_note_rchcnt(23);                    /* tagupd */
++    spu_pmwait_note_rchcnt(29);                    /* other */
++    spu_pmwait_note_wrch(21);                      /* mfccmd */
++    spu_pmwait_note_wrch(2);                       /* evack */
++    spu_pmwait_note_wrch(23);                      /* tagupd */
++    spu_pmwait_note_wrch(1);                       /* other */
++    spu_pmwait_note_atomic(0xD0u, 0);              /* getllar */
++    spu_pmwait_note_atomic(0xB4u, 0);              /* putllc ok */
++    spu_pmwait_note_atomic(0xB4u, 2);              /* putllc fail */
++    spu_pmwait_note_atomic(0xFFu, 1);              /* putlluc */
++    spu_pmwait_note_atomic(0xFFu, 0);              /* putlluc */
++    spu_pmwait_note_dma(0x40u, 4096u);             /* GET */
++    spu_pmwait_note_dma(0x20u, 2048u);             /* PUT */
++    spu_pmwait_note_block(29, 0);                  /* skip */
++    spu_pmwait_note_block(29, 1);                  /* park */
++    spu_pmwait_note_yield();
++    spu_pmwait_note_yield();
++    spu_pmwait_note_interrupt();
++    spu_pmwait_note_smc();
++
++    /* nested run: counted once as nested, only the outer run is timed */
++    spu_pmwait_run_enter(1);
++    spu_pmwait_run_enter(1);
++    spu_pmwait_site_add(PMW_SITE_ATOMIC, spu_pmwait_now_ns() - 500u);
++    spu_pmwait_run_exit();
++    spu_pmwait_run_exit();
++    spu_pmwait_dispatch_exit();
++
++    spu_pmwait_read(&s);
++    CHECK(s.runs == 1u);
++    CHECK(s.nested == 1u);
++    CHECK(s.disp_runs == 1u);
++    CHECK(s.wall_ns > 0u);
++    CHECK(s.disp_wall_ns > 0u);
++    CHECK(s.wall_max_ns > 0u);
++    CHECK(s.disp_wall_max_ns > 0u);
++#if defined(CLOCK_THREAD_CPUTIME_ID)
++    CHECK(s.cpu_valid == 2u);                      /* one run + one dispatch */
++#endif
++    CHECK(s.site_calls[PMW_SITE_LOCKLINE] == 2u);
++    CHECK(s.site_ns[PMW_SITE_LOCKLINE] >= 3000u);
++    CHECK(s.site_max[PMW_SITE_LOCKLINE] >= 2000u);
++    CHECK(s.site_calls[PMW_SITE_POLSLOT] == 1u);
++    CHECK(s.site_calls[PMW_SITE_ATOMIC] == 1u);
++    CHECK(s.site_ns[PMW_SITE_ATOMIC] >= 500u);
++    CHECK(s.cnt[PMW_CNT_RDCH] == 8u);
++    CHECK(s.cnt[PMW_CNT_RDCH_INMBOX] == 1u);
++    CHECK(s.cnt[PMW_CNT_RDCH_EVSTAT] == 1u);
++    CHECK(s.cnt[PMW_CNT_RDCH_TAGSTAT] == 1u);
++    CHECK(s.cnt[PMW_CNT_RDCH_ATOMSTAT] == 1u);
++    CHECK(s.cnt[PMW_CNT_RDCH_DEC] == 1u);
++    CHECK(s.cnt[PMW_CNT_RDCH_SIGNOTIFY] == 2u);
++    CHECK(s.cnt[PMW_CNT_RCHCNT] == 3u);
++    CHECK(s.cnt[PMW_CNT_RCHCNT_EVSTAT] == 1u);
++    CHECK(s.cnt[PMW_CNT_RCHCNT_TAGUPD] == 1u);
++    CHECK(s.cnt[PMW_CNT_WRCH] == 4u);
++    CHECK(s.cnt[PMW_CNT_WRCH_MFCCMD] == 1u);
++    CHECK(s.cnt[PMW_CNT_WRCH_EVACK] == 1u);
++    CHECK(s.cnt[PMW_CNT_WRCH_TAGUPD] == 1u);
++    CHECK(s.cnt[PMW_CNT_GETLLAR] == 1u);
++    CHECK(s.cnt[PMW_CNT_PUTLLC_OK] == 1u);
++    CHECK(s.cnt[PMW_CNT_PUTLLC_FAIL] == 1u);
++    CHECK(s.cnt[PMW_CNT_PUTLLUC] == 2u);
++    CHECK(s.cnt[PMW_CNT_DMA_CMD_GET] == 1u);
++    CHECK(s.cnt[PMW_CNT_DMA_CMD_PUT] == 1u);
++    CHECK(s.cnt[PMW_CNT_DMA_BYTES_GET] == 4096u);
++    CHECK(s.cnt[PMW_CNT_DMA_BYTES_PUT] == 2048u);
++    CHECK(s.cnt[PMW_CNT_CH_BLOCK_SKIP] == 1u);
++    CHECK(s.cnt[PMW_CNT_CH_BLOCK_PARK] == 1u);
++    CHECK(s.cnt[PMW_CNT_LOCKLINE_YIELDS] == 2u);
++    CHECK(s.cnt[PMW_CNT_INTERRUPTS] == 1u);
++    CHECK(s.cnt[PMW_CNT_SMC_CALLS] == 1u);
++
++    /* second window: wait >1 s so the report prints its [PMWAIT] block */
++    { struct timespec ts = { 1, 100000000 }; nanosleep(&ts, NULL); }
++    spu_pmwait_dispatch_enter();
++    CHECK(spu_pmwait_selected() == 1);
++    spu_pmwait_note_rdch(29);
++    spu_pmwait_dispatch_exit();
++    spu_pmwait_read(&s);
++    CHECK(s.disp_runs == 2u);
++}
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "run";
++    if (!strcmp(mode, "parse")) {
++        check_parse();
++    } else if (!strcmp(mode, "knobs")) {
++        check_knobs();
++    } else if (spu_pmwait_enabled()) {
++        check_on();
++    } else {
++        check_off();
++    }
++    if (fails) { fprintf(stderr, "%s: %d FAIL\n", mode, fails); return 1; }
++    printf("%s: PASS\n", mode);
++    return 0;
++}
++'''
++
++
++def build(tmp: Path) -> Path:
++    src = tmp / 'harness.c'
++    binp = tmp / 'harness'
++    src.write_text(HARNESS)
++    cmd = [
++        os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
++        '-Wall', '-Wextra',
++        '-I' + str(ROOT / 'include'),
++        '-I' + str(ROOT / 'runtime/spu'),
++        str(src), str(ROOT / 'runtime/spu/spu_job_prof.c'),
++        '-lm', '-o', str(binp),
++    ]
++    subprocess.run(cmd, check=True)
++    return binp
++
++
++CLEAN_ENV_KEYS = ('PS3_PMWAIT_PROF', 'PS3_PM_NOWAKE_GUARD', 'PS3_PM_SLOTCACHE',
++                  'PS3_LOCKLINE_BACKOFF')
++
++
++def run(binp: Path, mode: str, env_extra=None, timeout=10):
++    env = {k: v for k, v in os.environ.items() if k not in CLEAN_ENV_KEYS}
++    if env_extra:
++        env.update(env_extra)
++    r = subprocess.run([str(binp), mode], capture_output=True, text=True,
++                       timeout=timeout, env=env)
++    if r.returncode:
++        sys.stderr.write(r.stdout + r.stderr)
++        raise SystemExit(f'FAIL: harness {mode} returned {r.returncode}')
++    return r
++
++
++with tempfile.TemporaryDirectory(prefix='pmwait-') as tmpdir:
++    binp = build(Path(tmpdir))
++
++    # pure parser (no env dependence)
++    run(binp, 'parse')
++
++    # knob OFF: hooks inert, snapshot zero, no knob lines
++    r = run(binp, 'run')
++    assert 'PASS' in r.stdout, r.stdout
++    assert '[PMWAIT]' not in r.stderr, r.stderr
++    print('pmwait off: PASS')
++
++    # knob ON: accounting + histogram + report block
++    r = run(binp, 'run', {'PS3_PMWAIT_PROF': '1'})
++    assert 'PASS' in r.stdout
++    err = r.stderr
++    for needle in ('[PMWAIT] win=', 'qpc=', 'tick_ms=', 'pm_runs=',
++                   'disp_runs=', 'disp_pct=', 'cpu_ok=',
++                   '[PMWAIT] site=lockline', '[PMWAIT] site=polslot',
++                   '[PMWAIT] site=atomic',
++                   '[PMWAIT] cnt rdch/s=', 'rch_evstat=', 'rch_tagupd=',
++                   'wrch_tagupd=', 'ch_skip/s=', 'yields/s=', 'smc/s='):
++        assert needle in err, f'missing {needle!r} in report:\n{err}'
++    cnt_lines = [l for l in err.splitlines() if l.startswith('[PMWAIT] cnt ')]
++    assert cnt_lines, err
++    cnt = cnt_lines[0]
++    assert cnt.count(' evstat=') == 1, cnt
++    assert cnt.count(' tagupd=') <= 1, cnt
++    assert 'dup' not in cnt
++    print('pmwait on: PASS')
++
++    # A/B knob getters: defaults, enable, invalid, clamp, one-time print
++    cases = [
++        ({}, (0, 0, 4096), None, False),
++        ({'PS3_PM_NOWAKE_GUARD': '0'}, (0, 0, 4096), None, False),
++        ({'PS3_PM_NOWAKE_GUARD': '1'}, (1, 0, 4096),
++         'knob PS3_PM_NOWAKE_GUARD=1', True),
++        ({'PS3_PM_SLOTCACHE': '1'}, (0, 1, 4096),
++         'knob PS3_PM_SLOTCACHE=1', True),
++        ({'PS3_LOCKLINE_BACKOFF': '1234'}, (0, 0, 1234),
++         'knob PS3_LOCKLINE_BACKOFF=1234', True),
++        ({'PS3_LOCKLINE_BACKOFF': '0'}, (0, 0, 1),
++         'knob PS3_LOCKLINE_BACKOFF=1', True),
++        ({'PS3_LOCKLINE_BACKOFF': '99999999'}, (0, 0, 1048576),
++         'knob PS3_LOCKLINE_BACKOFF=1048576', True),
++        ({'PS3_LOCKLINE_BACKOFF': 'junk'}, (0, 0, 4096),
++         "PS3_LOCKLINE_BACKOFF='junk' invalid", True),
++        ({'PS3_PM_NOWAKE_GUARD': '1', 'PS3_PM_SLOTCACHE': '1',
++          'PS3_LOCKLINE_BACKOFF': '77'}, (1, 1, 77),
++         'knob PS3_PM_SLOTCACHE=1', True),
++    ]
++    for env_extra, expect, needle, want_line in cases:
++        r = run(binp, 'knobs', env_extra)
++        line = [l for l in r.stdout.splitlines() if l.startswith('KNOBS ')][0]
++        got = tuple(int(x) for x in line.split()[1:])
++        assert got == expect, (env_extra, got, expect)
++        assert 'PASS' in r.stdout, r.stdout
++        if want_line:
++            assert needle in r.stderr, (env_extra, r.stderr)
++            # one-time: printed exactly once even though the getter ran twice
++            assert r.stderr.count(needle) == 1, (env_extra, r.stderr)
++        else:
++            assert '[PMWAIT] knob' not in r.stderr, (env_extra, r.stderr)
++    print('pmwait knobs: PASS')
++
++print('PASS: pmwait synthetic checks')

@@ -96,7 +96,9 @@ patchstack_verify_sentinels() {
            runtime/platform/ps3_thread_prof.c \
            runtime/spu/spu_job_prof.c \
            runtime/diag/hostprof.c \
-           tools/test_spu_interp_fast.py; do
+           tools/test_spu_interp_fast.py \
+           runtime/spu/spu_pmwait.h \
+           tools/test_pmwait.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -126,7 +128,14 @@ patchstack_verify_sentinels() {
              "hostprof_job_begin:libs/spurs/cellSpurs.c" \
              "cellAudio_hostprof_read:libs/audio/cellAudio.c" \
              "PS3_SPU_INTERP_FAST:runtime/spu/spu_interp.c" \
-             "spu_interp_run_fast:runtime/spu/spu_interp.c"; do
+             "spu_interp_run_fast:runtime/spu/spu_interp.c" \
+             "PS3_PMWAIT_PROF:runtime/spu/spu_pmwait.h" \
+             "PMW_SITE_LOCKLINE:runtime/spu/spu_pmwait.h" \
+             "spu_pmwait_note_rdch:runtime/spu/spu_job_prof.c" \
+             "PS3_PM_NOWAKE_GUARD:runtime/spu/spu_channels.c" \
+             "PS3_PM_SLOTCACHE:runtime/spu/spurs_policy.c" \
+             "spu_pmwait_lockline_spin:runtime/spu/spu_coherency.c" \
+             "spu_pmwait_note_interrupt:runtime/spu/spu_drain.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
