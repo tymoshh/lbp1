@@ -46,6 +46,12 @@
 #                      and build untouched; vulkan applies the vkwin patches and
 #                      configures -DPS3RECOMP_RSX_BACKEND=vulkan
 #   LBP_VULKAN=1       shorthand for LBP_RSX_BACKEND=vulkan when the latter is unset
+#   LBP_SPU_PROBES     0 (default) = compile the per-LS-access diagnostic probes/
+#                      watchpoints (SPU_LS_WATCH, SPU_LS_LOWREAD, SPU_SMC_WATCH,
+#                      WWS policy buffer probes) OUT of the lifted SPU TUs only
+#                      (runtime interpreter/channels/DMA keep them; see
+#                      ps3recomp-lbp-lsnoprobe + littlebigrecomp-win-lsnoprobe);
+#                      1 = keep them in lifted code (debugging builds)
 set -euo pipefail
 
 WORK=${LBP_WORK:-/work}
@@ -57,6 +63,11 @@ RSX_BACKEND=${LBP_RSX_BACKEND:-vulkan}
 case "$RSX_BACKEND" in
   d3d12|vulkan) ;;
   *) echo "ERROR: LBP_RSX_BACKEND must be d3d12 or vulkan (got '$RSX_BACKEND')" >&2; exit 1 ;;
+esac
+SPU_PROBES=${LBP_SPU_PROBES:-0}
+case "$SPU_PROBES" in
+  0|1) ;;
+  *) echo "ERROR: LBP_SPU_PROBES must be 0 or 1 (got '$SPU_PROBES')" >&2; exit 1 ;;
 esac
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   PKG_DEFAULT="$OUT_ROOT/dist-win-vulkan"
@@ -173,11 +184,11 @@ fi
 [ -f "$EBOOT" ] || die "decrypted EBOOT not found at $EBOOT (mount lbp1disc at /disc:ro)"
 [ -f "$DISC/PS3_GAME/USRDIR/data.sdat" ] || echo "WARNING: $DISC/PS3_GAME/USRDIR/data.sdat missing; WWS job modules cannot be lifted" >&2
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
+[ -f "$PATCHES/littlebigrecomp-win-spusimd.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spusimd.patch"
+[ -f "$PATCHES/littlebigrecomp-win-lsnoprobe.patch" ] || die "missing $PATCHES/littlebigrecomp-win-lsnoprobe.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-# Slot 31 is reserved for ps3recomp-lbp-spusimd.patch (agent/spusimd-1, merged
-# separately); slot 32 is ps3recomp-lbp-spumon.patch.
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spumon.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -368,16 +379,31 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuinterpfast.patch"
 # default to LEGACY (PS3_PM_NOWAKE_GUARD=1, PS3_PM_SLOTCACHE=1,
 # PS3_LOCKLINE_BACKOFF=<n>). Runtime-only, all backends, not lift-hashed.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmwait.patch"
-# SLOT 31: reserved for ps3recomp-lbp-spusimd.patch (agent/spusimd-1) --
-# merged separately; its apply_patch line goes here and slot 32 stays after it.
+# SLOT 31: ps3recomp-lbp-spusimd -- x86 SSSE3/SSE4.1 forms (one pshufb) of the
+# quadword byte rotate/shift helpers rotqbyi/rotqby/rotqbybi/shlqbyi/shlqby/
+# shlqbybi in runtime/spu/spu_helpers.h, scalar fallback kept (NEON untouched),
+# kill switch -DSPU_NO_X86_SIMD, plus the host test tools/test_spu_simd.py.
+# Runtime-only, all backends, not lift-hashed (changes no lifter or lifted
+# output, so NOT in PATCH_HASH; not in VK_PATCH_HASH either, like 25-28/30).
+# The lift cache stays valid: only the compile flags / header helper change.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spusimd.patch"
 # SLOT 32: ps3recomp-lbp-spumon -- [THREADS] 128-row cap / CPU-sorted rows /
 # PS3_THREADS_MAX (main always shown; cpu_total over ALL threads), spu-task
 # thread names with their SPU image id, active-run accounting for persistent
 # SPU tasks in the per-image and per-binary [SPUJOBS] tables (active=1,
 # wall+thread CPU ms/s), SPU PC publication via hostprof_spu_set_pc at
 # trampoline/channel paths for [GPROF2], and per-second [SPUTASK] lines.
-# Runtime-only, all backends, not lift-hashed.
+# Runtime-only, all backends, not lift-hashed. No LittleBigRecomp half.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spumon.patch"
+# SLOT 33: ps3recomp-lbp-lsnoprobe -- gate the per-LS-access diagnostic
+# probes/watchpoints (SPU_LS_WATCH / SPU_LS_LOWREAD / SPU_SMC_WATCH / WWS
+# policy buffer probes) in spu_context.h under SPU_LS_NO_PROBES, and print
+# one startup line from the runtime when a compiled-out knob is set
+# (SPU_LIFTED_NO_PROBES). Runtime-only diagnostics gating, all backends;
+# the macro is defined only by littlebigrecomp-win-lsnoprobe on the lifted
+# SPU TUs, so runtime TUs keep full diagnostics; NOT in PATCH_HASH or
+# VK_PATCH_HASH (no lifter/lifted-output/tooling change, no relift).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-lsnoprobe.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
@@ -389,6 +415,26 @@ apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-paths.patch"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-vkcond.patch"
 fi
+# SLOT 31 (LittleBigRecomp half): littlebigrecomp-win-spusimd -- add a probed
+# -msse4.1 to the lifted SPU TUs' COMPILE_OPTIONS in CMakeLists.txt so the
+# spu_helpers.h SSE4.1 paths (spu_shufb and the spusimd permutes) are live in
+# all 76 SPU_SOURCES objects (75 under src/spu_gen + spu_dispatch_mt.c; the
+# runtime TUs already build with -msse4.1). Flags only, no lifted-output
+# change and no source-file list change: NOT in PATCH_HASH (no relift; CMake
+# reconfigures and changed flags/header mtimes rebuild the affected lifted
+# objects, also in a persisted LBP_TMPFS=0 build dir) and not in
+# VK_PATCH_HASH (all backends, like 25-28/30).
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-spusimd.patch"
+# SLOT 33 (LittleBigRecomp half): littlebigrecomp-win-lsnoprobe -- option
+# LBP_SPU_PROBES (default OFF = probes compiled out) adds SPU_LS_NO_PROBES to
+# the 76 SPU_SOURCES lifted SPU objects (set_property APPEND, independent of
+# the COMPILE_OPTIONS block) and SPU_LIFTED_NO_PROBES to ps3recomp_runtime for
+# the startup warning line. Compile definitions only: no lifted-output change
+# and no source-file list change, so NOT in PATCH_HASH (no relift; CMake
+# reconfigures and header/definition changes rebuild the affected objects,
+# also in a persisted LBP_TMPFS=0 build dir) and not in VK_PATCH_HASH (all
+# backends, like 25-28/30/31).
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-lsnoprobe.patch"
 
 # ---- lift (fresh by default; LBP_DIST_REUSE=1 opts into reuse) ---------------
 need_lift=1
@@ -479,6 +525,13 @@ cp -a "$LIFT_OUT/gen" "$LBC/src/gen"
 cp -a "$LIFT_OUT/spu_gen" "$LBC/src/spu_gen"
 
 # ---- configure + build -------------------------------------------------------
+if [ "$SPU_PROBES" = "1" ]; then
+  log "SPU per-LS probes: kept in lifted TUs (LBP_SPU_PROBES=1)"
+else
+  log "SPU per-LS probes: compiled out of lifted TUs (default; LBP_SPU_PROBES=1 keeps them)"
+fi
+SPU_PROBES_CMAKE=OFF
+[ "$SPU_PROBES" = "1" ] && SPU_PROBES_CMAKE=ON
 log "Configuring LittleBigRecomp (clang-cl, Ninja, Release, static CRT; RSX backend=$RSX_BACKEND)"
 RSX_CMAKE_ARGS=()
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -488,6 +541,7 @@ cmake -S "$LBC" -B "$BUILD" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
     -DCMAKE_BUILD_TYPE=Release \
     -DPS3RECOMP_DIR="$PS3" \
+    -DLBP_SPU_PROBES="$SPU_PROBES_CMAKE" \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     ${RSX_CMAKE_ARGS[@]+"${RSX_CMAKE_ARGS[@]}"} 2>&1 | tee "$OUT_STAGE/configure.log"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -614,6 +668,7 @@ EXE_SHA=$(sha256sum "$PKG/LittleBigRecomp.exe" | awk '{print $1}')
   echo "ps3recomp_commit=$PS3_REV"
   echo "eboot_sha256=$EBOOT_SHA"
   echo "rsx_backend=$RSX_BACKEND"
+  echo "spu_ls_probes=${SPU_PROBES}"
   echo "patch_set_sha256=$PATCH_HASH"
   echo "vk_patch_sha256=$VK_PATCH_HASH"
   echo "exe_sha256=$EXE_SHA"

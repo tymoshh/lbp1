@@ -36,3 +36,10 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - Owner run needed: win-v8-fmod with `set "PS3_FMOD_LIFT=1"`: listen for audio errors, send log with `[FMODLIFT]` lines, compare CPU/fps to win-v7. 8 plugin bases are recorded, 15 have no runtime evidence yet.
 - Open: runtime semantic fix proposal (decode a `stop` in a plugin region as task completion; registry-based taskset ids) in docs/PATCH_STACK.md; byte-equal audio A/B (`AUDIO_WAV`) not done.
 - Notes for resuming: .tmp/nssub-fmodlift-1/HANDOFF.md, HANG_ANALYSIS.md.
+
+## Night 2-3 (2026-12-18) queue / status
+- Landed: 28 hostprof, 29 spuinterpfast, 30 pmwait, 31 spusimd. Packages: dist/win-v10 (monitoring), v11 (+fast interpreter), v12 (+SSE4.1 lifted SPU).
+- In flight: 32 spumon (SPU task visibility), 33 lsnoprobe (LS probe gate), 34 fmodlift2 (corrected lift, owner wants it even for ~0.1 core), vkdirect (local-model agent, Vulkan-only scope).
+- FMOD lift analysis (.tmp/n3/fmodlift/report.md): plugin calls are bisl/bi, no stop semantics; round-3 lift served only 1-2 of 8 plugins; real bugs: note_get first-overlap-only, plugin_at overlap misattribution, 7/15 missed entries, spu_drain_call raw lookup; gain < 0.15 core with the fast interpreter. Other FMOD ideas: vectorised spu_fma, rejoin negative cache.
+- Movie finding (.tmp/n3/movie/report.md): content-bound: frames 0-119 are tiny, 120+ are 40-80 KB; decode in one persistent spu-task (img=1) runs ~45 ms even on empty frames due to scalar shufb (fixed by 31).
+- Owner run needed: v12 (A/B vs v11 logs): [PMWAIT], [SPUJOBS] img=100 avg_ms, movie smoothness, fps.

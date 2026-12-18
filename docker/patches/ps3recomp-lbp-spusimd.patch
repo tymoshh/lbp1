@@ -1,0 +1,392 @@
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index 8d96768..23042bf 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -56,6 +56,36 @@ static inline void spu_arch_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST
+  * are unaffected (W is identity modulo the within-word reversal). */
+ #define SPU_W(P) (((P) & ~3) | (3 - ((P) & 3)))
+ 
++/* x86 SSSE3/SSE4.1 byte-permute forms of the quadword byte rotate/shift
++ * helpers (installed by ps3recomp-lbp-spusimd). One pshufb replaces the
++ * 16-iteration branchy scalar byte loop. Same SPU_W byte mapping as the
++ * scalar references below, which stay as the fallback (and the NEON path is
++ * untouched). Compile with -DSPU_NO_X86_SIMD to force the scalar helpers. */
++#if defined(__SSE4_1__) && !defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT) && !defined(SPU_NO_X86_SIMD)
++#define SPU_X86_SIMD 1
++#include <tmmintrin.h>
++static inline u128 spu__x86_perm(u128 a, __m128i idx) {
++    __m128i A; memcpy(&A, &a, 16);
++    A = _mm_shuffle_epi8(A, idx);
++    u128 r; memcpy(&r, &A, 16); return r;
++}
++/* host byte h -> SPU byte h^3 = SPU_W(h) */
++static inline __m128i spu__x86_hmap(void)
++{
++    return _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
++}
++static inline __m128i spu__x86_rot_idx(int sh) {
++    __m128i i = _mm_add_epi8(spu__x86_hmap(), _mm_set1_epi8((char)sh));
++    i = _mm_and_si128(i, _mm_set1_epi8(15));
++    return _mm_xor_si128(i, _mm_set1_epi8(3));
++}
++static inline __m128i spu__x86_shl_idx(int sh) {
++    __m128i i = _mm_add_epi8(spu__x86_hmap(), _mm_set1_epi8((char)sh));
++    __m128i ge = _mm_cmpgt_epi8(i, _mm_set1_epi8(15));
++    return _mm_or_si128(_mm_xor_si128(i, _mm_set1_epi8(3)), ge);
++}
++#endif
++
+ #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+ #include <arm_neon.h>
+ /* NEON forms of the hot integer ops. Each scalar definition stays as spu_X_ref
+@@ -363,7 +393,7 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b,
+  *   sel & 0xC0 == 0xC0 -> 0xFF
+  *   sel & 0xC0 == 0x80 -> 0x00
+  *   otherwise           -> concat{a,b}[sel & 0x1F] */
+-#if defined(__SSE4_1__)
++#if defined(__SSE4_1__) && !defined(SPU_NO_X86_SIMD)
+ #include <smmintrin.h>
+ /* pshufb version: one of the hottest SPU ops (~11% of GH3's FMOD mixer task
+  * as the byte loop). SPU byte P lives at host byte SPU_W(P), i.e. the bytes
+@@ -403,7 +433,7 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+     u128 out; vst1q_u8(out._u8, r); return out;
+ }
+ #endif
+-#if defined(__SSE4_1__) || defined(__ARM_NEON)
++#if (defined(__SSE4_1__) && !defined(SPU_NO_X86_SIMD)) || defined(__ARM_NEON)
+ /* The byte loop stays as the reference (tests/test_spu_shufb.c checks both). */
+ static inline u128 spu_shufb_ref(u128 a, u128 b, u128 c) {
+     /* shufb is defined on SPU byte positions. Our u128 is host-native LE, so SPU
+@@ -466,6 +496,10 @@ static inline u128 spu_shlqbyi_ref(u128 a, int sh) { u128 r=spu_zero(); sh&=0x1F
+ static inline u128 spu_shlqbyi(u128 a, int sh) {
+     return spu__perm(a, vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)(sh & 0x1F))));
+ }
++#elif defined(SPU_X86_SIMD)
++static inline u128 spu_shlqbyi(u128 a, int sh) {
++    return spu__x86_perm(a, spu__x86_shl_idx(sh & 0x1F));
++}
+ #else
+ static inline u128 spu_shlqbyi(u128 a, int sh) { return spu_shlqbyi_ref(a, sh); }
+ #endif
+@@ -474,6 +508,10 @@ static inline u128 spu_rotqbyi_ref(u128 a, int sh) { u128 r; sh&=0x0F; for(int i
+ static inline u128 spu_rotqbyi(u128 a, int sh) {
+     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)sh)), vdupq_n_u8(15)));
+ }
++#elif defined(SPU_X86_SIMD)
++static inline u128 spu_rotqbyi(u128 a, int sh) {
++    return spu__x86_perm(a, spu__x86_rot_idx(sh & 0x0F));
++}
+ #else
+ static inline u128 spu_rotqbyi(u128 a, int sh) { return spu_rotqbyi_ref(a, sh); }
+ #endif
+@@ -1054,6 +1092,10 @@ static inline u128 spu_shlqby_ref(u128 a, u128 b){ int sh=b._u32[0]&0x1F; u128 r
+ static inline u128 spu_shlqby(u128 a, u128 b) {
+     return spu__perm(a, vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)(b._u32[0] & 0x1F))));
+ }
++#elif defined(SPU_X86_SIMD)
++static inline u128 spu_shlqby(u128 a, u128 b) {
++    return spu__x86_perm(a, spu__x86_shl_idx(b._u32[0] & 0x1F));
++}
+ #else
+ static inline u128 spu_shlqby(u128 a, u128 b) { return spu_shlqby_ref(a, b); }
+ #endif
+@@ -1062,6 +1104,10 @@ static inline u128 spu_rotqby_ref(u128 a, u128 b){ int sh=b._u32[0]&0x0F; u128 r
+ static inline u128 spu_rotqby(u128 a, u128 b) {
+     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)b._u32[0])), vdupq_n_u8(15)));
+ }
++#elif defined(SPU_X86_SIMD)
++static inline u128 spu_rotqby(u128 a, u128 b) {
++    return spu__x86_perm(a, spu__x86_rot_idx(b._u32[0] & 0x0F));
++}
+ #else
+ static inline u128 spu_rotqby(u128 a, u128 b) { return spu_rotqby_ref(a, b); }
+ #endif
+@@ -1070,6 +1116,10 @@ static inline u128 spu_shlqbybi_ref(u128 a, u128 b){ int sh=(b._u32[0]>>3)&0x1F;
+ static inline u128 spu_shlqbybi(u128 a, u128 b) {
+     return spu__perm(a, vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)((b._u32[0] >> 3) & 0x1F))));
+ }
++#elif defined(SPU_X86_SIMD)
++static inline u128 spu_shlqbybi(u128 a, u128 b) {
++    return spu__x86_perm(a, spu__x86_shl_idx((b._u32[0] >> 3) & 0x1F));
++}
+ #else
+ static inline u128 spu_shlqbybi(u128 a, u128 b) { return spu_shlqbybi_ref(a, b); }
+ #endif
+@@ -1078,6 +1128,10 @@ static inline u128 spu_rotqbybi_ref(u128 a, u128 b){ int sh=(b._u32[0]>>3)&0x0F;
+ static inline u128 spu_rotqbybi(u128 a, u128 b) {
+     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)(b._u32[0] >> 3))), vdupq_n_u8(15)));
+ }
++#elif defined(SPU_X86_SIMD)
++static inline u128 spu_rotqbybi(u128 a, u128 b) {
++    return spu__x86_perm(a, spu__x86_rot_idx((b._u32[0] >> 3) & 0x0F));
++}
+ #else
+ static inline u128 spu_rotqbybi(u128 a, u128 b) { return spu_rotqbybi_ref(a, b); }
+ #endif
+diff --git a/tools/test_spu_simd.py b/tools/test_spu_simd.py
+new file mode 100644
+index 0000000..fc52166
+--- /dev/null
++++ b/tools/test_spu_simd.py
+@@ -0,0 +1,261 @@
++#!/usr/bin/env python3
++"""Bit-exactness of the x86 SSSE3/SSE4.1 SPU quadword rotate/shift helpers
++(ps3recomp-lbp-spusimd; runtime/spu/spu_helpers.h).
++
++Compiles the real runtime/spu/spu_helpers.h into a small host program and
++compares every x86 SIMD helper against its scalar *_ref definition:
++
++  * spu_rotqbyi / spu_shlqbyi (immediate count), spu_rotqby / spu_shlqby /
++    spu_rotqbybi / spu_shlqbybi (count in the preferred slot) and spu_shufb:
++    >= 2,000,000 random inputs per helper (the SIMD build), plus the edge
++    counts 0, 15, 16, 31, 32, 33, -1, -15, -16, -31, -32, large and
++    INT_MIN as immediate/slot values, and shufb sweeps of all 256 selector
++    values (every 0x80/0xC0/0xE0 class) in every byte lane;
++  * SPU_NO_X86_SIMD (compile-time kill switch) and a -mno-sse4.1 build
++    compile and take the scalar fallback (SPU_X86_SIMD undefined);
++  * the -msse4.1 build actually emits pshufb for the helpers (the root cause
++    of the pre-patch lifted TUs: 0 pshufb), and SPU_NO_X86_SIMD emits none;
++  * the existing header-using C fixtures (runtime/spu/tests/test_spu_helpers.c
++    and test_spu_shufb.c) still compile, link and pass with -msse4.1.
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic spu_helpers fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++cc = os.environ.get('CC') or shutil.which('cc') or shutil.which('gcc')
++if not cc:
++    print('SKIP: no C compiler')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++INC = ['-I', str(ROOT / 'runtime/spu'), '-I', str(ROOT / 'include')]
++
++HARNESS = r'''
++#include "spu_context.h"
++#include "spu_helpers.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(EXPECT_SIMD)
++#  if !defined(SPU_X86_SIMD) || !defined(__SSE4_1__)
++#    error "expected the x86 SSE4.1 helper path"
++#  endif
++#elif defined(EXPECT_SCALAR)
++#  if defined(SPU_X86_SIMD)
++#    error "expected the scalar fallback"
++#  endif
++#endif
++
++static uint64_t s_rng = 0x9E3779B97F4A7C15ull;
++static uint32_t rnd32(void)
++{
++    s_rng ^= s_rng << 13;
++    s_rng ^= s_rng >> 7;
++    s_rng ^= s_rng << 17;
++    return (uint32_t)(s_rng >> 16);
++}
++static u128 rnd128(void)
++{
++    u128 r;
++    for (int i = 0; i < 4; i++) r._u32[i] = rnd32();
++    return r;
++}
++
++static long s_bad;
++static const char* s_op = "(none)";
++static void check(u128 got, u128 ref, u128 a, u128 b, u128 c, int sh)
++{
++    if (!memcmp(&got, &ref, 16)) return;
++    if (s_bad++ < 12)
++        printf("MISMATCH %s a=%08X%08X%08X%08X b=%08X%08X%08X%08X c=%08X%08X%08X%08X sh=%d\n",
++               s_op,
++               a._u32[0], a._u32[1], a._u32[2], a._u32[3],
++               b._u32[0], b._u32[1], b._u32[2], b._u32[3],
++               c._u32[0], c._u32[1], c._u32[2], c._u32[3], sh);
++}
++
++static const int k_sh_edge[] = {
++    0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 255, 256,
++    -1, -2, -15, -16, -17, -31, -32, -33, -63, -64, 0x7FFFFFFF, (int)0x80000000u
++};
++static const uint32_t k_b0_edge[] = {
++    0u, 1u, 7u, 8u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 120u, 127u,
++    128u, 136u, 240u, 248u, 255u, 256u, 264u, 0x7FFFFFFFu, 0x80000000u,
++    0x80000008u, 0xFFFFFFF8u, 0xFFFFFFFFu, 0x12345678u, 0xDEADBEEFu
++};
++
++#define CHECK1(op, a, sh) do { u128 g_ = spu_##op(a, sh), r_ = spu_##op##_ref(a, sh); \
++    s_op = #op; check(g_, r_, a, a, a, sh); } while (0)
++#define CHECK2(op, a, b) do { u128 g_ = spu_##op(a, b), r_ = spu_##op##_ref(a, b); \
++    s_op = #op; check(g_, r_, a, b, b, 0); } while (0)
++#define CHECK3(op, a, b, c) do { u128 g_ = spu_##op(a, b, c), r_ = spu_##op##_ref(a, b, c); \
++    s_op = #op; check(g_, r_, a, b, c, 0); } while (0)
++
++int main(int argc, char** argv)
++{
++    long n = argc > 1 ? atol(argv[1]) : 2000000;
++
++    /* ---- systematic edge counts ---- */
++    for (size_t i = 0; i < sizeof(k_sh_edge) / sizeof(k_sh_edge[0]); i++) {
++        u128 a = rnd128();
++        CHECK1(rotqbyi, a, k_sh_edge[i]);
++        CHECK1(shlqbyi, a, k_sh_edge[i]);
++    }
++    for (size_t i = 0; i < sizeof(k_b0_edge) / sizeof(k_b0_edge[0]); i++) {
++        u128 a = rnd128(), b = rnd128();
++        b._u32[0] = k_b0_edge[i];
++        CHECK2(rotqby, a, b);
++        CHECK2(shlqby, a, b);
++        CHECK2(rotqbybi, a, b);
++        CHECK2(shlqbybi, a, b);
++    }
++
++    /* ---- shufb: every selector value in every byte lane, and class sweeps ---- */
++    {
++        static const uint8_t classes[] = {
++            0x00, 0x1F, 0x20, 0x3F, 0x40, 0x7F,
++            0x80, 0x9F, 0xA0, 0xBF, 0xC0, 0xDF, 0xE0, 0xFF
++        };
++        u128 a = rnd128(), b = rnd128(), c;
++        for (int s = 0; s < 256; s++) {
++            for (int lane = 0; lane < 16; lane++) c._u8[lane] = (uint8_t)s;
++            CHECK3(shufb, a, b, c);
++        }
++        for (int lane = 0; lane < 16; lane++) {
++            for (int s = 0; s < 256; s++) {
++                for (int j = 0; j < 16; j++) c._u8[j] = (uint8_t)(s + lane * 16 + j);
++                c._u8[lane] = (uint8_t)s;
++                CHECK3(shufb, a, b, c);
++            }
++        }
++        for (size_t i = 0; i < sizeof(classes); i++) {
++            for (int lane = 0; lane < 16; lane++) c._u8[lane] = classes[(i + (size_t)lane) % sizeof(classes)];
++            CHECK3(shufb, a, b, c);
++            for (int j = 0; j < 16; j++) c._u8[j] = classes[i];
++            CHECK3(shufb, a, b, c);
++        }
++    }
++
++    /* ---- random sweep: n inputs per helper ---- */
++    for (long it = 0; it < n; it++) {
++        u128 a = rnd128(), b = rnd128(), c = rnd128();
++        int sh;
++        switch (it & 3) {
++        case 0:  sh = (int)(it % 64) - 16; break;
++        case 1:  sh = (int)(rnd32()); break;
++        default: sh = (int)((rnd32() & 0x1FFu)) - 64; break;
++        }
++        CHECK1(rotqbyi, a, sh);
++        CHECK1(shlqbyi, a, sh);
++        if ((it & 7) == 0) b._u32[0] = k_b0_edge[(size_t)(it / 8) % (sizeof(k_b0_edge) / sizeof(k_b0_edge[0]))];
++        CHECK2(rotqby, a, b);
++        CHECK2(shlqby, a, b);
++        CHECK2(rotqbybi, a, b);
++        CHECK2(shlqbybi, a, b);
++        CHECK3(shufb, a, b, c);
++    }
++
++    if (s_bad) { printf("test_spu_simd: %ld mismatches\n", s_bad); return 1; }
++#if defined(EXPECT_SIMD)
++    const char* mode = "x86-simd";
++#elif defined(EXPECT_SCALAR)
++    const char* mode = "scalar";
++#else
++    const char* mode = "default";
++#endif
++    printf("test_spu_simd: %s ok (%ld random cases x 7 helpers + edge counts + shufb selectors)\n", mode, n);
++    return 0;
++}
++'''
++
++ASM_PROBE = r'''
++#include "spu_helpers.h"
++u128 probe_rotqbyi(u128 a, int sh) { return spu_rotqbyi(a, sh); }
++u128 probe_shlqbyi(u128 a, int sh) { return spu_shlqbyi(a, sh); }
++u128 probe_rotqby(u128 a, u128 b) { return spu_rotqby(a, b); }
++u128 probe_shlqby(u128 a, u128 b) { return spu_shlqby(a, b); }
++u128 probe_rotqbybi(u128 a, u128 b) { return spu_rotqbybi(a, b); }
++u128 probe_shlqbybi(u128 a, u128 b) { return spu_shlqbybi(a, b); }
++u128 probe_shufb(u128 a, u128 b, u128 c) { return spu_shufb(a, b, c); }
++'''
++
++def run(cmd, cwd=None):
++    return subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++
++def compile_and_run(tmp, name, cflags, expect_macro, count):
++    src = tmp / f'{name}.c'
++    exe = tmp / name
++    src.write_text(HARNESS)
++    r = run([cc, '-O2', '-std=c17', *cflags, expect_macro, *INC, str(src), '-o', str(exe), '-lm'])
++    if r.returncode != 0:
++        out = r.stdout
++        if ('-msse4.1' in cflags and
++                ('unsupported option' in out or 'unrecognized command-line option' in out or
++                 'unknown argument' in out)):
++            print(f'SKIP: compiler does not support -msse4.1: {out.strip().splitlines()[0:1]}')
++            raise SystemExit(0)
++        print(f'test_spu_simd: FAIL compile {name}:\n{out}')
++        raise SystemExit(1)
++    r = run([str(exe), str(count)])
++    if r.returncode != 0:
++        print(f'test_spu_simd: FAIL run {name}:\n{r.stdout}')
++        raise SystemExit(1)
++    print('  ' + r.stdout.strip().splitlines()[-1])
++    return exe
++
++def run_c_fixture(tmp, name, relpath):
++    src = ROOT / relpath
++    exe = tmp / name
++    r = run([cc, '-O2', '-std=c17', '-msse4.1', *INC, str(src), '-o', str(exe), '-lm'])
++    if r.returncode != 0:
++        print(f'test_spu_simd: FAIL compile fixture {name}:\n{r.stdout}')
++        raise SystemExit(1)
++    r = run([str(exe)])
++    if r.returncode != 0:
++        print(f'test_spu_simd: FAIL run fixture {name}:\n{r.stdout}')
++        raise SystemExit(1)
++    print('  ' + r.stdout.strip().splitlines()[-1])
++
++def check_asm(tmp, name, cflags, want_pshufb):
++    src = tmp / f'asm_{name}.c'
++    asm = tmp / f'asm_{name}.s'
++    src.write_text(ASM_PROBE)
++    r = run([cc, '-O2', '-std=c17', '-S', *cflags, *INC, str(src), '-o', str(asm)])
++    if r.returncode != 0:
++        print(f'test_spu_simd: FAIL asm compile {name}:\n{r.stdout}')
++        raise SystemExit(1)
++    text = asm.read_text()
++    have = 'pshufb' in text
++    if have != want_pshufb:
++        print(f'test_spu_simd: FAIL asm probe {name}: pshufb={have}, expected {want_pshufb}')
++        raise SystemExit(1)
++
++def main():
++    with tempfile.TemporaryDirectory(prefix='spu_simd_') as td:
++        tmp = Path(td)
++        # 1) SSE4.1 SIMD helpers vs scalar refs: >= 2M random cases per helper.
++        compile_and_run(tmp, 'simd', ['-msse4.1'], '-DEXPECT_SIMD', 2000000)
++        # 2) SPU_NO_X86_SIMD kill switch: scalar fallback still built and correct.
++        compile_and_run(tmp, 'nosimd', ['-msse4.1', '-DSPU_NO_X86_SIMD'], '-DEXPECT_SCALAR', 200000)
++        # 3) -mno-sse4.1 (e.g. lifted TU without patch A, non-SSE4.1 target): scalar fallback.
++        compile_and_run(tmp, 'nosse41', ['-mno-sse4.1'], '-DEXPECT_SCALAR', 200000)
++        # 4) The helpers actually emit pshufb with -msse4.1, and none with the kill switch.
++        check_asm(tmp, 'simd', ['-msse4.1'], True)
++        check_asm(tmp, 'nosimd', ['-msse4.1', '-DSPU_NO_X86_SIMD'], False)
++        check_asm(tmp, 'nosse41', ['-mno-sse4.1'], False)
++        # 5) Existing header fixtures still link and pass with the SIMD helpers.
++        run_c_fixture(tmp, 'test_spu_helpers', 'runtime/spu/tests/test_spu_helpers.c')
++        run_c_fixture(tmp, 'test_spu_shufb', 'runtime/spu/tests/test_spu_shufb.c')
++    print('test_spu_simd: PASS')
++    return 0
++
++if __name__ == '__main__':
++    sys.exit(main())

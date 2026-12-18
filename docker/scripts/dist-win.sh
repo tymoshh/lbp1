@@ -10,7 +10,9 @@
 # checks free RAM first and aborts rather than falling back to disk. Knobs:
 # LBP_TMPFS (default 1, 0 = on disk), LBP_TMPFS_SIZE (default 10g),
 # BUILD_JOBS (default 8), LBP_DIST_REUSE (default 0; 1 reuses a previous lift,
-# not reproducible). Images are built with --no-cache and ccache is disabled.
+# not reproducible), LBP_SPU_PROBES (default 0 = compile the per-LS-access SPU
+# diagnostic probes out of the lifted SPU TUs; 1 = keep them in lifted code).
+# Images are built with --no-cache and ccache is disabled.
 set -euo pipefail
 # shellcheck source=docker/scripts/_common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
@@ -65,6 +67,7 @@ run_args+=(-e "LBP_RSX_BACKEND=$RSX_BACKEND")
 run_args+=(-e "LBP_DIST_PKG=$CONT_PKG")
 for var in \
     LBP_PS3RECOMP_REF LBP_DIST_REUSE LBP_FORCE_LIFT BUILD_JOBS \
+    LBP_SPU_PROBES \
     LBP_CODE_END LBP_CHUNKS LBP_PM_WWS_VA LBP_PM_WWS_LEN LBP_PM_WWS_LS \
     LBP_VOICE_JOBS \
     LBP_WIN_TOOLCHAIN LBP_PATCHES LBP_DIST_SRC LBP_DIST_STAGE \
