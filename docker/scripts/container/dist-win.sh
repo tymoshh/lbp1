@@ -184,13 +184,15 @@ fi
 [ -f "$EBOOT" ] || die "decrypted EBOOT not found at $EBOOT (mount lbp1disc at /disc:ro)"
 [ -f "$DISC/PS3_GAME/USRDIR/data.sdat" ] || echo "WARNING: $DISC/PS3_GAME/USRDIR/data.sdat missing; WWS job modules cannot be lifted" >&2
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
+[ -f "$PATCHES/littlebigrecomp-win-spusimd.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spusimd.patch"
+# SLOT GAP: slot 32 reserved for spumon (agent/spumon-1) -- add its LBC
+# patch preflight check here if it has one.
 [ -f "$PATCHES/littlebigrecomp-win-lsnoprobe.patch" ] || die "missing $PATCHES/littlebigrecomp-win-lsnoprobe.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-# SLOT GAP: 31 (ps3recomp-lbp-spusimd) and 32 (ps3recomp-lbp-spumon) land in
-# parallel; this branch is based before them. lsnoprobe is SLOT 33 and must
-# stay after them if present; NSBuild resolves the list/order at merge.
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-lsnoprobe.patch; do
+# SLOT GAP: slot 32 reserved for spumon (agent/spumon-1) -- add its
+# ps3recomp patch to this preflight list before ps3recomp-lbp-lsnoprobe.patch.
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-lsnoprobe.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -381,8 +383,16 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuinterpfast.patch"
 # default to LEGACY (PS3_PM_NOWAKE_GUARD=1, PS3_PM_SLOTCACHE=1,
 # PS3_LOCKLINE_BACKOFF=<n>). Runtime-only, all backends, not lift-hashed.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmwait.patch"
-# SLOT GAP: 31 ps3recomp-lbp-spusimd and 32 ps3recomp-lbp-spumon land in
-# parallel (applied before this line at merge if present).
+# SLOT 31: ps3recomp-lbp-spusimd -- x86 SSSE3/SSE4.1 forms (one pshufb) of the
+# quadword byte rotate/shift helpers rotqbyi/rotqby/rotqbybi/shlqbyi/shlqby/
+# shlqbybi in runtime/spu/spu_helpers.h, scalar fallback kept (NEON untouched),
+# kill switch -DSPU_NO_X86_SIMD, plus the host test tools/test_spu_simd.py.
+# Runtime-only, all backends, not lift-hashed (changes no lifter or lifted
+# output, so NOT in PATCH_HASH; not in VK_PATCH_HASH either, like 25-28/30).
+# The lift cache stays valid: only the compile flags / header helper change.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spusimd.patch"
+# SLOT GAP: slot 32 reserved for spumon (agent/spumon-1) -- insert its
+# ps3recomp apply_patch line here, before slot 33 lsnoprobe.
 # SLOT 33: ps3recomp-lbp-lsnoprobe -- gate the per-LS-access diagnostic
 # probes/watchpoints (SPU_LS_WATCH / SPU_LS_LOWREAD / SPU_SMC_WATCH / WWS
 # policy buffer probes) in spu_context.h under SPU_LS_NO_PROBES, and print
@@ -403,10 +413,18 @@ apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-paths.patch"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-vkcond.patch"
 fi
-# SLOT GAP: 31 littlebigrecomp-win-spusimd.patch and 32 (spumon, LBC half if
-# any) land in parallel; this branch is based before them. SLOT 33 lsnoprobe
-# must be applied after littlebigrecomp-win-spusimd.patch if present, else
-# after littlebigrecomp-win-vkcond; NSBuild resolves the order at merge.
+# SLOT 31 (LittleBigRecomp half): littlebigrecomp-win-spusimd -- add a probed
+# -msse4.1 to the lifted SPU TUs' COMPILE_OPTIONS in CMakeLists.txt so the
+# spu_helpers.h SSE4.1 paths (spu_shufb and the spusimd permutes) are live in
+# all 76 SPU_SOURCES objects (75 under src/spu_gen + spu_dispatch_mt.c; the
+# runtime TUs already build with -msse4.1). Flags only, no lifted-output
+# change and no source-file list change: NOT in PATCH_HASH (no relift; CMake
+# reconfigures and changed flags/header mtimes rebuild the affected lifted
+# objects, also in a persisted LBP_TMPFS=0 build dir) and not in
+# VK_PATCH_HASH (all backends, like 25-28/30).
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-spusimd.patch"
+# SLOT GAP: slot 32 reserved for spumon (agent/spumon-1) -- insert its
+# LittleBigRecomp apply_patch line here, before slot 33 lsnoprobe.
 # SLOT 33 (LittleBigRecomp half): littlebigrecomp-win-lsnoprobe -- option
 # LBP_SPU_PROBES (default OFF = probes compiled out) adds SPU_LS_NO_PROBES to
 # the 76 SPU_SOURCES lifted SPU objects (set_property APPEND, independent of
