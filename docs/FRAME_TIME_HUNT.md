@@ -32,3 +32,11 @@ Interpretation: if R1/R3 move fps -> pacing/flip emulation was the limit. If [TH
 
 ## Open (not done)
 P4 spursafe (event waits instead of Sleep polls in SPURS), P5 frametrace, FMOD lift (broken audio, keep off), interpreter speedups.
+
+## Night 2 (2026-12-18) update
+- v9 owner logs (5 runs): pacing knobs (SETWAITFLIP/VBLANK_HZ/FLIP_IMMEDIATE) do NOT change fps (12.5-14.3); LBP never calls cellGcmSetWaitFlip. Pacing theory is dead.
+- Main thread: ~64% of the ~70 ms frame waits in func_0037E8C8 on the WWS job-manager row: min of 7 u16 consumer lanes >= submit ticket (code-read, .tmp/n2/mainloop/report.md). Producer = SPU-side policy module pm_wws (img=100), ~100 PM runs/frame, 1.7 ms wall each, 5 lanes: 100 x 1.75 / 5 ~ 36 ms. Printed host threads use only ~1.1-1.25 cores of 16: latency-bound chain, not throughput-bound.
+- PM runs: 190 KB hash/staging is NOT in the gameplay path (persistent contexts, stage_ms=0). PM lifted tag/event loops are HOST BUSY-SPINS (channel reads never block by default): wall 1.75 ms vs ~0.3 ms CPU is unresolved (GetThreadTimes has 15.6 ms granularity): patch 30 [PMWAIT] measures it with real thread CPU time.
+- Movie: first 5 s 36 fps, then 10 fps; Bink SPU decoder (img=1) runs in one persistent spu-task thread, invisible in logs; audio lag likely rate mismatch (movie produces audio at half speed, mixer consumes fixed 187.5 blocks/s).
+- FMOD interpreter (img=4) 25-31M steps/s. Fast interpreter prototype (patch 29, in review): bit-exact differential on 620k single-instruction cases + 20k random programs, 1.7-3.0x faster.
+- Patches landed: 28 hostprof, 30 pmwait. Patch 29 pending review. dist/win-v10 = diagnostics build.
