@@ -1,5 +1,5 @@
 diff --git a/runtime/diag/hostprof.c b/runtime/diag/hostprof.c
-index 551d222..0356785 100644
+index 551d222..ed6826e 100644
 --- a/runtime/diag/hostprof.c
 +++ b/runtime/diag/hostprof.c
 @@ -7,6 +7,7 @@
@@ -143,7 +143,7 @@ index 551d222..0356785 100644
  
  void hostprof_spu_publish(uint32_t pc, int image_id)
  {
-@@ -254,48 +299,61 @@ void hostprof_spu_publish(uint32_t pc, int image_id)
+@@ -254,48 +299,71 @@ void hostprof_spu_publish(uint32_t pc, int image_id)
              }
          }
          if (s < 0) return;
@@ -212,17 +212,27 @@ index 551d222..0356785 100644
 +    /* Drop the thread's pending local deltas together with the slot: it is
 +     * being freed and a fresh publish zeroes ev[] anyway. */
 +    for (int e = 0; e < HP_SPU_EV_MAX; e++) s_spu_local_ev[e] = 0;
++    /* Slot claiming/teardown protocol (spumon round 2 blocker 2):
++     *   claim:   CAS state 0 -> 1 (ACQ_REL; acquire orders against the prior
++     *            owner's release), write htid/pc/image_id/ev, publish state 2
++     *            with RELEASE;
++     *   teardown: clear htid/pc/image_id FIRST, then store state 0 with
++     *            RELEASE. A claimant's successful 0->1 CAS acquires that
++     *            release, so it happens-after every teardown write and the
++     *            old owner never writes to the slot after publishing state 0.
++     *            (Releasing state before the clears let a new owner's fields
++     *            be zeroed after it published state 2.) */
++    __atomic_store_n(&s_spu[s_spu_slot].htid, 0ul, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_spu[s_spu_slot].pc, 0u, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_spu[s_spu_slot].image_id, 0, __ATOMIC_RELAXED);
      __atomic_store_n(&s_spu[s_spu_slot].state, 0, __ATOMIC_RELEASE);
 -    s_spu[s_spu_slot].htid = 0;
 -    s_spu[s_spu_slot].pc = 0;
 -    s_spu[s_spu_slot].image_id = 0;
-+    __atomic_store_n(&s_spu[s_spu_slot].htid, 0ul, __ATOMIC_RELAXED);
-+    __atomic_store_n(&s_spu[s_spu_slot].pc, 0u, __ATOMIC_RELAXED);
-+    __atomic_store_n(&s_spu[s_spu_slot].image_id, 0, __ATOMIC_RELAXED);
      s_spu_slot = -1;
  }
  
-@@ -304,9 +362,34 @@ int hostprof_spu_read(unsigned long htid, uint32_t* pc, int* image_id)
+@@ -304,9 +372,34 @@ int hostprof_spu_read(unsigned long htid, uint32_t* pc, int* image_id)
      if (!hostprof_enabled() || !htid) return 0;
      for (int i = 0; i < HP_SPU_SLOTS; i++) {
          if (__atomic_load_n(&s_spu[i].state, __ATOMIC_ACQUIRE) != 2) continue;
@@ -260,7 +270,7 @@ index 551d222..0356785 100644
          return 1;
      }
      return 0;
-@@ -326,6 +409,7 @@ typedef struct hp_job_slot {
+@@ -326,6 +419,7 @@ typedef struct hp_job_slot {
      uint64_t stage_ns;
      uint64_t compute_ns;
      uint64_t wait_ns;
@@ -268,7 +278,7 @@ index 551d222..0356785 100644
  } hp_job_slot;
  
  static hp_job_slot s_jobs[HOSTPROF_JOB_SLOTS];
-@@ -342,10 +426,97 @@ typedef struct hp_job_cur {
+@@ -342,10 +436,97 @@ typedef struct hp_job_cur {
      uint64_t stage_ns;
      uint64_t compute_ns;
      uint64_t wait_ns;
@@ -366,7 +376,7 @@ index 551d222..0356785 100644
  static unsigned hp_job_hash(int kind, int image_id, uint32_t addr, uint32_t size)
  {
      uint64_t h = 1469598103934665603ull;
-@@ -413,6 +584,7 @@ void hostprof_job_begin(int kind, int image_id, uint32_t bin_addr, uint32_t bin_
+@@ -413,6 +594,7 @@ void hostprof_job_begin(int kind, int image_id, uint32_t bin_addr, uint32_t bin_
      s_jc.stage_ns = 0;
      s_jc.compute_ns = 0;
      s_jc.wait_ns = 0;
@@ -374,7 +384,7 @@ index 551d222..0356785 100644
  }
  
  int hostprof_job_active(void)
-@@ -422,12 +594,20 @@ int hostprof_job_active(void)
+@@ -422,12 +604,20 @@ int hostprof_job_active(void)
  
  void hostprof_job_set_image(int image_id)
  {
@@ -397,7 +407,7 @@ index 551d222..0356785 100644
  }
  
  void hostprof_job_add_stage(uint64_t ns)
-@@ -450,6 +630,9 @@ void hostprof_job_end(void)
+@@ -450,6 +640,9 @@ void hostprof_job_end(void)
      if (!s_jc.active) return;
      if (s_jc.depth > 0) { s_jc.depth--; return; }
      const uint64_t total = hostprof_now_ns() - s_jc.t0;
@@ -407,7 +417,7 @@ index 551d222..0356785 100644
      uint64_t wait = s_jc.wait_ns;
      const uint64_t acc = s_jc.stage_ns + s_jc.compute_ns + wait;
      if (total > acc) wait += total - acc;   /* unaccounted wall = wait/overhead */
-@@ -457,7 +640,7 @@ void hostprof_job_end(void)
+@@ -457,7 +650,7 @@ void hostprof_job_end(void)
                                        s_jc.bin_addr, s_jc.bin_size);
      if (sl) {
          __atomic_fetch_add(&sl->runs, 1u, __ATOMIC_RELAXED);
@@ -416,7 +426,7 @@ index 551d222..0356785 100644
          hp_max_u64(&sl->ns_max, total);
          __atomic_fetch_add(&sl->stage_ns, s_jc.stage_ns, __ATOMIC_RELAXED);
          __atomic_fetch_add(&sl->compute_ns, s_jc.compute_ns, __ATOMIC_RELAXED);
-@@ -465,6 +648,85 @@ void hostprof_job_end(void)
+@@ -465,6 +658,84 @@ void hostprof_job_end(void)
      }
      s_jc.active = 0;
      s_jc.depth = 0;
@@ -446,7 +456,6 @@ index 551d222..0356785 100644
 +         * key instead of creating a stray (-1 or bin=0) table row. */
 +        if (kind == HP_JOB_JOB && (img < 0 || ba == 0)) {
 +            __atomic_store_n(&a->state, 2, __ATOMIC_RELEASE);
-+            n++;
 +            continue;
 +        }
 +        uint64_t dw = 0, dc = 0;
@@ -502,7 +511,7 @@ index 551d222..0356785 100644
  }
  
  unsigned hostprof_job_read(unsigned idx, hostprof_job_snap* out)
-@@ -484,6 +746,19 @@ unsigned hostprof_job_read(unsigned idx, hostprof_job_snap* out)
+@@ -484,6 +755,19 @@ unsigned hostprof_job_read(unsigned idx, hostprof_job_snap* out)
      out->stage_ns   = __atomic_load_n(&sl->stage_ns, __ATOMIC_RELAXED);
      out->compute_ns = __atomic_load_n(&sl->compute_ns, __ATOMIC_RELAXED);
      out->wait_ns    = __atomic_load_n(&sl->wait_ns, __ATOMIC_RELAXED);
@@ -1162,7 +1171,7 @@ index 4b4867d..253aaa6 100644
       * settings once at startup, but ONLY when at least one knob is non-default
       * or PS3_PACE_STATS is on, so a run with nothing set keeps the exact old
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index 2470d93..7ba35a7 100644
+index 2470d93..e7ec1ff 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -108,6 +108,32 @@ void spu_dma_zero_check(void)
@@ -1218,14 +1227,20 @@ index 2470d93..7ba35a7 100644
  
      uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
      uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
-@@ -853,6 +881,14 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+@@ -853,6 +881,20 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
      }
  }
  
 +/* Test/fixture entry point (runtime/spu/tests/test_spu_sdcrz.c includes this
 + * file and calls the 2-arg form); spu_wrch passes its already-cached flag to
-+ * spu_mfc_atomic_hp so the hot path has no extra knob test. */
-+static inline int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
++ * spu_mfc_atomic_hp so the hot path has no extra knob test. Marked unused in
++ * the production TU so -Wall stays silent (round-2 advisory). */
++#if defined(__GNUC__) || defined(__clang__)
++#  define SPU_MAYBE_UNUSED __attribute__((unused))
++#else
++#  define SPU_MAYBE_UNUSED
++#endif
++static inline SPU_MAYBE_UNUSED int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 +{
 +    return spu_mfc_atomic_hp(ctx, cmd, hostprof_is_on());
 +}
@@ -1233,7 +1248,7 @@ index 2470d93..7ba35a7 100644
  static int channel_is_mfc(uint32_t ch)
  {
      switch (ch) {
-@@ -883,6 +919,8 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -883,6 +925,8 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                for (int i = 0; i < 128; i++) if (w[i])
                    fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
      uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
@@ -1242,7 +1257,7 @@ index 2470d93..7ba35a7 100644
      spu_pmwait_note_wrch(channel);
  
      if (channel_is_mfc(channel)) {
-@@ -890,7 +928,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -890,7 +934,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
           * not the plain GET/PUT the DMA engine would do. */
          const int _pmw_on = (channel == MFC_Cmd) && spu_pmwait_selected();
          const uint64_t _pmw_t0 = _pmw_on ? spu_pmwait_now_ns() : 0;
@@ -1251,7 +1266,7 @@ index 2470d93..7ba35a7 100644
              if (_pmw_on) {
                  spu_pmwait_note_atomic(v, ctx->atomic_stat);
                  spu_pmwait_site_add(PMW_SITE_ATOMIC, _pmw_t0);
-@@ -898,6 +936,20 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+@@ -898,6 +942,20 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
              return;
          }
          mfc_channel_write(mfc_for(ctx), ctx, channel, v);
@@ -1272,7 +1287,7 @@ index 2470d93..7ba35a7 100644
          if (_pmw_on) {
              spu_pmwait_note_dma(v, ctx->mfc_size);
              spu_pmwait_site_add(PMW_SITE_DMA, _pmw_t0);
-@@ -1074,14 +1126,26 @@ void spu_ch_wake(spu_context* ctx)
+@@ -1074,14 +1132,26 @@ void spu_ch_wake(spu_context* ctx)
  /* Block the calling SPU host thread until `channel` is readable. */
  static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  {
@@ -1302,7 +1317,7 @@ index 2470d93..7ba35a7 100644
  
      { static unsigned long bn = 0; unsigned long n = ++bn;
        if (n <= 50 || (n % 512) == 0)
-@@ -1129,6 +1193,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -1129,6 +1199,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
            if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chr] %llu reads:%c", n, 10);
                for (int i = 0; i < 128; i++) if (r[i])
                    fprintf(stderr, "   rdch ch%-3d %llu%c", i, r[i], 10); } } }
@@ -1310,7 +1325,7 @@ index 2470d93..7ba35a7 100644
      spu_pmwait_note_rdch(channel);
      /* Block (never fabricate) on an empty producer-fed read channel (opt-in
       * SPU_CH_BLOCK). RdEventStat now has a producer (the MFC tag-status event
-@@ -1351,6 +1416,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
+@@ -1351,6 +1422,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
                    (unsigned long long)s_cnt[0],(unsigned long long)s_cnt[1],(unsigned long long)s_cnt[2],
                    (unsigned long long)s_cnt[3],(unsigned long long)s_cnt[4],(unsigned long long)s_cnt[5],
                    (unsigned long long)s_cnt[6],(unsigned long long)s_cnt[7], channel); } }
@@ -1318,7 +1333,7 @@ index 2470d93..7ba35a7 100644
      spu_pmwait_note_rchcnt(channel);
      switch (channel) {
      case SPU_RdInMbox:
-@@ -2246,7 +2312,7 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -2246,7 +2318,7 @@ void spu_indirect_branch(spu_context* ctx)
      ctx->pc &= SPU_LS_MASK;
      /* PS3_HOSTPROF=1: refresh this host thread's SPU PC sample (value, not a
       * pointer) so [GPROF2] follows the run across indirect branches. */
@@ -1328,22 +1343,27 @@ index 2470d93..7ba35a7 100644
       * the WWS handler's save/restore shim lives at unlifted top-of-LS, so we
       * enforce the preserve-all-registers hardware contract here -- the first
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index fa88c3f..63e2024 100644
+index fa88c3f..461353c 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
-@@ -123,6 +123,20 @@ static inline void spu_ls_watch_hit(uint32_t lsa, int is_write, const uint8_t* p
+@@ -123,6 +123,25 @@ static inline void spu_ls_watch_hit(uint32_t lsa, int is_write, const uint8_t* p
  #define MFC_PUTQLLUC_CMD    0xB8   /* queued store unconditional              */
  #define MFC_ATOMIC_LINE     128
  
 +/* DMA opcode class for diagnostics ([SPUTASK] DMA rates): 0 = NOT a DMA
-+ * transfer (SNDSIG 0xA0, SDCRZ 0x89, BARRIER 0xC0, EIEIO 0xC8, SYNC 0xCC and
-+ * any unknown/atomic command), 1 = GET class (0x40/41/42/44/45/46),
-+ * 2 = PUT class (0x20/21/22/24/25/26). The high five bits select the class;
-+ * counting barriers/sync as GET/PUT (the old `cmd & 0x40` test) also inflated
-+ * the byte total with the previous transfer's stale mfc_size (spumon B3). */
++ * transfer (SNDSIG 0xA0, SDCRZ 0x80..0x8F, BARRIER/EIEIO/SYNC 0xC0..0xCF,
++ * the atomic line ops 0xB0..0xBF / 0xD0 and every unknown command),
++ * 1 = GET family (0x40..0x5F incl. getb/getf/getl and the proxy `s` variants),
++ * 2 = PUT family (0x20..0x3F incl. putb/putf/putl AND the result-hint
++ * putr/putrb/putrf/putrl/putrlb/putrlf 0x30..0x36 plus the `s` variants).
++ * The MFC command encoding puts the family in bits 7..5 (0xE0 mask): 010 GET,
++ * 001 PUT/PUTR, so 0xE0 keeps every valid transfer and rejects the
++ * control/atomic families. The old `cmd & 0xF8` mask dropped the valid PUTR
++ * opcodes (review round 2 blocker 1); the even older `cmd & 0x40` test counted
++ * barriers/sync as GET/PUT and added stale mfc_size bytes (round 1 B3). */
 +static inline int spu_mfc_dma_class(uint32_t cmd)
 +{
-+    const uint32_t cls = cmd & 0xF8u;
++    const uint32_t cls = cmd & 0xE0u;
 +    if (cls == 0x40u) return 1;
 +    if (cls == 0x20u) return 2;
 +    return 0;
@@ -1390,7 +1410,7 @@ index f90c753..eb65b14 100644
      /* The frame an interrupt taken in THIS loop returns to. It stays armed
       * after the handler's first host function returns -- the handler keeps
 diff --git a/runtime/spu/spu_job_prof.c b/runtime/spu/spu_job_prof.c
-index 31ed6dd..08c17d1 100644
+index 31ed6dd..b7b48f4 100644
 --- a/runtime/spu/spu_job_prof.c
 +++ b/runtime/spu/spu_job_prof.c
 @@ -5,6 +5,7 @@
@@ -1477,7 +1497,7 @@ index 31ed6dd..08c17d1 100644
  #endif
  
  #if defined(_MSC_VER)
-@@ -866,3 +884,168 @@ unsigned spu_pmwait_lockline_spin(void)
+@@ -866,3 +884,173 @@ unsigned spu_pmwait_lockline_spin(void)
      }
      return __atomic_load_n(&value, __ATOMIC_RELAXED);
  }
@@ -1538,26 +1558,31 @@ index 31ed6dd..08c17d1 100644
 +    s_jp_outer_depth++;
 +    const uint64_t now = spu_pmwait_now_ns();
 +    int slot = -1;
-+    for (unsigned n = 0; n < JP_ACTIVE_MAX; n++) {
-+        const unsigned i = (s_jp_slot_hint + n) & (JP_ACTIVE_MAX - 1u);
-+        jp_active* a = &s_jp_active[i];
-+        int zero = 0;
-+        if (!__atomic_compare_exchange_n(&a->state, &zero, 1, 0,
-+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-+            continue;
-+        a->image_id = image_id;
-+        a->idx = jp_idx(image_id);
-+        a->outer = outer;
-+        a->t0_ns = now;
-+        a->last_wall_ns = now;
-+        a->tick_wall_ns = 0;
-+        ps3_thread_cpu_id_self(&a->cpu_id);
-+        a->cpu_base_set = 0;
-+        a->last_cpu_ns = 0;
-+        __atomic_store_n(&a->state, 2, __ATOMIC_RELEASE);
-+        slot = (int)i;
-+        s_jp_slot_hint = (i + 1u) & (JP_ACTIVE_MAX - 1u);
-+        break;
++    /* Deeper than JP_ACTIVE_STACK: leave the run unaccounted instead of
++     * claiming a slot that cannot be popped by index (which would leak the
++     * slot to the tick forever; round-2 advisory). */
++    if (s_jp_slot_depth < JP_ACTIVE_STACK) {
++        for (unsigned n = 0; n < JP_ACTIVE_MAX; n++) {
++            const unsigned i = (s_jp_slot_hint + n) & (JP_ACTIVE_MAX - 1u);
++            jp_active* a = &s_jp_active[i];
++            int zero = 0;
++            if (!__atomic_compare_exchange_n(&a->state, &zero, 1, 0,
++                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++                continue;
++            a->image_id = image_id;
++            a->idx = jp_idx(image_id);
++            a->outer = outer;
++            a->t0_ns = now;
++            a->last_wall_ns = now;
++            a->tick_wall_ns = 0;
++            ps3_thread_cpu_id_self(&a->cpu_id);
++            a->cpu_base_set = 0;
++            a->last_cpu_ns = 0;
++            __atomic_store_n(&a->state, 2, __ATOMIC_RELEASE);
++            slot = (int)i;
++            s_jp_slot_hint = (i + 1u) & (JP_ACTIVE_MAX - 1u);
++            break;
++        }
 +    }
 +    if (s_jp_slot_depth < JP_ACTIVE_STACK)
 +        s_jp_slot_stack[s_jp_slot_depth] = slot;
@@ -1750,10 +1775,10 @@ index 43dd8bb..1c7cc6b 100644
          subprocess.run([str(binary)], check=True, timeout=5, env=env, cwd=tmp)
 diff --git a/tools/test_spumon.py b/tools/test_spumon.py
 new file mode 100644
-index 0000000..215167d
+index 0000000..91b08db
 --- /dev/null
 +++ b/tools/test_spumon.py
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,580 @@
 +#!/usr/bin/env python3
 +"""Synthetic checks for ps3recomp-lbp-spumon (no game data).
 +
@@ -1809,9 +1834,30 @@ index 0000000..215167d
 +    while (hostprof_now_ns() - t0 < (uint64_t)ms * 1000000ull) x++;
 +}
 +
++/* Independent reference for the MFC DMA opcode class, from CBEA Table 7-2 /
++ * v1.02 7.6.5: the command family is bits 7..5:
++ *   000 (0x00..0x1F) reserved/no transfer
++ *   001 (0x20..0x3F) PUT family incl. putr list/result variants
++ *   010 (0x40..0x5F) GET family incl. getb/getf/getl and proxy `s` variants
++ *   011 (0x60..0x7F) both direction bits set/undefined
++ *   100 (0x80..0x9F) SDCR family
++ *   101 (0xA0..0xBF) SNDSIG and atomic line commands
++ *   110 (0xC0..0xDF) barrier/eieio/sync and GETLLAR
++ *   111 (0xE0..0xFF) reserved
++ * Only families 001/010 are DMA transfers. */
++static int ref_mfc_dma_class(uint32_t cmd)
++{
++    const unsigned family = (cmd >> 5) & 7u;
++    if (family == 2u) return 1;   /* GET family: 0x40..0x5F */
++    if (family == 1u) return 2;   /* PUT/PUTR family: 0x20..0x3F */
++    return 0;
++}
++
 +static void test_mfc_class(void)
 +{
-+    /* Exact GET/PUT opcode classes only (spumon B3). */
++    /* Exact GET/PUT/PUTR opcode classes only (spumon round-1 B3 + round-2
++     * blocker 1: the 0xE0 family mask keeps valid putr 0x30..0x36 and the
++     * start/s modifier variants while excluding control/atomic commands). */
 +    CHECK(spu_mfc_dma_class(MFC_GET_CMD) == 1);
 +    CHECK(spu_mfc_dma_class(MFC_GETB_CMD) == 1);
 +    CHECK(spu_mfc_dma_class(MFC_GETF_CMD) == 1);
@@ -1824,8 +1870,26 @@ index 0000000..215167d
 +    CHECK(spu_mfc_dma_class(MFC_PUTL_CMD) == 2);
 +    CHECK(spu_mfc_dma_class(MFC_PUTLB_CMD) == 2);
 +    CHECK(spu_mfc_dma_class(MFC_PUTLF_CMD) == 2);
++    /* putr/putrb/putrf/putrl/putrlb/putrlf = 0x30..0x32, 0x34..0x36 */
++    CHECK(spu_mfc_dma_class(0x30u) == 2);
++    CHECK(spu_mfc_dma_class(0x31u) == 2);
++    CHECK(spu_mfc_dma_class(0x32u) == 2);
++    CHECK(spu_mfc_dma_class(0x34u) == 2);
++    CHECK(spu_mfc_dma_class(0x35u) == 2);
++    CHECK(spu_mfc_dma_class(0x36u) == 2);
++    /* proxy start-bit variants + barrier+fence combos */
++    CHECK(spu_mfc_dma_class(0x28u) == 2);
++    CHECK(spu_mfc_dma_class(0x48u) == 1);
++    CHECK(spu_mfc_dma_class(0x49u) == 1);
++    CHECK(spu_mfc_dma_class(0x23u) == 2);
++    CHECK(spu_mfc_dma_class(0x43u) == 1);
++    /* non-DMA control / atomic commands stay unclassified */
 +    CHECK(spu_mfc_dma_class(MFC_SNDSIG_CMD) == 0);
++    CHECK(spu_mfc_dma_class(0xA1u) == 0);
++    CHECK(spu_mfc_dma_class(0xA2u) == 0);
 +    CHECK(spu_mfc_dma_class(MFC_SDCRZ_CMD) == 0);
++    CHECK(spu_mfc_dma_class(0x80u) == 0);
++    CHECK(spu_mfc_dma_class(0x8Fu) == 0);
 +    CHECK(spu_mfc_dma_class(MFC_BARRIER_CMD) == 0);
 +    CHECK(spu_mfc_dma_class(MFC_EIEIO_CMD) == 0);
 +    CHECK(spu_mfc_dma_class(MFC_SYNC_CMD) == 0);
@@ -1835,6 +1899,14 @@ index 0000000..215167d
 +    CHECK(spu_mfc_dma_class(MFC_PUTQLLUC_CMD) == 0);
 +    CHECK(spu_mfc_dma_class(0x00u) == 0);
 +    CHECK(spu_mfc_dma_class(0xFFu) == 0);
++    /* exhaustive 0..255 table against the independent family reference */
++    for (uint32_t cmd = 0; cmd < 256u; cmd++) {
++        const int want = ref_mfc_dma_class(cmd);
++        CHECK(spu_mfc_dma_class(cmd) == want);
++        if (cmd >= 0x20u && cmd <= 0x3Fu) CHECK(want == 2);
++        else if (cmd >= 0x40u && cmd <= 0x5Fu) CHECK(want == 1);
++        else CHECK(want == 0);
++    }
 +}
 +
 +static void test_select_rows(void)
@@ -2171,7 +2243,12 @@ index 0000000..215167d
 +    assert 'HP_SPU_EV_LOCKLINE' in c
 +    assert 'spu_mfc_dma_class(v)' in c, 'B3 classifier not used'
 +    assert '(v & 0x40u)' not in c, 'B3 stale GET/PUT bit test still present'
++    assert 'SPU_MAYBE_UNUSED' in c, 'unused fixture wrapper not marked'
 +    assert 'hostprof_is_on()' in c
++    ctx_clean = strip_comments((ROOT / 'runtime/spu/spu_context.h').read_text())
++    assert 'const uint32_t cls = cmd & 0xE0u;' in ctx_clean, \
++        'round 2 B3: MFC class mask must be 0xE0 (keeps PUT/PUTR family)'
++    assert 'cmd & 0xF8u' not in ctx_clean, 'round 2 B3: stale 0xF8 mask'
 +    # B2: hot hooks must not call the out-of-line hostprof_enabled()
 +    for hot in ('static inline void spu_hp_channel_tick',
 +                'static inline void spu_hp_wait_sample',
@@ -2202,6 +2279,13 @@ index 0000000..215167d
 +    body = h[pos:h.index('\n}\n', pos)]
 +    assert 'hostprof_enabled' not in body and 'hostprof_is_on' not in body, \
 +        'B2: hostprof_spu_event re-checks the knob'
++    # round 2 blocker 2: teardown clears htid/pc/image_id BEFORE releasing state
++    pos = h.index('void hostprof_spu_pop')
++    body = h[pos:h.index('\n}\n', pos)]
++    assert body.index('htid, 0ul') < body.index('state, 0,'), \
++        'round 2: hostprof_spu_pop releases state before clearing htid'
++    assert body.index('image_id, 0') < body.index('state, 0,'), \
++        'round 2: hostprof_spu_pop releases state before clearing image_id'
 +    hh = (ROOT / 'runtime/diag/hostprof.h').read_text()
 +    assert 'extern int g_hostprof_on' in hh and 'hostprof_is_on' in hh
 +    j = (ROOT / 'runtime/spu/spu_job_prof.c').read_text()
