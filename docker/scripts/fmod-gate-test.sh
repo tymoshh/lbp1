@@ -1,17 +1,26 @@
 #!/usr/bin/env bash
-# Host wrapper for `make fmod-gate-test`: build and run the synthetic byte-equality
-# gate test for the opt-in FMOD plugin lift path (patch 23, PS3_FMOD_LIFT=1).
+# Host wrapper for `make fmod-gate-test`: build and run the synthetic gate
+# test for the opt-in FMOD plugin lift path (patch 34 fmodlift2, PS3_FMOD_LIFT=1).
 #
 # It uses the patched tree from `make patch-check` (same cached tree, rebuilt when
 # stale), compiles tools/fmod_gate_test.c against runtime/spu on the host with
-# ${CC:-clang} (fallback cc/gcc), and runs it in seven passes:
+# ${CC:-clang} (fallback cc/gcc) and -DSPU_LS_NO_PROBES (the shipped lifted-TU
+# configuration: proves direct LS-store invalidation survives patch 33's probe
+# compile-out), and runs it in eight passes:
 #   1 PS3_FMOD_LIFT unset          (hooks must be inert)
 #   2 PS3_FMOD_LIFT=0              (must be off, like every other knob)
-#   3 PS3_FMOD_LIFT=1              (the gate decisions)
+#   3 PS3_FMOD_LIFT=1              (content-signature registration at any base,
+#                                    full-segment gate, partial/PUT/LS invalidation,
+#                                    content-resolved overlaps, per-context
+#                                    no-serve/no-poison, real spu_ls_write128 /
+#                                    spu_ls_write32 direct stores incl. unaligned
+#                                    range-boundary straddle; patch 34 round-2 B1)
 #   4 + PS3_FMOD_LIFT_ONLY=65      (the allowlist: only the listed image is served)
 #   5 + PS3_FMOD_LIFT_MAX=1        (the cap: at most one lifted dispatch)
-#   6 + PS3_FMOD_LIFT_CONFIRM=0    (the confirmed-base rule can be turned off)
+#   6 + PS3_FMOD_LIFT_CONFIRM=0    (content scan without a confirming GET)
 #   7 + PS3_FMOD_LIFT_HEARTBEAT=5  (the quiet-line interval is read once and cached)
+#   8 + PS3_FMOD_LIFT_VERIFY=1     (self-check: match passes, wrong lifted function
+#                                    disabled permanently + mismatch counter)
 # No Docker, no game data, no game run.
 #
 # Only spu_workload_fingerprint() and the gate itself are exercised, so the link
@@ -47,9 +56,9 @@ test_src="$ROOT_DIR/tools/fmod_gate_test.c"
 if [ "${LBP_DRY_RUN:-0}" = "1" ]; then
   echo "DRY RUN: make fmod-gate-test would:"
   echo "  1. build/refresh the patched tree via patchstack_build_tree (out/patch-check/)"
-  echo "  2. $CC_BIN -std=gnu11 -Wall -Wextra -I include -I runtime/spu tools/fmod_gate_test.c \\"
+  echo "  2. $CC_BIN -std=gnu11 -Wall -Wextra -DSPU_LS_NO_PROBES -I include -I runtime/spu tools/fmod_gate_test.c \\"
   echo "       runtime/spu/spu_fmod_lift.c runtime/spu/spu_workload.c -o out/fmod-gate-test/fmod_gate_test"
-  echo "  3. run it in seven passes: knob unset, knob 0, knob 1, +ONLY=65, +MAX=1, +CONFIRM=0, +HEARTBEAT=5"
+  echo "  3. run it in eight passes: knob unset, knob 0, knob 1, +ONLY=65, +MAX=1, +CONFIRM=0, +HEARTBEAT=5, +VERIFY=1"
   exit 0
 fi
 
@@ -76,12 +85,14 @@ mkdir -p "$out_dir"
 bin="$out_dir/fmod_gate_test"
 
 echo "==> Compiling the synthetic gate test ($CC_BIN, tree: $tree)"
-if ! "$CC_BIN" -std=gnu11 -Wall -Wextra -I "$tree/include" -I "$tree/runtime/spu" \
+if ! "$CC_BIN" -std=gnu11 -Wall -Wextra -DSPU_LS_NO_PROBES -I "$tree/include" -I "$tree/runtime/spu" \
       -I "$tree/runtime" -I "$tree/libs" \
       "$test_src" "$gate_src" "$tree/runtime/spu/spu_workload.c" -o "$bin" 2>/dev/null; then
   # Only the fingerprint is linked from spu_workload.c; the rest of that
   # translation unit's dependencies are never called, so ignore them.
-  "$CC_BIN" -std=gnu11 -Wall -Wextra -I "$tree/include" -I "$tree/runtime/spu" \
+  # -DSPU_LS_NO_PROBES mirrors the shipped lifted-TU configuration and proves
+  # the direct-LS-store invalidation hook survives patch 33's probe compile-out.
+  "$CC_BIN" -std=gnu11 -Wall -Wextra -DSPU_LS_NO_PROBES -I "$tree/include" -I "$tree/runtime/spu" \
       -I "$tree/runtime" -I "$tree/libs" \
       "$test_src" "$gate_src" "$tree/runtime/spu/spu_workload.c" \
       -Wl,--unresolved-symbols=ignore-all -o "$bin" || {
@@ -99,5 +110,6 @@ PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_ONLY=65 "$bin" || rc=1   # pass 4: the allowlist
 PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_MAX=1 "$bin" || rc=1      # pass 5: the lifted-dispatch cap
 PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_CONFIRM=0 "$bin" || rc=1  # pass 6: confirmed-base rule off
 PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_HEARTBEAT=5 "$bin" || rc=1 # pass 7: heartbeat knob parsed
+PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_VERIFY=1 "$bin" || rc=1    # pass 8: self-check match/mismatch
 [ "$rc" = 0 ] || echo "fmod-gate-test: FAIL" >&2
 exit "$rc"

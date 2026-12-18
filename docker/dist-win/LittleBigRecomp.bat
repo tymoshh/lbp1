@@ -107,6 +107,27 @@ rem   LS probes/stepcap force the legacy loop.
 rem   Set to 0 (or any value starting with 0, or empty) before launching to
 rem   compare against the legacy interpreter.
 if not defined PS3_SPU_INTERP_FAST set "PS3_SPU_INTERP_FAST=1"
+rem PS3_FMOD_LIFT / PS3_FMOD_LIFT_VERIFY: opt-in FMOD DSP plugin lift
+rem   (ps3recomp-lbp-fmodlift2, patch 34). DEFAULT OFF in this launcher (the
+rem   runtime default is also OFF): the lift has not yet been demonstrated on
+rem   a real Windows audio run, so it ships disabled. Uncomment the two lines
+rem   below to opt in. Every plugin is lifted once at natural ELF addresses
+rem   with base-relative LS constants and is served at ANY runtime LS base
+rem   only after an MFC GET whose bytes match the plugin content signature and
+rem   full executable-segment hash; the gate is re-checked after every
+rem   overlapping GET/PUT/atomic/direct LS store. Per-context ownership means
+rem   one context cannot be served another's plugin or poison its verdict.
+rem   PS3_FMOD_LIFT_VERIFY=64 self-checks the first 64 invocations of every
+rem   lifted entry: the interpreter (legacy and fast) runs the real context
+rem   and the lifted function runs on a side-effect-isolated copy of the
+rem   context+LS; MFC commands/PUT bytes, channel state, GPRs, LS and
+rem   pc/status/stop_code are compared; any mismatch (including the abort-path
+rem   pc/stop_code divergence) permanently disables that plugin and logs
+rem   "[FMODLIFT] MISMATCH ...". The check covers tested entries/contexts
+rem   only and later invocations are trusted; keep it off for production until
+rem   a real Windows audio run validates it.
+rem set PS3_FMOD_LIFT=1
+rem set PS3_FMOD_LIFT_VERIFY=64
 rem LBP runs single-player as a local network session over loopback sockets.
 if not defined PS3_NET_SOCKETS set "PS3_NET_SOCKETS=1"
 

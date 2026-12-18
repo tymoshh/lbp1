@@ -87,6 +87,9 @@ patchstack_patch_targets() {
 # patchstack_verify_sentinels <ps3-tree-dir>: assert markers that only the
 # FULL patch stack can produce, so a silent no-op apply can never pass.
 # Prints one SENTINEL FAIL line per missing marker; returns non-zero if any.
+# Slot 34 is tools/test_spu_fmod_lift.py + tools/test_spu_ls_writers.py plus
+# the spu_fmod_lift.c/context/interp/lifter patterns below (after the patch 32
+# spumon / 33 lsnoprobe ones).
 patchstack_verify_sentinels() {
   local base="$1" fail=0 f fpath pat
   for f in libs/video/rsx_shader_cache.c \
@@ -101,6 +104,8 @@ patchstack_verify_sentinels() {
            tools/test_pmwait.py \
            tools/test_spumon.py \
            tools/test_spu_simd.py \
+           tools/test_spu_fmod_lift.py \
+           tools/test_spu_ls_writers.py \
            tools/test_spufast.py \
            runtime/spu/tests/test_spufast.c \
            tools/test_spu_fp_simd.py \
@@ -169,7 +174,18 @@ patchstack_verify_sentinels() {
              "mfc_cache:runtime/spu/spu_context.h" \
              "spu_drain_flags_init:runtime/spu/spu_drain.c" \
              "g_spu_stack_reset_on:runtime/spu/spu_channels.c" \
-             "hostprof_is_on:runtime/spu/spu_context.h"; do
+             "hostprof_is_on:runtime/spu/spu_context.h" \
+             "spu_fmod_signature_fp:runtime/spu/spu_fmod_lift.c" \
+             "PS3_FMOD_LIFT_VERIFY:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_dispatch:runtime/spu/spu_channels.c" \
+             "spu_interp_run_until_budget:runtime/spu/spu_interp.h" \
+             "ls_base:runtime/spu/spu_context.h" \
+             "spu_fmod_note_ls_write:runtime/spu/spu_context.h" \
+             "spu_fmod_ls_dirty:runtime/spu/spu_context.h" \
+             "g_spu_interp_shadow_mode:runtime/spu/spu_interp.h" \
+             "spu_fmod_halt_assert:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_halt_assert:tools/spu_lifter.py" \
+             "plugin_base_rel:tools/spu_lifter.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-fmodlift2.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -425,11 +425,41 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufast.patch"
 # Header-inline only: no lifted-output change, no compile-flag change (the
 # lifted SPU TUs already get -msse4.1 from slot 31 spusimd), so NOT in
 # PATCH_HASH or VK_PATCH_HASH and the lift cache stays valid. Slot 36,
-# applied after slot 35 spufast. Patch 34 fmodlift2 (in review) will apply
-# after 35 and before or after 36; order against 34 is irrelevant because
-# patch 36 touches only runtime/spu/spu_helpers.h + new tests (disjoint).
+# applied after slot 35 spufast. Patch 34 fmodlift2 applies after 36 (authoritative order 33 -> 35 ->
+# 36 -> 34); order is disjoint because patch 36 touches only
+# runtime/spu/spu_helpers.h + new tests.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp.patch"
-
+# SLOT 34: ps3recomp-lbp-fmodlift2 -- corrected FMOD DSP plugin lift
+# (APPLY ORDER: after slot 36 spufp; patch numbers are labels, apply order is
+# 33 lsnoprobe -> 35 spufast -> 36 spufp -> 34 fmodlift2; 34 is rebased on 35's
+# context/drain; slot 36 only touches spu_helpers.h + its own tests, so no
+# source overlap) (replaces
+# the body of patch 23's spu_fmod_lift.c/.h): natural-base base-relative lift
+# (spu_lifter.py --plugin-base-rel + ctx->ls_base; plugin-only heqi halt
+# helper for pc/stop_code parity, main lifted tree unchanged), content-signature
+# registration at any runtime base in the CALLING CONTEXT's own instance
+# table (per-context ownership/token, no cross-context serve/poison),
+# full-executable-segment gate with GET/PUT/atomic/direct-LS invalidation and
+# a central spu_fmod_ls_dirty(ctx,lsa,len) span guard covering direct stores,
+# LV2 write_ls/image loads/group start, policy KBE32/PM image, jobdrain and
+# thread/image copies (packed global range guard + page mask/generation; hook
+# outside SPU_LS_NO_PROBES; unaligned straddles caught), content-resolved
+# overlapping instances, gated spu_drain_call resume, and PS3_FMOD_LIFT_VERIFY
+# self-check on a side-effect-isolated context+LS shadow copy (first N
+# invocations per entry, MFC command/PUT-byte/channel/GPR/LS/pc/status/stop_code
+# compare; TLS shadow interpreter mode suppresses event/global/trace/HLE/
+# profiler/print side effects; no 64-hop cap, budget exhaustion is inconclusive
+# and refunds the verify slot; any real mismatch including abort-path pc/
+# stop_code disables that plugin).
+# Runtime/tool patch, off by default (PS3_FMOD_LIFT=1). The Windows launcher
+# also ships it OFF (commented rem set lines) until a real Windows audio run
+# demonstrates it; PS3_FMOD_LIFT_VERIFY=64 is the suggested opt-in for a
+# developer test. Not in the lift PATCH_HASH; not in VK_PATCH_HASH either (all
+# backends), following patch 23. The generated plugin sources come from the
+# lift step (tools/lbp_fmod_lift.sh), not the main relift; a developer
+# LBP_DIST_REUSE=1 tree from before this patch must relift (registration and
+# halt-helper ABI changed).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift2.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \
@@ -516,13 +546,22 @@ if [ "$need_lift" = "1" ]; then
   for f in src/recomp/ppu_recomp_table.cpp src/gen/ppu_hle_nids.cpp src/spu_gen/spu_workloads.c; do
     [ -s "$LIFT_STAGE/$f" ] || die "lift did not produce $f (see $OUT_STAGE/lift.log; stage kept at $LIFT_STAGE)"
   done
-  # Scripted FMOD plugin lift step: re-lift each plugin at the runtime LS base recorded
-  # in tools/lbp_fmod_bases.py and emit src/spu_gen/fmod_register.c (base + gate hash).
-  # No game bytes in the repo; nothing here is reached unless PS3_FMOD_LIFT=1.
+  # Scripted FMOD plugin lift step: lift each plugin at its NATURAL ELF
+  # addresses with base-relative LS constants and emit src/spu_gen/fmod_register.c
+  # (content signature + full executable-segment gate hash; runtime base comes
+  # from the MFC GET at load time). No game bytes in the repo; nothing here is
+  # reached unless PS3_FMOD_LIFT=1.
+  set +e
   (
     cd "$LIFT_STAGE"
     PYTHON="${PYTHON:-python3}" sh "$WORK/tools/lbp_fmod_lift.sh" "$WORK/tools/lbp_fmod_bases.py"
-  ) 2>&1 | tee -a "$OUT_STAGE/lift.log" || echo "WARNING: lbp_fmod_lift.sh failed (see $OUT_STAGE/lift.log)" >&2
+  ) 2>&1 | tee -a "$OUT_STAGE/lift.log"
+  fmod_lift_rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$fmod_lift_rc" -ne 0 ]; then
+    tail -30 "$OUT_STAGE/lift.log" >&2 || true
+    die "lbp_fmod_lift.sh failed (exit $fmod_lift_rc); see $OUT_STAGE/lift.log (host: out/dist-win-work/lift.log)"
+  fi
   grep -E "relift_spu: WARNING|WARNING:" "$OUT_STAGE/lift.log" | sed 's/^/LIFT WARNING: /' >&2 || true
   mv "$LIFT_STAGE/src/recomp" "$LIFT_OUT/recomp"
   mv "$LIFT_STAGE/src/gen" "$LIFT_OUT/gen"
