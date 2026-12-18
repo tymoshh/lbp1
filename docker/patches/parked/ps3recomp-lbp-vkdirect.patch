@@ -1,0 +1,1369 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 46e4413..4d12f74 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -562,6 +562,31 @@ if(PS3RECOMP_BUILD_TESTS)
+         target_compile_definitions(test_rsx_bisect PRIVATE _CRT_SECURE_NO_WARNINGS)
+     endif()
+     add_test(NAME rsx_bisect COMMAND test_rsx_bisect)
++    # PS3RECOMP_VK_DIRECT: the engine's one draw record must carry what the eleven
++    # per-slot calls carried. GPU-free: a stub backend canonicalises the values it is
++    # given either way, and tools/test_vk_direct_record.py runs the same method stream
++    # in both modes and compares the dumps. Needs no GPU and no vulkan.h.
++    add_executable(test_vk_direct_record
++        libs/video/tests/test_vk_direct_record.c
++        libs/video/rsx_draw_engine.c
++        libs/video/rsx_shader_key.c
++        libs/video/rsx_bisect.c
++        libs/video/rsx_dispatch.c
++        libs/video/rsx_vertex_compact.c
++        libs/video/rsx_texture_layout.c
++        libs/video/rsx_vp_decompiler.c
++        libs/video/rsx_fp_decompiler.c
++        runtime/ps3_log.c
++    )
++    target_include_directories(test_vk_direct_record PRIVATE
++        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
++        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests"
++        "${CMAKE_CURRENT_SOURCE_DIR}/include"
++    )
++    if(MSVC OR WIN32)
++        target_compile_definitions(test_vk_direct_record PRIVATE _CRT_SECURE_NO_WARNINGS)
++    endif()
++    add_test(NAME vk_direct_record COMMAND test_vk_direct_record)
+     # Windows Vulkan backend smoke: drives the same cellGcm -> RSX -> backend
+     # bridge as runtime/host/host_posix.c --draw with no POSIX/SDL deps. Built
+     # only when the Vulkan backend is the one compiled into the runtime.
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index c110a76..198e602 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -43,6 +43,33 @@ static int eng_perf_on(void)
+     return eng_perf_env;
+ }
+ 
++/* PS3RECOMP_VK_DIRECT=1 (ps3recomp-lbp-vkdirect.patch): hand the draw over as one
++ * record instead of eleven per-slot copies. Off by default; unset, every draw takes
++ * the old path and the command stream is what it always was. Parsed once, like every
++ * other knob here, so with the var unset this is one cached int test per draw.
++ *
++ * The honest size of this: a measured indirect call costs about as much as a direct
++ * one (see docs/VULKAN_DIRECT_DESIGN.md), so the eleven hops are ~2.4 us per frame at
++ * LBP's draw rate. What this path actually saves is the seven staging copies into the
++ * backend's mirror state. It is a data-flow change, not a speed fix, and it is kept
++ * behind the knob so the two paths can be A/B'd against the same binary.
++ *
++ * No lock is taken here. The record is caller-stack memory, and the only graphics
++ * mutex (s_gcm_fifo_lock, cellGcmSys.c:1743) is held by the FIFO walker around the
++ * whole drain, so neither path changes lock order.
++ */
++static int eng_direct_env = -1;
++static int eng_direct_on(void)
++{
++    if (eng_direct_env < 0) {
++        const char* e = getenv("PS3RECOMP_VK_DIRECT");
++        eng_direct_env = (e && e[0] && e[0] != '0') ? 1 : 0;
++        if (eng_direct_env)
++            fprintf(stderr, "[rsx engine][DIRECT] per-draw path: one record + one emit\n");
++    }
++    return eng_direct_env;
++}
++
+ static double eng_now_ms(void)
+ {
+ #ifdef _WIN32
+@@ -2726,21 +2753,14 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ 
+     u32 handles[RSX_BE_MAX_COLOR_TARGETS];
+     for (u32 i = 0; i < n_targets; i++) handles[i] = g.surfaces[targets[i]].handle;
+-    g.be->bind_targets(g.be->user, handles, n_targets, depth_handle);
+-    g.be->bind_pipeline(g.be->user, pipeline);
+-    g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
+-    g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
+-    g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
+-    g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
+-    g.be->set_viewport(g.be->user, 0.0f, 0.0f, W, H);
+ 
+     /* The guest scissor intersected with the surface. The nv40 reset is a
+      * full 4096x4096 window and a never-written register reads 0 here, which
+      * the w == 0 test treats as no scissor, so only a real game scissor
+      * narrows anything (rsx_live_draw.c:6180-6197). */
++    u32 sx = 0, sy = 0;
++    u32 sw = g.surfaces[target].w, sh = g.surfaces[target].h;
+     {
+-        u32 sx = 0, sy = 0;
+-        u32 sw = g.surfaces[target].w, sh = g.surfaces[target].h;
+         const u32 h = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
+         const u32 v = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
+         /* The scissor is in pixels: scale it to the sample grid. */
+@@ -2755,20 +2775,17 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             sw = right > sx ? right - sx : 0;
+             sh = bottom > sy ? bottom - sy : 0;
+         }
+-        g.be->set_scissor(g.be->user, sx, sy, sw, sh);
+     }
+     /* Dynamic, and deliberately outside the pipeline key. */
+-    g.be->set_stencil_ref(g.be->user,
+-                          rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF) & 0xFFu);
++    const u32 stencil_ref = rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF) & 0xFFu;
+     /* The bounds too: a deferred renderer moves them between its light and
+      * sky passes without changing anything else. Raw floats, as written. */
+-    if (g.be->set_depth_bounds) {
++    float fmin = 0.0f, fmax = 1.0f;
++    {
+         const u32 lo = rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_MIN);
+         const u32 hi = rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_MAX);
+-        float fmin, fmax;
+         memcpy(&fmin, &lo, sizeof fmin);
+         memcpy(&fmax, &hi, sizeof fmax);
+-        g.be->set_depth_bounds(g.be->user, fmin, fmax);
+     }
+ 
+     const u32 uploaded = indexed ? dc.n_verts : n_draw;
+@@ -2778,8 +2795,52 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         s_eperf.vertex_bytes += (u64)uploaded * layout.stride;
+         if (indexed) s_eperf.index_bytes += (u64)n_draw * 4u;
+     }
+-    g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
+-               indexed ? g.indices : NULL, indexed ? n_draw : 0);
++
++    if (eng_direct_on() && g.be->emit) {
++        /* One record, one call. The same values the eleven calls below carry, in
++         * the same meaning; the backend reads them instead of copying them into
++         * its mirror state. The pointers are the engine's own buffers and live
++         * only for the duration of the call. */
++        rsx_draw_record rec;
++        memset(&rec, 0, sizeof rec);
++        for (u32 i = 0; i < n_targets; i++) rec.rt[i] = handles[i];
++        rec.n_rt = n_targets;
++        rec.depth = depth_handle;
++        rec.pipeline = pipeline;
++        rec.vs_cb = g.vp_cb; rec.vs_bytes = ENG_VP_CB_BYTES;
++        rec.ps_cb = g.fp_cb; rec.ps_bytes = fp_bytes;
++        rec.tex = textures; rec.samp = samplers; rec.tex_mask = tex_mask;
++        rec.vtex = vtextures; rec.vsamp = vsamplers; rec.vtex_mask = vtex_mask;
++        rec.vp[0] = 0.0f; rec.vp[1] = 0.0f; rec.vp[2] = W; rec.vp[3] = H; rec.have_vp = 1;
++        rec.sc[0] = sx; rec.sc[1] = sy; rec.sc[2] = sw; rec.sc[3] = sh; rec.have_sc = 1;
++        rec.stencil_ref = stencil_ref;
++        rec.depth_bounds[0] = fmin; rec.depth_bounds[1] = fmax;
++        rec.topology = topology;
++        rec.vertices = dc.verts; rec.vertex_count = uploaded; rec.stride = layout.stride;
++        rec.indices = indexed ? g.indices : NULL; rec.index_count = indexed ? n_draw : 0;
++        /* The one slot kept as a call: its only effect is the backend's one-time
++         * "vertex textures not supported" warning, and dropping the call would drop
++         * the diagnostic. It is called only when a vertex unit is actually bound,
++         * which is exactly when the warning would have fired on the old path. */
++        if (vtex_mask && g.be->bind_vertex_textures)
++            g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
++        g.be->emit(g.be->user, &rec);
++    } else {
++        g.be->bind_targets(g.be->user, handles, n_targets, depth_handle);
++        g.be->bind_pipeline(g.be->user, pipeline);
++        g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
++        g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
++        g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
++        g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
++        g.be->set_viewport(g.be->user, 0.0f, 0.0f, W, H);
++        g.be->set_scissor(g.be->user, sx, sy, sw, sh);
++        g.be->set_stencil_ref(g.be->user, stencil_ref);
++        /* A backend with no depth-bounds slot never saw these; the record always
++         * carries them, which is the same for any backend that implements the slot. */
++        if (g.be->set_depth_bounds) g.be->set_depth_bounds(g.be->user, fmin, fmax);
++        g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
++                   indexed ? g.indices : NULL, indexed ? n_draw : 0);
++    }
+     /* Counted only when the draw ran the guest's OWN programs, which is what
+      * the test hook means: a draw through the built-in pair is a draw, not
+      * evidence that the decompile-translate-compile path worked. */
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 32f7825..6846199 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -108,6 +108,55 @@ typedef struct rsx_be_render_state {
+ 
+ /* ---- the backend interface ---------------------------------------------- */
+ 
++/* One draw, as the engine decided it. (PS3RECOMP_VK_DIRECT=1; see
++ * docs/VULKAN_DIRECT_DESIGN.md.)
++ *
++ * The engine already computes every value a backend needs for a draw: the
++ * targets, the pipeline, the two constant blocks, the 16 texture units, the
++ * viewport, the scissor, the stencil reference, the depth bounds and the
++ * geometry. The default path hands them over one slot at a time (the seven
++ * binding and four state setters each copy a piece into the backend's own
++ * mirror state, then draw uses the mirror). With the knob on, the engine passes
++ * one record and the backend reads it directly, so the mirror and the copies go
++ * away.
++ *
++ * This is a data-flow change only: the same values, in the same order, so the
++ * command stream a backend records is identical. Nothing here is a behaviour
++ * change, and no backend may decide to skip a command because a value looks
++ * redundant - that is a separate change with its own proof.
++ *
++ * The pointers are only valid for the duration of the emit call: the engine's
++ * constant blocks are its own buffers, and the geometry is the fetch result.
++ * A backend must consume them inside the call and must not keep them.
++ */
++typedef struct rsx_draw_record {
++    u32  rt[RSX_BE_MAX_COLOR_TARGETS];   /* was bind_targets */
++    u32  n_rt;
++    u32  depth;
++
++    u32  pipeline;                        /* was bind_pipeline */
++    const void* vs_cb; u32 vs_bytes;      /* was bind_vs_constants */
++    const void* ps_cb; u32 ps_bytes;      /* was bind_ps_constants */
++
++    const u32* tex;                       /* was bind_textures */
++    const rsx_be_sampler_desc* samp;
++    u32  tex_mask;
++    const u32* vtex;                      /* was bind_vertex_textures: the Vulkan
++                                          * backend does not support vertex textures,
++                                          * so these are carried for equality only */
++    const rsx_be_sampler_desc* vsamp;
++    u32  vtex_mask;
++
++    float vp[4]; int have_vp;             /* was set_viewport */
++    u32  sc[4];   int have_sc;            /* was set_scissor */
++    u32  stencil_ref;                     /* was set_stencil_ref */
++    float depth_bounds[2];                /* was set_depth_bounds, raw guest floats */
++
++    rsx_topology topology;                /* was draw */
++    const void* vertices; u32 vertex_count, stride;
++    const u32* indices; u32 index_count;
++} rsx_draw_record;
++
+ #define RSX_BE_HAS_COLOR_SNAPSHOT 1
+ typedef struct rsx_draw_backend {
+     void* user;
+@@ -212,6 +261,15 @@ typedef struct rsx_draw_backend {
+                  u32 vertex_count, u32 stride, const u32* indices,
+                  u32 index_count);
+ 
++    /* PS3RECOMP_VK_DIRECT=1: one draw in one call, the record above instead of
++     * the eleven copies. Unused when the knob is off (the default), so the old
++     * path is byte-for-byte what it was. A backend that implements it must
++     * record exactly what the eleven slots would have recorded for the same
++     * record; it may not skip a command because a value looks unchanged.
++     * The engine has no GPU in its own fixtures, so this slot is also where the
++     * record can be observed without a backend (see tests/test_vk_direct_record.c). */
++    void (*emit)(void* user, const rsx_draw_record* rec);
++
+     /* Clears, which are ordered against draws rather than folded into a pass:
+      * a title draws the world, clears depth, and draws the weapon over it. */
+     void (*clear_color)(void* user, u32 surface, const float rgba[4]);
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 780062d..2726086 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -2884,9 +2884,17 @@ static struct {
+ static void vk_eng_drop_framebuffers(void);
+ static void vk_eng2_shutdown(void* user);
+ 
+-static struct {
+-    u32 rt[RSX_BE_MAX_COLOR_TARGETS], nrt, depth;
+-} s_eng_bound;
++/* PS3RECOMP_VK_DIRECT=1 (ps3recomp-lbp-vkdirect.patch): the state one draw needs is
++ * one record now. With the knob off the engine fills s_rec through the same eleven slots
++ * as before; with it on the engine hands its own record to vk_eng_emit() and nothing is
++ * copied. Every draw in this file reads a record, so there is one draw implementation
++ * and no second copy of the state.
++ *
++ * The pipeline/pool/framebuffer caches stay in s_e2; the per-draw state that used to
++ * live there moved here. vk_eng_pipeline_release() still clears the mirror's pipeline
++ * field: on the mirror path that is what stops a later draw using a destroyed pipeline,
++ * and on the record path the same protection comes from P->used. */
++static rsx_draw_record s_rec;
+ 
+ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
+ {
+@@ -3061,7 +3069,7 @@ static int vk_eng_init(void* user, u32 width, u32 height)
+ {
+     (void)user; (void)width; (void)height;
+     memset(s_eobj, 0, sizeof s_eobj);
+-    memset(&s_eng_bound, 0, sizeof s_eng_bound);
++    memset(&s_rec, 0, sizeof s_rec);
+     return s_vk.device ? 0 : -1;
+ }
+ 
+@@ -3180,12 +3188,14 @@ static u32 vk_eng_depth_target_create(void* user, u32 w, u32 h)
+ 
+ static void vk_eng_bind_targets(void* user, const u32* surfaces, u32 count, u32 depth)
+ {
++    /* Mirror path only (knob off): with the knob on the engine's record already
++     * carries the targets, so nothing is copied here. */
+     (void)user;
+     if (count > RSX_BE_MAX_COLOR_TARGETS) count = RSX_BE_MAX_COLOR_TARGETS;
+     for (u32 i = 0; i < RSX_BE_MAX_COLOR_TARGETS; i++)
+-        s_eng_bound.rt[i] = (i < count && surfaces) ? surfaces[i] : 0;
+-    s_eng_bound.nrt = count;
+-    s_eng_bound.depth = depth;
++        s_rec.rt[i] = (i < count && surfaces) ? surfaces[i] : 0;
++    s_rec.n_rt = count;
++    s_rec.depth = depth;
+ }
+ 
+ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
+@@ -4219,16 +4229,9 @@ static struct {
+     u32          fb_count;
+     vk_image     scratch_depth;                          /* when no zeta is bound */
+     u32          scratch_w, scratch_h;
+-    u32          pipeline;
+-    u32          vs_bytes, ps_bytes;
+-    u32          tex[RSX_BE_MAX_TEXTURES];
+-    rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
+-    u32          tex_mask;
+-    float        vp[4];
+-    u32          sc[4];
+-    int          have_vp, have_sc;
+-    u32          stencil_ref;
+-    float        depth_bounds[2];     /* min, max for the next draw */
++    /* The per-draw state (targets, pipeline, constants, texture units, viewport,
++     * scissor, stencil ref, depth bounds) is the record: see s_rec above. What is
++     * left here is caches and the unbatched path's own index staging. */
+     vk_buffer    indices;
+     u32          warned;
+     /* The split set layout (vk_eng_split_layout) and its one set, made the
+@@ -4517,7 +4520,7 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
+     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+     if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+     memset(P, 0, sizeof *P);
+-    if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
++    if (s_rec.pipeline == pipeline) s_rec.pipeline = 0;
+ }
+ 
+ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+@@ -4630,7 +4633,7 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+     return P->variant[topo_idx];
+ }
+ 
+-static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pipeline = pipeline; }
++static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_rec.pipeline = pipeline; }
+ 
+ static void vk_eng2_shutdown(void* user)
+ {
+@@ -4650,25 +4653,44 @@ static void vk_eng2_shutdown(void* user)
+     s_esamp_count = 0;
+ }
+ 
+-/* Constants go straight into the shared UBO: vertex at 0, pixel at ps_off.
+- * Every operation is waited on, so overwriting per draw is safe. */
++/* The two constant blocks as a draw uses them: clamped to what the shared UBO has room
++ * for, with the one-time warning kept. Used by both paths, so a block bigger than the
++ * UBO has room for behaves the same whichever way the draw arrived. */
++static u32 vk_cb_range(u32 bytes, u32 cap, u32 warnbit, const char* what)
++{
++    if (!bytes) return 0;
++    if (bytes > cap) {
++        bytes = cap;
++        if (!(s_e2.warned & warnbit)) { VK_LOG("engine: %s constants truncated\n", what); s_e2.warned |= warnbit; }
++    }
++    return bytes;
++}
++
++/* Constants go straight into the shared UBO: vertex at 0, pixel at ps_off. Every
++ * operation is waited on, so overwriting per draw is safe. One helper, called once per
++ * draw from the draw entry, for both paths. */
++static void vk_put_constants(const void* data, u32 bytes, VkDeviceSize off,
++                             u32 cap, u32 warnbit, const char* what)
++{
++    if (!s_g.on || !data) return;
++    bytes = vk_cb_range(bytes, cap, warnbit, what);
++    memcpy((u8*)s_g.ubo.ptr + off, data, bytes);
++}
++
++/* Knob off: the bind slots. They now only record what the engine handed over, and the
++ * draw entry does the single copy the record path uses too. An empty or NULL block
++ * still records 0, exactly as before, so the descriptor length stays 16 for it. */
+ static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
+ {
+     (void)user;
+-    if (!s_g.on || !data) { s_e2.vs_bytes = 0; return; }
+-    const u32 cap = (u32)s_g.ps_off;
+-    if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
+-    memcpy(s_g.ubo.ptr, data, bytes);
+-    s_e2.vs_bytes = bytes;
++    if (!s_g.on || !data) { s_rec.vs_cb = NULL; s_rec.vs_bytes = 0; return; }
++    s_rec.vs_cb = data; s_rec.vs_bytes = bytes;
+ }
+ static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
+ {
+     (void)user;
+-    if (!s_g.on || !data) { s_e2.ps_bytes = 0; return; }
+-    const u32 cap = (u32)(s_g.ubo.size - s_g.ps_off);
+-    if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 4u)) { VK_LOG("engine: PS constants truncated\n"); s_e2.warned |= 4u; } }
+-    memcpy((u8*)s_g.ubo.ptr + s_g.ps_off, data, bytes);
+-    s_e2.ps_bytes = bytes;
++    if (!s_g.on || !data) { s_rec.ps_cb = NULL; s_rec.ps_bytes = 0; return; }
++    s_rec.ps_cb = data; s_rec.ps_bytes = bytes;
+ }
+ static void vk_eng_bind_textures(void* user, const u32* textures,
+                                  const rsx_be_sampler_desc* samplers, u32 mask)
+@@ -4676,28 +4698,30 @@ static void vk_eng_bind_textures(void* user, const u32* textures,
+     (void)user;
+     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+         const int on = (mask >> u) & 1u;
+-        s_e2.tex[u] = on ? textures[u] : 0;
+-        if (on && samplers) s_e2.samp[u] = samplers[u];
++        s_rec.tex[u] = on ? textures[u] : 0;
++        if (on && samplers) s_rec.samp[u] = samplers[u];
+     }
+-    s_e2.tex_mask = mask;
++    s_rec.tex_mask = mask;
+ }
+ static void vk_eng_bind_vertex_textures(void* user, const u32* textures,
+                                         const rsx_be_sampler_desc* samplers, u32 mask)
+ {
++    /* Still a no-op for the command stream: this backend has no vertex textures. The
++     * record path carries the values for equality, and the one-time warning stays. */
+     (void)user; (void)textures; (void)samplers;
+     if (mask && !(s_e2.warned & 8u)) { VK_LOG("engine: vertex textures not supported yet\n"); s_e2.warned |= 8u; }
+ }
+ static void vk_eng_set_viewport(void* user, float x, float y, float w, float h)
+ {
+     (void)user;
+-    s_e2.vp[0] = x; s_e2.vp[1] = y; s_e2.vp[2] = w; s_e2.vp[3] = h; s_e2.have_vp = 1;
++    s_rec.vp[0] = x; s_rec.vp[1] = y; s_rec.vp[2] = w; s_rec.vp[3] = h; s_rec.have_vp = 1;
+ }
+ static void vk_eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
+ {
+     (void)user;
+-    s_e2.sc[0] = x; s_e2.sc[1] = y; s_e2.sc[2] = w; s_e2.sc[3] = h; s_e2.have_sc = 1;
++    s_rec.sc[0] = x; s_rec.sc[1] = y; s_rec.sc[2] = w; s_rec.sc[3] = h; s_rec.have_sc = 1;
+ }
+-static void vk_eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_e2.stencil_ref = ref; }
++static void vk_eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_rec.stencil_ref = ref; }
+ 
+ /* Vulkan wants the bounds inside [0, 1] without VK_EXT_depth_range_unrestricted;
+  * a NaN clamps to the open end so a garbage register cannot reject a draw. */
+@@ -4710,8 +4734,9 @@ static float vk_depth_bound(float v, float open)
+ static void vk_eng_set_depth_bounds(void* user, float min, float max)
+ {
+     (void)user;
+-    s_e2.depth_bounds[0] = vk_depth_bound(min, 0.0f);
+-    s_e2.depth_bounds[1] = vk_depth_bound(max, 1.0f);
++    /* Raw, exactly as the engine wrote them; the draw clamps, so both paths clamp in
++     * the same place. */
++    s_rec.depth_bounds[0] = min; s_rec.depth_bounds[1] = max;
+ }
+ 
+ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
+@@ -4829,23 +4854,27 @@ static VkImageView vk_eng_dummy_cube_view(void)
+ /* Fill the set the bound pipeline uses: the shared one (sixteen textures in
+  * one binding), or for a pipeline with cube units the split one (one binding
+  * per unit). Returns the set, or VK_NULL_HANDLE. */
+-/* Write set's bindings: the UBO ranges at vs_off / ps_off in buffer ubo. */
++/* Write set's bindings: the UBO ranges at vs_off / ps_off in buffer ubo, from the
++ * record. Reads the record, not a mirror, so both paths write the same bytes. */
+ static void vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescriptorSet set, VkBuffer ubo,
+-                                        VkDeviceSize vs_off, VkDeviceSize ps_off)
++                                        VkDeviceSize vs_off, VkDeviceSize ps_off,
++                                        const rsx_draw_record* rec)
+ {
+     const int split = P->cube_mask != 0;
+     const VkImageView dummy_cube = split ? vk_eng_dummy_cube_view() : VK_NULL_HANDLE;
+     if (split && !dummy_cube) return;
++    const u32 vs_bytes = vk_cb_range(rec->vs_bytes, (u32)s_g.ps_off, 2u, "VS");
++    const u32 ps_bytes = vk_cb_range(rec->ps_bytes, (u32)(s_g.ubo.size - s_g.ps_off), 4u, "PS");
+     VkDescriptorBufferInfo bi[2] = {
+-        { ubo, vs_off, s_e2.vs_bytes ? s_e2.vs_bytes : 16u },
+-        { ubo, ps_off, s_e2.ps_bytes ? s_e2.ps_bytes : 16u },
++        { ubo, vs_off, vs_bytes ? vs_bytes : 16u },
++        { ubo, ps_off, ps_bytes ? ps_bytes : 16u },
+     };
+     VkDescriptorImageInfo ii[RSX_MAX_TEXTURES], si[RSX_MAX_TEXTURES];
+     for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
+         const int cube = (P->cube_mask >> u) & 1u;
+-        VkImageView v = ((s_e2.tex_mask >> u) & 1u) ? vk_eng_sample_view(s_e2.tex[u], cube)
++        VkImageView v = ((rec->tex_mask >> u) & 1u) ? vk_eng_sample_view(rec->tex[u], cube)
+                                                      : VK_NULL_HANDLE;
+-        VkSampler smp = v ? vk_eng_sampler(&s_e2.samp[u]) : s_vk.sampler;
++        VkSampler smp = v ? vk_eng_sampler(&rec->samp[u]) : s_vk.sampler;
+         ii[u] = (VkDescriptorImageInfo){ VK_NULL_HANDLE,
+                                          v ? v : (cube ? dummy_cube : s_vk.dummy.view),
+                                          VK_IMAGE_LAYOUT_GENERAL };
+@@ -4875,13 +4904,13 @@ static void vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescriptorSet se
+     pvkUpdateDescriptorSets(s_vk.device, n, w, 0, NULL);
+ }
+ 
+-static VkDescriptorSet vk_eng_write_descriptors(const vk_eng_pipe* P)
++static VkDescriptorSet vk_eng_write_descriptors(const vk_eng_pipe* P, const rsx_draw_record* rec)
+ {
+     const int split = P->cube_mask != 0;
+     const VkDescriptorSet set = split ? s_e2.split_set : s_g.set;
+     if (!set) return VK_NULL_HANDLE;
+     if (split && !vk_eng_dummy_cube_view()) return VK_NULL_HANDLE;
+-    vk_eng_write_descriptors_to(P, set, s_g.ubo.buf, 0, s_g.ps_off);
++    vk_eng_write_descriptors_to(P, set, s_g.ubo.buf, 0, s_g.ps_off, rec);
+     return set;
+ }
+ 
+@@ -4956,8 +4985,8 @@ static VkDescriptorSet vk_bat_alloc_set(int split)
+  * barrier so every earlier batched upload, clear and draw is ordered first.
+  * Returns 0 when recorded; -1 when it was NOT recorded and nothing was
+  * changed in the batch, so the caller must run the unbatched path. */
+-static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPass rp,
+-                               VkFramebuffer fb, u32 n, u32 w, u32 h,
++static int vk_eng_draw_batched(const rsx_draw_record* rec, const vk_eng_pipe* P, VkPipeline pipe,
++                               VkRenderPass rp, VkFramebuffer fb, u32 n, u32 w, u32 h,
+                                const void* vertices, u32 vertex_count, u32 stride,
+                                const u32* indices, u32 index_count)
+ {
+@@ -4966,10 +4995,13 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     const VkDeviceSize ibytes = indexed ? (VkDeviceSize)index_count * 4u : 0;
+     const int split = P->cube_mask != 0;
+     /* The bound constants, copied into this draw's UBO block with the ranges
+-     * the unbatched path reads. The PS block starts at ps_rel, a multiple of
++     * the unbatched path reads: clamped by the same helper, so the ring block and
++     * the descriptor lengths agree. The PS block starts at ps_rel, a multiple of
+      * the device's minUniformBufferOffsetAlignment, after the VS block. */
+-    const VkDeviceSize vs_rng = s_e2.vs_bytes ? s_e2.vs_bytes : 16u;
+-    const VkDeviceSize ps_rng = s_e2.ps_bytes ? s_e2.ps_bytes : 16u;
++    const u32 vs_cl = vk_cb_range(rec->vs_bytes, (u32)s_g.ps_off, 2u, "VS");
++    const u32 ps_cl = vk_cb_range(rec->ps_bytes, (u32)(s_g.ubo.size - s_g.ps_off), 4u, "PS");
++    const VkDeviceSize vs_rng = vs_cl ? vs_cl : 16u;
++    const VkDeviceSize ps_rng = ps_cl ? ps_cl : 16u;
+     const VkDeviceSize ps_rel = (vs_rng + s_g.ubo_align - 1u) / s_g.ubo_align * s_g.ubo_align;
+     const VkDeviceSize ublk = ps_rel + ps_rng;
+     /* May create a texture (and flush): before any ring space is taken. */
+@@ -4997,7 +5029,7 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     const VkDeviceSize ubase = vk_bat_take(&s_bat.ucur, ublk, s_g.ubo_align);
+     memcpy((u8*)s_bat.uring.ptr + ubase, s_g.ubo.ptr, (size_t)vs_rng);
+     memcpy((u8*)s_bat.uring.ptr + ubase + ps_rel, (u8*)s_g.ubo.ptr + s_g.ps_off, (size_t)ps_rng);
+-    vk_eng_write_descriptors_to(P, set, s_bat.uring.buf, ubase, ubase + ps_rel);
++    vk_eng_write_descriptors_to(P, set, s_bat.uring.buf, ubase, ubase + ps_rel, rec);
+ 
+     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+@@ -5005,20 +5037,20 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     pvkCmdPipelineBarrier(s_vk.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+     for (u32 i = 0; i < n; i++)
+-        vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++        vk_barrier_image(s_eobj[rec->rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                   .renderPass = rp, .framebuffer = fb,
+                                   .renderArea = { { 0, 0 }, { w, h } } };
+     pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+     pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+     VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+-    if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
+-        vp.x = s_e2.vp[0]; vp.y = s_e2.vp[1]; vp.width = s_e2.vp[2]; vp.height = s_e2.vp[3];
++    if (rec->have_vp && rec->vp[2] > 0.0f && rec->vp[3] > 0.0f) {
++        vp.x = rec->vp[0]; vp.y = rec->vp[1]; vp.width = rec->vp[2]; vp.height = rec->vp[3];
+     }
+     VkRect2D sc = { { 0, 0 }, { w, h } };
+-    if (s_e2.have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
+-        u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
+-        u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
++    if (rec->have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
++        u32 x0 = rec->sc[0] < w ? rec->sc[0] : w, y0 = rec->sc[1] < h ? rec->sc[1] : h;
++        u32 x1 = rec->sc[0] + rec->sc[2], y1 = rec->sc[1] + rec->sc[3];
+         if (x1 > w) x1 = w;
+         if (y1 > h) y1 = h;
+         sc.offset.x = (int32_t)x0; sc.offset.y = (int32_t)y0;
+@@ -5026,9 +5058,10 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     }
+     pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+     pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+-    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
++    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, rec->stencil_ref & 0xFFu);
+     if (s_vk.depth_bounds_ok)
+-        pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
++        pvkCmdSetDepthBounds(s_vk.cmd, vk_depth_bound(rec->depth_bounds[0], 0.0f),
++                             vk_depth_bound(rec->depth_bounds[1], 1.0f));
+     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              split ? s_e2.split_pipe_layout : s_g.pipe_layout,
+                              0, 1, &set, 0, NULL);
+@@ -5052,38 +5085,54 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+     return 0;
+ }
+ 
+-static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
+-                        u32 stride, const u32* indices, u32 index_count)
++/* The one draw implementation: everything a draw needs is in rec. The mirror path
++ * (knob off) hands over &s_rec, which the eleven slots filled; the record path (knob
++ * on) hands over the engine's own record. Same values in, same command stream out,
++ * and nothing here may skip a command because a value looks unchanged - that needs a
++ * hazard proof and is a separate patch (see docs/VULKAN_DIRECT_DESIGN.md). */
++static void vk_draw_record(const rsx_draw_record* rec)
+ {
+-    (void)user;
+-    if (!s_e2.pipeline || !vertices || !vertex_count || !stride) return;
++    /* With the knob on there is no bind step, so put the constants where the ring
++     * copy and the descriptor write read them; the mirror path filled the same bytes
++     * at bind time. Same helper, same clamp, same one-time warning. */
++    vk_put_constants(rec->vs_cb, rec->vs_bytes, 0, (u32)s_g.ps_off, 2u, "VS");
++    vk_put_constants(rec->ps_cb, rec->ps_bytes, s_g.ps_off,
++                     (u32)(s_g.ubo.size - s_g.ps_off), 4u, "PS");
++
++    const rsx_topology topology = rec->topology;
++    const void* vertices = rec->vertices;
++    const u32 vertex_count = rec->vertex_count, stride = rec->stride;
++    const u32* indices = rec->indices;
++    const u32 index_count = rec->index_count;
++
++    if (!rec->pipeline || !vertices || !vertex_count || !stride) return;
+     if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) return;
+-    vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
++    vk_eng_pipe* P = &s_epipe[rec->pipeline - 1];
+     if (!P->used || stride != P->stride) return;
+ 
+     /* Targets: every member of a set is target A's size (engine contract). */
+-    const u32 n = s_eng_bound.nrt;
++    const u32 n = rec->n_rt;
+     if (n < 1 || n != P->rt_count) {
+         if (!(s_e2.warned & 16u)) { VK_LOG("engine: draw with %u colour targets for a %u-target pipeline skipped\n", n, P->rt_count); s_e2.warned |= 16u; }
+         return;
+     }
+-    vk_eng_obj* rt0 = vk_eng_get(s_eng_bound.rt[0], VK_ENG_COLOR);
++    vk_eng_obj* rt0 = vk_eng_get(rec->rt[0], VK_ENG_COLOR);
+     if (!rt0) return;
+     for (u32 i = 1; i < n; i++)
+-        if (!vk_eng_get(s_eng_bound.rt[i], VK_ENG_COLOR)) return;
++        if (!vk_eng_get(rec->rt[i], VK_ENG_COLOR)) return;
+     if (rt0->fmt != P->rt_fmt) {
+         if (!(s_e2.warned & 32u)) { VK_LOG("engine: draw into colour format %d with a pipeline built for %d skipped\n", (int)rt0->fmt, (int)P->rt_fmt); s_e2.warned |= 32u; }
+         return;
+     }
+     const u32 w = rt0->w, h = rt0->h;
+-    vk_eng_obj* zo = vk_eng_get(s_eng_bound.depth, VK_ENG_DEPTH);
++    vk_eng_obj* zo = vk_eng_get(rec->depth, VK_ENG_DEPTH);
+     VkImageView dview = (zo && zo->w >= w && zo->h >= h) ? zo->im.view : vk_eng_scratch_depth(w, h);
+     if (!dview) return;
+-    const u32 dkey = (zo && dview == zo->im.view) ? s_eng_bound.depth : 0xFFFFFFFFu;
++    const u32 dkey = (zo && dview == zo->im.view) ? rec->depth : 0xFFFFFFFFu;
+ 
+     VkPipeline pipe = vk_eng_variant(P, (u32)topology - 1u);
+     VkRenderPass rp = vk_eng_render_pass(P->rt_fmt, n);
+-    VkFramebuffer fb = vk_eng_framebuffer(rp, s_eng_bound.rt, n, dview, dkey, w, h);
++    VkFramebuffer fb = vk_eng_framebuffer(rp, rec->rt, n, dview, dkey, w, h);
+     if (!pipe || !rp || !fb) return;
+ 
+     if (vk_bat_enabled() && s_g.on && !vk_bat_init() && !s_bat.dead) {
+@@ -5101,27 +5150,27 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+         if (vk_eng_ensure_indices((VkDeviceSize)index_count * 4u)) return;
+         memcpy(s_e2.indices.ptr, indices, (size_t)index_count * 4u);
+     }
+-    const VkDescriptorSet set = vk_eng_write_descriptors(P);
++    const VkDescriptorSet set = vk_eng_write_descriptors(P, rec);
+     if (!set) return;
+ 
+     if (vk_begin()) return;
+     /* Everything submitted before is complete (each submission is waited
+      * on); this orders memory for the surfaces this draw touches. */
+     for (u32 i = 0; i < n; i++)
+-        vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++        vk_barrier_image(s_eobj[rec->rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                   .renderPass = rp, .framebuffer = fb,
+                                   .renderArea = { { 0, 0 }, { w, h } } };
+     pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+     pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+     VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+-    if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
+-        vp.x = s_e2.vp[0]; vp.y = s_e2.vp[1]; vp.width = s_e2.vp[2]; vp.height = s_e2.vp[3];
++    if (rec->have_vp && rec->vp[2] > 0.0f && rec->vp[3] > 0.0f) {
++        vp.x = rec->vp[0]; vp.y = rec->vp[1]; vp.width = rec->vp[2]; vp.height = rec->vp[3];
+     }
+     VkRect2D sc = { { 0, 0 }, { w, h } };
+-    if (s_e2.have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
+-        u32 x0 = s_e2.sc[0] < w ? s_e2.sc[0] : w, y0 = s_e2.sc[1] < h ? s_e2.sc[1] : h;
+-        u32 x1 = s_e2.sc[0] + s_e2.sc[2], y1 = s_e2.sc[1] + s_e2.sc[3];
++    if (rec->have_sc) {                       /* clamped: Vulkan rejects negative or over-size */
++        u32 x0 = rec->sc[0] < w ? rec->sc[0] : w, y0 = rec->sc[1] < h ? rec->sc[1] : h;
++        u32 x1 = rec->sc[0] + rec->sc[2], y1 = rec->sc[1] + rec->sc[3];
+         if (x1 > w) x1 = w;
+         if (y1 > h) y1 = h;
+         sc.offset.x = (int32_t)x0; sc.offset.y = (int32_t)y0;
+@@ -5129,9 +5178,10 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     }
+     pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+     pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+-    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
++    pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, rec->stencil_ref & 0xFFu);
+     if (s_vk.depth_bounds_ok)
+-        pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
++        pvkCmdSetDepthBounds(s_vk.cmd, vk_depth_bound(rec->depth_bounds[0], 0.0f),
++                             vk_depth_bound(rec->depth_bounds[1], 1.0f));
+     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              P->cube_mask ? s_e2.split_pipe_layout : s_g.pipe_layout,
+                              0, 1, &set, 0, NULL);
+@@ -5155,23 +5205,42 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+     }
+ }
+ 
+-/* PS3RECOMP_VK_STATS: vrec= -- wall ms/s spent inside the backend draw entry
+- * (batch attempt + command recording; on the unbatched fallback path its
+- * submit-and-wait too). Passes straight through, with no timing calls, when
+- * stats are off. The engine calls this through the vtable's .draw slot. */
+-static void vk_eng_draw_stats(void* user, rsx_topology topology, const void* vertices,
+-                              u32 vertex_count, u32 stride, const u32* indices, u32 index_count)
++/* The timed entry the vtable uses. vrec= in the STATS line is the wall time inside
++ * this: the record path has no bind step, so it covers the whole draw for both paths,
++ * which is what makes the two comparable in the same STATS line. No timing calls when
++ * stats are off. */
++static void vk_draw_timed(const rsx_draw_record* rec)
+ {
+-    double t0;
+-    if (!vk_stats_on()) {
+-        vk_eng_draw(user, topology, vertices, vertex_count, stride, indices, index_count);
+-        return;
+-    }
+-    t0 = vk_now_ms();
+-    vk_eng_draw(user, topology, vertices, vertex_count, stride, indices, index_count);
++    if (!vk_stats_on()) { vk_draw_record(rec); return; }
++    double t0 = vk_now_ms();
++    vk_draw_record(rec);
+     s_win.vrec_ms += vk_now_ms() - t0;
+ }
+ 
++/* Knob off: the eleven slots filled the rest of s_rec, and the geometry arrives as
++ * the arguments, exactly as it always did. Fill it here and the draw reads one record
++ * either way, so there is one draw implementation in this file. */
++static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
++                        u32 vertex_count, u32 stride, const u32* indices, u32 index_count)
++{
++    (void)user;
++    s_rec.topology = topology;
++    s_rec.vertices = vertices;
++    s_rec.vertex_count = vertex_count;
++    s_rec.stride = stride;
++    s_rec.indices = indices;
++    s_rec.index_count = index_count;
++    vk_draw_timed(&s_rec);
++}
++
++/* Knob on: the engine's own record, read straight through. */
++static void vk_eng_emit(void* user, const rsx_draw_record* rec)
++{
++    (void)user;
++    vk_draw_timed(rec);
++}
++
++
+ static const rsx_draw_backend s_vk_engine_backend = {
+     .user                 = NULL,
+     .init                 = vk_eng_init,
+@@ -5200,7 +5269,8 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .set_scissor          = vk_eng_set_scissor,
+     .set_stencil_ref      = vk_eng_set_stencil_ref,
+     .set_depth_bounds     = vk_eng_set_depth_bounds,
+-    .draw                 = vk_eng_draw_stats,
++    .draw                 = vk_eng_draw,
++    .emit                 = vk_eng_emit,
+     .clear_color          = vk_eng_clear_color,
+     .clear_depth_stencil  = vk_eng_clear_depth_stencil,
+     .present              = vk_eng_present,
+diff --git a/libs/video/tests/test_vk_direct_record.c b/libs/video/tests/test_vk_direct_record.c
+new file mode 100644
+index 0000000..2bae740
+--- /dev/null
++++ b/libs/video/tests/test_vk_direct_record.c
+@@ -0,0 +1,519 @@
++/*
++ * ps3recomp - the draw record against the eleven per-slot calls
++ *
++ * ps3recomp-lbp-vkdirect.patch gives the draw engine a second way to hand a draw to
++ * a backend: one rsx_draw_record and one emit call, instead of eleven calls that each
++ * copy a piece into the backend's own mirror state. That is only safe if the record
++ * carries exactly what the eleven calls carried. This fixture checks that, with no GPU
++ * and no host graphics API.
++ *
++ * The stub backend canonicalises what it is given, in one form, whether it arrives
++ * through the slots or through the record, and prints it. Run the same method stream
++ * twice:
++ *
++ *   PS3RECOMP_VK_DIRECT=0   values arrive through the eleven slots
++ *   PS3RECOMP_VK_DIRECT=1   values arrive through one record
++ *
++ * tools/test_vk_direct_record.py compares the canonical dumps the two runs print, and
++ * checks that each run really took the path it was named for. The canonical dump is
++ * stdout; every self-check and the path summary go to stderr, so stdout can be
++ * compared byte for byte.
++ *
++ * It checks the engine half of the patch. The Vulkan backend half (the draw reads the
++ * record instead of the mirror) is checked by the lavapipe frame hash, because this
++ * fixture has no vulkan.h and no device.
++ */
++#include "rsx_draw_engine.h"
++#include "rsx_primitives.h"   /* RSX_PRIMITIVE_* */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* ---- the test guest memory ----------------------------------------------- */
++
++#define GUEST_BYTES     (16u << 20)
++#define GUEST_LOCAL_EA  (8u << 20)
++
++u8* vm_base;
++u32 ppu_vm_size;
++
++u32 cellGcmResolveLocated(int local, u32 offset)
++{
++    return local ? GUEST_LOCAL_EA + offset : offset;
++}
++
++u32 cellGcmResolveIO(u32 offset)
++{
++    return offset < GUEST_LOCAL_EA ? offset : 0;
++}
++
++void cellGcm_replay_display_buffers_to_engine(void) {}
++
++/* ---- the canonical draw -------------------------------------------------- */
++
++typedef struct {
++    u32  rt[RSX_BE_MAX_COLOR_TARGETS]; u32 n_rt, depth;
++    u32  pipeline;
++    u32  vs_bytes, ps_bytes; u64 vs_hash, ps_hash;
++    u32  tex[RSX_BE_MAX_TEXTURES], tex_mask; u64 samp_hash[RSX_BE_MAX_TEXTURES];
++    u32  vtex[RSX_BE_MAX_VERTEX_TEXTURES], vtex_mask;
++    u64  vsamp_hash[RSX_BE_MAX_VERTEX_TEXTURES];
++    float vp[4]; int have_vp;
++    u32  sc[4]; int have_sc;
++    u32  stencil_ref;
++    float db_min, db_max;
++    rsx_topology topo;
++    u32  vertex_count, stride, index_count;
++    u64  vertex_hash, index_hash;
++} Canon;
++
++static Canon c;
++static u32 draws_printed;
++
++static u64 fnv(const void* data, u32 n)
++{
++    const u8* p = (const u8*)data;
++    u64 h = 0xcbf29ce484222325ull;
++    for (u32 i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
++    return h;
++}
++
++static u32 fbits(float f) { u32 b; memcpy(&b, &f, sizeof b); return b; }
++
++/* A guest register holds the float as four bytes, so the test writes it that way. */
++static u32 freg(float f) { return fbits(f); }
++
++/* One canonicaliser per piece, shared by both paths: the same interpretation, so a
++ * difference in the dump is a difference in what the engine handed over, not in how
++ * the test read it. */
++static void canon_targets(const u32* rt, u32 n, u32 depth)
++{
++    for (u32 i = 0; i < RSX_BE_MAX_COLOR_TARGETS; i++)
++        c.rt[i] = (i < n && rt) ? rt[i] : 0;
++    c.n_rt = n;
++    c.depth = depth;
++}
++static void canon_pipeline(u32 p) { c.pipeline = p; }
++static void canon_cb(const void* data, u32 bytes, u32* out_bytes, u64* out_hash)
++{
++    if (!data) { *out_bytes = 0; *out_hash = 0; return; }
++    *out_bytes = bytes;
++    *out_hash = fnv(data, bytes);
++}
++static void canon_tex(const u32* tex, const rsx_be_sampler_desc* samp, u32 mask,
++                      u32 n, u32* out_tex, u64* out_hash, u32* out_mask)
++{
++    for (u32 u = 0; u < n; u++) {
++        const int on = (mask >> u) & 1u;
++        out_tex[u] = on ? (tex ? tex[u] : 0) : 0;
++        out_hash[u] = (on && samp) ? fnv(&samp[u], sizeof(rsx_be_sampler_desc)) : 0;
++    }
++    *out_mask = mask;
++}
++static void canon_vp(float x, float y, float w, float h, int have)
++{
++    c.vp[0] = x; c.vp[1] = y; c.vp[2] = w; c.vp[3] = h; c.have_vp = have;
++}
++static void canon_sc(u32 x, u32 y, u32 w, u32 h, int have)
++{
++    c.sc[0] = x; c.sc[1] = y; c.sc[2] = w; c.sc[3] = h; c.have_sc = have;
++}
++static void canon_geom(rsx_topology topo, const void* verts, u32 vertex_count, u32 stride,
++                       const u32* indices, u32 index_count)
++{
++    c.topo = topo;
++    c.vertex_count = vertex_count;
++    c.stride = stride;
++    c.index_count = index_count;
++    c.vertex_hash = (verts && vertex_count && stride) ? fnv(verts, vertex_count * stride) : 0;
++    c.index_hash = (indices && index_count) ? fnv(indices, index_count * 4u) : 0;
++}
++
++/* What the stream actually exercised, so the test cannot pass by comparing two runs
++ * that never reached a draw with anything interesting in it. */
++static u32 saw_mrt, saw_tex, saw_vtex, saw_indexed, saw_nan_bounds, saw_out_of_range;
++static u32 saw_stencil, saw_scissor_narrow;
++
++static void canon_print(void)
++{
++    draws_printed++;
++    if (c.n_rt > 1) saw_mrt = 1;
++    if (c.tex_mask) saw_tex = 1;
++    if (c.vtex_mask) saw_vtex = 1;
++    if (c.index_count) saw_indexed = 1;
++    if (fbits(c.db_min) == 0x7FC00000u || fbits(c.db_max) == 0x7FC00000u) saw_nan_bounds = 1;
++    if (c.db_min > 1.0f || c.db_max > 1.0f || c.db_min < 0.0f || c.db_max < 0.0f)
++        saw_out_of_range = 1;
++    if (c.stencil_ref) saw_stencil = 1;
++    if (c.sc[2] && c.sc[3] && (c.sc[2] < 256u || c.sc[3] < 256u)) saw_scissor_narrow = 1;
++
++    printf("draw %u\n", draws_printed);
++    printf("  targets %u %u %u %u n=%u depth=%u\n",
++           c.rt[0], c.rt[1], c.rt[2], c.rt[3], c.n_rt, c.depth);
++    printf("  pipeline %u\n", c.pipeline);
++    printf("  vs %u %016llx\n", c.vs_bytes, (unsigned long long)c.vs_hash);
++    printf("  ps %u %016llx\n", c.ps_bytes, (unsigned long long)c.ps_hash);
++    printf("  texmask %04x\n", c.tex_mask);
++    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++)
++        printf("  tex %u %u %016llx\n", u, c.tex[u], (unsigned long long)c.samp_hash[u]);
++    printf("  vtexmask %04x\n", c.vtex_mask);
++    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++)
++        printf("  vtex %u %u %016llx\n", u, c.vtex[u], (unsigned long long)c.vsamp_hash[u]);
++    printf("  viewport %d %08x %08x %08x %08x\n", c.have_vp,
++           fbits(c.vp[0]), fbits(c.vp[1]), fbits(c.vp[2]), fbits(c.vp[3]));
++    printf("  scissor %d %u %u %u %u\n", c.have_sc, c.sc[0], c.sc[1], c.sc[2], c.sc[3]);
++    printf("  stencil %u\n", c.stencil_ref);
++    printf("  depthbounds %08x %08x\n", fbits(c.db_min), fbits(c.db_max));
++    printf("  geom %u %u %u %u %016llx %016llx\n", (u32)c.topo, c.vertex_count, c.stride,
++           c.index_count, (unsigned long long)c.vertex_hash, (unsigned long long)c.index_hash);
++}
++
++/* ---- the stub backend ---------------------------------------------------- */
++
++static struct {
++    u32 slot_calls;      /* the eleven per-draw slots */
++    u32 emit_calls;      /* the record path */
++    u32 vertex_tex_calls;
++    u32 next_handle;
++} stub;
++
++/* Nothing here does anything with a resource: the fixture only looks at what a draw
++ * would be asked to use. The creators hand out counting handles so the engine can get
++ * on with deciding the draw. */
++static u32 new_handle(void) { return ++stub.next_handle; }
++
++static int s_init(void* u, u32 w, u32 h_) { (void)u; (void)w; (void)h_; return 0; }
++static void s_shutdown(void* u) { (void)u; }
++static void s_submit(void* u, u32 reason) { (void)u; (void)reason; }
++static u32 s_texture_create(void* u, rsx_be_format f, u32 w, u32 ht, u32 mips,
++                            u32 faces, u32 remap, u32 rsx_fmt)
++{ (void)u; (void)f; (void)w; (void)ht; (void)mips; (void)faces; (void)remap; (void)rsx_fmt; return new_handle(); }
++static u32 s_color_create(void* u, rsx_be_format f, u32 w, u32 ht,
++                          const void* seed, u32 seed_row)
++{ (void)u; (void)f; (void)w; (void)ht; (void)seed; (void)seed_row; return new_handle(); }
++static u32 s_depth_create(void* u, u32 w, u32 ht) { (void)u; (void)w; (void)ht; return new_handle(); }
++static u32 s_pipeline_create(void* u, const char* vs, const char* ps,
++                             const rsx_be_render_state* rs,
++                             const rsx_vertex_layout_plan* layout,
++                             u32 stride, rsx_be_format fmt, u32 rt_count)
++{
++    (void)u; (void)vs; (void)ps; (void)rs; (void)layout;
++    (void)stride; (void)fmt; (void)rt_count;
++    return new_handle();
++}
++static void s_noop_u32(void* u, u32 a) { (void)u; (void)a; }
++static void s_upload(void* u, u32 t, u32 face, u32 mip, u32 w, u32 h_,
++                     const void* src, u32 row, u32 rows)
++{ (void)u; (void)t; (void)face; (void)mip; (void)w; (void)h_; (void)src; (void)row; (void)rows; }
++/* Clears and present are called unconditionally by the engine, so the fixture has to
++ * answer them; they record nothing, so they cannot make the two runs differ. */
++static void s_clear_color(void* u, u32 s, const float rgba[4])
++{ (void)u; (void)s; (void)rgba; }
++static void s_clear_ds(void* u, u32 d, u32 flags, float dv, u8 st)
++{ (void)u; (void)d; (void)flags; (void)dv; (void)st; }
++static void s_present(void* u, u32 s) { (void)u; (void)s; }
++
++/* Every handler goes through the same canonicaliser, so the only thing that can differ
++ * between the two runs is the value the engine passed. */
++static void s_bind_targets(void* u, const u32* s, u32 n, u32 d)
++{ (void)u; stub.slot_calls++; canon_targets(s, n, d); }
++static void s_bind_pipeline(void* u, u32 p) { (void)u; stub.slot_calls++; canon_pipeline(p); }
++static void s_bind_vs(void* u, const void* d, u32 n)
++{ (void)u; stub.slot_calls++; canon_cb(d, n, &c.vs_bytes, &c.vs_hash); }
++static void s_bind_ps(void* u, const void* d, u32 n)
++{ (void)u; stub.slot_calls++; canon_cb(d, n, &c.ps_bytes, &c.ps_hash); }
++static void s_bind_tex(void* u, const u32* t, const rsx_be_sampler_desc* smp, u32 mask)
++{
++    (void)u; stub.slot_calls++;
++    canon_tex(t, smp, mask, RSX_BE_MAX_TEXTURES, c.tex, c.samp_hash, &c.tex_mask);
++}
++static void s_bind_vtex(void* u, const u32* t, const rsx_be_sampler_desc* smp, u32 mask)
++{
++    (void)u; stub.vertex_tex_calls++;   /* counted apart from the per-draw slots */
++    canon_tex(t, smp, mask, RSX_BE_MAX_VERTEX_TEXTURES, c.vtex, c.vsamp_hash, &c.vtex_mask);
++}
++static void s_viewport(void* u, float x, float y, float w, float h)
++{ (void)u; stub.slot_calls++; canon_vp(x, y, w, h, 1); }
++static void s_scissor(void* u, u32 x, u32 y, u32 w, u32 h)
++{ (void)u; stub.slot_calls++; canon_sc(x, y, w, h, 1); }
++static void s_stencil(void* u, u32 r) { (void)u; stub.slot_calls++; c.stencil_ref = r; }
++static void s_depth_bounds(void* u, float lo, float hi)
++{ (void)u; stub.slot_calls++; c.db_min = lo; c.db_max = hi; }
++
++static void s_draw(void* u, rsx_topology topo, const void* verts, u32 vertex_count,
++                   u32 stride, const u32* indices, u32 index_count)
++{
++    (void)u; stub.slot_calls++;
++    canon_geom(topo, verts, vertex_count, stride, indices, index_count);
++    canon_print();
++}
++
++/* The record path: everything arrives in one call. A backend may consume the pointers
++ * only inside the call, so canonicalising here (which hashes them) is exactly what a
++ * real backend does with them. */
++static void s_emit(void* u, const rsx_draw_record* rec)
++{
++    (void)u; stub.emit_calls++;
++    canon_targets(rec->rt, rec->n_rt, rec->depth);
++    canon_pipeline(rec->pipeline);
++    canon_cb(rec->vs_cb, rec->vs_bytes, &c.vs_bytes, &c.vs_hash);
++    canon_cb(rec->ps_cb, rec->ps_bytes, &c.ps_bytes, &c.ps_hash);
++    canon_tex(rec->tex, rec->samp, rec->tex_mask, RSX_BE_MAX_TEXTURES,
++             c.tex, c.samp_hash, &c.tex_mask);
++    canon_tex(rec->vtex, rec->vsamp, rec->vtex_mask, RSX_BE_MAX_VERTEX_TEXTURES,
++             c.vtex, c.vsamp_hash, &c.vtex_mask);
++    canon_vp(rec->vp[0], rec->vp[1], rec->vp[2], rec->vp[3], rec->have_vp);
++    canon_sc(rec->sc[0], rec->sc[1], rec->sc[2], rec->sc[3], rec->have_sc);
++    c.stencil_ref = rec->stencil_ref;
++    c.db_min = rec->depth_bounds[0];
++    c.db_max = rec->depth_bounds[1];
++    canon_geom(rec->topology, rec->vertices, rec->vertex_count, rec->stride,
++               rec->indices, rec->index_count);
++    canon_print();
++}
++
++/* The resource slots hand out counting handles: this fixture never uses a resource, it
++ * only looks at what a draw would be asked to use, and the engine needs a handle to
++ * decide a draw. The optional slots (readback, snapshots, present) stay NULL. */
++
++static const rsx_draw_backend s_stub_backend = {
++    .user                 = NULL,
++    .init                 = s_init,
++    .shutdown             = s_shutdown,
++    .submit_and_wait      = s_submit,
++    .texture_create       = s_texture_create,
++    .texture_upload       = s_upload,
++    .texture_release      = s_noop_u32,
++    .color_target_create  = s_color_create,
++    .color_target_release = s_noop_u32,
++    .depth_target_create  = s_depth_create,
++    .depth_target_release = s_noop_u32,
++    .pipeline_create      = s_pipeline_create,
++    .pipeline_release     = s_noop_u32,
++    .bind_targets         = s_bind_targets,
++    .bind_pipeline        = s_bind_pipeline,
++    .bind_vs_constants    = s_bind_vs,
++    .bind_ps_constants    = s_bind_ps,
++    .bind_textures        = s_bind_tex,
++    .bind_vertex_textures = s_bind_vtex,
++    .set_viewport         = s_viewport,
++    .set_scissor          = s_scissor,
++    .set_stencil_ref      = s_stencil,
++    .set_depth_bounds     = s_depth_bounds,
++    .draw                 = s_draw,
++    .emit                 = s_emit,
++    .clear_color          = s_clear_color,
++    .clear_depth_stencil  = s_clear_ds,
++    .present              = s_present,
++    /* No readback, no snapshot: the draws are decided but not executed. */
++};
++
++/* ---- driving the engine -------------------------------------------------- */
++
++#define M_CONTEXT_DMA_COLOR_A 0x0194
++#define M_CONTEXT_DMA_COLOR_B 0x018C
++#define M_SURFACE_CLIP_H      0x0200
++#define M_SURFACE_CLIP_V      0x0204
++#define M_SURFACE_FORMAT      0x0208
++#define M_COLOR_A_PITCH       0x020C
++#define M_COLOR_A_OFFSET      0x0210
++#define M_ZETA_OFFSET         0x0214
++#define M_COLOR_B_PITCH       0x021C
++#define M_COLOR_B_OFFSET      0x0218
++#define M_COLOR_TARGET        0x0220
++#define M_CONTEXT_DMA_ZETA    0x0198
++#define M_ZETA_PITCH          0x022C
++#define M_COLOR_MASK          0x0324
++#define M_DEPTH_WRITE         0x0A70
++#define M_DEPTH_TEST          0x0A74
++#define M_VERTEX_TEXTURE      0x0900   /* + unit * 0x20 */
++#define M_SCISSOR_H           0x08C0
++#define M_SCISSOR_V           0x08C4
++#define M_VTXBUF_OFFSET       0x1680
++#define M_VTXFMT              0x1740
++#define M_BEGIN_END           0x1808
++#define M_DRAW_ARRAYS         0x1814
++#define M_TEX_UNIT            0x1A00   /* + unit * 0x20 */
++#define M_TEX_CONTROL0        0x1A0C   /* + unit * 0x20 */
++#define M_STENCIL_FUNC_REF    0x0334
++#define M_DEPTH_BOUNDS_MIN    0x0384
++#define M_DEPTH_BOUNDS_MAX    0x0388
++
++#define DMA_LOCAL  0xFEED0000u
++#define DMA_MAIN   0xFEED0001u
++
++#define VTX_OFFSET  0x00010000u
++#define TEX_OFFSET  0x00020000u
++
++static void m(u32 method, u32 arg) { rsx_draw_engine_method(method, arg); }
++
++static void write_vertex_groups(u32 n)
++{
++    for (u32 i = 0; i < n; i++) {
++        u8* p = vm_base + VTX_OFFSET + i * 16u;
++        for (u32 k = 0; k < 4; k++) {
++            u32 v = i * 4u + k + 1u;
++            memcpy(p + k * 4u, &v, 4u);   /* no u32* cast off an unaligned u8* */
++        }
++    }
++}
++
++static void engine_up(void)
++{
++    rsx_draw_engine_set_backend(&s_stub_backend);
++    if (rsx_draw_engine_init(1280, 720) != 0) {
++        fprintf(stderr, "[FAIL] engine init\n");
++        exit(1);
++    }
++    m(M_CONTEXT_DMA_COLOR_A, DMA_LOCAL);
++    m(M_CONTEXT_DMA_ZETA, DMA_LOCAL);
++    m(M_SURFACE_CLIP_H, 256u << 16);
++    m(M_SURFACE_CLIP_V, 256u << 16);
++    m(M_SURFACE_FORMAT, 0x85u);          /* A8R8G8B8 */
++    m(M_COLOR_A_PITCH, 1024u);
++    m(M_COLOR_A_OFFSET, 0x40000u);
++    m(M_ZETA_PITCH, 1024u);
++    m(M_ZETA_OFFSET, 0x80000u);
++    m(M_COLOR_MASK, 0xF0u);
++    m(M_DEPTH_TEST, 1u);
++    m(M_DEPTH_WRITE, 1u);
++    m(M_VTXFMT, 2u | (4u << 4) | (16u << 8));
++    m(M_VTXBUF_OFFSET, 0x80000000u | VTX_OFFSET);   /* main memory */
++}
++
++/* Bind unit `unit` at TEX_OFFSET, 4x4 A8R8G8B8 linear, one level, reading main memory.
++ * Vertex units use the same register block with the type field set to vertex. */
++static void bind_tex_unit(u32 unit)
++{
++    const u32 b = M_TEX_UNIT + unit * 0x20u;
++    m(b + 0x00, TEX_OFFSET);
++    m(b + 0x04, DMA_MAIN | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
++    m(b + 0x0C, 0x80000000u);            /* control0: unit enable */
++    m(b + 0x10, 0xAAE4u);                /* identity crossbar */
++    m(b + 0x18, (4u << 16) | 4u);        /* image rect 4x4 */
++}
++
++/* A vertex texture unit: the same shape in the vertex block, which is what makes the
++ * mask the record carries non-zero. */
++static void bind_vertex_unit(u32 unit)
++{
++    const u32 b = M_VERTEX_TEXTURE + unit * 0x20u;
++    m(b + 0x00, TEX_OFFSET);
++    m(b + 0x04, DMA_MAIN | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
++    m(b + 0x0C, 0x80000000u);            /* control0: unit enable */
++    m(b + 0x18, (4u << 16) | 4u);        /* image rect 4x4 */
++}
++
++static void draw_primitive(u32 prim, u32 n_refs)
++{
++    m(M_BEGIN_END, prim);
++    m(M_DRAW_ARRAYS, 0u | ((n_refs - 1u) << 24));
++    m(M_BEGIN_END, 0u);
++}
++
++int main(void)
++{
++    const char* env = getenv("PS3RECOMP_VK_DIRECT");
++    const int direct = (env && env[0] && env[0] != '0');
++
++    vm_base = (u8*)calloc(1, GUEST_BYTES);
++    if (!vm_base) { fprintf(stderr, "[FAIL] guest memory\n"); return 1; }
++    ppu_vm_size = GUEST_BYTES;
++
++    memset(&c, 0, sizeof c);
++    memset(&stub, 0, sizeof stub);
++    engine_up();
++
++    /* 1. a draw with everything at its reset value */
++    write_vertex_groups(8);
++    draw_primitive(RSX_PRIMITIVE_TRIANGLES, 3);
++
++    /* 2. a state change on every piece the record carries: a texture unit, an MRT set,
++ *      a scissor, a stencil reference, depth bounds outside [0,1] and a NaN. */
++    bind_tex_unit(0);
++    m(M_CONTEXT_DMA_COLOR_B, DMA_LOCAL);
++    m(M_COLOR_B_PITCH, 1024u);
++    m(M_COLOR_B_OFFSET, 0x41000u);
++    m(M_COLOR_TARGET, 0x13u);            /* CELL_GCM_SURFACE_TARGET_MRT1: A + B */
++    m(M_SCISSOR_H, (8u << 16) | 8u);
++    m(M_SCISSOR_V, (16u << 16) | 12u);
++    m(M_STENCIL_FUNC_REF, 0x7Fu);
++    m(M_DEPTH_BOUNDS_MIN, freg(1.5f));
++    m(M_DEPTH_BOUNDS_MAX, 0x7FC00000u);  /* a NaN, as the guest wrote it */
++    write_vertex_groups(6);
++    draw_primitive(RSX_PRIMITIVE_TRIANGLES, 3);
++
++    /* 3. an indexed draw: a strip is expanded through an index buffer, so the record
++ *      must carry indices as well as vertices. */
++    write_vertex_groups(8);
++    draw_primitive(RSX_PRIMITIVE_TRIANGLE_STRIP, 4);
++
++    /* 4. back to nothing bound: the record must carry zeros where the slot path was
++ *      called with a zero mask, not keep what the previous draw left behind. */
++    m(M_TEX_UNIT + 0x0C, 0u);            /* unit 0 off */
++    m(M_COLOR_TARGET, 0x01u);            /* target A alone */
++    m(M_STENCIL_FUNC_REF, 0u);
++    m(M_DEPTH_BOUNDS_MIN, freg(0.0f));
++    m(M_DEPTH_BOUNDS_MAX, freg(1.0f));
++    draw_primitive(RSX_PRIMITIVE_TRIANGLES, 3);
++
++    /* 5. a vertex texture unit: the slot path warns once, and the record path keeps the
++ *      mask so the same warning can still happen. */
++    bind_vertex_unit(0);
++    write_vertex_groups(5);
++    draw_primitive(RSX_PRIMITIVE_TRIANGLES, 3);
++
++    rsx_draw_engine_shutdown();
++    rsx_draw_engine_set_backend(NULL);
++
++    if (draws_printed < 5) {
++        fprintf(stderr, "[FAIL] the stream produced %u draws, expected 5\n", draws_printed);
++        return 1;
++    }
++    /* The stream must have exercised every field the record carries. */
++    if (!saw_mrt || !saw_tex || !saw_vtex || !saw_indexed ||
++        !saw_nan_bounds || !saw_out_of_range || !saw_stencil || !saw_scissor_narrow) {
++        fprintf(stderr, "[FAIL] stream coverage: mrt=%u tex=%u vtex=%u indexed=%u "
++                        "nan=%u out-of-range=%u stencil=%u scissor=%u\n",
++                saw_mrt, saw_tex, saw_vtex, saw_indexed, saw_nan_bounds,
++                saw_out_of_range, saw_stencil, saw_scissor_narrow);
++        return 1;
++    }
++    if (direct) {
++        if (!stub.emit_calls) { fprintf(stderr, "[FAIL] record path taken but emit never called\n"); return 1; }
++        if (stub.slot_calls) { fprintf(stderr, "[FAIL] record path also called %d per-draw slots\n", (int)stub.slot_calls); return 1; }
++        if (stub.emit_calls != draws_printed) {
++            fprintf(stderr, "[FAIL] emit called %d times for %u draws\n",
++                    (int)stub.emit_calls, draws_printed);
++            return 1;
++        }
++        /* The one slot the record path keeps: it must still be called for the draw with
++         * a vertex unit bound, because that call is the backend's one-time warning. */
++        if (stub.vertex_tex_calls != 1) {
++            fprintf(stderr, "[FAIL] record path called the vertex-texture slot %d times, "
++                            "expected 1 (the draw with the vertex unit)\n",
++                    (int)stub.vertex_tex_calls);
++            return 1;
++        }
++    } else {
++        if (!stub.slot_calls) { fprintf(stderr, "[FAIL] slot path taken but no slot was called\n"); return 1; }
++        if (stub.emit_calls) { fprintf(stderr, "[FAIL] emit called on the slot path\n"); return 1; }
++        if (stub.slot_calls != draws_printed * 10u) {
++            fprintf(stderr, "[FAIL] slot path called %d per-draw slots for %u draws, "
++                            "expected %u\n", (int)stub.slot_calls, draws_printed,
++                    draws_printed * 10u);
++            return 1;
++        }
++        if (stub.vertex_tex_calls != draws_printed) {
++            fprintf(stderr, "[FAIL] slot path called the vertex-texture slot %d times for "
++                            "%u draws\n", (int)stub.vertex_tex_calls, draws_printed);
++            return 1;
++        }
++    }
++    fprintf(stderr, "path=%s draws=%u slot_calls=%u emit_calls=%u vertex_tex_calls=%u\n",
++            direct ? "record" : "slots", draws_printed,
++            (unsigned)stub.slot_calls, (unsigned)stub.emit_calls,
++            (unsigned)stub.vertex_tex_calls);
++    return 0;
++}
+diff --git a/tools/test_vk_direct_record.py b/tools/test_vk_direct_record.py
+new file mode 100644
+index 0000000..f2d9c71
+--- /dev/null
++++ b/tools/test_vk_direct_record.py
+@@ -0,0 +1,82 @@
++"""Compare the draw record with the eleven per-slot calls.
++
++Runs the GPU-free fixture libs/video/tests/test_vk_direct_record.c twice over the same
++method stream: once with PS3RECOMP_VK_DIRECT unset (the engine calls the eleven slots)
++and once with it set (the engine builds one record and calls emit once). The fixture
++canonicalises what the stub backend is given and prints it, so the two runs must print
++byte-for-byte the same dump. It also checks each run really took the path it was named
++for, and that the stream exercised every field the record carries.
++
++Runs on Linux and macOS. On Windows the compile step needs a POSIX toolchain, so the
++test reports SKIP there; the fixture is portable C and runs on Windows under a native
++compiler, as the existing draw-engine test does.
++"""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++
++FIXTURE = "libs/video/tests/test_vk_direct_record.c"
++# rsx_bisect.c is in the list for the same reason tools/test_rsx_immediate_vertices.py
++# gives: the engine calls rsx_bisect_on(), so compiling the engine alone needs the flag
++# parser to link.
++SOURCES = ["tests/test_vk_direct_record.c", "rsx_draw_engine.c",
++           "rsx_shader_key.c", "rsx_bisect.c",
++           "rsx_dispatch.c", "rsx_vertex_compact.c", "rsx_texture_layout.c",
++           "rsx_vp_decompiler.c", "rsx_fp_decompiler.c"]
++
++
++def run(binary, env, root):
++    e = dict(os.environ)
++    e.update(env)
++    p = subprocess.run([str(binary)], cwd=root, capture_output=True, text=True,
++                       env=e, timeout=120)
++    if p.returncode != 0:
++        print(f"[FAIL] fixture exited {p.returncode} with {env}")
++        print(p.stdout, end="")
++        print(p.stderr, end="")
++        return None
++    return p
++
++
++def main():
++    if os.name == "nt":
++        print("SKIP: neutral C fixture requires the POSIX toolchain; run on macOS/Linux")
++        return
++    root = Path(__file__).resolve().parents[1]
++    if not (root / FIXTURE).is_file():
++        print(f"SKIP: missing {FIXTURE}")
++        return
++
++    with tempfile.TemporaryDirectory(prefix="vk-direct-record-") as directory:
++        binary = Path(directory) / "test_vk_direct_record"
++        subprocess.run([os.environ.get("CC", "cc"), "-std=gnu17",
++                        "-Iinclude", "-Ilibs/video", "-o", str(binary),
++                        *["libs/video/" + s for s in SOURCES], "runtime/ps3_log.c"],
++                       cwd=root, check=True)
++
++        off = run(binary, {"PS3RECOMP_VK_DIRECT": "0"}, root)
++        on = run(binary, {"PS3RECOMP_VK_DIRECT": "1"}, root)
++        if off is None or on is None:
++            raise SystemExit(1)
++
++        print(off.stderr.strip())
++        print(on.stderr.strip())
++
++        if off.stdout != on.stdout:
++            print("[FAIL] the record did not carry what the eleven slots carried")
++            a, b = off.stdout.splitlines(), on.stdout.splitlines()
++            for i in range(max(len(a), len(b))):
++                x = a[i] if i < len(a) else "<missing>"
++                y = b[i] if i < len(b) else "<missing>"
++                if x != y:
++                    print(f"  line {i + 1}: slots={x!r} record={y!r}")
++            raise SystemExit(1)
++
++        draws = sum(1 for line in off.stdout.splitlines() if line.startswith("draw "))
++        print(f"PASS: same draw record through one emit as through the eleven slots "
++              f"({draws} draws, {len(off.stdout.splitlines())} canonical fields)")
++
++
++if __name__ == "__main__":
++    main()
