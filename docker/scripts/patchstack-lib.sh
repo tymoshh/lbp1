@@ -95,12 +95,17 @@ patchstack_verify_sentinels() {
            runtime/diag/pace_stats.c \
            runtime/platform/ps3_thread_prof.c \
            runtime/spu/spu_job_prof.c \
-           runtime/diag/hostprof.c; do
+           runtime/diag/hostprof.c \
+           runtime/spu/spu_pmwait.h \
+           tools/test_pmwait.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
     fi
   done
+  # SLOT 29 GAP: sentinels for spuinterpfast (ps3recomp-lbp-spuinterpfast.patch)
+  # go after the hostprof entries at merge; the pmwait (30) sentinels below are
+  # appended after that slot.
   for pat in "PS3RECOMP_VK_BATCH:libs/video/rsx_vulkan_backend.c" \
              "fp_wpos:libs/video/rsx_fp_decompiler.c" \
              "PS3_USLEEP0_YIELD:runtime/syscalls/sys_timer.c" \
@@ -123,7 +128,14 @@ patchstack_verify_sentinels() {
              "hostprof_hostinfo_line:runtime/ppu/tests/boot_main.cpp" \
              "hostprof_interp_done:runtime/spu/spu_interp.c" \
              "hostprof_job_begin:libs/spurs/cellSpurs.c" \
-             "cellAudio_hostprof_read:libs/audio/cellAudio.c"; do
+             "cellAudio_hostprof_read:libs/audio/cellAudio.c" \
+             "PS3_PMWAIT_PROF:runtime/spu/spu_pmwait.h" \
+             "PMW_SITE_LOCKLINE:runtime/spu/spu_pmwait.h" \
+             "spu_pmwait_note_rdch:runtime/spu/spu_job_prof.c" \
+             "PS3_PM_NOWAKE_GUARD:runtime/spu/spu_channels.c" \
+             "PS3_PM_SLOTCACHE:runtime/spu/spurs_policy.c" \
+             "spu_pmwait_lockline_spin:runtime/spu/spu_coherency.c" \
+             "spu_pmwait_note_interrupt:runtime/spu/spu_drain.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
