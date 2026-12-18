@@ -109,7 +109,9 @@ patchstack_verify_sentinels() {
            tools/test_spufast.py \
            runtime/spu/tests/test_spufast.c \
            tools/test_spu_fp_simd.py \
-           runtime/spu/tests/test_spu_fp_simd.c; do
+           runtime/spu/tests/test_spu_fp_simd.c \
+           tools/test_spuchan.py \
+           runtime/spu/tests/test_spu_spuchan.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))

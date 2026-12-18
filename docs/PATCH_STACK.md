@@ -1898,7 +1898,10 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `runtime/diag/hostprof.c`, `runtime/diag/hostprof.h` and
   `runtime/ppu/tests/boot_main.cpp` (part C: `PS3_GPROF_TOP`/`HOSTPROF_TOP_MAX`
   64/`hostprof_gprof_top`), and adds `runtime/spu/tests/test_spu_spuchan.c` +
-  `tools/test_spuchan.py`. Top-level MR files: `docker/scripts/container/dist-win.sh`
+  `tools/test_spuchan.py` (plus the part-A fixture expectation update in
+  `runtime/spu/tests/test_spufast.c`: plain parameter-register stores are
+  fast-path field writes and no longer allocate the MFC engine). Top-level MR
+  files: `docker/scripts/container/dist-win.sh`
   (preflight + slot 42 `apply_patch`), `docker/scripts/patchstack-lib.sh`
   (sentinels), `docs/PATCH_STACK.md` (this row/section + lift-hash note).
 - **Order / wiring:** slot **42 is applied last, right after slot 38
@@ -1980,21 +1983,24 @@ run, so no gate decision has ever been made on the bytes the game really loads a
     GET + tag completion, WrTagUpdate mask/event, outbox/SRR0); watch: unarmed
     zero-skip + `SPU_LS_WATCH=0x1000` armed log; gprof_top: 10
     parse/clamp/warn cases + 20-bucket histogram with max 64.
+  - `tools/test_spufast.py` (existing fixture, updated for the part-A
+    parameter-register semantics): **PASS**.
   - `make patch-check` (`LBP_PS3RECOMP_SRC`/`LBP_LBR_SRC` set): **PASS**
     (44 patches: 38 ps3recomp + 6 LittleBigRecomp in order, reverse-check +
     sentinels + docs complete).
   - `nice -n 19 make ci-tests`: **81 pass, 0 fail, 4 skip (85 total)**
-    (new `test_spuchan.py`; includes `test_hostprof.py`,
-    `test_spufast.py`, etc.).
-  - `make fmod-gate-test`: **PASS** (8 passes, 0 fail).
+    (new `test_spuchan.py`; includes `test_hostprof.py`, `test_spufast.py`,
+    `test_spu_fmod_lift.py`, `test_spu_ls_writers.py`, etc.).
+  - `make fmod-gate-test`: **PASS** (8 passes, 220 checks, 0 fail).
   - `nice -n 19 make linux-vk-patched` (`MODE=full`): **PASS**, patched tree
     built, ctest **11/11** passed.
   - `bash -n` on all `docker/scripts/**/*.sh`: OK; `python3 -m py_compile`
     on `tools/test_spuchan.py`: OK.
   - `clang --target=x86_64-pc-windows-msvc -fsyntax-only` against
     `~/.local/share/xwin` headers: `spu_channels.c` (which includes
-    `spu_dma.h`, `-msse4.1`), `hostprof.c` and `boot_main.cpp` (with the
-    scaffold `ppu_recomp.h` stub) rc=0, no diagnostics.
+    `spu_dma.h`, `-msse4.1`), `hostprof.c`, `test_spu_spuchan.c` and
+    `boot_main.cpp` (with the scaffold `ppu_recomp.h` stub) rc=0, no
+    diagnostics.
   - NOT run: `make pkg`, `make wine-test`, real game/RTX/audio run (runtime-only
     fast paths; measured numbers are host microbench, not an in-game run).
 - **How to disable / roll back:** no run-time kill switch is needed for A/B
@@ -2010,7 +2016,7 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `hostprof_gprof_top` sentinels and the `test_spuchan` file sentinels in
   `docker/scripts/patchstack-lib.sh`, this row/section + lift-hash note, and
   the patch's test files (they are inside the patch snapshot, not the
-  superproject), or `git revert -m 1 <merge>`; nothing else in the stack
-  depends on it.
+  superproject) plus the part-A expectation update in `test_spufast.c`, or
+  `git revert -m 1 <merge>`; nothing else in the stack depends on it.
 - **Review state:** unreviewed; shared-runtime patch (SPU channel/DMA hot
   path), independent NSSub+ review required before merge.
