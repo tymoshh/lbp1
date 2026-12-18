@@ -44,6 +44,8 @@ so it is part of the base for the runtime patches below.
 | 28 | `ps3recomp-lbp-hostprof.patch` | both | Second-wave host profiling, runtime-only, all backends: `[GPROF2]` per-second top-8 sampled guest/SPU function addresses per interesting thread (main tid=1, JobManagerWorker*, spurs-pm*, spu-task, FMOD*, audio-mix) plus the thread's call-site lr, sampled at `PS3_GPROF_HZ` (default 500) by the existing 1 Hz reporter thread with a blocking waitable-timer wait; `[SPUJOBS]` `jobbin` per-job-binary table (key kind+img+`bin=0xADDR+SIZE` / PM job image id: runs/s, avg_ms, win_max_ms, busy_ms/s split into stage/compute/wait, top 8 per second; drop counter line); `[AUDIO]` per-second cellAudio health line (mix blocks, samples produced/consumed, device ring fill min/max, underruns/s, overrun samples/s) plus top-5 SPU interpreter entry buckets (img+pc, entries/s, steps/s); `[FRAMEBRK]` per-frame mean ms split (main sys:141 wait, other syscall waits, sampled HLE wall-time share clamped to main CPU ms, main CPU time from GetThreadTimes, remainder clamped at 0; wait fields only from main's own row); `[HOSTINFO]` one startup line (CPUs, priority class, timer resolution, power throttling, OS version). Master knob `PS3_HOSTPROF` default OFF in the runtime, ON in the launcher; while on it implies the thread registry and trow blocked-time accounting (without enabling the `[THREADS]`/`[GUEST]` printers). Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
 | 29 | `ps3recomp-lbp-spuinterpfast.patch` | both | Fast SPU interpreter behind `PS3_SPU_INTERP_FAST` (runtime default OFF; the Windows launcher sets it ON). Thread-local predecoded decode cache keyed by `(ctx, LS address, live instruction word)` (self-modifying code/DMA visible every step, no invalidation hooks), rejoin probe kept exactly per-step like legacy (no cached rejoin answer), inlined execute switch with threaded computed-goto dispatch, fast LS quadword accessors; legacy loop unchanged and byte-identical when off (diagnostics/LS probes/policy WWS probes force legacy). The per-fiber/thread cache (8192 x 32 B = 256 KiB) is allocated lazily on first fast entry and owned ONLY by the platform slot: Windows FLS (`FlsGetValue`/`FlsSetValue`, per fiber -> freed by the `FlsAlloc` destructor on `DeleteFiber` or thread exit; no `__declspec(thread)` pointer), POSIX pthread key (per OS thread; ucontext guest fibers share it and it is freed at thread exit). Bit-exact differential host test `tools/test_spu_interp_fast.py` (reviewer corpus: 620,600 single cases incl. correctly encoded RI8 + 5,000 programs + B1/B2/B3 + slot-lifecycle + static source guard); `tools/test_spu_interpreter_handoff.py` extended to run each mode with the knob off and on. Only `runtime/spu/spu_interp.c` changes (plus tests); no fixture source lists change. Runtime-only, not lift-hashed, NOT in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
 | 30 | `ps3recomp-lbp-pmwait.patch` | both | SPURS policy-module wait/compute split, runtime-only, all backends: `PS3_PMWAIT_PROF=1` (runtime default OFF, launcher ON) brackets each `spu_run_policy_module` dispatch and `spu_run_with_halt` PM run with a QPC/CLOCK_MONOTONIC wall clock and a thread CPU clock (`QueryThreadCycleTime` calibrated once vs QPC on Windows, `CLOCK_THREAD_CPUTIME_ID` on POSIX, `cpu_ok=0` when unavailable) and prints one `[PMWAIT]` block per second: main line (`win`/`qpc`/`tick_ms`, `pm_runs`, `wall/cpu` totals+avg+max+`cpu_pct`, `disp_*`), one `site=<name>` line per active timed site (`lockline`, `atomic`, `linehook`, `dma`, `chanwait`, `polslot`, `polrel`, `smc`), and one `cnt` line of channel/atomic/DMA/block/yield/irq/smc rates. Three always-safe A/B knobs, each default LEGACY and independent of `PS3_PMWAIT_PROF`, each printing one `[PMWAIT] knob` line when set: `PS3_PM_NOWAKE_GUARD=1` (skip `spu_ch_wake` while channel blocking is off), `PS3_PM_SLOTCACHE=1` (per-worker `PmSlot` cache dropping the directory SRW pairs while the directory generation is unchanged), `PS3_LOCKLINE_BACKOFF=<n>` (spin/pause budget before `SwitchToThread`/`sched_yield`, default 4096, clamped 1..1048576, bounded exponential pause). Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
+| 31 | *(gap note)* | - | **Reserved for `ps3recomp-lbp-spusimd.patch` (agent/spusimd-1)**, merged separately in parallel: this branch leaves the slot as a clearly marked gap only (no patch file, no `apply_patch` line yet); NSBuild inserts the spusimd line at slot 31 and keeps slot 32 after it. |
+| 32 | `ps3recomp-lbp-spumon.patch` | both | SPU/task monitoring gaps that hid the Bink intro decoder (`img=1` persistent `spu-task` host thread), runtime-only, all backends: `[THREADS]` collects all live threads up to 128 (`PS3_THREAD_PROF_MAX`), sorts by CPU% descending and prints at most `PS3_THREADS_MAX` rows (default 48, clamped 1..128, launcher 48), always includes main (guest tid=1) and the top CPU threads, prints `shown=`/`hidden=`, and sums `cpu_total` over ALL threads; `spu-task` threads are named `spu-task img=<id>`; `[SPUJOBS]` per-image and `jobbin` rows gain active-run accounting (the 1 Hz reporter ticks still-running jobs: wall time and thread CPU time consumed in the window are credited, `active=1`, and the end-of-run remainder keeps totals exact) plus `active=`/`cpu_ms/s=`; `hostprof_spu_set_pc` (one relaxed store when on) is published at SPU trampoline hops / drain calls, indirect branches and every 64th channel op / channel wait so `[GPROF2]` names SPU-side LS PCs; new per-second `[SPUTASK]` lines for live persistent `spu-task` threads (img, thread cpu%, DMA get/put MB/s and count/s, channel waits/s, lockline ops/s from per-thread counters gated on `PS3_HOSTPROF`). All runtime knobs default OFF/legacy (`PS3_HOSTPROF`/`PS3_THREAD_PROF`/`PS3_SPUJOB_PROF` gating; `PS3_THREADS_MAX` default 48); launcher turns the existing masters on and sets `PS3_THREADS_MAX=48`. Not in `PATCH_HASH` or `VK_PATCH_HASH`. See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -740,3 +742,147 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `test_spurs_scheduler.py` PASS with legacy and with `PS3_PM_SLOTCACHE=1`
   (and with `PS3_PMWAIT_PROF=1`); bat CRLF-only. NOT run: `make pkg`,
   `make wine-test`, `make host-tests`, no Windows/Wine or RTX game run.
+
+## ps3recomp-lbp-spumon (patch 32; runtime, SPU/task monitoring gaps; `[THREADS]` cap/sort/knob, active-run `[SPUJOBS]`, SPU PC publication, `[SPUTASK]`)
+
+- **File:** `docker/patches/ps3recomp-lbp-spumon.patch` (new
+  `tools/test_spumon.py`; edits `runtime/platform/ps3_thread_prof.[ch]`,
+  `runtime/diag/hostprof.[ch]`, `runtime/spu/spu_job_prof.[ch]`,
+  `runtime/spu/spu_channels.c`, `runtime/spu/spu_drain.c`,
+  `runtime/spu/spu_workload.c`, `runtime/ppu/tests/boot_main.cpp`). Runtime-only,
+  all backends. No new `.c` file is added, so no fixture source lists change
+  (all touched C TUs already compile/link through the existing lists).
+- **Slot / order:** slot **32**, after slot 30 (`pmwait`). **Slot 31 is a
+  clearly marked gap reserved for `ps3recomp-lbp-spusimd.patch`
+  (agent/spusimd-1)**, which merges in parallel; NSBuild inserts the spusimd
+  `apply_patch` line at slot 31 and keeps slot 32 after it. `dist-win.sh` has
+  the preflight `for _p` entry, the slot-31 gap comment and the slot-32
+  `apply_patch` line. `spumon` itself only depends on 25 (`diagcounters`), 28
+  (`hostprof`) and 30 (`pmwait`) context; it is not in the lift `PATCH_HASH`
+  nor in `VK_PATCH_HASH` (no lifter/lift-output change, no relift).
+- **Problem it fixes (the intro movie's cost was invisible):**
+  1. `[THREADS]` printed only 32 rows (ordered by registry claim, not CPU) and
+     hid the img=1 `spu-task`, Bink Audio/IO and FMOD threads; `cpu_total`
+     summed only the printed rows.
+  2. `[SPUJOBS]` (per-image and per-binary `jobbin`) only accounted a run at
+     `run_end`, so the Bink decoder's persistent `spu-task` host thread (which
+     never returns) showed nothing in either table.
+  3. `[GPROF2]` could not name SPU-side hotspots: `hostprof_spu_set_pc` was
+     called only at `spu_indirect_branch` and run entry (binkspu has only 86
+     static indirect branch sites).
+  4. There was no per-spu-task counter line (DMA/channel/lockline rates) for
+     the persistent task.
+- **What changed (all behind existing knobs; off = unchanged output):**
+  - **`[THREADS]` (`PS3_THREAD_PROF=1`):** registry/row cap raised 64 -> 128
+    (`PS3_THREAD_PROF_MAX`), the printer no longer breaks at 32 rows, and
+    `cpu_total` sums every live registered thread. Rows are sorted by `cpu%`
+    descending (unknown CPU last, deterministic tie-break) by
+    `ps3_threads_select_rows()`, and at most `PS3_THREADS_MAX` rows are printed
+    per second (default **48**, clamped 1..128; garbage/negative/trailing junk
+    warns once and uses 48). Main (guest tid 1) is always printed: if it is not
+    in the top N it takes the last slot, otherwise the top N CPU threads print.
+    Summary line gains `shown=<n> hidden=<n>` (existing `rows=` remains the
+    trow-row count). `spu_workload.c` names async SPU worker threads
+    `spu-task img=<id>` (e.g. `spu-task img=1`) so the rows identify the task.
+  - **Active-run accounting (`[SPUJOBS]`, `PS3_SPUJOB_PROF=1` +
+    `PS3_HOSTPROF=1`):**
+    - Per-image (`spu_job_prof.c`): `spu_job_prof_run_begin` claims an
+      active-run slot with the start wall stamp and the run thread's CPU clock
+      identity (`GetThreadTimes` on an opened thread handle on Windows,
+      `pthread_getcpuclockid`/`clock_gettime` on POSIX; CPU unavailable ->
+      `cpu_ok=0`). `spu_job_prof_active_tick()` (called once per second by the
+      reporter before reading the image table) credits each still-active run's
+      wall time (delta since the previous tick, i.e. elapsed since begin on the
+      first tick and the window delta afterwards) into `ns_sum`/`busy_ns` and
+      its thread CPU time into `cpu_ns`. `run_end` adds only the remainder
+      (`dt_ns - ticked wall`, CPU since last tick), so ticks + remainder equals
+      the full run duration exactly (no double counting; existing dt_ns-based
+      tests unchanged). The row prints `active=<count> cpu_ms/s=<x>` and is
+      emitted whenever an image has an active run (so a never-returning task
+      shows `runs=0/s busy_ms/s≈wall active=1 cpu_ms/s=…`).
+    - Per-binary `jobbin` (`hostprof.c`): `hostprof_job_begin` also claims an
+      active slot (kind/img/bin, htid, start, thread CPU identity);
+      `hostprof_jobs_tick()` credits the active job's window wall + thread CPU
+      to its `jobbin` table slot; `hostprof_job_read` reports `active=1` when a
+      matching run is still running. `hostprof_job_end` adds the remainder so
+      `ns_sum` is still the exact full duration (`compute_ns`/`stage_ns`/
+      `wait_ns` semantics unchanged). The `jobbin` line gains
+      `active=<0|1> cpu_ms/s=<x>` and is emitted for active rows even when
+      `runs=0/s`. New `hostprof_job_active_for_thread(htid, …)` reports the
+      active job (kind/img/bin) of a host thread (used by `[SPUTASK]`).
+  - **SPU PC publication (`PS3_HOSTPROF=1`):** `hostprof_spu_set_pc` is now a
+    single relaxed store (after the cached `hostprof_enabled()` test; zero
+    stores when off) and is called from the lifted-code dispatch paths:
+    `spu_indirect_branch` (as before), `spu_task_launch_check()` (every
+    trampoline hop / `SPU_DRAIN` function entry), `spu_drain_call()` entry
+    (after each brsl/bisl bracket), every 64th channel op (`spu_wrch`/`spu_rdch`/
+    `spu_rchcnt`) and on a channel wait (`spu_ch_wait`). `[GPROF2]` for a
+    spu-task therefore samples the img=1 decode hotspots by LS PC rather than a
+    stale run-entry PC. The SPU stamp slot also carries per-thread event
+    counters (`hostprof_spu_event`/`hostprof_spu_counters`, relaxed atomics).
+  - **`[SPUTASK]` (`PS3_HOSTPROF=1`):** one line per second for every live
+    host thread named `spu-task*` that has an active hostprof `THREAD` job at
+    the tick (i.e. persistent SPU tasks such as img=1):
+    `[SPUTASK] t=.. img=<id> htid=0x.. cpu=<..%|-> dma_get_MB/s=.. dma_put_MB/s=..
+    dma_get/s=.. dma_put/s=.. ch_waits/s=.. lockline/s=..` (per-second deltas
+    of the per-thread counters; first window shows 0 for deltas as in
+    `[THREADS]`). Counters are incremented only when `PS3_HOSTPROF` is on:
+    non-atomic `MFC_Cmd` GET/PUT command+byte counts in `spu_wrch`,
+    `spu_ch_wait` not-ready counts, and atomic lockline op counts in
+    `spu_mfc_atomic` (GETLLAR/PUTLLC/PUTLLUC). The PM-scoped `[PMWAIT]` counters
+    remain unchanged (they only cover PM dispatches, not THREAD spu-tasks).
+  - **Knobs/defaults:** no new always-on cost. `PS3_THREAD_PROF`,
+    `PS3_HOSTPROF`, `PS3_SPUJOB_PROF` stay the master gates (runtime default
+    OFF; the Windows launcher sets them ON as before); `PS3_THREADS_MAX`
+    default 48 (launcher sets 48 explicitly via `if not defined`). With all
+    knobs unset the runtime output is unchanged.
+- **Launcher (`docker/dist-win/LittleBigRecomp.bat`):** documents the spumon
+  changes in the existing `[THREADS]`/`[SPUJOBS]`/`[GPROF2]` blocks, adds
+  `if not defined PS3_THREADS_MAX set "PS3_THREADS_MAX=48"`, documents the
+  active-run / `[SPUTASK]` lines, and adds `[SPUTASK]` to the stats-only
+  `findstr /v` filter. CRLF preserved.
+- **Cost / 4-core:** off = only cached-int tests at the existing hook sites;
+  on = one relaxed store per trampoline hop/channel wait and per 64th channel
+  op, relaxed atomic adds for channel/DMA/lockline counters, one thread CPU
+  read per tick per active run/job and one per run begin/end (Windows opens
+  and closes a thread handle per job; POSIX reads the thread clock id), no
+  new host thread, no locks the hot path waits on (active slots use brief
+  CAS 2<->3 handshakes; only the reporter tick or the run's own end takes them,
+  yields while the other holds it once per second). No malloc in hooks.
+- **Fixture wiring / tests:** no source-list edits (no new `.c`).
+  `tools/test_spumon.py` is a self-contained synthetic test compiling the real
+  `ps3_thread_prof.c`, `hostprof.c` and `spu_job_prof.c`: row cap/sorting
+  (PS3_THREADS_MAX parse/clamp/warning in fresh processes, 48/128 caps, main
+  forced in, unknown CPU last, ties), `set_pc` publication + nested
+  publish/pop + event counters, per-image and `jobbin` active-run accounting
+  (`active=1`, window wall+CPU credited on tick, end remainder exact / no
+  double counting, nested runs), plus static source guards (spu-task names,
+  boot_main ticks/`[SPUTASK]`, drain/channel set_pc hooks, knob names). Existing
+  `test_hostprof.py`, `test_diagcounters.py` and `test_pmwait.py` still pass.
+- **Sentinel:** `docker/scripts/patchstack-lib.sh`: file `tools/test_spumon.py`;
+  markers `PS3_THREADS_MAX` and `ps3_threads_select_rows` in
+  `runtime/platform/ps3_thread_prof.c`, `spu-task img=%d` in
+  `runtime/spu/spu_workload.c`, `spu_job_prof_active_tick` in
+  `runtime/spu/spu_job_prof.c`, `hostprof_jobs_tick` in
+  `runtime/diag/hostprof.c`, `hostprof_spu_event` in `runtime/spu/spu_channels.c`,
+  `hostprof_spu_set_pc` in `runtime/spu/spu_drain.c`, `SPUTASK` in
+  `runtime/ppu/tests/boot_main.cpp`.
+- **How to disable / roll back:** unset `PS3_THREADS_MAX` (default 48) or set
+  `PS3_HOSTPROF=0`/`PS3_SPUJOB_PROF=0`/`PS3_THREAD_PROF=0` (no rebuild; each
+  line/hook turns off with its master). To remove the patch: delete its
+  `apply_patch` line, its preflight `for _p` entry, the sentinel lines and this
+  row/section; slot 31's gap note stays for the spusimd merge.
+- **Review state:** unreviewed (shared runtime; NSSub+ review required).
+  Implemented by NSSub+ (2026-12-18); verified locally: `bash -n` on
+  `dist-win.sh` and `patchstack-lib.sh`; `make patch-check` PASS (all patches
+  in order incl. spumon after slot 31 gap note, reverse-check + sentinels
+  PASS, documentation complete); `nice -n 19 make ci-tests` PASS **74 pass /
+  0 fail / 3 skip (77 total)** incl. `test_spumon.py` plus `test_hostprof.py`,
+  `test_diagcounters.py`, `test_pmwait.py`, `test_spu_interpreter_handoff.py`,
+  `test_spu_interp_fast.py`, `test_spu_context_registries.py`,
+  `test_spurs_scheduler.py`, `test_spu_sdcrz.py`; `clang`/`clang++`
+  `--target=x86_64-pc-windows-msvc -fms-extensions -fsyntax-only` (std=gnu17
+  -Wall -Wextra -Wno-deprecated-declarations for C, std=c++20 for
+  `boot_main.cpp`) rc=0 on all touched TUs against the xwin headers with the
+  scaffold stub `ppu_recomp.h`; bat CRLF-only/ASCII. NOT run: `make pkg`, `make wine-test`,
+  `make host-tests`, no Windows/RTX game run, no knob-enabled game run.

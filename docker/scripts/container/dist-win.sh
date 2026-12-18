@@ -175,7 +175,9 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch; do
+# Slot 31 is reserved for ps3recomp-lbp-spusimd.patch (agent/spusimd-1, merged
+# separately); slot 32 is ps3recomp-lbp-spumon.patch.
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spumon.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -366,6 +368,16 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuinterpfast.patch"
 # default to LEGACY (PS3_PM_NOWAKE_GUARD=1, PS3_PM_SLOTCACHE=1,
 # PS3_LOCKLINE_BACKOFF=<n>). Runtime-only, all backends, not lift-hashed.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmwait.patch"
+# SLOT 31: reserved for ps3recomp-lbp-spusimd.patch (agent/spusimd-1) --
+# merged separately; its apply_patch line goes here and slot 32 stays after it.
+# SLOT 32: ps3recomp-lbp-spumon -- [THREADS] 128-row cap / CPU-sorted rows /
+# PS3_THREADS_MAX (main always shown; cpu_total over ALL threads), spu-task
+# thread names with their SPU image id, active-run accounting for persistent
+# SPU tasks in the per-image and per-binary [SPUJOBS] tables (active=1,
+# wall+thread CPU ms/s), SPU PC publication via hostprof_spu_set_pc at
+# trampoline/channel paths for [GPROF2], and per-second [SPUTASK] lines.
+# Runtime-only, all backends, not lift-hashed.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spumon.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
