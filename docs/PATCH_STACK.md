@@ -668,11 +668,12 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   - `PS3_LOCKLINE_BACKOFF=<n>`: pause/spin budget before `SwitchToThread()`
     (Windows) / `sched_yield()` (POSIX) in `spu_lockline_lock`, default 4096
     (today's count), clamped 1..1048576; invalid text warns once and falls
-    back to 4096. The pause is a bounded exponential burst (1,2,...,64 per
-    plain-read recheck) and `spins` counts the pauses actually issued, so the
-    default yields after ~4096 pauses (<=63 extra). Lock semantics are
-    unchanged (only the exchange/test-and-set sets the lock). The POSIX branch
-    also gains the pause hint (previously a bare spin loop).
+    back to 4096. The pauses are a bounded exponential burst (1,2,...,64)
+    clamped to the remaining budget and interrupted as soon as the lock reads
+    free, so the default limit yields after exactly 4096 pauses with a
+    per-pause recheck (identical to the legacy loop). Lock semantics are
+    unchanged (only the exchange sets the lock). The POSIX branch also gains
+    the pause hint and `sched_yield` (previously a bare spin loop).
 - **Launcher (`docker/dist-win/LittleBigRecomp.bat`):** sets `if not defined
   PS3_PMWAIT_PROF set "PS3_PMWAIT_PROF=1"` in section 5c after a
   `rem SLOT 29 GAP: reserved for spuinterpfast` marker (documented in a `rem`
@@ -702,12 +703,27 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   for legacy. To remove the patch: delete its `apply_patch` line, its preflight
   `for _p` entry, the sentinel lines and this row/section; nothing else in the
   stack depends on it.
-- **Review state:** unreviewed (shared runtime; NSSub+ review required).
-  Verified locally (see the MR note): `make patch-check` PASS (all patches in
-  order incl. pmwait, reverse-check + sentinels PASS); `make ci-tests` PASS;
-  `bash -n` on `dist-win.sh` and `patchstack-lib.sh`; `clang --target=
-  x86_64-pc-windows-msvc -fsyntax-only` on the touched C files vs the xwin
-  headers; `test_spu_coherency.c` standalone build+run PASS (195/0);
+- **Review state:** reviewed by an independent NSSub+ session (2026-12-18):
+  verdict CONDITIONAL, 3 blockers + advisories, all addressed in fix round 1:
+  B1 `spu_pmwait_calibrate` now CASes 0->1 (a blind exchange could overwrite a
+  finished 2 with 1 and leave a late first caller spinning forever); B2 the
+  first printed `[PMWAIT]` window now initialises `s_pmw_prev_tick` so
+  `tick_ms` is the window delta instead of system uptime; B3
+  `spu_lockline_lock` clamps the exponential pause burst to the remaining
+  budget and rechecks `g_lockline` after every pause, so the default is
+  exactly the legacy 4096-pause/`SwitchToThread` cadence and release
+  visibility (POSIX uses an `atomic_int` exchange/store lock to allow the same
+  per-pause recheck). Advisories handled: A2 recycled-PmInstance rollback
+  accounting documented in the equivalence comment; A3
+  report timestamps and `s_pmw_prev_tick` use atomic loads/stores; A7 header
+  wording fixed. A1/A4/A5/A6 remain documented/unchanged (diagnostic-only,
+  opt-in knobs). Verified locally: `make patch-check` PASS (all patches in
+  order incl. pmwait, reverse-check + sentinels PASS); `make ci-tests` PASS
+  (72/0/3); `bash -n` on `dist-win.sh` and `patchstack-lib.sh`; `clang
+  --target=x86_64-pc-windows-msvc -fsyntax-only` on the touched C files vs
+  the xwin headers; `test_spu_coherency.c` standalone build+run PASS (195/0);
   `test_spurs_scheduler.py` PASS with legacy and with `PS3_PM_SLOTCACHE=1`
   (and with `PS3_PMWAIT_PROF=1`); bat CRLF-only. NOT run: `make pkg`,
-  `make wine-test`, `make host-tests`, no Windows/Wine or RTX game run.
+  `make wine-test`, `make host-tests`, no Windows/Wine or RTX game run. Slot
+  29 (`spuinterpfast`) was not in `main` at fix-round time, so the merge and
+  the removal of the marked slot-29 gap notes are left to NSBuild.
