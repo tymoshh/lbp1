@@ -194,7 +194,11 @@ patchstack_verify_sentinels() {
              "spu_wrch_mfc_op:runtime/spu/spu_channels.c" \
              "Fast path for the MFC parameter registers:runtime/spu/spu_channels.c" \
              "spu_dma_has_poison:runtime/spu/spu_dma.h" \
-             "g_spu_ls_watch_n != 0:runtime/spu/spu_dma.h"; do
+             "g_spu_ls_watch_n != 0:runtime/spu/spu_dma.h" \
+             "PS3_GPROF_TOP:runtime/diag/hostprof.c" \
+             "hostprof_gprof_top:runtime/diag/hostprof.h" \
+             "HOSTPROF_TOP_MAX 64:runtime/diag/hostprof.h" \
+             "hostprof_gprof_top:runtime/ppu/tests/boot_main.cpp"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
