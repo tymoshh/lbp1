@@ -176,7 +176,9 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spusimd.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spusimd.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch; do
+# SLOT 32 (spumon) and SLOT 33 (lsnoprobe) are reserved gaps here; their
+# branches insert their patch files at merge (NSBuild resolves the ordering).
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-fmodlift2.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -375,6 +377,23 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmwait.patch"
 # output, so NOT in PATCH_HASH; not in VK_PATCH_HASH either, like 25-28/30).
 # The lift cache stays valid: only the compile flags / header helper change.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spusimd.patch"
+# Reserved gaps for the parallel branches at merge: SLOT 32 (spumon) and
+# SLOT 33 (lsnoprobe) sit between spusimd (31) and fmodlift2 (34); their
+# apply_patch lines are inserted here by NSBuild.
+# SLOT 34: ps3recomp-lbp-fmodlift2 -- corrected FMOD DSP plugin lift (replaces
+# the body of patch 23's spu_fmod_lift.c/.h): natural-base base-relative lift
+# (spu_lifter.py --plugin-base-rel + ctx->ls_base), content-signature
+# registration at any runtime base, full-executable-segment gate with GET/PUT/
+# direct-LS invalidation, content-resolved overlapping instances, gated
+# spu_drain_call resume, and PS3_FMOD_LIFT_VERIFY self-check on a context+LS
+# copy (first N invocations per entry, mismatch disables that plugin).
+# Runtime/tool patch, off by default (PS3_FMOD_LIFT=1; launcher turns it on at
+# VERIFY=64). Not in the lift PATCH_HASH; not in VK_PATCH_HASH either (all
+# backends), following patch 23. The generated plugin sources come from the
+# lift step (tools/lbp_fmod_lift.sh), not the main relift; a developer
+# LBP_DIST_REUSE=1 tree from before this patch must relift (the registration
+# ABI changed: spu_fmod_register_plugin now takes code_va/sig/gate).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift2.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \

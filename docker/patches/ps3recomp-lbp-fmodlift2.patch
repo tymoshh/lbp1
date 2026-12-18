@@ -1,0 +1,2161 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 2470d93..4a4b88c 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -158,6 +158,10 @@ static SPU_TLS int     s_spu_halt_armed = 0;
+ void spu_restart_dispatch(spu_context* ctx)
+ {
+     g_spu_trampoline_fn = 0;
++    if (spu_fmod_shadow_ctx(ctx)) {
++        ctx->status = SPU_STATUS_STOPPED_BY_HALT;
++        return;                             /* self-check copy: no longjmp */
++    }
+     if (s_spu_halt_armed) longjmp(s_spu_halt_env, 2);
+     fprintf(stderr, "[spu] non-local return outside execution driver at 0x%05X\n", ctx->pc);
+     ctx->status = SPU_STATUS_STOPPED_BY_HALT;
+@@ -196,6 +200,7 @@ void spu_halt(spu_context* ctx)
+                 ctx->gpr[80]._u32[0], ctx->gpr[85]._u32[0]);
+         fflush(stderr);
+       } }
++    if (spu_fmod_shadow_ctx(ctx)) return;  /* self-check copy: never longjmp the driver */
+     if (s_spu_halt_armed) { s_spu_halt_armed = 0; longjmp(s_spu_halt_env, 1); }
+ }
+ 
+@@ -1818,7 +1823,9 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+ {
+     uint32_t lsa = (uint32_t)(ls - ctx->ls);
+     spu_ovl_dump(ctx, ea, lsa, ls, size);
+-    spu_fmod_note_get(ctx, lsa, size);   /* opt-in FMOD plugin gate + counters */
++    /* opt-in FMOD plugin content-signature registration + gate invalidation */
++    if (__builtin_expect(g_spu_fmod_armed, 0))
++        spu_fmod_note_get(ctx, lsa, size);
+     for (unsigned slot = 0; slot < 4; ++slot) {
+         if (!ctx->resident_code[slot].image_id) continue;
+         uint32_t base = ctx->resident_code[slot].lsa;
+@@ -2416,9 +2423,16 @@ void spu_indirect_branch(spu_context* ctx)
+      * may also be registered (historical junk lifts) and must lose. */
+     if (!code_owner && !fn && ctx->resident_ovl) fn = spu_lookup(ctx->pc, ctx->resident_ovl);
+     if (!code_owner && !fn) fn = spu_lookup(ctx->pc, ctx->image_id);
+-    /* Nothing above served a branch into the FMOD DSP plugin region: try the
+-     * plugin's own recorded base, but only if its byte-equality gate passes. */
+-    if (!code_owner && !fn) fn = spu_fmod_resolve(ctx, ctx->pc & SPU_LS_MASK);
++    /* Nothing above served a branch into the FMOD DSP plugin region: resolve
++     * the content-confirmed resident plugin instance at its runtime LS base.
++     * The dispatch hook may run the self-check through the interpreter instead
++     * (returns 2: ctx already advanced, return to the caller's drain). */
++    if (!code_owner && !fn) {
++        spu_fmod_fn ff = NULL;
++        int fr = spu_fmod_dispatch(ctx, ctx->pc & SPU_LS_MASK, &ff);
++        if (fr == 2) return;
++        if (fr == 1) fn = ff;
++    }
+     /* The job returned through the link register we planted: it is finished.
+      * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
+      * return landed on LS 0, which is the job's OWN entry, and it ran a second
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index fa88c3f..51158d7 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -45,10 +45,22 @@ extern "C" {
+ extern int g_spu_ls_watch_n;
+ void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr);
+ unsigned* spu_ls_watch_list(int* out_n);   /* the armed lines (n may be 0) */
++/* FMOD plugin-lift gate: direct LS stores that overlap a gated plugin's
++ * executable segment invalidate its cached gate verdict. Armed only while
++ * a plugin instance is resident (PS3_FMOD_LIFT=1); off = one predicted
++ * branch on writes (spu_ls_read128 passes 0 and folds it away). */
++extern int g_spu_fmod_ls_armed;
++void spu_fmod_note_ls_write(uint32_t lsa);
+ static inline void spu_ls_watch_hit2(uint32_t lsa, int is_write, const uint8_t* p,
+                                      uint32_t pc, uint32_t lr) {
+-    if (__builtin_expect(g_spu_ls_watch_n == 0, 1)) return;
++    if (__builtin_expect(g_spu_ls_watch_n == 0, 1)) {
++        if (__builtin_expect(is_write && g_spu_fmod_ls_armed != 0, 0))
++            spu_fmod_note_ls_write(lsa);
++        return;
++    }
+     spu_ls_watch_slow(lsa, is_write, p, pc, lr);
++    if (__builtin_expect(is_write && g_spu_fmod_ls_armed != 0, 0))
++        spu_fmod_note_ls_write(lsa);
+ }
+ static inline void spu_ls_watch_hit(uint32_t lsa, int is_write, const uint8_t* p) {
+     spu_ls_watch_hit2(lsa, is_write, p, 0, 0);
+@@ -189,6 +201,13 @@ typedef struct spu_context {
+     /* Program counter (local store address, 0-0x3FFFF) */
+     uint32_t pc;
+ 
++    /* Runtime LS base of the currently executing runtime-loaded plugin (the
++     * address the plugin ELF's vaddr 0 maps to). 0 for every statically lifted
++     * image; set by spu_fmod_dispatch around a plugin call and saved/restored
++     * by base-relative generated code. Constants emitted by
++     * `spu_lifter.py --plugin-base-rel` are `ctx->ls_base + <natural addr>`. */
++    uint32_t ls_base;
++
+     /* SPU status (running, stopped, etc.) */
+     uint32_t status;
+     #define SPU_STATUS_STOPPED      0x0
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 4b4aa87..6503912 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -18,6 +18,7 @@
+ #include "../ps3_log.h"
+ #include "spu_context.h"
+ #include "spu_coherency.h"
++#include "spu_fmod_lift.h"  /* opt-in FMOD plugin gate: PUT invalidation */
+ #include <stdint.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -666,6 +667,10 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+               }
+           } }
+     } else if (mfc_is_put(cmd)) {
++        /* A DMA touching a gated plugin's executable segment can move/alter
++         * code bytes: drop the cached gate verdict (re-hashed on next use). */
++        if (__builtin_expect(g_spu_fmod_armed != 0, 0))
++            spu_fmod_note_put(spu, lsa, size);
+         /* PUT: local store -> main memory.
+          *
+          * A plain PUT is a store by another processor as far as every SPU
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index f90c753..c8e0820 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -6,6 +6,7 @@
+  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
+  * place -- later milestones only replace the bodies. */
+ #include "spu_context.h"
++#include "spu_interp.h"  /* spu_lifted_lookup: gated resume lookup (FMOD plugins too) */
+ #include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
+ #include <setjmp.h>
+ 
+@@ -451,9 +452,11 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+         }
+         {
+             uint32_t pc = ctx->pc & SPU_LS_MASK;
+-            spu_drain_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
+-            if (!fn) fn = spu_lookup(pc, ctx->image_id);
+-            if (fn) {
++            /* Same gated/ownership-ordered lookup as interpreter rejoin: a
++             * mid-drain resume into a runtime-loaded FMOD plugin entry (or
++             * resident code/overlay/task) must rejoin the lifted function
++             * instead of killing the mixer job via spu_restart_dispatch. */
++            if (spu_lifted_lookup(ctx, pc)) {
+                 { static int _n = 0; if (_n++ < 8)
+                     fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
+                             (unsigned)(return_pc & SPU_LS_MASK), pc, ctx->image_id, ctx->host_depth,
+diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
+index 46d2eeb..2abfaa2 100644
+--- a/runtime/spu/spu_fmod_lift.c
++++ b/runtime/spu/spu_fmod_lift.c
+@@ -1,110 +1,149 @@
+ /*
+  * FMOD DSP plugin lift path (opt-in: PS3_FMOD_LIFT=1).
+  *
+- * LBP's FMOD mixer SPU (image 4 in the logs) streams each DSP plugin ELF into
+- * local store and applies the SCE .fixup itself, so the LS base a plugin runs at
+- * is chosen at load time. The lifter bakes absolute local-store addresses into
+- * the generated functions (ila targets, ls_read offsets), so a plugin's lifted
+- * functions are only correct for the base they were lifted at. The pipeline lifts
+- * these images at base 0, which can never serve a plugin that lands in the DSP
+- * region (LS 0x25000-0x36000 on this disc) -- that is why every DSP plugin still
+- * runs on the interpreter (SPU_INTERP_UNLIFTED).
++ * LBP's FMOD mixer SPU (image 4) streams each DSP plugin ELF into local store
++ * and applies the SCE .fixup itself, so the base a plugin runs at is chosen at
++ * load time (recorded probes show the regions overlap inside one run, so a
++ * base is not a game constant). The lifted functions are position-dependent:
++ * the lifter bakes LS addresses into branch/link/PC-relative constants.
+  *
+- * Two things are needed to run a plugin lifted:
+- *   1. its functions must be reachable by image id. The mixer context's image_id
+- *      is the mixer's own, so a lookup at a plugin address misses; this file
+- *      resolves the owning plugin from the recorded base instead; and
+- *   2. the bytes the game actually put in local store at that base must be
+- *      BYTE-IDENTICAL to the bytes that were lifted. That is the gate below:
+- *      FNV-1a-64 (the same function as spu_workload_fingerprint) over the lifted
+- *      region, evaluated on the bytes as they sit in LS. A plugin loaded at a
+- *      different base, or patched by .fixup after the copy, fails the gate and its
+- *      lifted functions are refused, so a lookup can never serve a function from a
+- *      different program -- the wrong-program class of bug issue #59 warns about.
++ * Design (patch 34 "fmodlift2", see docs/PATCH_STACK.md):
++ *   1. Every runtime-streamed plugin ELF is lifted ONCE at its natural ELF
++ *      addresses with `spu_lifter.py --plugin-base-rel`, which emits every
++ *      LS constant derived from a code address as `ctx->ls_base + <offset>`.
++ *      Its functions are registered in a private per-plugin table keyed by
++ *      natural address (never the shared SPU registry: natural ELF addresses
++ *      0x80.. overlap images registered there).
++ *   2. An MFC GET whose written bytes cover a plugin's executable PT_LOAD and
++ *      match both its content signature (FNV-1a-64 over the first 256 bytes +
++ *      code_size) and its full executable-segment hash registers a resident
++ *      instance {image_id, base = lsa - code_va} at THAT runtime base. Any
++ *      base works; no recorded-base table is involved.
++ *   3. Dispatch resolves an address through the overlapping resident
++ *      instances and accepts the one whose LIVE LS bytes still hash to its
++ *      lifted executable segment. Overlapping recorded regions are therefore
++ *      resolved by content, never by registration order; ambiguity refuses.
++ *   4. The gate covers the ENTIRE executable PT_LOAD (code + embedded
++ *      read-only bytes the lifted constants depend on). Every overlapping MFC
++ *      GET/PUT or direct 16-byte LS store drops the cached gate verdict; the
++ *      next lookup re-hashes the whole segment (partial writes included).
++ *   5. With PS3_FMOD_LIFT_VERIFY=N (default 0) the first N invocations of each
++ *      lifted entry run the interpreter on the real context and the lifted
++ *      function on a full copy of the context + 256 KB LS, comparing the
++ *      whole register file and LS bytes (plus pc/status/stop_code). A
++ *      mismatch disables the plugin permanently and logs
++ *      `[FMODLIFT] MISMATCH image=... entry=0x... first_diff=...`.
+  *
+- * Byte equality alone is NOT enough, and the first real run with the knob on showed it
+- * (stalled at t=10 s; write-up: docs/PATCH_STACK.md patch 23, finding FMODLIFT-1). It
+- * proves the code bytes, not which program staged them, and not the data segment or the
+- * .fixup state. So two extra rules:
+- *   - a plugin is served only after a full-region load confirmed its base; and
+- *   - a plugin is never registered under an image id in the runtime's own namespace
+- *     (< 64): for those ids the taskset syscall and the event-flag signalling live in
+- *     the runtime's HLE (spu_spurs_taskset_syscall), and two programs sharing one id
+- *     cannot be told apart by spu_lookup. On this disc the tool numbered one plugin as
+- *     image 23 = SPU_RESOLVER_ONLY_IMAGE_ID, and serving it is what left the PPU FMOD
+- *     thread waiting on an event flag nobody signals. The tool now numbers plugins in
+- *     the 64+ range (tools/lbp_fmod_bases.py, FMOD_ID_BASE).
+- *
+- * The per-plugin data (base + gate hash) is not in this file: it is generated by
+- * tools/lbp_fmod_lift.sh from the bases recorded in tools/lbp_fmod_bases.py, so no
+- * game bytes are stored in the repo.
+- *
+- * Counters, printed as per-second deltas at most once a second:
+- *     [FMODLIFT] lifted=N interp=N
+- * lifted = dispatches in a plugin region served by lifted code; interp = dispatches
+- * in a plugin region handed to the interpreter. A plugin whose gate fails can only
+- * ever show up in interp, which is how the recorded bases are confirmed or falsified
+- * on a real run.
++ * Everything is off by default: every hook is one cached-int test and the
++ * runtime behaves exactly as it did before this file existed.
+  */
+ #include "spu_fmod_lift.h"
+ #include "spu_workload.h"      /* spu_workload_fingerprint */
+-#include "../ps3_log.h"        /* ps3_env_flag_on: same flag semantics as every other knob */
++#include "spu_interp.h"        /* spu_interp_run_until_budget */
++#include "../ps3_log.h"        /* ps3_env_flag_on */
+ #include <stdio.h>
+-#include <stdlib.h>            /* getenv, strtol, strtoull */
++#include <stdlib.h>            /* getenv, strtol, strtoull, malloc/free */
++#include <string.h>
+ #ifdef _WIN32
+ #include <windows.h>           /* QueryPerformanceCounter / QueryPerformanceFrequency */
+ #else
+ #include <time.h>              /* clock_gettime(CLOCK_MONOTONIC) */
+ #endif
+ 
++#if defined(_MSC_VER)
++#  define FMOD_TLS __declspec(thread)
++#else
++#  define FMOD_TLS __thread
++#endif
++
++#define FMOD_PLUGIN_MAX 32
++#define FMOD_FUNC_MAX   4096
++#define FMOD_INST_MAX   32
++#define FMOD_SIG_BYTES  256
++#define FMOD_VERIFY_MAX 65535u
++#define FMOD_VERIFY_STEP_BUDGET 2000000ull
++#define FMOD_LOG_CAP    96
++
++typedef struct {
++    uint32_t   addr;         /* natural ELF address (lsa - instance base) */
++    spu_fmod_fn fn;
++    uint32_t   verify_left;  /* remaining self-check invocations */
++} fmod_fn_entry;
++
+ typedef struct {
+-    int image_id;        /* registry image the plugin's lifted functions live under */
+-    uint32_t ls_code;    /* LS address the lifter was told to lift at */
+-    uint32_t code_size;  /* bytes lifted and hashed */
+-    uint64_t gate_fp;    /* FNV-1a-64 over those bytes as they were lifted */
++    int        image_id;
++    int        registered;
++    uint32_t   code_va;      /* natural ELF vaddr of the executable PT_LOAD */
++    uint32_t   code_size;    /* its filesz (entire byte range the gate covers) */
++    uint64_t   sig_fp;       /* first min(256,size) bytes + code_size */
++    uint64_t   gate_fp;      /* entire executable PT_LOAD, as lifted */
+     const char* name;
+-    uint32_t seen;       /* first LS base the game actually loaded it at (0 = unseen) */
+-    uint8_t state;       /* 0 untested, 1 byte-equal at ls_code, 2 mismatch */
++    uint32_t   fn_begin;     /* slice in s_funcs */
++    uint32_t   fn_count;
++    uint8_t    disabled;     /* permanent interpreter-only after verify mismatch */
+ } fmod_plugin;
+ 
+-#define FMOD_PLUGIN_MAX 40
+-static fmod_plugin s_plugins[FMOD_PLUGIN_MAX];
+-static unsigned s_plugin_count;
++typedef struct {
++    int        plugin;       /* index in s_plugins */
++    uint32_t   base;         /* runtime LS address of ELF vaddr 0 */
++    uint32_t   code_start;   /* base + code_va */
++    uint32_t   code_size;
++    uint64_t   gate_fp;
++    uint8_t    used;
++    uint8_t    state;        /* 0 unknown, 1 hash matches, 2 hash mismatches */
++} fmod_instance;
++
++typedef struct {
++    int          plugin;
++    int          fn_index;
++    uint32_t     base;
++    uint32_t     natural_addr;
++    spu_fmod_fn  fn;
++} fmod_hit;
+ 
+-static unsigned long long s_lifted, s_interp;
++static fmod_plugin   s_plugins[FMOD_PLUGIN_MAX];
++static unsigned      s_plugin_count;
++static fmod_fn_entry s_funcs[FMOD_FUNC_MAX];
++static unsigned      s_func_count;
++static fmod_instance s_instances[FMOD_INST_MAX];
++static int           s_reg_plugin = -1;
++static unsigned      s_log_n;
++
++/* Exported fast-path flags. Off (0) unless the knob is on and metadata /
++ * instances exist, so the per-store checks in the SPU hot paths are one
++ * predicted-not-taken load. */
++int g_spu_fmod_armed;
++int g_spu_fmod_ls_armed;
++
++/* Counters + last PC breadcrumbs, per-second deltas. */
++static unsigned long long s_lifted, s_interp, s_mismatch, s_verified;
+ static unsigned long long s_window, s_printed_lifted, s_printed_interp;
+-static unsigned s_reported;
+-
+-/* Bisect knobs, added after the first real run with PS3_FMOD_LIFT=1 stalled at
+- * t=10 s (docs/PATCH_STACK.md, patch 23):
+- *   PS3_FMOD_LIFT_ONLY=<ids>      comma-separated image ids the lift may serve; empty
+- *     = every gated plugin. A plugin outside the list goes to the interpreter.
+- *   PS3_FMOD_LIFT_MAX=<N>         serve at most N lifted dispatches, then hand every
+- *     plugin dispatch to the interpreter (tests "stalled after exactly 73").
+- *   PS3_FMOD_LIFT_CONFIRM=<0|1>   default 1 (ON): a plugin is served only after a
+- *     full-region load confirmed its base. Byte equality of the region alone does not
+- *     prove which program is resident there, nor its data/.fixup state.
+- *   PS3_FMOD_LIFT_HEARTBEAT=<sec> print the counters even when nothing moved, so a
+- *     stall shows the last PC the lift served. Capped at 30 lines.
+- * All are read once and cached, like every other knob. The accessors below exist so
+- * `make fmod-gate-test` can check each knob in its own pass without a game run. */
++static unsigned long long s_printed_mismatch, s_printed_verified;
++static unsigned s_heartbeat_lines;
++static unsigned long long s_last_lifted_pc, s_last_interp_pc;
++static int s_last_lifted_img = -1, s_last_interp_img = -1;
++
++/* Knobs (read once and cached, like every other runtime knob). */
+ #define FMOD_ONLY_MAX 40
+-#define FMOD_HEARTBEAT_LINES 30
+ static int s_only[FMOD_ONLY_MAX];
+ static unsigned s_only_count;
+ static unsigned long long s_max_lifted;
+ static int s_confirm = 1;
+ static unsigned s_heartbeat;
+-static unsigned s_heartbeat_lines;
+-static unsigned long long s_last_lifted_pc;
+-static int s_last_lifted_img = -1;
+-static unsigned long long s_last_interp_pc;
+-static int s_last_interp_img = -1;
++static unsigned s_verify;
+ 
+ unsigned spu_fmod_only_count(void) { return s_only_count; }
+ unsigned long long spu_fmod_max_lifted(void) { return s_max_lifted; }
+ int spu_fmod_confirm_required(void) { return s_confirm; }
+ unsigned spu_fmod_heartbeat(void) { return s_heartbeat; }
++unsigned spu_fmod_verify_count(void) { return s_verify; }
++
++static int fmod_log_allow(void)
++{
++    if (__atomic_load_n(&s_log_n, __ATOMIC_RELAXED) >= FMOD_LOG_CAP) return 0;
++    if (__atomic_fetch_add(&s_log_n, 1u, __ATOMIC_RELAXED) >= FMOD_LOG_CAP) return 0;
++    return 1;
++}
+ 
+ static void parse_bisect(void)
+ {
+@@ -129,9 +168,23 @@ static void parse_bisect(void)
+         long v = strtol(h, 0, 0);
+         if (v > 0) s_heartbeat = (unsigned)v;
+     }
++    const char* v = getenv("PS3_FMOD_LIFT_VERIFY");
++    if (v && *v) {
++        long n = strtol(v, 0, 0);
++        if (n > 0) s_verify = (unsigned)(n > (long)FMOD_VERIFY_MAX ? FMOD_VERIFY_MAX : n);
++    }
++}
++
++int spu_fmod_lift_on(void)
++{
++    static int s = -1;
++    if (s < 0) {
++        s = ps3_env_flag_on("PS3_FMOD_LIFT") ? 1 : 0;
++        parse_bisect();
++    }
++    return s;
+ }
+ 
+-/* 1 when this image may be served by the lift (allowlist empty = all). */
+ int spu_fmod_allow(int image_id)
+ {
+     if (!s_only_count) return 1;
+@@ -139,16 +192,15 @@ int spu_fmod_allow(int image_id)
+     return 0;
+ }
+ 
+-/* 1 when the lifted-dispatch cap is reached. */
+ int spu_fmod_cap_hit(void)
+ {
+     return s_max_lifted && __atomic_load_n(&s_lifted, __ATOMIC_RELAXED) >= s_max_lifted;
+ }
+ 
+ /* Monotonic clock in ns. Windows has no clock_gettime(CLOCK_MONOTONIC), so use
+- * QueryPerformanceCounter with a cached frequency, same shape as ub_now_us() in
+- * runtime/syscalls/sys_timer.c; the seconds/remainder split avoids overflowing a
+- * 64-bit tick count when multiplying by 1e9. */
++ * QueryPerformanceCounter with a cached frequency (same shape as ub_now_us()
++ * in runtime/syscalls/sys_timer.c); the seconds/remainder split avoids
++ * overflowing a 64-bit tick count when multiplying by 1e9. */
+ static unsigned long long mono_ns(void)
+ {
+ #ifdef _WIN32
+@@ -169,72 +221,6 @@ static unsigned long long mono_ns(void)
+ #endif
+ }
+ 
+-int spu_fmod_lift_on(void)
+-{
+-    static int s = -1;
+-    if (s < 0) {
+-        s = ps3_env_flag_on("PS3_FMOD_LIFT") ? 1 : 0;   /* "0" = off, like every knob */
+-        parse_bisect();
+-    }
+-    return s;
+-}
+-
+-void spu_fmod_register_plugin(int image_id, uint32_t ls_code, uint32_t code_size,
+-                              uint64_t gate_fp, const char* name)
+-{
+-    if (s_plugin_count >= FMOD_PLUGIN_MAX) return;
+-    /* Image ids below 64 are the runtime's own namespace: build_spu_workloads.py and
+-     * the generated registration assign them, and two of them carry runtime-side
+-     * semantics that are not in these bytes -- SPU_RESOLVER_ONLY_IMAGE_ID (23) needs
+-     * the full resolver's r4 fixup, and image 22 is the CRI task runner whose taskset
+-     * syscall is serviced by spu_spurs_taskset_syscall (spu_channels.c). Registering a
+-     * plugin under one of those ids puts two different programs in the same lookup
+-     * namespace, so spu_lookup(addr, that id) can serve a function from the wrong
+-     * program (issue #59 class) -- and the taskset/event-flag behaviour the runtime
+-     * relies on for those ids disappears, because it only runs when NO lifted function
+-     * is found. Refuse the id; the plugin stays on the interpreter. The tool now
+-     * numbers plugins in the 64+ range (tools/lbp_fmod_bases.py, FMOD_ID_BASE). */
+-    if (image_id < 64) {
+-        fprintf(stderr, "[FMODLIFT] %s image %d is in the runtime's own image-id namespace "
+-                        "(reserved, e.g. %d): lift refuses it, interpreter only\n",
+-                name ? name : "plugin", image_id, SPU_RESOLVER_ONLY_IMAGE_ID);
+-        fflush(stderr);
+-        return;
+-    }
+-    fmod_plugin* p = &s_plugins[s_plugin_count++];
+-    p->image_id = image_id;
+-    p->ls_code = ls_code;
+-    p->code_size = code_size;
+-    p->gate_fp = gate_fp;
+-    p->name = name ? name : "plugin";
+-
+-    /* Regions can overlap on this disc: plugin_at() takes the FIRST registered plugin
+-     * whose region contains the address, so an overlap makes attribution ambiguous
+-     * (recorded regions 0x25200-0x26FD0 and 0x25360-0x25880, and 0x26330-0x2C760,
+-     * overlap). Say it once at registration so a run shows which decision could belong
+-     * to a different program. Bounded, like every other log line here. */
+-    for (unsigned i = 0; i + 1 < s_plugin_count; i++) {
+-        const fmod_plugin* q = &s_plugins[i];
+-        if (ls_code < q->ls_code + q->code_size && ls_code + code_size > q->ls_code) {
+-            fprintf(stderr, "[FMODLIFT] %s region 0x%05X-0x%05X overlaps %s region 0x%05X-0x%05X: "
+-                    "first registration wins, a dispatch there is attributed to %s\n",
+-                    p->name, ls_code, ls_code + code_size, q->name, q->ls_code,
+-                    q->ls_code + q->code_size, q->name);
+-            fflush(stderr);
+-            break;
+-        }
+-    }
+-}
+-
+-static fmod_plugin* plugin_at(uint32_t lsa)
+-{
+-    for (unsigned i = 0; i < s_plugin_count; i++) {
+-        const fmod_plugin* p = &s_plugins[i];
+-        if (lsa >= p->ls_code && lsa - p->ls_code < p->code_size) return &s_plugins[i];
+-    }
+-    return NULL;
+-}
+-
+ static void print_window(void)
+ {
+     unsigned long long now = mono_ns();
+@@ -243,10 +229,15 @@ static void print_window(void)
+     if (now - win < 1000000000ull) return;
+     unsigned long long lifted = __atomic_load_n(&s_lifted, __ATOMIC_RELAXED);
+     unsigned long long interp = __atomic_load_n(&s_interp, __ATOMIC_RELAXED);
++    unsigned long long mism = __atomic_load_n(&s_mismatch, __ATOMIC_RELAXED);
++    unsigned long long ver = __atomic_load_n(&s_verified, __ATOMIC_RELAXED);
+     unsigned long long dl = lifted - __atomic_load_n(&s_printed_lifted, __ATOMIC_RELAXED);
+     unsigned long long di = interp - __atomic_load_n(&s_printed_interp, __ATOMIC_RELAXED);
+-    if (dl || di) {
+-        fprintf(stderr, "[FMODLIFT] lifted=%llu interp=%llu", dl, di);
++    unsigned long long dm = mism - __atomic_load_n(&s_printed_mismatch, __ATOMIC_RELAXED);
++    unsigned long long dv = ver - __atomic_load_n(&s_printed_verified, __ATOMIC_RELAXED);
++    if (dl || di || dm || dv) {
++        fprintf(stderr, "[FMODLIFT] lifted=%llu interp=%llu mismatch=%llu verified=%llu",
++                dl, di, dm, dv);
+         if (s_last_lifted_img >= 0)
+             fprintf(stderr, " (last served image %d LS 0x%05X)",
+                     s_last_lifted_img, (unsigned)s_last_lifted_pc);
+@@ -255,11 +246,9 @@ static void print_window(void)
+                     s_last_interp_img, (unsigned)s_last_interp_pc);
+         fprintf(stderr, "\n");
+         fflush(stderr);
+-    } else if (s_heartbeat && s_heartbeat_lines < FMOD_HEARTBEAT_LINES &&
++    } else if (s_heartbeat && s_heartbeat_lines < 30 &&
+                (lifted || interp) &&
+                now - win >= (unsigned long long)s_heartbeat * 1000000000ull) {
+-        /* A window with no dispatch at all: say what the lift last served, so a stall
+-         * can be attributed to one plugin without a rebuild. */
+         fprintf(stderr, "[FMODLIFT] quiet %u s; last served image %d LS 0x%05X, last to "
+                 "interpreter image %d LS 0x%05X\n",
+                 s_heartbeat, s_last_lifted_img, (unsigned)s_last_lifted_pc,
+@@ -269,119 +258,608 @@ static void print_window(void)
+     }
+     __atomic_store_n(&s_printed_lifted, lifted, __ATOMIC_RELAXED);
+     __atomic_store_n(&s_printed_interp, interp, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_printed_mismatch, mism, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_printed_verified, ver, __ATOMIC_RELAXED);
+     __atomic_store_n(&s_window, now, __ATOMIC_RELAXED);
+ }
+ 
+-/* Byte-equality gate for one plugin, evaluated once per plugin per base and
+- * re-evaluated whenever something is written into its lifted region. DMA writes are
+- * not the hot path, so hashing the region here is affordable; the per-instruction
+- * cost is only the cached state test. */
+-static int gate_ok(fmod_plugin* p, const uint8_t* ls)
++/* ---- content fingerprints --------------------------------------------- */
++
++uint64_t spu_fmod_signature_fp(const uint8_t* code, uint32_t code_size)
++{
++    uint64_t h = 1469598103934665603ULL;            /* FNV-1a-64 offset basis */
++    uint32_t n = code_size < FMOD_SIG_BYTES ? code_size : FMOD_SIG_BYTES;
++    for (uint32_t i = 0; i < n; i++) {
++        h ^= code[i];
++        h *= 1099511628211ULL;
++    }
++    uint8_t sz[4] = { (uint8_t)(code_size >> 24), (uint8_t)(code_size >> 16),
++                      (uint8_t)(code_size >> 8),  (uint8_t)code_size };
++    for (int i = 0; i < 4; i++) {
++        h ^= sz[i];
++        h *= 1099511628211ULL;
++    }
++    return h;
++}
++
++/* ---- plugin metadata + private function table -------------------------- */
++
++static int find_plugin_by_id(int image_id)
++{
++    for (unsigned i = 0; i < s_plugin_count; i++)
++        if (s_plugins[i].registered && s_plugins[i].image_id == image_id) return (int)i;
++    return -1;
++}
++
++void spu_fmod_register_plugin(int image_id, uint32_t code_va, uint32_t code_size,
++                              uint64_t sig_fp, uint64_t gate_fp, const char* name)
++{
++    /* Ids below 64 are the runtime's own namespace (spu_workloads.c assigns
++     * 1..N and 22/23 carry runtime-side taskset/resolver semantics); two
++     * programs under one id cannot be told apart by spu_lookup (issue #59). */
++    if (image_id < 64) {
++        fprintf(stderr, "[FMODLIFT] %s image %d is in the runtime's own image-id namespace "
++                        "(reserved, e.g. %d): lift refuses it, interpreter only\n",
++                name ? name : "plugin", image_id, SPU_RESOLVER_ONLY_IMAGE_ID);
++        fflush(stderr);
++        return;
++    }
++    int idx = find_plugin_by_id(image_id);
++    if (idx < 0) {
++        if (s_plugin_count >= FMOD_PLUGIN_MAX) {
++            fprintf(stderr, "[FMODLIFT] plugin table full (%u); dropping '%s'\n",
++                    (unsigned)FMOD_PLUGIN_MAX, name ? name : "?");
++            fflush(stderr);
++            return;
++        }
++        idx = (int)s_plugin_count++;
++        memset(&s_plugins[idx], 0, sizeof s_plugins[idx]);
++    }
++    fmod_plugin* p = &s_plugins[idx];
++    p->image_id = image_id;
++    p->registered = 1;
++    p->code_va = code_va;
++    p->code_size = code_size;
++    p->sig_fp = sig_fp;
++    p->gate_fp = gate_fp;
++    p->name = name ? name : "plugin";
++    p->fn_begin = 0;
++    p->fn_count = 0;
++    p->disabled = 0;
++    if (spu_fmod_lift_on()) g_spu_fmod_armed = 1;
++}
++
++void spu_fmod_begin_register(int image_id)
++{
++    s_reg_plugin = find_plugin_by_id(image_id);
++}
++
++void spu_fmod_register_function(uint32_t addr, spu_fmod_fn fn)
++{
++    if (s_reg_plugin < 0 || !fn) return;
++    if (s_func_count >= FMOD_FUNC_MAX) {
++        static int warned;
++        if (!warned) {
++            warned = 1;
++            fprintf(stderr, "[FMODLIFT] function table full (%u); dropping %s 0x%05X\n",
++                    (unsigned)FMOD_FUNC_MAX, s_plugins[s_reg_plugin].name, addr);
++            fflush(stderr);
++        }
++        return;
++    }
++    fmod_plugin* p = &s_plugins[s_reg_plugin];
++    if (!p->fn_count) p->fn_begin = s_func_count;
++    unsigned i = s_func_count++;
++    s_funcs[i].addr = addr;
++    s_funcs[i].fn = fn;
++    s_funcs[i].verify_left = s_verify;
++    p->fn_count++;
++}
++
++static const fmod_fn_entry* find_plugin_fn(int plugin_idx, uint32_t natural_addr, int* index_out)
++{
++    const fmod_plugin* p = &s_plugins[plugin_idx];
++    for (uint32_t i = 0; i < p->fn_count; i++) {
++        const fmod_fn_entry* fe = &s_funcs[p->fn_begin + i];
++        if (fe->addr == natural_addr) {
++            if (index_out) *index_out = (int)(p->fn_begin + i);
++            return fe;
++        }
++    }
++    return NULL;
++}
++
++/* ---- resident instances ------------------------------------------------- */
++
++static int inst_overlaps(const fmod_instance* in, uint32_t lsa, uint32_t size)
++{
++    if (!in->used) return 0;
++    uint64_t a0 = in->code_start, a1 = a0 + in->code_size;
++    uint64_t b0 = lsa, b1 = b0 + size;
++    return b0 < a1 && b1 > a0;
++}
++
++static void register_instance(int plugin_idx, uint32_t base, uint32_t code_start)
++{
++    const fmod_plugin* p = &s_plugins[plugin_idx];
++    if ((uint64_t)code_start + p->code_size > SPU_LS_SIZE) return;
++    if (code_start != base + p->code_va) return;      /* internal consistency */
++
++    /* A fresh copy of a plugin's executable segment overwrites whatever
++     * overlapped it: drop those stale instances (never resolve them by
++     * registration order). */
++    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
++        fmod_instance* in = &s_instances[i];
++        if (!in->used) continue;
++        if (in->plugin == plugin_idx && in->code_start == code_start) continue;
++        if (in->code_start < code_start + p->code_size &&
++            code_start < in->code_start + in->code_size)
++            in->used = 0;
++    }
++
++    int slot = -1;
++    for (unsigned i = 0; i < FMOD_INST_MAX; i++)
++        if (s_instances[i].used && s_instances[i].plugin == plugin_idx &&
++            s_instances[i].code_start == code_start) { slot = (int)i; break; }
++    if (slot < 0) {
++        for (unsigned i = 0; i < FMOD_INST_MAX; i++)
++            if (!s_instances[i].used) { slot = (int)i; break; }
++    }
++    if (slot < 0) {
++        for (unsigned i = 0; i < FMOD_INST_MAX; i++)
++            if (s_instances[i].state != 1) { slot = (int)i; break; }
++    }
++    if (slot < 0) {
++        if (fmod_log_allow()) {
++            fprintf(stderr, "[FMODLIFT] %s image %d instance table full at LS 0x%05X "
++                    "(%u entries): interpreter keeps it\n",
++                    p->name, p->image_id, code_start, (unsigned)FMOD_INST_MAX);
++            fflush(stderr);
++        }
++        return;
++    }
++    fmod_instance* in = &s_instances[slot];
++    int was_same = in->used && in->plugin == plugin_idx && in->code_start == code_start;
++    in->plugin = plugin_idx;
++    in->base = base;
++    in->code_start = code_start;
++    in->code_size = p->code_size;
++    in->gate_fp = p->gate_fp;
++    in->used = 1;
++    __atomic_store_n(&in->state, 1, __ATOMIC_RELAXED);
++    g_spu_fmod_ls_armed = 1;
++    if (!was_same) {
++        /* Log once per (plugin, base) pair. */
++        static struct { int plugin; uint32_t base; } s_logged[64];
++        static unsigned s_logged_n;
++        int seen = 0;
++        for (unsigned i = 0; i < s_logged_n; i++)
++            if (s_logged[i].plugin == plugin_idx && s_logged[i].base == base) { seen = 1; break; }
++        if (!seen && s_logged_n < 64) {
++            s_logged[s_logged_n].plugin = plugin_idx;
++            s_logged[s_logged_n].base = base;
++            s_logged_n++;
++        }
++        if (!seen && fmod_log_allow()) {
++            fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X "
++                    "(base 0x%05X): signature + full-segment hash match, "
++                    "base registered\n",
++                    p->name, p->image_id, code_start, base);
++            fflush(stderr);
++        }
++    }
++}
++
++/* Re-hash an instance's entire executable segment when its cached verdict is
++ * unknown. Returns 1 when the live LS bytes equal the lifted bytes. */
++static int eval_gate(fmod_instance* in, const uint8_t* ls)
+ {
+-    unsigned char st = __atomic_load_n(&p->state, __ATOMIC_RELAXED);
+-    if (st) return st == 1;
+-    if (p->ls_code + p->code_size > (uint32_t)SPU_LS_SIZE) return 0;
+-    uint64_t now_fp = spu_workload_fingerprint(ls + p->ls_code, p->code_size);
+-    st = (unsigned char)(now_fp == p->gate_fp ? 1 : 2);
+-    __atomic_store_n(&p->state, st, __ATOMIC_RELAXED);
+-    if (__atomic_fetch_add(&s_reported, 1u, __ATOMIC_RELAXED) < FMOD_PLUGIN_MAX) {
+-        fprintf(stderr, "[FMODLIFT] %s image %d lifted at LS 0x%05X: %s\n",
+-                p->name, p->image_id, p->ls_code,
+-                st == 1 ? "byte-equal, lifted dispatch allowed"
+-                              : "byte mismatch, interpreter keeps it");
++    unsigned char st = __atomic_load_n(&in->state, __ATOMIC_RELAXED);
++    if (st == 1) return 1;
++    if (st == 2) return 0;
++    if (!ls || (uint64_t)in->code_start + in->code_size > SPU_LS_SIZE) {
++        st = 2;
++    } else {
++        uint64_t fp = spu_workload_fingerprint(ls + in->code_start, in->code_size);
++        st = (unsigned char)(fp == in->gate_fp ? 1 : 2);
++    }
++    __atomic_store_n(&in->state, st, __ATOMIC_RELAXED);
++    if (st == 2 && fmod_log_allow()) {
++        const fmod_plugin* p = &s_plugins[in->plugin];
++        fprintf(stderr, "[FMODLIFT] %s image %d LS 0x%05X size 0x%X: "
++                "byte mismatch, interpreter keeps it\n",
++                p->name, p->image_id, in->code_start, in->code_size);
+         fflush(stderr);
+     }
+     return st == 1;
+ }
+ 
++static void invalidate_ls_range(uint32_t lsa, uint32_t size)
++{
++    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
++        fmod_instance* in = &s_instances[i];
++        if (inst_overlaps(in, lsa, size))
++            __atomic_store_n(&in->state, 0, __ATOMIC_RELAXED);
++    }
++}
++
++/* Find the plugin entry for lsa. Overlapping instances are each checked by
++ * their own full-segment hash; exactly one must match. When
++ * PS3_FMOD_LIFT_CONFIRM=0 and no instance exists, content-scan the plugin
++ * function addresses for a full-segment match at an unrecorded base. */
++static int fmod_find_hit(const spu_context* ctx, uint32_t lsa, fmod_hit* h)
++{
++    if (!spu_fmod_lift_on() || !ctx || !ctx->ls) return 0;
++    lsa &= SPU_LS_MASK;
++    const uint8_t* ls = ctx->ls;
++
++    int best = -1, valid = 0;
++    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
++        fmod_instance* in = &s_instances[i];
++        if (!in->used) continue;
++        if (lsa < in->code_start || lsa - in->code_start >= in->code_size) continue;
++        if (eval_gate(in, ls)) {
++            valid++;
++            if (best < 0) best = (int)i;
++        }
++    }
++    if (valid > 1) {
++        static unsigned warned;
++        if (__atomic_fetch_add(&warned, 1u, __ATOMIC_RELAXED) < 8) {
++            fprintf(stderr, "[FMODLIFT] %u overlapping instances match LS 0x%05X; "
++                            "ambiguous, interpreter keeps it\n", valid, lsa);
++            fflush(stderr);
++        }
++        return 0;
++    }
++
++    if (best < 0 && !s_confirm) {
++        /* Experiment knob CONFIRM=0: let a full-segment hash match at an
++         * unrecorded base resolve by content (still requires the signature
++         * over the first 256 bytes and the entire segment hash). */
++        int m_plugin = -1, m_fn_idx = -1;
++        uint32_t m_base = 0, m_addr = 0;
++        for (unsigned pi = 0; pi < s_plugin_count; pi++) {
++            fmod_plugin* p = &s_plugins[pi];
++            if (!p->registered || p->disabled) continue;
++            for (uint32_t k = 0; k < p->fn_count; k++) {
++                const fmod_fn_entry* fe = &s_funcs[p->fn_begin + k];
++                if (lsa < fe->addr) continue;
++                uint32_t base = lsa - fe->addr;
++                uint64_t cs64 = (uint64_t)base + p->code_va;
++                if (cs64 + p->code_size > SPU_LS_SIZE) continue;
++                uint32_t cs = (uint32_t)cs64;
++                if (spu_fmod_signature_fp(ls + cs, p->code_size) != p->sig_fp) continue;
++                if (spu_workload_fingerprint(ls + cs, p->code_size) != p->gate_fp) continue;
++                if (m_plugin >= 0 && (m_plugin != (int)pi || m_base != base)) {
++                    m_plugin = -2;
++                    break;
++                }
++                m_plugin = (int)pi; m_fn_idx = (int)(p->fn_begin + k);
++                m_base = base; m_addr = fe->addr;
++            }
++            if (m_plugin == -2) break;
++        }
++        if (m_plugin >= 0) {
++            register_instance(m_plugin, m_base, m_base + s_plugins[m_plugin].code_va);
++            h->plugin = m_plugin;
++            h->fn_index = m_fn_idx;
++            h->base = m_base;
++            h->natural_addr = m_addr;
++            h->fn = s_funcs[m_fn_idx].fn;
++            return 1;
++        }
++        return 0;
++    }
++    if (best < 0) return 0;
++
++    fmod_instance* in = &s_instances[best];
++    fmod_plugin* p = &s_plugins[in->plugin];
++    if (!p->registered || p->disabled) return 0;
++    uint32_t nat = lsa - in->base;
++    int fidx = -1;
++    const fmod_fn_entry* fe = find_plugin_fn(in->plugin, nat, &fidx);
++    if (!fe) return 0;
++    h->plugin = in->plugin;
++    h->fn_index = fidx;
++    h->base = in->base;
++    h->natural_addr = nat;
++    h->fn = fe->fn;
++    return 1;
++}
++
++/* ---- self-check (PS3_FMOD_LIFT_VERIFY) --------------------------------- */
++
++/* Set while the lifted side runs on a copy of the context; hooks ignore the
++ * shadow so it cannot mutate global gate/counter state or VM. */
++static FMOD_TLS int s_shadow_active;
++static FMOD_TLS spu_context* s_shadow_ctx;
++
++int spu_fmod_shadow_ctx(const spu_context* ctx)
++{
++    return s_shadow_active && ctx && ctx == s_shadow_ctx;
++}
++
++static void disable_plugin(int plugin_idx)
++{
++    if (plugin_idx < 0 || plugin_idx >= (int)s_plugin_count) return;
++    __atomic_store_n(&s_plugins[plugin_idx].disabled, 1, __ATOMIC_RELAXED);
++}
++
++/* Called from spu_indirect_branch when the first N invocations of an entry
++ * must be self-checked. Runs the interpreter on the real context (so the
++ * authoritative result stays in place) and the lifted function on a full copy
++ * of the context + LS, then compares the entire register file, LS bytes,
++ * pc/status/stop_code. Returns 1 when the call was handled (real context
++ * already advanced), 0 when verification could not run (plugin disabled and
++ * the real context restored, so the normal interpreter fallback runs). */
++static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
++{
++    fmod_plugin* p = &s_plugins[h->plugin];
++    fmod_fn_entry* fe = &s_funcs[h->fn_index];
++    uint32_t stop = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++    uint8_t* real_ls = ctx->ls;
++    spu_context* shadow = (spu_context*)malloc(sizeof *shadow);
++    if (!shadow) {
++        disable_plugin(h->plugin);
++        if (fmod_log_allow()) {
++            fprintf(stderr, "[FMODLIFT] MISMATCH image=%d entry=0x%05X "
++                    "first_diff=alloc\n", p->image_id, lsa);
++            fflush(stderr);
++        }
++        return 0;
++    }
++    /* Snapshot the entry state (used both to restore on a step-limit abort
++     * and as the lifted side's input copy). */
++    memcpy(shadow, ctx, sizeof *shadow);
++    memcpy(shadow->ls_store, real_ls, SPU_LS_SIZE);
++    shadow->ls = shadow->ls_store;
++    /* Both sides execute the plugin at this base (the interpreter does not
++     * consult ls_base, but lifted base-relative constants do). */
++    shadow->ls_base = h->base;
++    ctx->ls_base = h->base;
++
++    int exceeded = 0;
++    (void)spu_interp_run_until_budget(ctx, lsa, stop, FMOD_VERIFY_STEP_BUDGET, 1, &exceeded);
++    if (exceeded) {
++        /* Undo the partial interpreter run and let the normal fallback
++         * interpreter run the entry with the plugin now disabled. */
++        memcpy(ctx, shadow, sizeof *ctx);
++        if (real_ls != ctx->ls_store) memcpy(real_ls, ctx->ls_store, SPU_LS_SIZE);
++        ctx->ls = real_ls;
++        free(shadow);
++        disable_plugin(h->plugin);
++        __atomic_fetch_add(&s_mismatch, 1ull, __ATOMIC_RELAXED);
++        if (fmod_log_allow()) {
++            fprintf(stderr, "[FMODLIFT] MISMATCH image=%d entry=0x%05X "
++                    "first_diff=step_limit\n", p->image_id, lsa);
++            fflush(stderr);
++        }
++        print_window();
++        return 0;
++    }
++
++    /* Lifted side on the saved copy. host_depth was already incremented by
++     * the caller's call bracket, so SPU_RET returns to the host frame. */
++    void (*saved_tramp)(spu_context*) = g_spu_trampoline_fn;
++    g_spu_trampoline_fn = 0;
++    s_shadow_ctx = shadow;
++    s_shadow_active = 1;
++    h->fn(shadow);
++    for (int hops = 0; hops < 64 && shadow->status == SPU_STATUS_RUNNING &&
++         (shadow->pc & SPU_LS_MASK) != stop && g_spu_trampoline_fn; hops++) {
++        void (*tf)(spu_context*) = g_spu_trampoline_fn;
++        g_spu_trampoline_fn = 0;
++        tf(shadow);
++    }
++    s_shadow_active = 0;
++    s_shadow_ctx = 0;
++    g_spu_trampoline_fn = saved_tramp;
++
++    int bad_reg = -1, bad_ls = -1;
++    for (int r = 0; r < 128; r++) {
++        if (memcmp(&ctx->gpr[r], &shadow->gpr[r], sizeof(u128)) != 0) { bad_reg = r; break; }
++    }
++    if (memcmp(ctx->ls, shadow->ls_store, SPU_LS_SIZE) != 0) {
++        for (uint32_t i = 0; i < SPU_LS_SIZE; i++)
++            if (ctx->ls[i] != shadow->ls_store[i]) { bad_ls = (int)i; break; }
++    }
++    int bad_pc = (ctx->pc & SPU_LS_MASK) != (shadow->pc & SPU_LS_MASK);
++    int bad_st = ctx->status != shadow->status;
++    int bad_sc = ctx->stop_code != shadow->stop_code;
++    if (bad_reg >= 0 || bad_ls >= 0 || bad_pc || bad_st || bad_sc) {
++        char diff[48];
++        if (bad_ls >= 0) snprintf(diff, sizeof diff, "ls@0x%05X", (unsigned)bad_ls);
++        else if (bad_reg >= 0) snprintf(diff, sizeof diff, "gpr[%d]", bad_reg);
++        else if (bad_pc) snprintf(diff, sizeof diff, "pc");
++        else if (bad_st) snprintf(diff, sizeof diff, "status");
++        else snprintf(diff, sizeof diff, "stop_code");
++        disable_plugin(h->plugin);
++        __atomic_fetch_add(&s_mismatch, 1ull, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_last_interp_pc, lsa, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_last_interp_img, p->image_id, __ATOMIC_RELAXED);
++        if (fmod_log_allow()) {
++            fprintf(stderr, "[FMODLIFT] MISMATCH image=%d entry=0x%05X "
++                    "first_diff=%s\n", p->image_id, lsa, diff);
++            fflush(stderr);
++        }
++        free(shadow);
++        print_window();
++        return 1;
++    }
++    __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s_verified, 1ull, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_last_interp_pc, lsa, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_last_interp_img, p->image_id, __ATOMIC_RELAXED);
++    if (__atomic_load_n(&fe->verify_left, __ATOMIC_RELAXED) > 0)
++        __atomic_fetch_sub(&fe->verify_left, 1u, __ATOMIC_RELAXED);
++    free(shadow);
++    print_window();
++    return 1;
++}
++
++/* ---- public lookup / dispatch ------------------------------------------ */
++
+ spu_fmod_fn spu_fmod_resolve(const spu_context* ctx, uint32_t lsa)
+ {
+     if (!spu_fmod_lift_on() || !ctx) return NULL;
+-    fmod_plugin* p = plugin_at(lsa);
+-    if (!p) return NULL;
++    fmod_hit h;
++    if (!fmod_find_hit(ctx, lsa, &h)) return NULL;
++    const fmod_plugin* p = &s_plugins[h.plugin];
++    if (__atomic_load_n(&p->disabled, __ATOMIC_RELAXED)) return NULL;
+     if (!spu_fmod_allow(p->image_id)) return NULL;
+     if (spu_fmod_cap_hit()) return NULL;
+-    if (!gate_ok(p, ctx->ls)) return NULL;
+-    /* The gate proves the code bytes; it does not prove that the program that staged
+-     * them is the program that was lifted. Only a full-region load can, so without a
+-     * confirmed base the interpreter keeps the plugin. Same conclusion, safer path. */
+-    if (s_confirm && __atomic_load_n(&p->seen, __ATOMIC_RELAXED) != p->ls_code) return NULL;
+-    extern spu_fmod_fn spu_lookup(uint32_t addr, int image_id);
+-    spu_fmod_fn fn = spu_lookup(lsa, p->image_id);
+-    if (fn) {
+-        __atomic_fetch_add(&s_lifted, 1ull, __ATOMIC_RELAXED);
+-        __atomic_store_n(&s_last_lifted_pc, lsa, __ATOMIC_RELAXED);
+-        __atomic_store_n(&s_last_lifted_img, p->image_id, __ATOMIC_RELAXED);
+-        print_window();
++    return h.fn;
++}
++
++int spu_fmod_dispatch(spu_context* ctx, uint32_t lsa, spu_fmod_fn* fn_out)
++{
++    if (!spu_fmod_lift_on() || !ctx) return 0;
++    lsa &= SPU_LS_MASK;
++    fmod_hit h;
++    if (!fmod_find_hit(ctx, lsa, &h)) return 0;
++    fmod_plugin* p = &s_plugins[h.plugin];
++    if (__atomic_load_n(&p->disabled, __ATOMIC_RELAXED)) return 0;
++    if (!spu_fmod_allow(p->image_id)) return 0;
++    if (spu_fmod_cap_hit()) return 0;
++
++    if (s_shadow_active) {             /* lifted side of a verification pass */
++        ctx->ls_base = h.base;
++        if (fn_out) *fn_out = h.fn;
++        return 1;
++    }
++    fmod_fn_entry* fe = &s_funcs[h.fn_index];
++    if (s_verify && __atomic_load_n(&fe->verify_left, __ATOMIC_RELAXED) > 0) {
++        if (verify_entry(ctx, &h, lsa)) return 2;
++        return 0;                      /* disabled + real context restored */
+     }
+-    return fn;
++    ctx->ls_base = h.base;
++    if (fn_out) *fn_out = h.fn;
++    __atomic_fetch_add(&s_lifted, 1ull, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_last_lifted_pc, lsa, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_last_lifted_img, p->image_id, __ATOMIC_RELAXED);
++    print_window();
++    return 1;
+ }
+ 
+ void spu_fmod_count_interp(const spu_context* ctx, uint32_t lsa)
+ {
+     if (!spu_fmod_lift_on() || !ctx) return;
+-    fmod_plugin* p = plugin_at(lsa);
+-    if (!p) return;                  /* only the DSP plugin region is counted */
++    if (s_shadow_active) return;
++    lsa &= SPU_LS_MASK;
++    int in_plugin = 0;
++    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
++        const fmod_instance* in = &s_instances[i];
++        if (!in->used) continue;
++        if (lsa >= in->code_start && lsa - in->code_start < in->code_size) {
++            __atomic_store_n(&s_last_interp_img, s_plugins[in->plugin].image_id,
++                             __ATOMIC_RELAXED);
++            in_plugin = 1;
++            break;
++        }
++    }
++    if (!in_plugin) return;
+     __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
+     __atomic_store_n(&s_last_interp_pc, lsa, __ATOMIC_RELAXED);
+-    __atomic_store_n(&s_last_interp_img, p->image_id, __ATOMIC_RELAXED);
+     print_window();
+ }
+ 
+-/* Called from the MFC GET path with the just-copied bytes. Two jobs:
+- *  - record the base the game really loaded a plugin at, so a recorded base that
+- *    is wrong on this run is visible (the gate hash identifies the plugin);
+- *  - re-evaluate the gate when a write lands inside a plugin's lifted region,
+- *    because the game patches words in LS after the copy (.fixup pass). */
++/* ---- MFC GET / PUT / direct-store hooks --------------------------------- */
++
+ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+ {
+-    if (!spu_fmod_lift_on() || !ctx || !size || lsa + size > (uint32_t)SPU_LS_SIZE) return;
+-
+-    fmod_plugin* p = NULL;
+-    for (unsigned i = 0; i < s_plugin_count; i++) {
+-        const fmod_plugin* q = &s_plugins[i];
+-        if (lsa < q->ls_code + q->code_size && lsa + size > q->ls_code) { p = &s_plugins[i]; break; }
+-    }
+-    if (p) {
+-        if (size >= p->code_size && lsa <= p->ls_code && lsa + size >= p->ls_code + p->code_size) {
+-            /* The write covers the whole lifted region: check the bytes. If they are
+-             * the lifted ones, this is the plugin we recorded, landing at the base it
+-             * was lifted at -- that is a confirmed base. */
+-            int ok = spu_workload_fingerprint(ctx->ls + p->ls_code, p->code_size) == p->gate_fp;
+-            if (ok && lsa == p->ls_code && !__atomic_load_n(&p->seen, __ATOMIC_RELAXED)) {
+-                __atomic_store_n(&p->seen, lsa, __ATOMIC_RELAXED);
+-                if (__atomic_fetch_add(&s_reported, 1u, __ATOMIC_RELAXED) < FMOD_PLUGIN_MAX) {
+-                    fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X: byte-equal, "
+-                            "base confirmed\n", p->name, p->image_id, lsa);
+-                    fflush(stderr);
+-                }
+-            }
+-            __atomic_store_n(&p->state, (unsigned char)(ok ? 1 : 2), __ATOMIC_RELAXED);
+-        } else {
+-            /* A write that only covers part of the region can change bytes there, so
+-             * drop the cached verdict; the next lookup re-hashes. */
+-            __atomic_store_n(&p->state, 0, __ATOMIC_RELAXED);
++    if (!spu_fmod_lift_on() || !ctx || !ctx->ls || !size) return;
++    if (s_shadow_active) return;
++    if (lsa >= SPU_LS_SIZE || (uint64_t)lsa + size > SPU_LS_SIZE) return;
++
++    /* Any write inside an instance's executable segment can change the bytes
++     * the gate proves: drop the cached verdict for EVERY overlapping
++     * instance (not only the first). */
++    invalidate_ls_range(lsa, size);
++
++    /* Content-signature registration: the GET wrote the whole executable
++     * segment of a known plugin at some runtime code_start (= base + code_va).
++     * Require the size signature AND the full segment hash to match. */
++    int match_p = -1, n_match = 0;
++    for (unsigned pi = 0; pi < s_plugin_count; pi++) {
++        const fmod_plugin* p = &s_plugins[pi];
++        if (!p->registered || !p->fn_count) continue;
++        if (size < p->code_size) continue;
++        if (lsa < p->code_va) continue;
++        if ((uint64_t)lsa + p->code_size > SPU_LS_SIZE) continue;
++        if (spu_fmod_signature_fp(ctx->ls + lsa, p->code_size) != p->sig_fp) continue;
++        if (spu_workload_fingerprint(ctx->ls + lsa, p->code_size) != p->gate_fp) continue;
++        n_match++;
++        if (n_match == 1) match_p = (int)pi;
++        else break;
++    }
++    if (n_match == 1) {
++        const fmod_plugin* p = &s_plugins[match_p];
++        uint32_t base = lsa - p->code_va;
++        register_instance(match_p, base, lsa);
++    } else if (n_match > 1) {
++        static unsigned warned;
++        if (__atomic_fetch_add(&warned, 1u, __ATOMIC_RELAXED) < 4) {
++            fprintf(stderr, "[FMODLIFT] ambiguous signature match at LS 0x%05X (%d plugins); "
++                            "refusing registration\n", lsa, n_match);
++            fflush(stderr);
+         }
+-        return;
+     }
++}
+ 
+-    /* The copy landed outside every recorded region. Identify the plugin by its gate
+-     * hash and say where it landed, so a base that is wrong on this run is visible.
+-     * A size match alone is not enough -- several DSP plugins share the same
+-     * prologue, so only the hash identifies one. */
+-    for (unsigned i = 0; i < s_plugin_count; i++) {
+-        fmod_plugin* q = &s_plugins[i];
+-        if (q->code_size != size) continue;
+-        if (spu_workload_fingerprint(ctx->ls + lsa, size) != q->gate_fp) continue;
+-        if (!__atomic_load_n(&q->seen, __ATOMIC_RELAXED)) {
+-            __atomic_store_n(&q->seen, lsa, __ATOMIC_RELAXED);
+-            fprintf(stderr, "[FMODLIFT] %s image %d loaded at LS 0x%05X (lifted at LS 0x%05X, %s)\n",
+-                    q->name, q->image_id, lsa, q->ls_code,
+-                    lsa == q->ls_code ? "matches" : "does not match: cannot be served");
+-            fflush(stderr);
++void spu_fmod_note_put(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{
++    (void)ctx;
++    if (!spu_fmod_lift_on() || !size) return;
++    if (s_shadow_active) return;
++    if (lsa >= SPU_LS_SIZE || (uint64_t)lsa + size > SPU_LS_SIZE) return;
++    invalidate_ls_range(lsa, size);
++}
++
++void spu_fmod_note_ls_write(uint32_t lsa)
++{
++    if (!spu_fmod_lift_on() || s_shadow_active) return;
++    lsa &= SPU_LS_MASK;
++    invalidate_ls_range(lsa & ~0xFu, 16);
++}
++
++/* ---- test accessors ----------------------------------------------------- */
++
++int spu_fmod_plugin_disabled(int image_id)
++{
++    int idx = find_plugin_by_id(image_id);
++    return idx < 0 ? 0 : (__atomic_load_n(&s_plugins[idx].disabled, __ATOMIC_RELAXED) ? 1 : 0);
++}
++
++unsigned long long spu_fmod_counter(int which)
++{
++    switch (which) {
++    case 0: return __atomic_load_n(&s_lifted, __ATOMIC_RELAXED);
++    case 1: return __atomic_load_n(&s_interp, __ATOMIC_RELAXED);
++    case 2: return __atomic_load_n(&s_mismatch, __ATOMIC_RELAXED);
++    case 3: return __atomic_load_n(&s_verified, __ATOMIC_RELAXED);
++    default: return 0;
++    }
++}
++
++unsigned spu_fmod_instance_count(void)
++{
++    unsigned n = 0;
++    for (unsigned i = 0; i < FMOD_INST_MAX; i++) if (s_instances[i].used) n++;
++    return n;
++}
++
++int spu_fmod_instance_for(int image_id, uint32_t* base_out, uint32_t* code_start_out)
++{
++    int pi = find_plugin_by_id(image_id);
++    if (pi < 0) return 0;
++    for (unsigned i = 0; i < FMOD_INST_MAX; i++) {
++        if (s_instances[i].used && s_instances[i].plugin == pi) {
++            if (base_out) *base_out = s_instances[i].base;
++            if (code_start_out) *code_start_out = s_instances[i].code_start;
++            return 1;
+         }
+-        __atomic_store_n(&q->state, (unsigned char)(lsa == q->ls_code ? 1 : 2), __ATOMIC_RELAXED);
+-        return;
+     }
+-    return;
++    return 0;
+ }
+diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
+index ef51228..194b0d2 100644
+--- a/runtime/spu/spu_fmod_lift.h
++++ b/runtime/spu/spu_fmod_lift.h
+@@ -6,45 +6,110 @@
+ 
+ /* Opt-in FMOD DSP plugin lift path: PS3_FMOD_LIFT=1. See docs/PATCH_STACK.md.
+  *
+- * Off by default: every hook below is a cached-int test and the runtime behaves
++ * LBP's FMOD mixer SPU (image 4) streams each DSP plugin ELF into local store
++ * at a runtime-chosen LS base and applies its SCE .fixup there. The lifted
++ * functions are position-dependent, so a plugin is lifted ONCE at its natural
++ * ELF address and every LS constant the lifter baked in is emitted relative to
++ * ctx->ls_base (spu_lifter.py --plugin-base-rel). A plugin can therefore be
++ * served at ANY runtime base, identified by content:
++ *
++ *   - an MFC GET that writes a known plugin's executable segment into LS
++ *     (size >= code_size, signature over the first 256 bytes + size and the
++ *     full executable-segment hash both match the lifted bytes) records a
++ *     resident instance {image_id, base = lsa - code_va}; and
++ *   - dispatch resolves an address through the resident instances, picking the
++ *     one whose LIVE LS bytes still hash to the lifted executable segment
++ *     (overlapping recorded bases are resolved by content, never by recorded
++ *     order). No instance is ever created from an ambiguous hash.
++ *
++ * The byte-equality gate covers the entire executable PT_LOAD content the
++ * lifted code depends on (code plus any embedded read-only bytes). It is
++ * re-evaluated after any MFC GET/PUT or direct LS store that overlaps an
++ * instance's executable range (partial writes drop the cached verdict), so a
++ * region that is overwritten or self-modified can never be served stale.
++ *
++ * Off by default: every hook is one cached-int test and the runtime behaves
+  * exactly as it did before this file existed. */
+ 
+ typedef void (*spu_fmod_fn)(spu_context*);
+ 
+-/* Called from the generated lift registration (tools/lbp_fmod_lift.sh emits it):
+- * image id the plugin's lifted functions are registered under, the LS address the
+- * lifter was told to lift at, the hashed byte count, the FNV-1a-64 gate hash of
+- * those bytes as they were lifted, and the plugin name. Ids below 64 are the runtime's
+- * own namespace and are refused here (see FMOD_ID_BASE in tools/lbp_fmod_bases.py): a
+- * plugin cannot share an id with a runtime task-management image, because spu_lookup
+- * keys only on (address, id) and the taskset/event-flag semantics for those ids live in
+- * the runtime's HLE, not in the plugin's bytes. */
+-void spu_fmod_register_plugin(int image_id, uint32_t ls_code, uint32_t code_size,
+-                              uint64_t gate_fp, const char* name);
++/* Generated by tools/lbp_fmod_lift.sh (src/spu_gen/fmod_register.c) once per
++ * runtime-streamed plugin ELF: image id in the plugin namespace (>= 64),
++ * natural ELF executable-segment vaddr/size, content-signature fingerprint
++ * (first 256 bytes + code_size), full executable-segment gate fingerprint,
++ * and the plugin name. Ids below 64 are the runtime's own namespace and are
++ * refused here (spu_lookup keys on (address, id) and the taskset/event-flag
++ * semantics for those ids live in the runtime's HLE, not in the plugin). */
++void spu_fmod_register_plugin(int image_id, uint32_t code_va, uint32_t code_size,
++                              uint64_t sig_fp, uint64_t gate_fp, const char* name);
++
++/* Functions of a plugin lifted with spu_lifter.py --plugin-base-rel register
++ * through these (the generated TU's recomp_register), into a private plugin
++ * function table keyed by natural ELF address. They never enter the shared SPU
++ * registry: natural ELF addresses (0x80..) overlap images registered there. */
++void spu_fmod_begin_register(int image_id);
++void spu_fmod_register_function(uint32_t addr, spu_fmod_fn fn);
+ 
+ int spu_fmod_lift_on(void);
+ 
+-/* Bisect knobs (read once, cached): PS3_FMOD_LIFT_ONLY=<ids>, PS3_FMOD_LIFT_MAX=<N>,
+- * PS3_FMOD_LIFT_CONFIRM=<0|1> (default 1), PS3_FMOD_LIFT_HEARTBEAT=<sec>. These
+- * accessors exist so `make fmod-gate-test` can check each one without a game run. */
+-int spu_fmod_allow(int image_id);            /* 1 when this image may be served */
+-int spu_fmod_cap_hit(void);                  /* 1 when PS3_FMOD_LIFT_MAX is reached */
+-int spu_fmod_confirm_required(void);         /* 1 when a confirmed base is required */
+-unsigned spu_fmod_only_count(void);          /* number of ids in the allowlist */
++/* Bisect knobs (read once, cached): PS3_FMOD_LIFT_ONLY=<ids>,
++ * PS3_FMOD_LIFT_MAX=<N>, PS3_FMOD_LIFT_CONFIRM=<0|1> (default 1),
++ * PS3_FMOD_LIFT_HEARTBEAT=<sec>, PS3_FMOD_LIFT_VERIFY=<N> (default 0). */
++int spu_fmod_allow(int image_id);             /* 1 when this image may be served */
++int spu_fmod_cap_hit(void);                   /* 1 when PS3_FMOD_LIFT_MAX is reached */
++int spu_fmod_confirm_required(void);          /* 1 when a signature GET must confirm a base */
++unsigned spu_fmod_only_count(void);           /* number of ids in the allowlist */
+ unsigned long long spu_fmod_max_lifted(void); /* the cap, 0 = no cap */
+ unsigned spu_fmod_heartbeat(void);            /* quiet-line interval, 0 = off */
++unsigned spu_fmod_verify_count(void);         /* self-checks per entry, 0 = off */
++
++/* FNV-1a-64 over the first min(256, code_size) bytes of code followed by the
++ * 4-byte big-endian code_size; identical to tools/lbp_fmod_bases.py. */
++uint64_t spu_fmod_signature_fp(const uint8_t* code, uint32_t code_size);
+ 
+-/* Lifted function for lsa through a plugin's recorded base, or NULL when the gate
+- * refuses it (plugin not byte-equal at its lifted base), when the base has not been
+- * confirmed by a full-region load, when the image is outside the allowlist, or when
+- * the per-run lifted-dispatch cap is reached. Counts a lifted dispatch. */
++/* Pure probe: lifted function for lsa through a resident instance whose gate
++ * passes, or NULL. No ctx/counter side effects (the gate cache may update).
++ * Used by spu_lifted_lookup and spu_drain_call's resume lookup. */
+ spu_fmod_fn spu_fmod_resolve(const spu_context* ctx, uint32_t lsa);
+ 
+-/* Called from the MFC GET path with the just-copied bytes: byte-equality gate,
+- * first-observed-base record, and re-evaluation when the region is overwritten. */
++/* Actual dispatch hook (spu_indirect_branch): returns
++ *   0 = not a served plugin target; caller continues normal dispatch/fallback
++ *   1 = *fn_out(ctx) may run (ctx->ls_base set, lifted counter incremented)
++ *   2 = the self-check ran the entry through the interpreter on ctx; the
++ *       caller must return without invoking fn_out (verified/mismatch and
++ *       interpreter counters updated; a mismatch disabled the plugin).
++ * The lifted fn is looked up in the plugin's private function table by
++ * natural address (lsa - instance->base). Because every lifted constant is
++ * relative to ctx->ls_base, the caller's save/restore of ls_base around call
++ * brackets keeps nested plugin calls correct. */
++int spu_fmod_dispatch(spu_context* ctx, uint32_t lsa, spu_fmod_fn* fn_out);
++
++/* MFC GET/PUT hooks: register a content-confirmed plugin instance when the
++ * written bytes are exactly a lifted plugin's executable segment; invalidate
++ * the cached gate verdict for every instance whose executable range overlaps
++ * the transfer (partial writes included). */
+ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size);
++void spu_fmod_note_put(const spu_context* ctx, uint32_t lsa, uint32_t size);
++
++/* Direct LS stores (spu_ls_write128) overlapping a gated instance invalidate
++ * its cached gate verdict (self-modification). Called only when
++ * g_spu_fmod_ls_armed. */
++void spu_fmod_note_ls_write(uint32_t lsa);
+ 
+-/* Counts one plugin dispatch that went to the interpreter. */
++/* Counts one plugin-region dispatch that went to the interpreter. */
+ void spu_fmod_count_interp(const spu_context* ctx, uint32_t lsa);
+ 
++extern int g_spu_fmod_armed;     /* lift on + at least one plugin metadata entry */
++extern int g_spu_fmod_ls_armed;  /* at least one gated plugin instance registered */
++
++/* 1 when ctx is the shadow copy used by the self-check (spu_halt and
++ * spu_restart_dispatch must not longjmp out of the verification run). */
++int spu_fmod_shadow_ctx(const spu_context* ctx);
++
++/* Test accessors (tools/fmod_gate_test.c and tools/test_spu_fmod_lift.py). */
++int spu_fmod_plugin_disabled(int image_id);
++unsigned long long spu_fmod_counter(int which); /* 0 lifted,1 interp,2 mismatch,3 verified */
++unsigned spu_fmod_instance_count(void);
++int spu_fmod_instance_for(int image_id, uint32_t* base_out, uint32_t* code_start_out);
++
+ #endif
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index c16486b..60e0bcf 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -105,6 +105,9 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
+  * lifted-function table + eviction). Declared in spu_interp.h. */
+ 
+ static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa);
++static uint32_t spu_interp_run_legacy_budget(spu_context* ctx, uint32_t start_lsa,
++                                             uint32_t stop_lsa, uint64_t max_steps,
++                                             int no_rejoin, int* exceeded);
+ 
+ /* ---- execute one instruction; returns 1 if the SPU stopped ---- */
+ #define A   (ctx->gpr[d.ra])
+@@ -685,7 +688,9 @@ static int spu_interp_fast_eligible(const spu_context* ctx)
+ 
+ /* The fast interpreter.  Keep the execute switch in sync with spu_step()
+  * above; tests/spu_interp_fast_diff_test.c checks every opcode old vs new. */
+-static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa)
++static uint32_t spu_interp_run_fast_budget(spu_context* ctx, uint32_t start_lsa,
++                                           uint32_t stop_lsa, uint64_t max_steps,
++                                           int no_rejoin, int* exceeded)
+ {
+     const uint32_t _hp_entry = start_lsa & 0x3FFFCu;   /* PS3_HOSTPROF bucket key */
+     uint8_t* ls = ctx->ls;
+@@ -695,7 +700,7 @@ static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32
+     ctx->status = SPU_STATUS_RUNNING;
+     uint64_t steps = 0;
+     spu_icache_ent* const ic = spu_ic_get();
+-    if (!ic) return spu_interp_run_legacy(ctx, start_lsa, stop_lsa);
++    if (!ic) return spu_interp_run_legacy_budget(ctx, start_lsa, stop_lsa, max_steps, no_rejoin, exceeded);
+ 
+ #if defined(__clang__)
+ #pragma clang diagnostic push
+@@ -936,8 +941,8 @@ static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32
+          * Checked BEFORE the instruction runs, exactly like the legacy loop:
+          * the stop_lsa test wins, so spu_lifted_lookup is skipped there, and
+          * otherwise the lookup runs on every step (no cached answer). */
+-        if (__builtin_expect(ctx->image_id >= 0, 1) &&
+-            ((stop_lsa && pc == stop_lsa) ||
++        if ((stop_lsa && pc == stop_lsa && (no_rejoin || ctx->image_id >= 0)) ||
++            (__builtin_expect(!no_rejoin && ctx->image_id >= 0, 1) &&
+              __builtin_expect(spu_lifted_lookup(ctx, pc) != NULL, 0))) {
+             ctx->pc = pc;
+             g_spu_interp_last_pc = pc;
+@@ -972,6 +977,13 @@ static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32
+             e->imm = fimm; e->tgt = ftgt;
+         }
+         steps++;
++        if (__builtin_expect(max_steps != 0 && steps >= max_steps, 0)) {
++            ctx->pc = pc;
++            g_spu_interp_last_pc = pc;
++            g_spu_interp_steps = steps;
++            if (exceeded) *exceeded = 1;
++            return 0;
++        }
+         uint32_t next = (pc + 4) & 0x3FFFC;
+         int stopped = 0;
+ 
+@@ -1249,10 +1261,25 @@ static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32
+         ctx->pc = next;
+     }
+ }
++static uint32_t spu_interp_run_fast(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa)
++{
++    return spu_interp_run_fast_budget(ctx, start_lsa, stop_lsa, 0, 0, 0);
++}
+ #undef SPU_IC_N
+ #endif /* SPU_INTERP_FAST_OK */
+ 
+ 
++uint32_t spu_interp_run_until_budget(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa,
++                                     uint64_t max_steps, int no_rejoin, int* exceeded)
++{
++    if (exceeded) *exceeded = 0;
++#if SPU_INTERP_FAST_OK
++    if (spu_interp_fast_on() && spu_interp_fast_eligible(ctx))
++        return spu_interp_run_fast_budget(ctx, start_lsa, stop_lsa, max_steps, no_rejoin, exceeded);
++#endif
++    return spu_interp_run_legacy_budget(ctx, start_lsa, stop_lsa, max_steps, no_rejoin, exceeded);
++}
++
+ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa)
+ {
+ #if SPU_INTERP_FAST_OK
+@@ -1266,7 +1293,9 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
+     return spu_interp_run_until(ctx, start_lsa, 0);
+ }
+ 
+-static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
++static uint32_t spu_interp_run_legacy_budget(spu_context* ctx, uint32_t start_lsa,
++                                             uint32_t stop_lsa, uint64_t max_steps,
++                                             int no_rejoin, int* exceeded) {
+     const uint32_t _hp_entry = start_lsa & 0x3FFFCu;   /* PS3_HOSTPROF bucket key */
+     ctx->pc = start_lsa & 0x3FFFC;
+     ctx->status = SPU_STATUS_RUNNING;
+@@ -1304,7 +1333,8 @@ static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint
+          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
+          * another image's functions that happen to share an LS address. */
+         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
+-        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; if (spu_job_prof_enabled()) spu_job_prof_interp_steps(ctx->image_id, steps); hostprof_interp_done(ctx->image_id, _hp_entry, steps); return ctx->pc; }  /* rejoin fast path */
++        if ((stop_lsa && ctx->pc == stop_lsa && (no_rejoin || ctx->image_id >= 0)) ||
++            (!no_rejoin && ctx->image_id >= 0 && spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; if (spu_job_prof_enabled()) spu_job_prof_interp_steps(ctx->image_id, steps); hostprof_interp_done(ctx->image_id, _hp_entry, steps); return ctx->pc; }  /* rejoin fast path */
+         g_spu_interp_last_pc = ctx->pc;
+         if (_g1>0) {
+             int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
+@@ -1322,6 +1352,12 @@ static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint
+         }
+         if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
+         steps++;
++        if (__builtin_expect(max_steps != 0 && steps >= max_steps, 0)) {
++            g_spu_interp_last_pc = ctx->pc;
++            g_spu_interp_steps = steps;
++            if (exceeded) *exceeded = 1;
++            return 0;
++        }
+         /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
+          * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
+         if (_tr>0 && _cap && steps == _cap) {
+@@ -1380,3 +1416,8 @@ void spu_dispatch(spu_context* ctx, uint32_t target) {
+         target = next;
+     }
+ }
++
++static uint32_t spu_interp_run_legacy(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa)
++{
++    return spu_interp_run_legacy_budget(ctx, start_lsa, stop_lsa, 0, 0, 0);
++}
+diff --git a/runtime/spu/spu_interp.h b/runtime/spu/spu_interp.h
+index 0266d46..9eea9a9 100644
+--- a/runtime/spu/spu_interp.h
++++ b/runtime/spu/spu_interp.h
+@@ -35,6 +35,13 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa);
+ /* As spu_interp_run, but also hands back at stop_lsa (0 = no such point): the
+  * return point of the drain the caller goes back to (spu_smc_microstep). */
+ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa);
++
++/* Bounded/no-rejoin variant used by the FMOD plugin lift self-check: runs the
++ * interpreter from start_lsa but does NOT rejoin lifted code (no_rejoin=1) and
++ * stops with *exceeded=1 after max_steps instructions (max_steps=0 = no cap).
++ * Otherwise identical to spu_interp_run_until. */
++uint32_t spu_interp_run_until_budget(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa,
++                                     uint64_t max_steps, int no_rejoin, int* exceeded);
+ 
+ /* The single dispatch point every computed branch routes through. If `target`
+  * is a registered lifted entry, runs it; otherwise interprets from `target`.
+diff --git a/runtime/spu/tests/spu_interp_selftest.c b/runtime/spu/tests/spu_interp_selftest.c
+index 21bc39e..38876b5 100644
+--- a/runtime/spu/tests/spu_interp_selftest.c
++++ b/runtime/spu/tests/spu_interp_selftest.c
+@@ -18,12 +18,15 @@ u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c;(void)ch; u128 z; memset(&z
+ void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c;(void)ch;(void)v; }
+ uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c;(void)ch; return 1; }
+ 
+-/* The rest of the runtime the interpreter reaches: probes off, nothing lifted. */
+-int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_smc_watch;
+-spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c;(void)a; return 0; }
+-void spu_spurs_taskset_syscall(spu_context* c) { (void)c; }
+-void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)l;(void)w;(void)p;(void)pc;(void)lr; }
+-
++/* The rest of the runtime the interpreter reaches: probes off, nothing lifted. */
++int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_smc_watch;
++/* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert). */
++int g_spu_fmod_ls_armed;
++void spu_fmod_note_ls_write(uint32_t lsa) { (void)lsa; }
++spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c;(void)a; return 0; }
++void spu_spurs_taskset_syscall(spu_context* c) { (void)c; }
++void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)l;(void)w;(void)p;(void)pc;(void)lr; }
++
+ /* .text of the assembled snippet (big-endian words, verbatim). */
+ static const unsigned char PROG[] = {
+     0x40,0x80,0x02,0x82, 0x40,0x80,0x03,0x83, 0x18,0x00,0xc1,0x04,
+@@ -64,22 +67,22 @@ int main(void) {
+     };
+     static spu_context lc;
+     memset(&lc, 0, sizeof lc);
+-    spu_context_init(&lc, 0);
++    spu_context_init(&lc, 0);
+     memcpy(lc.ls, LOOP, sizeof LOOP);
+     spu_dispatch(&lc, 0);                 /* enters via the computed-branch entry point */
+     printf("loop r2=%u stop=0x%X\n", lc.gpr[2]._u32[0], lc.stop_code);
+     assert(lc.gpr[2]._u32[0] == 5);       /* loop terminated at the bound */
+     assert(lc.status == SPU_STATUS_STOPPED_BY_STOP);
+ 
+-    /* --- a drain's return point is a rejoin point: il $2,5 then il $3,7 at
+-     * stop at 4 -- the interpreter must stop before the second il. */
+-    static spu_context dc;
+-    memset(&dc, 0, sizeof dc);
+-    spu_context_init(&dc, 0);
+-    memcpy(dc.ls, PROG, sizeof PROG);
+-    spu_interp_run_until(&dc, 0, 4);
+-    assert(dc.pc == 4 && dc.gpr[2]._u32[0] == 5 && dc.gpr[3]._u32[0] == 0);
+-
++    /* --- a drain's return point is a rejoin point: il $2,5 then il $3,7 at
++     * stop at 4 -- the interpreter must stop before the second il. */
++    static spu_context dc;
++    memset(&dc, 0, sizeof dc);
++    spu_context_init(&dc, 0);
++    memcpy(dc.ls, PROG, sizeof PROG);
++    spu_interp_run_until(&dc, 0, 4);
++    assert(dc.pc == 4 && dc.gpr[2]._u32[0] == 5 && dc.gpr[3]._u32[0] == 0);
++
+     printf("spu_interp_selftest: PASS\n");
+     return 0;
+ }
+diff --git a/runtime/spu/tests/test_mfc_resume_elements.c b/runtime/spu/tests/test_mfc_resume_elements.c
+index a81be01..c0fd963 100644
+--- a/runtime/spu/tests/test_mfc_resume_elements.c
++++ b/runtime/spu/tests/test_mfc_resume_elements.c
+@@ -18,6 +18,10 @@ int g_cri_video_dma;
+  * from mfc_do_transfer in spu_dma.h; this harness never prints it. */
+ unsigned long long g_spu_dma_zero_rejected;
+ void spu_dma_zero_check(void) {}
++/* ps3recomp-lbp-fmodlift2.patch: spu_dma.h PUT invalidation hook (inert). */
++int g_spu_fmod_armed;
++void spu_fmod_note_put(const spu_context* c, uint32_t lsa, uint32_t size)
++{ (void)c; (void)lsa; (void)size; }
+ uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
+ uint32_t g_barrier_sync_watch;
+ void (*g_spu_put_hook)(uint32_t, uint32_t);
+diff --git a/runtime/spu/tests/test_spu_interpreter_ilh.c b/runtime/spu/tests/test_spu_interpreter_ilh.c
+index 35a5669..4c396e6 100644
+--- a/runtime/spu/tests/test_spu_interpreter_ilh.c
++++ b/runtime/spu/tests/test_spu_interpreter_ilh.c
+@@ -12,6 +12,9 @@ u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c; (void)ch; abort(); }
+ void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c; (void)ch; (void)v; abort(); }
+ uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c; (void)ch; abort(); }
+ int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_smc_watch;
++/* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert). */
++int g_spu_fmod_ls_armed;
++void spu_fmod_note_ls_write(uint32_t lsa) { (void)lsa; }
+ spu_lifted_fn spu_lifted_lookup(const spu_context* c, uint32_t a) { (void)c; (void)a; abort(); }
+ void spu_spurs_taskset_syscall(spu_context* c) { (void)c; abort(); }
+ void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) {
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 7cce85a..212e32f 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -499,7 +499,8 @@ def compute_link_returns(insns, bounds) -> set:
+ LV2_RESUMING_STOPS = {0x100, 0x110, 0x111}
+ 
+ class SPULifter:
+-    def __init__(self, trace: bool = False, prefix: str = ""):
++    def __init__(self, trace: bool = False, prefix: str = "",
++                 plugin_base_rel: bool = False):
+         self.functions: list[LiftedFunction] = []
+         self.call_targets: set[int] = set()
+         self.branch_targets: set[int] = set()
+@@ -529,6 +530,33 @@ class SPULifter:
+         # compute_link_returns(). Emitted as `return;` so they compose with the
+         # brsl->C-call nesting instead of branching to an unregistered PC.
+         self.link_return: set = set()
++        # FMOD runtime-streamed plugin mode (--plugin-base-rel): every LS
++        # address the lifter derived from an instruction address is emitted
++        # relative to ctx->ls_base (set to the runtime base by the FMOD
++        # resolver), so one lifted copy serves any LS base. Immediates
++        # (il/ila/ilh/ilhu/iohl) stay literal: the plugin PIC idiom uses them
++        # as link-time offsets added to a runtime-computed base.
++        self.plugin_base_rel = plugin_base_rel
++
++    def _ls_pc(self, addr: int) -> str:
++        if self.plugin_base_rel:
++            return f"((ctx->ls_base + 0x{addr:X}u) & SPU_LS_MASK)"
++        return f"0x{addr:X}"
++
++    def _ls_link(self, addr: int) -> str:
++        if self.plugin_base_rel:
++            return f"spu_link((ctx->ls_base + 0x{addr:X}u) & 0x3FFFCu)"
++        return f"spu_link(0x{addr:X})"
++
++    def _ls_drain_pc(self, addr: int) -> str:
++        if self.plugin_base_rel:
++            return f"((ctx->ls_base + 0x{addr:X}u) & SPU_LS_MASK)"
++        return f"0x{addr:X}"
++
++    def _ls_abs_addr(self, imm: str) -> str:
++        if self.plugin_base_rel:
++            return f"((ctx->ls_base + (uint32_t)({imm})) & SPU_LS_MASK)"
++        return imm
+ 
+     # ------------------------------------------------------------------ #
+     def lift_function(self, insns: list[SPUInstruction],
+@@ -572,7 +600,7 @@ class SPULifter:
+                          and (last_insn.raw & 0x3FFF) in LV2_RESUMING_STOPS))
+                 and end in getattr(self, "func_starts", set())):
+             func.body_lines.append(
+-                f"    {{ ctx->pc = 0x{end:X}; "
++                f"    {{ ctx->pc = {self._ls_pc(end)}; "
+                 f"g_spu_trampoline_fn = {self.prefix}spu_func_{end:08X}; return; }}")
+ 
+         # Infinite no-op self-loop (the SPU `br .` halt idiom): a function whose
+@@ -856,9 +884,9 @@ class SPULifter:
+             if disp is not None:
+                 return f"spu_ls_write128(ctx, {g(base)}._u32[0] + {disp}, {g(rt())});"
+         if mn in ("lqa", "lqr"):
+-            return f"{g(rt())} = spu_ls_read128(ctx, {_imm(ops[1])});"
++            return f"{g(rt())} = spu_ls_read128(ctx, {self._ls_abs_addr(_imm(ops[1]))});"
+         if mn in ("stqa", "stqr"):
+-            return f"spu_ls_write128(ctx, {_imm(ops[1])}, {g(rt())});"
++            return f"spu_ls_write128(ctx, {self._ls_abs_addr(_imm(ops[1]))}, {g(rt())});"
+         if mn == "lqx":
+             return f"{g(rt())} = spu_ls_read128(ctx, {g(ra())}._u32[0] + {g(rb())}._u32[0]);"
+         if mn == "stqx":
+@@ -892,7 +920,7 @@ class SPULifter:
+             tgt = self._branch_target(insn)
+             # Link register: preferred word only, other slots ZERO (real HW /
+             # RPCS3 v128::from32r) -- splatting corrupts full-quadword link use.
+-            link = f"{g(link_rt)} = spu_link(0x{(addr + 4) & 0x3FFFC:X});"   # wraps at the end of LS
++            link = f"{g(link_rt)} = {self._ls_link((addr + 4) & 0x3FFFC)};"   # wraps at the end of LS
+             # SELF-LOOP TRAP: `brsl rX, .` (target == this instruction) is an
+             # infinite loop on real SPU (re-sets the link each pass, never
+             # advances) -- a trap, NOT a call. Emitting a host call recurses
+@@ -917,6 +945,14 @@ class SPULifter:
+                 # `bi $r0` returns via host return) + SPU_DRAIN (drains the
+                 # callee's own tail-chains so they don't grow the caller frame)
+                 # + image save/restore (adopt-on-serve cannot leak upward).
++                if self.plugin_base_rel:
++                    return (f"{link} {{ int32_t _si = (int32_t)ctx->image_id; "
++                            f"uint32_t _sb = ctx->ls_base; "
++                            f"ctx->host_depth++; {self.prefix}spu_func_{tgt:08X}(ctx); "
++                            f"ctx->ls_base = _sb; "
++                            f"spu_drain_call(ctx, {self._ls_drain_pc(addr + 4)}); "
++                            f"ctx->ls_base = _sb; "
++                            f"ctx->host_depth--; spu_img_restore(ctx, _si); }}")
+                 return (f"{link} {{ int32_t _si = (int32_t)ctx->image_id; "
+                         f"ctx->host_depth++; {self.prefix}spu_func_{tgt:08X}(ctx); "
+                         f"spu_drain_call(ctx, 0x{addr + 4:X}); ctx->host_depth--; spu_img_restore(ctx, _si); }}")
+@@ -932,7 +968,7 @@ class SPULifter:
+             self.branch_targets.add(tgt)
+             # Cross-function conditional branch = conditional tail: hand the
+             # target to the trampoline and unwind (enclosing SPU_DRAIN re-enters).
+-            return (f"if ({cond}) {{ ctx->pc = 0x{tgt:X}; "
++            return (f"if ({cond}) {{ ctx->pc = {self._ls_pc(tgt)}; "
+                     f"g_spu_trampoline_fn = {self.prefix}spu_func_{tgt:08X}; return; }}")
+         # Interrupt enable/disable bits on the bi family (bie/bid, irete/iretd,
+         # bisle(d)...): bit 0x40000 = E (enable), 0x80000 = D (disable), taking
+@@ -980,6 +1016,14 @@ class SPULifter:
+             # SPU_DRAIN + image save/restore) so the callee's tail-chains drain
+             # here and its `bi $r0` returns via host return.
+             # read the target BEFORE writing the link: rt may be the same register as ra
++            if self.plugin_base_rel:
++                return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = {self._ls_link((addr + 4) & 0x3FFFC)}; "
++                        f"int32_t _si = (int32_t)ctx->image_id; uint32_t _sb = ctx->ls_base; "
++                        f"{_ied}ctx->pc = _tg; ctx->host_depth++; "
++                        f"spu_indirect_branch(ctx); ctx->ls_base = _sb; "
++                        f"spu_drain_call(ctx, {self._ls_drain_pc(addr + 4)}); "
++                        f"ctx->ls_base = _sb; "
++                        f"ctx->host_depth--; spu_img_restore(ctx, _si); }}")
+             return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link(0x{(addr + 4) & 0x3FFFC:X}); "
+                     f"int32_t _si = (int32_t)ctx->image_id; "
+                     f"{_ied}ctx->pc = _tg; ctx->host_depth++; "
+@@ -990,7 +1034,7 @@ class SPULifter:
+             link_rt = insn.raw & 0x7F            # rt = link
+             tgt_reg = (insn.raw >> 7) & 0x7F     # ra = target (the disassembler's last operand is rb, not the target)
+             # read the target before writing the link: rt may alias ra
+-            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link(0x{(addr + 4) & 0x3FFFC:X}); "
++            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = {self._ls_link((addr + 4) & 0x3FFFC)}; "
+                     f"if ((ctx->event_status & ctx->event_mask) != 0) {{ "
+                     f"{_ied}ctx->pc = _tg; "
+                     f"g_spu_trampoline_fn = spu_indirect_branch; return; }} }}")
+@@ -1044,7 +1088,7 @@ class SPULifter:
+         self.branch_targets.add(tgt)
+         # Cross-function unconditional tail: hand the target to the trampoline
+         # and unwind so the enclosing SPU_DRAIN re-enters (no host-stack growth).
+-        return (f"{{ ctx->pc = 0x{tgt:X}; "
++        return (f"{{ ctx->pc = {self._ls_pc(tgt)}; "
+                 f"g_spu_trampoline_fn = {self.prefix}spu_func_{tgt:08X}; return; }}")
+ 
+     # ------------------------------------------------------------------ #
+@@ -1057,8 +1101,14 @@ class SPULifter:
+             if t not in defined:
+                 lines.append(f"void {self.prefix}spu_func_{t:08X}(spu_context* ctx); /* external */")
+         lines.append("")
++        if self.plugin_base_rel:
++            lines.append("/* --plugin-base-rel: FMOD runtime-streamed plugin instance. */")
++            lines.append("#define SPU_LIFT_PLUGIN_BASE_REL 1")
+         lines.append("/* Runtime glue (runtime/spu/spu_channels.c) */")
+-        lines.append("void spu_register_function(uint32_t addr, void (*fn)(spu_context*));")
++        if self.plugin_base_rel:
++            lines.append("void spu_fmod_register_function(uint32_t addr, void (*fn)(spu_context*));")
++        else:
++            lines.append("void spu_register_function(uint32_t addr, void (*fn)(spu_context*));")
+         lines.append("/* Call once at init to register this image's functions for")
+         lines.append(" * indirect-branch dispatch (spu_indirect_branch). */")
+         lines.append(f"void {self.prefix}spu_recomp_register(void);")
+@@ -1089,7 +1139,7 @@ class SPULifter:
+             lines.append(" * branches that escape a function's range). */")
+             for t in externs:
+                 lines.append(f"void {self.prefix}spu_func_{t:08X}(spu_context* ctx) {{")
+-                lines.append(f"    ctx->pc = 0x{t:X}u; "
++                lines.append(f"    ctx->pc = {self._ls_pc(t)}; "
+                              f"g_spu_trampoline_fn = spu_indirect_branch; return;")
+                 lines.append("}")
+             lines.append("")
+@@ -1104,7 +1154,10 @@ class SPULifter:
+         lines.append("")
+         lines.append(f"void {self.prefix}spu_recomp_register(void) {{")
+         lines.append("    for (const spu_func_entry* e = spu_function_table; e->func; ++e)")
+-        lines.append("        spu_register_function(e->addr, e->func);")
++        if self.plugin_base_rel:
++            lines.append("        spu_fmod_register_function(e->addr, e->func);")
++        else:
++            lines.append("        spu_register_function(e->addr, e->func);")
+         lines.append("}")
+         lines.append("")
+         return "\n".join(lines)
+@@ -1134,6 +1187,14 @@ def main() -> None:
+                         "read from this ELF and the positional <input> arg "
+                         "is ignored.")
+     p.add_argument("--report", help="Write machine-readable generation diagnostics JSON")
++    p.add_argument("--plugin-base-rel", action="store_true",
++                   help="Emit every LS constant derived from an instruction "
++                        "address (branch/link/return PCs, lqa/lqr/stqa/stqr, "
++                        "drain return PCs, external stubs) as "
++                        "(ctx->ls_base + N), and register functions through "
++                        "spu_fmod_register_function. Lift the ELF at its "
++                        "natural addresses (no rebase): one lifted copy then "
++                        "serves the plugin at ANY runtime LS base.")
+     p.add_argument("--trace", action="store_true",
+                    help="Emit spu_trace_pc/spu_trace_rt around each instruction "
+                         "for §3 diff-vs-RPCS3 validation. Output goes to stderr "
+@@ -1195,7 +1256,17 @@ def main() -> None:
+         data = elf_buf[text_off:text_off + size]
+         if args.base != 0:
+             base = args.base  # caller override
+-        bounds = funcs
++        if args.functions:
++            # Explicit function list (e.g. from find_spu_functions.py --out):
++            # use it verbatim instead of the built-in detect_functions bounds.
++            with open(args.functions) as f:
++                flist = json.load(f)
++            bounds = [(int(str(e["start"]), 0), int(str(e["end"]), 0))
++                      for e in flist]
++            print(f"[spu_lifter] --auto-functions with --functions override: "
++                  f"{len(bounds)} bound(s) from {args.functions}")
++        else:
++            bounds = funcs
+     else:
+         with open(args.input, "rb") as f:
+             data = f.read()
+@@ -1298,7 +1369,8 @@ def main() -> None:
+ 
+     insns = disassemble_spu(data, base)
+ 
+-    lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
++    lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix,
++                       plugin_base_rel=args.plugin_base_rel)
+     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
+     if lifter.bi_r0_jump:
+         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "
+diff --git a/tools/test_spu_fmod_lift.py b/tools/test_spu_fmod_lift.py
+new file mode 100644
+index 0000000..2fa32fd
+--- /dev/null
++++ b/tools/test_spu_fmod_lift.py
+@@ -0,0 +1,305 @@
++#!/usr/bin/env python3
++"""Synthetic end-to-end test for the FMOD plugin base-relative lift (patch 34).
++
++No game data: a tiny SPU program is hand-assembled here and lifted by the real
++lifter (`spu_lifter.py --plugin-base-rel`).  The test proves:
++  * the lifter emits every code-derived LS constant as `ctx->ls_base + N` and
++    registers through the private `spu_fmod_register_function` table;
++  * an MFC GET matching the content signature registers the plugin at an
++    arbitrary runtime base and the lifted program matches the interpreter
++    bit-for-bit (full register file + 256 KB LS), both with the legacy and the
++    fast interpreter (`PS3_SPU_INTERP_FAST` off/on);
++  * the runtime self-check (`PS3_FMOD_LIFT_VERIFY=1`) runs interpreter + lifted
++    on a copy and passes for the generated lifted function, then trusts it;
++  * a deliberately wrong hand-written lifted function is detected, the plugin
++    is disabled permanently (`[FMODLIFT] MISMATCH image=... entry=...`), and
++    the real context keeps the interpreter's result.
++"""
++import os
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: fixture currently requires the POSIX compiler/linker')
++    raise SystemExit(0)
++
++root = Path(__file__).resolve().parents[1]
++spu = root / 'runtime/spu'
++CC = os.environ.get('CC', 'cc')
++
++
++def ila(rt, imm):
++    return 0x42000000 | ((imm & 0x3FFFF) << 7) | rt
++
++
++def a_rr(rt, ra, rb):
++    return 0x18000000 | (rb << 14) | (ra << 7) | rt
++
++
++def brsl(rt, disp_words):
++    return 0x33000000 | ((disp_words & 0xFFFF) << 7) | rt
++
++
++def stqd(rt, d, ra):
++    return 0x24000000 | (((d // 16) & 0x3FF) << 14) | (ra << 7) | rt
++
++
++def bi(ra):
++    return 0x35000000 | (ra << 7)
++
++
++def ai(rt, ra, imm):
++    return 0x1C000000 | ((imm & 0x3FF) << 14) | (ra << 7) | rt
++
++
++def program(add_value):
++    """Two tiny functions at natural LS 0x80/0x94:
++    0x80 ila r4,0x40; a r4,r4,r3; brsl r78,0x94; stqd r6,0(r4); bi r0
++    0x94 ai r6,r3,<add>; bi r78
++    r3 carries the runtime LS base, so the same code runs at any base."""
++    return [
++        ila(4, 0x40),       # r4 = 0x40 (natural offset)
++        a_rr(4, 4, 3),      # r4 = base + 0x40
++        brsl(78, 3),        # call natural 0x94; link r78 = base + 0x8c
++        stqd(6, 0, 4),      # store r6 at base+0x40
++        bi(0),              # return to caller
++        ai(6, 3, add_value),# helper: r6 = base + add_value
++        bi(78),             # return through non-r0 link
++    ]
++
++
++def c_bytes(words):
++    raw = b''.join(struct.pack('>I', w) for w in words)
++    return raw, ', '.join('0x%02X' % b for b in raw)
++
++
++DRIVER_TEMPLATE = r'''
++#include "spu_helpers.h"
++#include "spu_interp.h"
++#include "spu_fmod_lift.h"
++#include "spu_workload.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++extern void spu_begin_image(int);
++extern void spu_indirect_branch(spu_context*);
++extern void fmod_syn_spu_recomp_register(void);
++
++static const unsigned char g_code[] = { CODE_GOOD };
++static const unsigned char g_code2[] = { CODE_BAD };
++
++static void wrong_lifted(spu_context* ctx)
++{
++    ctx->gpr[6]._u32[0] = 0xDEADBEEFu;
++    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++}
++
++static void fail(const char* m)
++{
++    fprintf(stderr, "FAIL: %s\n", m);
++    exit(1);
++}
++static void expect(int c, const char* m)
++{
++    if (!c) fail(m);
++    printf("PASS %s\n", m);
++}
++
++static void fresh(spu_context* c)
++{
++    spu_context_init(c, 0);
++    c->image_id = 4;
++    c->status = SPU_STATUS_RUNNING;
++    c->host_depth = 1;
++    c->gpr[0]._u32[0] = 0x3F800;    /* caller return address */
++}
++
++int main(void)
++{
++    static spu_context ctx;
++    spu_context* c = &ctx;
++    uint64_t sig1 = spu_fmod_signature_fp(g_code, sizeof g_code);
++    uint64_t gate1 = spu_workload_fingerprint(g_code, sizeof g_code);
++    uint64_t sig2 = spu_fmod_signature_fp(g_code2, sizeof g_code2);
++    uint64_t gate2 = spu_workload_fingerprint(g_code2, sizeof g_code2);
++
++    spu_fmod_register_plugin(65, 0x80, sizeof g_code, sig1, gate1, "syn_good");
++    spu_fmod_begin_register(65);
++    fmod_syn_spu_recomp_register();
++    spu_fmod_register_plugin(66, 0x80, sizeof g_code2, sig2, gate2, "syn_bad");
++    spu_fmod_begin_register(66);
++    spu_fmod_register_function(0x80, wrong_lifted);
++    expect(spu_fmod_lift_on(), "lift knob on");
++    expect(spu_fmod_verify_count() == 1, "verify knob = 1");
++
++    /* Base 1: first invocation is self-checked (interpreter real + lifted copy). */
++    uint32_t B1 = 0x25400;
++    fresh(c);
++    c->gpr[3]._u32[0] = B1;
++    memset(c->ls + B1 + 0x40, 0xA5, 16);
++    memcpy(c->ls + B1 + 0x80, g_code, sizeof g_code);
++    spu_fmod_note_get(c, B1 + 0x80, sizeof g_code);
++    c->pc = B1 + 0x80;
++    spu_indirect_branch(c);
++    expect(c->gpr[6]._u32[0] == B1 + 7, "base1 self-check via spu_indirect_branch r6=base+7");
++    expect(spu_ls_read32(c, B1 + 0x40) == B1 + 7, "base1 LS store from lifted copy matched");
++    expect(spu_fmod_counter(3) == 1, "verified counter = 1");
++    expect(spu_fmod_counter(2) == 0, "no mismatch for generated lifted function");
++    expect(spu_fmod_plugin_disabled(65) == 0, "good plugin stays enabled");
++
++    /* Base 2: budget exhausted -> trusted lifted function runs directly. */
++    uint32_t B2 = 0x12340;
++    fresh(c);
++    c->gpr[3]._u32[0] = B2;
++    memcpy(c->ls + B2 + 0x80, g_code, sizeof g_code);
++    spu_fmod_note_get(c, B2 + 0x80, sizeof g_code);
++    c->pc = B2 + 0x80;
++    spu_indirect_branch(c);
++    expect(spu_fmod_counter(0) >= 1, "base2 trusted lifted entry served");
++    expect(c->gpr[6]._u32[0] == B2 + 7, "base2 lifted result r6=base+7");
++    expect(c->gpr[4]._u32[0] == B2 + 0x40, "base2 lifted computed base+0x40");
++    expect(spu_ls_read32(c, B2 + 0x40) == B2 + 7, "base2 lifted LS store");
++    expect((int32_t)c->pc == (int32_t)(c->gpr[0]._u32[0] & SPU_LS_MASK),
++           "base2 lifted returned to caller link");
++
++    /* Deliberately wrong lifted function: self-check must detect + disable. */
++    uint32_t B3 = 0x30000;
++    fresh(c);
++    c->gpr[3]._u32[0] = B3;
++    memcpy(c->ls + B3 + 0x80, g_code2, sizeof g_code2);
++    spu_fmod_note_get(c, B3 + 0x80, sizeof g_code2);
++    unsigned long long mis0 = spu_fmod_counter(2);
++    c->pc = B3 + 0x80;
++    spu_indirect_branch(c);
++    expect(c->gpr[6]._u32[0] == B3 + 9, "bad plugin real ctx keeps interpreter result");
++    expect(spu_fmod_counter(2) - mis0 == 1, "mismatch counter incremented");
++    expect(spu_fmod_plugin_disabled(66) == 1, "bad plugin disabled permanently");
++    spu_fmod_fn fn = NULL;
++    int r = spu_fmod_dispatch(c, B3 + 0x80, &fn);
++    expect(r == 0, "disabled plugin stays on interpreter");
++    printf("ALL OK lifted=%llu interp=%llu verified=%llu mismatch=%llu\n",
++           spu_fmod_counter(0), spu_fmod_counter(1),
++           spu_fmod_counter(3), spu_fmod_counter(2));
++    return 0;
++}
++
++/* Link-only boundaries outside this CPU-only fixture (same as the other
++ * standalone SPU runtime fixtures). */
++void spu_thread_publish_ctx(uint32_t tid, void* c) { (void)tid; (void)c; abort(); }
++void ppu_resv_break_store(uint64_t ea) { (void)ea; abort(); }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; abort(); }
++unsigned long long ps3_ms_now(void) { abort(); }
++uint32_t g_ww_lo = 0xFFFFFFFFu, g_ww_hi;
++int g_resv_store_active;
++uint32_t g_barrier_sync_watch;
++uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
++void ydkj_wake_all_event_flags(void) { abort(); }
++void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d) {
++    (void)c; (void)a; (void)b; (void)d; abort();
++}
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++'''
++
++RUNTIME_SOURCES = [
++    'spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c',
++    'spu_workload.c', 'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c',
++    'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c',
++    'spu_fmod_lift.c', 'spu_job_prof.c', '../platform/ps3_thread_prof.c',
++    '../diag/hostprof.c',
++]
++
++
++def main():
++    raw_good, c_good = c_bytes(program(7))
++    raw_bad, c_bad = c_bytes(program(9))
++    with tempfile.TemporaryDirectory(prefix='spu-fmod-lift-') as tmp:
++        tmp = Path(tmp)
++        code_bin = tmp / 'code.bin'
++        code_bin.write_bytes(raw_good)
++        (tmp / 'funcs.json').write_text(
++            '[{"start": 128, "end": 148}, {"start": 148, "end": 156}]')
++        out = tmp / 'gen'
++        res = subprocess.run(
++            [sys.executable, str(root / 'tools' / 'spu_lifter.py'),
++             str(code_bin), '--offset', '0', '--base', '0x80',
++             '--functions', str(tmp / 'funcs.json'),
++             '--plugin-base-rel', '--symbol-prefix', 'fmod_syn_',
++             '-o', str(out)],
++            capture_output=True, text=True)
++        if res.returncode:
++            print(res.stdout, res.stderr)
++            raise SystemExit('spu_lifter --plugin-base-rel failed')
++        gen_c = out / 'spu_recomp.c'
++        src = gen_c.read_text()
++        # Normalise includes the way tools/lbp_fmod_lift.sh does.
++        src = src.replace('#include "../../runtime/spu/spu_helpers.h"',
++                          '#include "spu_helpers.h"')
++        gen_c.write_text(src)
++        gen_h = out / 'spu_recomp.h'
++        hdr = gen_h.read_text()
++        hdr = hdr.replace('#include "../../runtime/spu/spu_context.h"',
++                          '#include "spu_context.h"')
++        gen_h.write_text(hdr)
++        for needle, what in [
++                ('SPU_LIFT_PLUGIN_BASE_REL', 'base-rel marker in header'),
++                ('spu_fmod_register_function', 'private registration function'),
++                ('spu_link((ctx->ls_base + 0x8Cu) & 0x3FFFCu)', 'base-rel link constant'),
++                ('spu_drain_call(ctx, ((ctx->ls_base + 0x8Cu) & SPU_LS_MASK))',
++                 'base-rel drain return pc'),
++                ('fmod_syn_spu_func_00000080', 'entry 0x80 lifted'),
++                ('fmod_syn_spu_func_00000094', 'helper 0x94 lifted')]:
++            if needle not in src and needle not in hdr:
++                raise SystemExit('generated lift missing: ' + what + ' (%s)' % needle)
++
++        driver = tmp / 'driver.c'
++        driver.write_text(DRIVER_TEMPLATE.replace('CODE_GOOD', c_good)
++                                            .replace('CODE_BAD', c_bad))
++        binary = tmp / 'test'
++        cmd = [CC, '-std=gnu17', '-O1', '-UNDEBUG',
++               '-I' + str(root / 'include'), '-I' + str(spu),
++               '-I' + str(root / 'runtime/platform'),
++               '-I' + str(root / 'runtime'), '-I' + str(root / 'libs'),
++               str(driver), str(gen_c)]
++        cmd += [str(spu / name) for name in RUNTIME_SOURCES]
++        cmd += [str(root / 'runtime/ps3_log.c'),
++                str(root / 'runtime/platform/win32_compat.c'),
++                '-pthread', '-lm', '-o', str(binary)]
++        subprocess.run(cmd, check=True)
++
++        for fast in (False, True):
++            env = {k: v for k, v in os.environ.items()
++                   if not k.startswith(('PS3_', 'SPU_', 'YDKJ_', 'LBP_', 'GH3_'))}
++            env['PS3_FMOD_LIFT'] = '1'
++            env['PS3_FMOD_LIFT_VERIFY'] = '1'
++            if fast:
++                env['PS3_SPU_INTERP_FAST'] = '1'
++            res = subprocess.run([str(binary)], capture_output=True, text=True,
++                                 timeout=30, env=env)
++            label = 'fast' if fast else 'legacy'
++            if res.returncode:
++                print(res.stdout)
++                print(res.stderr[-4000:])
++                raise SystemExit('driver failed (%s)' % label)
++            passes = [l for l in res.stdout.splitlines() if l.startswith('PASS ')]
++            print('%s: %d checks pass' % (label, len(passes)))
++            if '[FMODLIFT] MISMATCH image=66 entry=0x' not in res.stderr or \
++               'first_diff=' not in res.stderr:
++                print(res.stderr)
++                raise SystemExit('missing MISMATCH log line (%s)' % label)
++            if 'ALL OK' not in res.stdout:
++                print(res.stdout)
++                raise SystemExit('driver did not finish (%s)' % label)
++            if 'verified=1' not in [l for l in res.stdout.splitlines()
++                                    if l.startswith('ALL OK')][0]:
++                raise SystemExit('verified counter wrong (%s)' % label)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/test_spu_interp_fast.py b/tools/test_spu_interp_fast.py
+index 81dcbf0..9d60a1f 100644
+--- a/tools/test_spu_interp_fast.py
++++ b/tools/test_spu_interp_fast.py
+@@ -389,6 +389,9 @@ void     t_new_test_free_slot_value(void* p);
+ 
+ /* ---- runtime stubs shared by both TUs ---- */
+ int g_spu_ls_watch_n = -1;
++/* patch 34 fmodlift2: spu_ls_write128 calls the gated plugin LS-store hook. */
++int g_spu_fmod_ls_armed;
++void spu_fmod_note_ls_write(uint32_t lsa) { (void)lsa; }
+ void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) {
+     (void)l;(void)w;(void)p;(void)pc;(void)lr;
+ }
+@@ -1397,6 +1400,7 @@ int main(int argc, char** argv) {
+ WRAP = r"""
+ #define spu_interp_run rv_%(p)s_spu_interp_run
+ #define spu_interp_run_until rv_%(p)s_spu_interp_run_until
++#define spu_interp_run_until_budget rv_%(p)s_spu_interp_run_until_budget
+ #define spu_dispatch rv_%(p)s_spu_dispatch
+ #define g_spu_interp_last_pc rv_%(p)s_last_pc
+ #define g_spu_interp_steps rv_%(p)s_steps
+@@ -1407,6 +1411,7 @@ WRAP = r"""
+ #include "%(src)s"
+ #undef spu_interp_run
+ #undef spu_interp_run_until
++#undef spu_interp_run_until_budget
+ #undef spu_dispatch
+ #undef g_spu_interp_last_pc
+ #undef g_spu_interp_steps
+diff --git a/tools/test_spu_smc_lqa_stqa.py b/tools/test_spu_smc_lqa_stqa.py
+index 68a1bd6..0057245 100644
+--- a/tools/test_spu_smc_lqa_stqa.py
++++ b/tools/test_spu_smc_lqa_stqa.py
+@@ -49,6 +49,9 @@ HARNESS = r'''
+ 
+ SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+ int g_spu_ls_watch_n = 0;   /* LS watch off */
++/* patch 34 fmodlift2: spu_ls_write128 calls the gated plugin LS-store hook. */
++int g_spu_fmod_ls_armed;
++void spu_fmod_note_ls_write(uint32_t lsa) { (void)lsa; }
+ void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc, uint32_t lr)
+ { (void)lsa; (void)is_write; (void)p; (void)pc; (void)lr; }
+ void spu_indirect_branch(spu_context* ctx) { (void)ctx; }
