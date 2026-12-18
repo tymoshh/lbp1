@@ -111,7 +111,9 @@ patchstack_verify_sentinels() {
            tools/test_spufast.py \
            runtime/spu/tests/test_spufast.c \
            tools/test_spu_fp_simd.py \
-           runtime/spu/tests/test_spu_fp_simd.c; do
+           runtime/spu/tests/test_spu_fp_simd.c \
+           tools/test_spu_fp_diff.py \
+           runtime/spu/tests/test_spu_fp_diff.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -168,6 +170,10 @@ patchstack_verify_sentinels() {
              "spu__x86_fi_pair:runtime/spu/spu_helpers.h" \
              "spu__x86_spu_single_pack:runtime/spu/spu_helpers.h" \
              "spu__x86_frest_lut:runtime/spu/spu_helpers.h" \
+             "spu__x86_notden:runtime/spu/spu_helpers.h" \
+             "SPU__X86_VCALL:runtime/spu/spu_helpers.h" \
+             "spu__x86_fa_v:runtime/spu/spu_helpers.h" \
+             "ps3recomp-lbp-spufp2:runtime/spu/spu_helpers.h" \
              "SPU_LS_NO_PROBES:runtime/spu/spu_context.h" \
              "SPU_LIFTED_NO_PROBES:runtime/spu/spu_channels.c" \
              "spu_ls_probes_startup_warn:runtime/spu/spu_channels.c" \
@@ -193,6 +199,10 @@ patchstack_verify_sentinels() {
              "g_spu_lifted_gen:runtime/spu/spu_interp.h" \
              "spu_lifted_bump:runtime/spu/spu_channels.c" \
              "spu_lifted_bump:runtime/spu/spu_fmod_lift.c" \
+             "spurs_workload_arg9_maxcont:libs/spurs/cellSpurs.c" \
+             "PS3_SPURS_LANES:libs/spurs/cellSpurs.c" \
+             "hle_cellSpursWorkloadAttributeInitialize:runtime/ppu/ppu_sysprx.cpp" \
+             "spurs_workload_arg9_maxcont:tests/test_spurs_scheduler.c" \
              "FMOD_VERIFY_REPLAY_MAX:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_verify_note_get:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_verify_note_atomic:runtime/spu/spu_fmod_lift.c" \
