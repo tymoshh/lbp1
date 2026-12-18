@@ -1,41 +1,88 @@
 diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
-index bd0fddd..218a0f2 100644
+index bd0fddd..e3ed067 100644
 --- a/runtime/syscalls/sys_timer.c
 +++ b/runtime/syscalls/sys_timer.c
-@@ -13,6 +13,7 @@
- #include "../platform/win32_compat.h"   /* GetCurrentThreadId (trow tid tag) */
- #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
- #include <string.h>
-+#include <errno.h>    /* EINTR -- PS3_USLEEP_PRECISE POSIX clock_nanosleep loop */
- #ifndef _WIN32
- #include <sched.h>    /* sched_yield() -- PS3_USLEEP0_YIELD host yield seam */
- #endif
-@@ -217,6 +218,118 @@ static void sleep_long_fallback(int64_t deadline)
+@@ -217,6 +217,177 @@ static void sleep_long_fallback(int64_t deadline)
          }
      }
  }
 +
-+/* --- precise timed sleep for PS3_USLEEP_PRECISE=1 (Windows) ----------------
++#endif
++
++/* --- precise timed sleep helpers for PS3_USLEEP_PRECISE=1 (portable) -------
 + * A 1 ms guest sleep must return after ~1 ms, not 1.2-1.5 ms. The owner log
 + * (logs/errors-20402353-22733.log, [THREADS] blocked/poll on the FMOD mixer
-+ * thread) measures ~1.27 ms per 1000 us request: HIGH_RESOLUTION waitable
-+ * timers are only in their precise regime below the system timer period
-+ * (timeBeginPeriod(1) in boot_main -> 1 ms); a due time at/above that period
-+ * rounds up to the next tick, and every wake also pays the scheduler wake
-+ * latency. Design (no busy-poll, 4-core rule):
-+ *   - arm the timer for min(remaining, SLEEP_PRECISE_CHUNK_US) shorter than
-+ *     the remaining deadline so each relative due is < the 1 ms timer period
-+ *     (long sleeps are split into sub-timer-period chunks; the absolute QPC
-+ *     deadline never stretches);
-+ *   - stop arming once the remaining time is <= SLEEP_PRECISE_TAIL_US and
-+ *     finish with a BOUNDED QPC spin (YieldProcessor), capped at 200 us, so
-+ *     the timer wake latency lands inside the spin instead of after the
-+ *     deadline. The spin only covers the tail; the rest of the wait blocks.
-+ *   - the loop always re-reads QPC and never returns before the deadline.
-+ * Fallback (no timer handle): the existing Sleep()-based loop. */
-+#define SLEEP_PRECISE_TAIL_US   200ULL  /* max final QPC spin, hard cap      */
-+#define SLEEP_PRECISE_CHUNK_US  900ULL  /* < 1 ms timer period per timer arm */
++ * thread) measures ~1.27 ms per 1000 us request. On Windows the reusable
++ * HIGH_RESOLUTION waitable timer is only in its precise regime below the
++ * system timer period (timeBeginPeriod(1) in boot_main -> 1 ms); a due time
++ * at/above that period rounds up to the next tick and every wake pays the
++ * scheduler wake latency.
++ *
++ * Tail-spin budget (4-core rule, per host thread): the Windows precise path
++ * may finish the last <= SLEEP_PRECISE_TAIL_US (100 us) of a deadline with a
++ * QPC spin, but only while a TLS token bucket allows it: elapsed wall time
++ * refills 1/50 of itself (2%), capped at SLEEP_PRECISE_BUDGET_MULT x tail.
++ * A low-rate caller (e.g. the FMOD mixer at ~60 sleeps/s) gets the full
++ * 100 us tail on every call (~0.6% of a core); a 1153/s caller refills ~20 us
++ * per 1 ms sleep and spins at most that, so the spin is bounded to ~2% of
++ * wall time per thread on average (token cap 4 x tail = 400 us, at most one
++ * tail per call) instead of 23% of a core at a fixed 200 us tail. Tokens are
++ * in QPC ticks (0 ticks = never used; portable helper, covered by the host
++ * test). */
++#define SLEEP_PRECISE_TAIL_US      100ULL /* max final QPC spin per call       */
++#define SLEEP_PRECISE_CHUNK_US     900ULL /* < 1 ms timer period per short arm  */
++#define SLEEP_PRECISE_CHUNK_MAX_US 2000ULL /* only <= 2 ms sleeps are chunked   */
++#define SLEEP_PRECISE_REFILL_DIV   50     /* refill 1/50 = 2% of elapsed ticks  */
++#define SLEEP_PRECISE_BUDGET_MULT  4      /* token cap = 4 x tail_ticks         */
 +
++#if defined(_WIN32) || defined(PS3_USLEEP_PRECISE_TEST)
++typedef struct {
++    int64_t last_tick;  /* QPC tick of the previous call; 0 = unused */
++    int64_t tokens;     /* spin budget, QPC ticks                    */
++} sleep_precise_budget_t;
++
++/* Refill from elapsed wall time and return this call's spin allowance
++ * (<= tail_ticks). Call once per precise sleep on the calling thread. */
++static __inline int64_t sleep_precise_budget_allow(sleep_precise_budget_t* b,
++                                                   int64_t now_tick, int64_t tail_ticks)
++{
++    if (tail_ticks < 1) tail_ticks = 1;
++    int64_t cap = tail_ticks * SLEEP_PRECISE_BUDGET_MULT;
++    if (b->last_tick == 0) {
++        b->last_tick = now_tick;
++        b->tokens = tail_ticks;   /* cold start: one full tail, not a burst */
++    } else {
++        int64_t elapsed = now_tick - b->last_tick;
++        if (elapsed > 0) {
++            b->last_tick = now_tick;
++            b->tokens += elapsed / SLEEP_PRECISE_REFILL_DIV;
++            if (b->tokens > cap) b->tokens = cap;
++        }
++    }
++    int64_t allow = b->tokens < tail_ticks ? b->tokens : tail_ticks;
++    return allow < 0 ? 0 : allow;
++}
++
++/* Charge the QPC ticks actually spent spinning (not the allowance). */
++static __inline void sleep_precise_budget_charge(sleep_precise_budget_t* b, int64_t spent_ticks)
++{
++    if (spent_ticks <= 0) return;
++    b->tokens -= spent_ticks;
++    if (b->tokens < 0) b->tokens = 0;
++}
++#endif /* _WIN32 || PS3_USLEEP_PRECISE_TEST */
++
++#ifdef _WIN32
++static PPU_THREAD_LOCAL sleep_precise_budget_t s_spin_budget = { 0, 0 };
++
++/* Windows precise timed sleep: arm the per-thread high-resolution waitable
++ * timer for (remaining - allowance), clamped to < SLEEP_PRECISE_CHUNK_US only
++ * for short/medium sleeps (<= SLEEP_PRECISE_CHUNK_MAX_US) that have a spin
++ * allowance; longer sleeps arm once for the whole remaining time (no
++ * thousands of extra 900 us wakeups/s for the 10 ms stream/voice callers).
++ * When remaining <= allowance finish with the bounded QPC spin. The loop
++ * always re-reads QPC and never returns before the deadline. Fallback (no
++ * timer handle): the existing Sleep()-based loop. */
 +static void sleep_precise_spin(int64_t deadline)
 +{
 +    LARGE_INTEGER now;
@@ -49,19 +96,33 @@ index bd0fddd..218a0f2 100644
 +static void sleep_precise_timer(HANDLE timer, int64_t deadline)
 +{
 +    const uint64_t qpf = (uint64_t)s_qpc_freq.QuadPart;
-+    const int64_t tail  = (int64_t)((qpf * SLEEP_PRECISE_TAIL_US) / 1000000ULL);
-+    const int64_t chunk = (int64_t)((qpf * SLEEP_PRECISE_CHUNK_US) / 1000000ULL);
++    int64_t tail  = (int64_t)((qpf * SLEEP_PRECISE_TAIL_US) / 1000000ULL);
++    int64_t chunk = (int64_t)((qpf * SLEEP_PRECISE_CHUNK_US) / 1000000ULL);
++    int64_t cmax  = (int64_t)((qpf * SLEEP_PRECISE_CHUNK_MAX_US) / 1000000ULL);
++    if (tail < 1) tail = 1;
++    if (chunk < 1) chunk = 1;
++    if (cmax < chunk) cmax = chunk;
++    LARGE_INTEGER now0;
++    QueryPerformanceCounter(&now0);
++    const int64_t allow =
++        sleep_precise_budget_allow(&s_spin_budget, now0.QuadPart, tail);
 +    for (;;) {
 +        LARGE_INTEGER now;
 +        QueryPerformanceCounter(&now);
 +        int64_t rem = deadline - now.QuadPart;
 +        if (rem <= 0) return;
-+        if (rem <= tail) {
++        if (rem <= allow) {
++            int64_t t0 = now.QuadPart;
 +            sleep_precise_spin(deadline);
++            LARGE_INTEGER end;
++            QueryPerformanceCounter(&end);
++            sleep_precise_budget_charge(&s_spin_budget, end.QuadPart - t0);
 +            return;
 +        }
-+        int64_t arm = rem - tail;
-+        if (arm > chunk) arm = chunk;
++        int64_t arm = rem - allow;
++        /* Chunk only short/medium sleeps that actually spin; long sleeps
++         * (e.g. 10 ms) use one timer arm for the whole remaining time. */
++        if (allow > 0 && rem <= cmax && arm > chunk) arm = chunk;
 +        uint64_t t = (uint64_t)arm;
 +        uint64_t secs = t / qpf, frac = t % qpf;
 +        uint64_t units;
@@ -86,11 +147,11 @@ index bd0fddd..218a0f2 100644
 +
 +#ifndef _WIN32
 +/* --- precise timed sleep for PS3_USLEEP_PRECISE=1 (POSIX) -----------------
-+ * Absolute CLOCK_MONOTONIC deadline via clock_nanosleep(TIMER_ABSTIME) so
-+ * kernel hrtimers wake at the deadline without re-arming drift; EINTR repeats
-+ * against the same absolute deadline. macOS lacks clock_nanosleep: nanosleep
-+ * on the recomputed remainder gives the same never-early guarantee. No spin:
-+ * the POSIX hrtimer path is already sub-100 us precise. */
++ * Absolute CLOCK_MONOTONIC deadline + relative nanosleep() on the recomputed
++ * remainder: portable to every POSIX/newlib target (devkitPro/Switch newlib
++ * has no clock_nanosleep; libnx adds none), never returns before the deadline
++ * and re-arms after EINTR/early wake from the same absolute deadline. No
++ * spin: the POSIX hrtimer path is already sub-100 us precise. */
 +static void sleep_precise_posix(uint64_t usec)
 +{
 +    struct timespec dl;
@@ -101,15 +162,6 @@ index bd0fddd..218a0f2 100644
 +        dl.tv_sec++;
 +        dl.tv_nsec -= 1000000000L;
 +    }
-+#ifndef __APPLE__
-+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &dl, NULL) == EINTR) {
-+        struct timespec now;
-+        clock_gettime(CLOCK_MONOTONIC, &now);
-+        if (now.tv_sec > dl.tv_sec ||
-+            (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec))
-+            break;
-+    }
-+#else
 +    for (;;) {
 +        struct timespec now, rem;
 +        clock_gettime(CLOCK_MONOTONIC, &now);
@@ -124,19 +176,19 @@ index bd0fddd..218a0f2 100644
 +        }
 +        nanosleep(&rem, NULL);
 +    }
-+#endif
 +}
  #endif
  
  /* --- Adaptive backoff for tight usleep polling (PS3_USLEEP_BACKOFF_US) -----
-@@ -340,15 +453,42 @@ static uint64_t ub_next_actual_us(uint64_t usec)
+@@ -340,15 +511,43 @@ static uint64_t ub_next_actual_us(uint64_t usec)
      return actual;
  }
  
 +/* --- precise timed sleep knob: PS3_USLEEP_PRECISE -------------------------
 + *
-+ * Default OFF (unset/empty/0): byte-identical old path (sub-ms QPC spin/yield,
-+ * >= 1 ms high-resolution waitable timer / nanosleep, both unchanged). ON:
++ * Default OFF (unset/empty/0): old sleep path behaviour unchanged (one cached
++ * flag test per usec > 0 call; sub-ms QPC spin/yield and >= 1 ms high-res
++ * waitable timer / nanosleep are untouched). ON:
 + * sleeps whose requested time is >= USLP_MIN_US (1 ms) take the precise path
 + * (sleep_precise_timer on Windows, sleep_precise_posix elsewhere) so a 1 ms
 + * sleep returns after ~1 ms instead of ~1.2-1.5 ms; sub-ms polls and backoff
@@ -175,16 +227,17 @@ index bd0fddd..218a0f2 100644
   *
   * Print hook: the 1-second window test inside sys_timer_usleep, the same place
   * the [POLLTOP] window print happens. The [GUEST] 1 Hz line lives in
-@@ -392,6 +532,44 @@ static int uh_bucket(uint64_t usec)
+@@ -392,6 +591,49 @@ static int uh_bucket(uint64_t usec)
  
  static void uh_add(int b) { __atomic_fetch_add(&uh_cnt[b], 1u, __ATOMIC_RELAXED); }
  
 +/* Overshoot samples for exact 1000 us requests (PS3_USLEEP_HIST=1 only).
-+ * Fixed-size sample table + relaxed atomic write index; the printer copies
-+ * and resets the table under uh_lock (single printer per window). A writer
-+ * racing the reset can at worst leak one sample into the next window
-+ * (diagnostic only, no effect on timing). 4096 samples = 16 KiB, enough for
-+ * > 3x the busiest observed 1000 us bucket (~1200/s). */
++ * Fixed-size sample table + relaxed atomic write index; both the index and
++ * every slot use relaxed atomics (no non-atomic access anywhere). The printer
++ * takes the window with an atomic exchange under uh_lock (single printer per
++ * window). A writer racing the exchange can at worst leak one sample into
++ * the next window (diagnostic only, no effect on timing). 4096 samples =
++ * 16 KiB, enough for > 3x the busiest observed 1000 us bucket (~1200/s). */
 +#define UH_O1MS_MAX 4096u
 +static uint32_t uh_o1ms[UH_O1MS_MAX];          /* overshoot, microseconds */
 +static unsigned uh_o1ms_n;                     /* relaxed atomic, may exceed MAX */
@@ -199,13 +252,17 @@ index bd0fddd..218a0f2 100644
 +static void uh_o1ms_add(uint32_t over_us)
 +{
 +    unsigned i = __atomic_fetch_add(&uh_o1ms_n, 1u, __ATOMIC_RELAXED);
-+    if (i < UH_O1MS_MAX) uh_o1ms[i] = over_us;
++    if (i < UH_O1MS_MAX)
++        __atomic_store_n(&uh_o1ms[i], over_us, __ATOMIC_RELAXED);
 +}
 +
 +static void uh_o1ms_take(uint64_t* n_out, uint32_t* p50, uint32_t* p99)
 +{
-+    unsigned raw = __atomic_load_n(&uh_o1ms_n, __ATOMIC_RELAXED);
-+    __atomic_store_n(&uh_o1ms_n, 0u, __ATOMIC_RELAXED);
++    /* Atomic exchange (clears the window); every slot access is atomic too,
++     * so writer/printer never races non-atomically. A writer that fetched an
++     * index just before the exchange may land its sample in the next window
++     * (diagnostic only, no timing effect). */
++    unsigned raw = __atomic_exchange_n(&uh_o1ms_n, 0u, __ATOMIC_RELAXED);
 +    unsigned n = raw < UH_O1MS_MAX ? raw : UH_O1MS_MAX;
 +    *n_out = raw;
 +    *p50 = 0; *p99 = 0;
@@ -220,7 +277,7 @@ index bd0fddd..218a0f2 100644
  static void uh_print_window(void)
  {
      uint64_t now = ub_now_us();
-@@ -407,12 +585,15 @@ static void uh_print_window(void)
+@@ -407,12 +649,15 @@ static void uh_print_window(void)
      }
      uint64_t cy = __atomic_load_n(&uh_yield0, __ATOMIC_RELAXED);
      uint64_t dy = cy - uh_yield0_prev; uh_yield0_prev = cy;
@@ -238,7 +295,7 @@ index bd0fddd..218a0f2 100644
      fflush(stderr);
      uh_win = now;
      __atomic_store_n(&uh_lock, 0u, __ATOMIC_RELAXED);
-@@ -920,6 +1101,15 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+@@ -920,6 +1165,15 @@ int64_t sys_timer_usleep(ppu_context* ctx)
              uh_print_window();
          }
      }
@@ -254,7 +311,7 @@ index bd0fddd..218a0f2 100644
  
      /* Adaptive backoff (PS3_USLEEP_BACKOFF_US, 0 = off = exact old behaviour):
       * escalate the real sleep of a tight short-poll streak toward the cap.
-@@ -943,7 +1133,14 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+@@ -943,7 +1197,14 @@ int64_t sys_timer_usleep(ppu_context* ctx)
      if (usec > 0) {
          ensure_qpc_init();
          int64_t deadline = sleep_deadline_usec(actual_us);
@@ -270,7 +327,7 @@ index bd0fddd..218a0f2 100644
              /* Sub-millisecond sleep: Sleep()/waitable timers round up to the
               * ~0.5-1 ms scheduler quantum, far too coarse for a guest that
               * relies on microsecond pacing. Spin a bounded tail on QPC, then
-@@ -962,14 +1159,26 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+@@ -962,14 +1223,26 @@ int64_t sys_timer_usleep(ppu_context* ctx)
      }
  #else
      if (usec > 0) {
@@ -303,10 +360,10 @@ index bd0fddd..218a0f2 100644
  
 diff --git a/tests/test_usleep_precise.c b/tests/test_usleep_precise.c
 new file mode 100644
-index 0000000..3c51368
+index 0000000..cc87076
 --- /dev/null
 +++ b/tests/test_usleep_precise.c
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,237 @@
 +/* PS3_USLEEP_PRECISE=1 -- knob parsing, overshoot percentile stats and
 + * correctness of the precise timed sleep (never returns early; sub-ms and
 + * knob-off paths unchanged). Compiles runtime/syscalls/sys_timer.c directly
@@ -332,6 +389,7 @@ index 0000000..3c51368
 +/* sys_timer.c's event-queue code (timer_thread_proc) references this table. */
 +sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
 +
++#define PS3_USLEEP_PRECISE_TEST 1 /* expose the portable tail-spin budget helpers */
 +#include "../runtime/syscalls/sys_timer.c"
 +
 +static uint64_t now_ns(void)
@@ -391,7 +449,49 @@ index 0000000..3c51368
 +    puts("T1 ok: PS3_USLEEP_PRECISE default OFF, ps3_env_flag_on semantics");
 +}
 +
-+/* --- T2: overshoot sample table + p50/p99 percentile math ---------------- */
++/* --- T2: adaptive tail-spin token bucket (4-core budget) ----------------- */
++static void test_spin_budget(void)
++{
++    const int64_t tail = 1000; /* 100 us at a 10 MHz counter */
++    sleep_precise_budget_t b = { 0, 0 };
++    /* cold start: one full tail, not a burst */
++    assert(sleep_precise_budget_allow(&b, 5000000, tail) == tail);
++    sleep_precise_budget_charge(&b, tail);
++    assert(b.tokens == 0);
++    /* 1 ms later: refill = elapsed/50 = 200 ticks = 20 us (2% of wall) */
++    assert(sleep_precise_budget_allow(&b, 5010000, tail) == 200);
++    sleep_precise_budget_charge(&b, 200);
++    assert(b.tokens == 0);
++    /* sustained ~1153/s (1 ms sleep each, worst case: spins its allowance
++     * every call): total allowance <= 2% of wall time (+1 tick/call). */
++    int64_t now = 5010000, total_allow = 0;
++    for (int i = 0; i < 1000; i++) {
++        now += 10000; /* 1 ms */
++        int64_t a = sleep_precise_budget_allow(&b, now, tail);
++        assert(a >= 0 && a <= tail);
++        sleep_precise_budget_charge(&b, a);
++        total_allow += a;
++    }
++    assert(total_allow <= 200000 + 1000); /* 2% of 1000 ms = 20 ms */
++    /* low-rate caller ~60/s (16.67 ms): full 100 us tail every call */
++    b.tokens = 0;
++    now += 1000000;
++    for (int i = 0; i < 10; i++) {
++        now += 166667;
++        int64_t a = sleep_precise_budget_allow(&b, now, tail);
++        assert(a == tail);
++        sleep_precise_budget_charge(&b, a);
++    }
++    /* long idle: token cap is 4 x tail, allowance still <= tail */
++    now += 10000000;
++    int64_t a = sleep_precise_budget_allow(&b, now, tail);
++    assert(a == tail && b.tokens <= SLEEP_PRECISE_BUDGET_MULT * tail);
++    assert(SLEEP_PRECISE_TAIL_US <= 100ULL);
++    puts("T2 ok: adaptive tail-spin token bucket (cold tail, 2% refill, 4x cap, "
++         "60/s full tail, 1153/s <=2% wall)");
++}
++
++/* --- T3: overshoot sample table + p50/p99 percentile math ---------------- */
 +static void test_percentiles(void)
 +{
 +    __atomic_store_n(&uh_o1ms_n, 0u, __ATOMIC_RELAXED);
@@ -412,10 +512,10 @@ index 0000000..3c51368
 +    uh_o1ms_take(&n, &p50, &p99);
 +    assert(n == UH_O1MS_MAX + 500u);
 +    assert(p50 >= 1000u && p50 <= 1099u && p99 >= p50 && p99 <= 1099u);
-+    puts("T2 ok: o1000 overshoot sample table, p50/p99 nearest-rank, reset, overflow");
++    puts("T3 ok: o1000 overshoot sample table, p50/p99 nearest-rank, reset, overflow");
 +}
 +
-+/* --- T3: 1 ms sleeps never return early, off vs on, generous bounds ------ */
++/* --- T4: 1 ms sleeps never return early, off vs on, generous bounds ------ */
 +static void test_timing(const char* label, const char* precise)
 +{
 +    set_precise(precise);
@@ -454,11 +554,21 @@ index 0000000..3c51368
 +        else
 +            assert(dt + 1000ULL >= lens[i] * 1000ULL);
 +    }
++#ifndef _WIN32
++    /* The POSIX precise helper itself (absolute CLOCK_MONOTONIC deadline +
++     * nanosleep remainder loop, portable to newlib) is never early. */
++    const uint64_t pt0 = now_ns();
++    sleep_precise_posix(1000);
++    const uint64_t pdt = now_ns() - pt0;
++    assert(pdt + 1000ULL >= 1000000ULL);
++    assert(pdt < 200000000ULL);
++#endif
 +    set_precise(NULL);
-+    puts("T3 ok: 100/999/1000/1500/2000/5000 us sleeps return no earlier than requested");
++    puts("T4 ok: 100/999/1000/1500/2000/5000 us sleeps return no earlier than requested"
++         " (incl. direct sleep_precise_posix)");
 +}
 +
-+/* --- T4: PS3_USLEEP_HIST=1 line carries o1000n/o1000p50/o1000p99 -------- */
++/* --- T5: PS3_USLEEP_HIST=1 line carries o1000n/o1000p50/o1000p99 -------- */
 +static void test_hist(void)
 +{
 +    setenv("PS3_USLEEP_HIST", "1", 1);
@@ -483,6 +593,7 @@ index 0000000..3c51368
 +        return 0;
 +    }
 +    test_knob();
++    test_spin_budget();
 +    test_percentiles();
 +    test_timing("precise off", "0");
 +    test_timing("precise on ", "1");
@@ -492,10 +603,10 @@ index 0000000..3c51368
 +}
 diff --git a/tools/test_usleep_precise.py b/tools/test_usleep_precise.py
 new file mode 100644
-index 0000000..cb6692f
+index 0000000..73534d7
 --- /dev/null
 +++ b/tools/test_usleep_precise.py
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,78 @@
 +#!/usr/bin/env python3
 +"""PS3_USLEEP_PRECISE=1 tests (knob default off, 1 ms never-early sleep,
 +o1000 overshoot p50/p99 fields on the [USLEEP] histogram line). Compiles
@@ -561,6 +672,16 @@ index 0000000..cb6692f
 +    # generous sanity: each 1 ms sleep finished within 5 s of its deadline
 +    if p99 > 5_000_000:
 +        raise SystemExit(f'FAIL: p99 overshoot {p99} us exceeds the sanity bound')
++
++# Review blockers guard: the POSIX precise path must not call clock_nanosleep
++# (absent on devkitPro/newlib/Switch) and the overshoot table must be atomic.
++src = (root / 'runtime/syscalls/sys_timer.c').read_text(encoding='utf-8')
++if 'clock_nanosleep(' in src:
++    raise SystemExit('FAIL: clock_nanosleep used (not portable to newlib/Switch)')
++if 'sleep_precise_posix(actual_us)' not in src:
++    raise SystemExit('FAIL: precise POSIX branch is not wired into sys_timer_usleep')
++if '__atomic_store_n(&uh_o1ms[i]' not in src or '__atomic_exchange_n(&uh_o1ms_n' not in src:
++    raise SystemExit('FAIL: uh_o1ms table must use relaxed atomics for both store and take')
 +
 +print('PASS: PS3_USLEEP_PRECISE knob default off, 1 ms never-early sleeps, '
 +      'o1000 overshoot p50/p99 fields on the [USLEEP] line')
