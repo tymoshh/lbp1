@@ -186,9 +186,10 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win.patch" ] || die "missing $PATCHES/littlebigrecomp-win.patch"
 [ -f "$PATCHES/littlebigrecomp-win-spusimd.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spusimd.patch"
 [ -f "$PATCHES/littlebigrecomp-win-lsnoprobe.patch" ] || die "missing $PATCHES/littlebigrecomp-win-lsnoprobe.patch"
+[ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufp.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -404,6 +405,16 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spumon.patch"
 # SPU TUs, so runtime TUs keep full diagnostics; NOT in PATCH_HASH or
 # VK_PATCH_HASH (no lifter/lifted-output/tooling change, no relift).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-lsnoprobe.patch"
+# SLOT 35: ps3recomp-lbp-spufast -- monitoring-cost fast paths (runtime +
+# headers only, no lifter/lifted-output change): PS3_PMWAIT_SITES per-op site
+# clocks opt-in (default OFF under PS3_PMWAIT_PROF=1: keeps run wall/CPU split
+# + counters), per-context mfc_engine cache (ctx->mfc_cache, cleared in
+# spu_mfc_release), inline SPU_DRAIN/spu_drain_call gate fast paths (flags
+# init from spu_run_with_halt; exact steps/stack-reset/LS0 semantics; full
+# hooks whenever functional or diagnostic work exists) and -fno-ms-tls-guards
+# for the SPU runtime C TUs on Windows/clang-cl. All backends; runtime-only,
+# so NOT in PATCH_HASH or VK_PATCH_HASH (no relift).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufast.patch"
 # SLOT 36: ps3recomp-lbp-spufp -- x86 SSE4.1/SSE2 vector fast paths (four
 # lanes at once) for the SPU single-precision FP helpers in
 # runtime/spu/spu_helpers.h (fa/fs/fm/fma/fms/fnms fast path + scalar lane
@@ -413,9 +424,10 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-lsnoprobe.patch"
 # tools/test_spu_fp_simd.py + runtime/spu/tests/test_spu_fp_simd.c.
 # Header-inline only: no lifted-output change, no compile-flag change (the
 # lifted SPU TUs already get -msse4.1 from slot 31 spusimd), so NOT in
-# PATCH_HASH or VK_PATCH_HASH and the lift cache stays valid. Slot 36
-# (parallel slots 34 fmodlift2 / 35 spufast are disjoint files; keep this
-# after them if both are present).
+# PATCH_HASH or VK_PATCH_HASH and the lift cache stays valid. Slot 36,
+# applied after slot 35 spufast. Patch 34 fmodlift2 (in review) will apply
+# after 35 and before or after 36; order against 34 is irrelevant because
+# patch 36 touches only runtime/spu/spu_helpers.h + new tests (disjoint).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp.patch"
 
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
@@ -448,6 +460,14 @@ apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-spusimd.patch"
 # also in a persisted LBP_TMPFS=0 build dir) and not in VK_PATCH_HASH (all
 # backends, like 25-28/30/31).
 apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-lsnoprobe.patch"
+# SLOT 35 (LittleBigRecomp half): littlebigrecomp-win-spufast -- add
+# /clang:-fno-ms-tls-guards to the lifted SPU TUs' COMPILE_OPTIONS on
+# Windows/clang-cl (static-CRT exe; drops the per-extern-TLS-access on-demand
+# init guard: lifted pm_wws 266 guards / 208 calls -> 0). Flags only, no
+# lifted-output change and no source-file list change: NOT in PATCH_HASH or
+# VK_PATCH_HASH (no relift; CMake reconfigures and changed flags rebuild the
+# affected lifted objects, also in a persisted LBP_TMPFS=0 build dir).
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-spufast.patch"
 
 # ---- lift (fresh by default; LBP_DIST_REUSE=1 opts into reuse) ---------------
 need_lift=1
