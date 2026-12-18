@@ -1717,6 +1717,36 @@ index 3e45c96..548abb6 100644
      spu_taskset_mark(j->taskset_ea, j->taskid, 1);
      /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
       * back to a fresh per-dispatch LS when disabled / no taskset. */
+diff --git a/tests/test_spu_fnms_zero_extended.c b/tests/test_spu_fnms_zero_extended.c
+index 3edfbfe..4ccb605 100644
+--- a/tests/test_spu_fnms_zero_extended.c
++++ b/tests/test_spu_fnms_zero_extended.c
+@@ -10,9 +10,6 @@ int g_spu_ls_watch_n,g_spu_ls_probe,g_wws_read_probe,g_wws_code_probe,g_spu_smc_
+ spu_lifted_fn spu_lifted_lookup(const spu_context*c,uint32_t a){(void)c;(void)a;return NULL;}
+ void spu_spurs_taskset_syscall(spu_context*c){(void)c;abort();}
+ void spu_ls_watch_slow(uint32_t l,int w,const uint8_t*p,uint32_t pc,uint32_t lr){(void)l;(void)w;(void)p;(void)pc;(void)lr;abort();}
+-DWORD GetFileAttributesA(const char*p){(void)p;abort();}
+-DWORD GetLastError(void){return 0;}
+-void SetLastError(DWORD e){(void)e;}
+ 
+ /* Zero times an SPU extended-range finite number is zero, even though the
+  * same bits encode an IEEE NaN/Infinity. FNMS then preserves its addend.
+diff --git a/tests/test_spu_fnms_zero_extended.py b/tests/test_spu_fnms_zero_extended.py
+index b0679c5..e08a9ca 100644
+--- a/tests/test_spu_fnms_zero_extended.py
++++ b/tests/test_spu_fnms_zero_extended.py
+@@ -32,7 +32,10 @@ def main():
+         cmd += [str(ROOT/"tests/test_spu_fnms_zero_extended.c"),str(ROOT/"runtime/spu/spu_interp.c"),
+                 str(ROOT/"runtime/spu/spu_job_prof.c"),  # ps3recomp-lbp-diagcounters
+                 str(ROOT/"runtime/diag/hostprof.c"),     # ps3recomp-lbp-hostprof
+-                "-lm","-o",str(temp/"fixture")]
++                # ps3recomp-lbp-spumon: thread CPU clock seam (+ POSIX Win32 shims).
++                str(ROOT/"runtime/platform/ps3_thread_prof.c"),
++                str(ROOT/"runtime/platform/win32_compat.c"),
++                "-pthread","-lm","-o",str(temp/"fixture")]
+         subprocess.run(cmd,env=env,check=True,timeout=60)
+         return subprocess.run([str(temp/"fixture")],env=env,timeout=15).returncode
+ if __name__=="__main__":
 diff --git a/tools/test_hostprof.py b/tools/test_hostprof.py
 index ec79b9d..3f86915 100644
 --- a/tools/test_hostprof.py

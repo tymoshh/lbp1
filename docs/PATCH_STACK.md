@@ -785,7 +785,9 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `runtime/spu/spu_drain.c`, `runtime/spu/spu_workload.c`,
   `runtime/ppu/tests/boot_main.cpp`; fixture source-list lines in
   `tools/test_hostprof.py`, `tools/test_pmwait.py`,
-  `tools/test_spu_interpreter_ilh.py` link the seam TU). Runtime-only, all
+  `tools/test_spu_interpreter_ilh.py`, `tests/test_spu_fnms_zero_extended.py`
+  and the removed duplicate POSIX stubs in
+  `tests/test_spu_fnms_zero_extended.c` link the seam TU). Runtime-only, all
   backends, no new `.c` file.
 - **Slot / order:** slot **32**, after slot 31 (`spusimd`) and before slot 33
   (`lsnoprobe`): final order 28 `hostprof`, 29 `spuinterpfast`, 30 `pmwait`,
@@ -894,9 +896,21 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   brief 2<->3 CAS handshake (yield if the 1 Hz tick holds it).
 - **Fixture wiring / tests:** no new `.c` file, but `hostprof.c`/`spu_job_prof.c`
   now call the `ps3_thread_prof` seam, so `tools/test_hostprof.py`,
-  `tools/test_pmwait.py` and `tools/test_spu_interpreter_ilh.py` add
-  `ps3_thread_prof.c` + `win32_compat.c` (`-pthread -lm`) to their hand-written
-  source lists; all other fixtures already linked them. `tools/test_spumon.py`
+  `tools/test_pmwait.py`, `tools/test_spu_interpreter_ilh.py` and
+  `tests/test_spu_fnms_zero_extended.py` add `ps3_thread_prof.c` +
+  `win32_compat.c` (`-pthread -lm`) to their hand-written source lists, and
+  `tests/test_spu_fnms_zero_extended.c` drops its now-duplicate
+  `GetFileAttributesA`/`GetLastError`/`SetLastError` stubs
+  (`runtime/platform/win32_compat.c` supplies them); the other fixtures
+  already linked the seam. The CMake ctest fixture
+  `tests/test_spu_fnms_zero_extended.py` was missed by the original round
+  because `make ci-tests` only globbed `tools/test_*.py` (78 files), while
+  this script is registered by `CMakeLists.txt` `add_test` and ran only in
+  the `make linux-vk-patched` ctest (where it failed to link with undefined
+  `ps3_thread_cpu_id_self/_read/_release`); `docker/scripts/ci-tests.sh` now
+  discovers `tools/test_*.py` + `tests/test_*.py` (and defaults `CC=clang`
+  when unset so the `-fsanitize=undefined` fixture links on hosts whose gcc
+  lacks the libubsan runtime). `tools/test_spumon.py`
   covers row cap/sorting (`PS3_THREADS_MAX` parsing/clamps/warnings, main
   forced in, unknown CPU last, ties), `set_pc` publication + nested publish/pop
   + TLS-batched/flushed event counters, exact MFC GET/PUT classification table
@@ -969,7 +983,27 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   0 fail / 3 skip (78 total)**; `test_spumon.py` plain + clang ASan+UBSan +
   TSan PASS; Windows xwin syntax rc=0 on the six C TUs + `boot_main.cpp`;
   generic non-Linux POSIX branch `-U__linux__` rc=0; bat CRLF-only ASCII.
-  NOT run: `make pkg`, `make wine-test`, `make host-tests`, game runs.
+  Fix round 3 (2026-12-18, after `make linux-vk-patched` merged): the new
+  patched-tree ctest gate failed `spu_fnms_zero_extended` link with undefined
+  `ps3_thread_cpu_id_self/_read/_release` because this patch missed the
+  fixture list in `tests/test_spu_fnms_zero_extended.py` (the host
+  `make ci-tests` blind spot: it only globbed `tools/test_*.py`, while this
+  CMake `add_test` fixture only ran under `make linux-vk-patched` ctest).
+  Fixed: the fixture now adds `runtime/platform/ps3_thread_prof.c` +
+  `runtime/platform/win32_compat.c` (`-pthread`), and
+  `tests/test_spu_fnms_zero_extended.c` drops its now-duplicate `GetFileAttributesA`/
+  `GetLastError`/`SetLastError` stubs; `docker/scripts/ci-tests.sh` now runs
+  `tools/test_*.py` + `tests/test_*.py` (defaulting `CC=clang` when unset so
+  the UBSan fixture links on hosts whose gcc lacks libubsan). Verified:
+  `make patch-check` PASS (all patches in order); `nice -n 19 make ci-tests`
+  PASS **76 pass / 0 fail / 4 skip (80 total)** with
+  `tests/test_spu_fnms_zero_extended.py` PASS (16164 checks, 0 failures,
+  ~69 s suite); `nice -n 19 make linux-vk-patched` PASS MODE=full, ctest
+  **11/11**, 0 failed (`spu_fnms_zero_extended` 6.58 s); `bash -n` all
+  `docker/scripts/**/*.sh` OK. NOT run: `tests/bench/spu/run_spu_bench.sh`
+  (generator needs `tests/conformance/spu/spu_ops.py`, absent from the
+  snapshot; its source list already names `ps3_thread_prof.c`), `make pkg`,
+  `make wine-test`, no Windows/RTX game run.
 
 ## ps3recomp-lbp-lsnoprobe (patch 33; lifted-TU diagnostic probes compiled out + littlebigrecomp-win-lsnoprobe)
 

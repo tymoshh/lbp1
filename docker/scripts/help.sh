@@ -74,10 +74,11 @@ Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
                             dist-win.sh apply_patch list) to a fresh
                             origin/lbp snapshot; per-patch OK/FAIL + checks
                             docs/PATCH_STACK.md completeness. No docker.
-  make ci-tests             Run the ps3recomp tools/test_*.py suite from the
-                            patched tree (built by `make patch-check`) with
-                            CI=1; prints `N pass, M fail, K skip` (0 tests =
-                            FAIL). Also host-only -fsyntax-only check of the
+  make ci-tests             Run the ps3recomp tools/test_*.py + tests/test_*.py
+                            suites from the patched tree (built by
+                            `make patch-check`) with CI=1; prints `N pass,
+                            M fail, K skip` (0 tests = FAIL). Also host-only
+                            -fsyntax-only check of the
                             patched rsx_vulkan_backend.c + rsx_draw_engine.c
                             when the host has Vulkan + SDL2 headers (SKIP
                             otherwise; linux-vk-patched is the full gate).
