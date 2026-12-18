@@ -115,7 +115,10 @@ patchstack_verify_sentinels() {
            tools/test_spu_fp_diff.py \
            runtime/spu/tests/test_spu_fp_diff.c \
            tools/test_spuchan.py \
-           runtime/spu/tests/test_spu_spuchan.c; do
+           runtime/spu/tests/test_spu_spuchan.c \
+           runtime/diag/frametime.c \
+           runtime/diag/frametime.h \
+           tools/test_frametime.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -234,7 +237,23 @@ patchstack_verify_sentinels() {
              "rdch_state:runtime/spu/spu_fmod_lift.c" \
              "evw_count:runtime/spu/spu_fmod_lift.c" \
              "bad_reg < 0:runtime/spu/spu_fmod_lift.c" \
-             "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c"; do
+             "PS3_FMOD_LIFT_DUMP:runtime/spu/spu_fmod_lift.c" \
+             "PS3_FRAMETIME:runtime/diag/frametime.c" \
+             "[FRAMETIME]:runtime/diag/frametime.c" \
+             "frametime_print_total:runtime/diag/frametime.c" \
+             "ft_hist_stats:runtime/diag/frametime.c" \
+             "frametime_frame_tick_ns:runtime/ppu/tests/boot_main.cpp" \
+             "frametime_init:runtime/ppu/tests/boot_main.cpp" \
+             "frametime_game_tick_ns:libs/video/cellGcmSys.c" \
+             "PS3_VK_GPU_TIME:libs/video/rsx_vulkan_backend.c" \
+             "vk_gpu_ts_begin:libs/video/rsx_vulkan_backend.c" \
+             "vk_gpu_resolve_after_wait:libs/video/rsx_vulkan_backend.c" \
+             "frametime_gpu_sample_ms:libs/video/rsx_vulkan_backend.c" \
+             "PS3_VK_DRAW_PHASES:libs/video/rsx_vulkan_backend.c" \
+             "[RSX vulkan][DRAW]:libs/video/rsx_vulkan_backend.c" \
+             "vd_res_ms:libs/video/rsx_vulkan_backend.c" \
+             "vk_hist_pct:libs/video/rsx_vulkan_backend.c" \
+             "frametime.c:tools/test_gcm_map_flags.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
