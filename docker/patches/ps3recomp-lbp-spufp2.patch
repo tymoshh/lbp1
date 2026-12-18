@@ -1,0 +1,515 @@
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index ee00113..cf58d65 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -385,6 +385,15 @@ static inline u128 spu_selb_ref(u128 a, u128 b, u128 c) {
+ static inline u128 spu_selb(u128 a, u128 b, u128 c) {
+     return spu__st(vbslq_u32(spu__ld(c), spu__ld(b), spu__ld(a)));
+ }
++#elif defined(SPU_X86_SIMD)
++/* SSE4.1: 3 vector ops (keeps operands in XMM; they are usually FP results)
++ * instead of two 64-bit scalar lanes plus GPR round trips. spu_selb_ref stays
++ * as the scalar fallback and is bit-identical. */
++static inline u128 spu_selb(u128 a, u128 b, u128 c) {
++    __m128i A, B, C, R; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
++    R = _mm_or_si128(_mm_andnot_si128(C, A), _mm_and_si128(B, C));
++    u128 out; memcpy(&out, &R, 16); return out;
++}
+ #else
+ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b, c); }
+ #endif
+@@ -399,18 +408,25 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b,
+  * as the byte loop). SPU byte P lives at host byte SPU_W(P), i.e. the bytes
+  * of each 32-bit word reversed, so swap into SPU order, select, swap back. */
+ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
++    /* Host-byte-order formulation (ps3recomp-lbp-spufp2): result host byte h
++     * is SPU byte h^3, and its selector is C_host[h] directly (SPU byte t of
++     * the result reads control SPU byte t = C_host[t^3] = C_host[h]), so
++     * neither the control nor the result needs a byte-swap; the source index
++     * (sel & 0x0F)^3 is folded into one XOR of the control. */
+     const __m128i sw = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
++    (void)sw;
+     __m128i A, B, C; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
+-    A = _mm_shuffle_epi8(A, sw); B = _mm_shuffle_epi8(B, sw); C = _mm_shuffle_epi8(C, sw);
+-    const __m128i idx = _mm_and_si128(C, _mm_set1_epi8(0x0F));
+-    const __m128i fromb = _mm_cmpeq_epi8(_mm_and_si128(C, _mm_set1_epi8(0x10)), _mm_set1_epi8(0x10));
+-    __m128i r = _mm_blendv_epi8(_mm_shuffle_epi8(A, idx), _mm_shuffle_epi8(B, idx), fromb);
+-    /* Special selectors: 10x -> 0x00, 110 -> 0xFF, 111 -> 0x80. */
+-    const __m128i m80 = _mm_cmpeq_epi8(_mm_and_si128(C, _mm_set1_epi8((char)0x80)), _mm_set1_epi8((char)0x80));
+-    const __m128i mC0 = _mm_cmpeq_epi8(_mm_and_si128(C, _mm_set1_epi8((char)0xC0)), _mm_set1_epi8((char)0xC0));
+-    const __m128i mE0 = _mm_cmpeq_epi8(_mm_and_si128(C, _mm_set1_epi8((char)0xE0)), _mm_set1_epi8((char)0xE0));
+-    const __m128i special = _mm_blendv_epi8(mC0, _mm_set1_epi8((char)0x80), mE0);
+-    r = _mm_shuffle_epi8(_mm_blendv_epi8(r, special, m80), sw);
++    const __m128i zero = _mm_setzero_si128();
++    const __m128i e = _mm_xor_si128(C, _mm_set1_epi8(3));
++    /* pshufb ignores bits 4..6 and zeroes bytes whose bit 7 is set. */
++    const __m128i fromb = _mm_slli_epi16(e, 3);          /* bit4 -> bit7 per byte */
++    __m128i r = _mm_blendv_epi8(_mm_shuffle_epi8(A, e), _mm_shuffle_epi8(B, e), fromb);
++    /* Special selectors (bit7 set): 10x -> 0x00, 110 -> 0xFF, 111 -> 0x80. */
++    const __m128i tbl = _mm_setr_epi8(0,0,0,0, 0,0,0,0, 0,0,0,0, (char)0xFF,(char)0xFF,(char)0x80,(char)0x80);
++    const __m128i hi = _mm_and_si128(_mm_srli_epi16(C, 4), _mm_set1_epi8(0x0F));
++    const __m128i special = _mm_shuffle_epi8(tbl, hi);
++    const __m128i m80 = _mm_cmpgt_epi8(zero, C);
++    r = _mm_blendv_epi8(r, special, m80);
+     u128 out; memcpy(&out, &r, 16); return out;
+ }
+ #elif defined(__ARM_NEON)
+@@ -910,12 +926,14 @@ SPU__X86_INLINE __m128d spu__x86_hi_d(__m128i x) {
+ SPU__X86_INLINE __m128i spu__x86_trunc0(__m128d d, __m128i* ok, __m128i* zm, const __m128d* err) {
+     const __m128i u = _mm_castpd_si128(d);
+     const __m128i zero = _mm_setzero_si128();
+-    const __m128i az = _mm_cmpeq_epi64(_mm_slli_epi64(u, 1), zero);
+-    const __m128i eb = _mm_and_si128(_mm_srli_epi64(u, 52), _mm_set1_epi64x(0x7FF));
+-    const __m128i e = _mm_shuffle_epi32(_mm_sub_epi32(eb, _mm_set1_epi32(1023)),
+-                                        _MM_SHUFFLE(2, 2, 0, 0));
+-    __m128i good = _mm_and_si128(_mm_cmpgt_epi32(e, _mm_set1_epi32(-127)),
+-                                 _mm_cmpgt_epi32(_mm_set1_epi32(128), e));
++    /* Normal-single range tested with double compares (|d| in [2^-126, 2^128)):
++     * ordered compares make NaN and inf fail, exactly like an out-of-range
++     * exponent. ps3recomp-lbp-spufp2. */
++    const __m128i au = _mm_and_si128(u, _mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
++    const __m128d ad = _mm_castsi128_pd(au);
++    __m128i good = _mm_and_si128(
++        _mm_castpd_si128(_mm_cmpge_pd(ad, _mm_set1_pd(0x1p-126))),
++        _mm_castpd_si128(_mm_cmplt_pd(ad, _mm_set1_pd(0x1p128))));
+     if (err) {
+         const __m128i nz = _mm_xor_si128(
+             _mm_cmpeq_epi64(_mm_and_si128(u, _mm_set1_epi64x(0x1FFFFFFF)), zero),
+@@ -923,6 +941,7 @@ SPU__X86_INLINE __m128i spu__x86_trunc0(__m128d d, __m128i* ok, __m128i* zm, con
+         good = _mm_and_si128(good, _mm_or_si128(nz,
+             _mm_castpd_si128(_mm_cmpeq_pd(*err, _mm_setzero_pd()))));
+     }
++    const __m128i az = _mm_castpd_si128(_mm_cmpeq_pd(d, _mm_setzero_pd()));
+     *zm = az;
+     *ok = _mm_or_si128(good, az);
+     const __m128i tr = _mm_and_si128(u, _mm_set1_epi64x(~0x1FFFFFFFll));
+@@ -966,13 +985,21 @@ SPU__X86_SLOW __m128i spu__x86_fma_fix(__m128i r, __m128i ok, __m128i a, __m128i
+     for (int i = 0; i < 4; i++) if (!m[i]) o[i] = spu__fma_any(x[i], y[i], z[i], negp, negc);
+     return _mm_loadu_si128((const __m128i*)o);
+ }
++/* Fast-path admission: only denormal operands must be rejected (the SPU reads
++ * them as zero, x86 double keeps them). An exp-255 operand becomes inf/NaN in
++ * the double and fails the result-range check like any out-of-range result, so
++ * no plain-exponent test is needed (saves 2 compares per operand). */
++SPU__X86_INLINE __m128i spu__x86_notden(__m128i x, __m128i tz) {
++    return _mm_or_si128(_mm_cmpgt_epi32(spu__x86_bexp(x), _mm_setzero_si128()), tz);
++}
+ SPU__X86_INLINE __m128i spu__x86_fa(__m128i xa, __m128i yb, uint32_t negb) {
+     const __m128i x = xa, y = _mm_xor_si128(yb, _mm_set1_epi32((int)negb));
+-    const __m128i px = spu__x86_plain0(x), py = spu__x86_plain0(y);
++    const __m128i zx = spu__x86_truezero(x), zy = spu__x86_truezero(y);
++    const __m128i ndx = spu__x86_notden(x, zx), ndy = spu__x86_notden(y, zy);
+     const __m128i gapok = _mm_cmpgt_epi32(_mm_set1_epi32(30),
+         _mm_abs_epi32(_mm_sub_epi32(spu__x86_bexp(x), spu__x86_bexp(y))));
+-    const __m128i zerook = _mm_or_si128(spu__x86_truezero(x), spu__x86_truezero(y));
+-    const __m128i pre = _mm_and_si128(_mm_and_si128(px, py), _mm_or_si128(gapok, zerook));
++    const __m128i pre = _mm_and_si128(_mm_and_si128(ndx, ndy),
++                                      _mm_or_si128(gapok, _mm_or_si128(zx, zy)));
+     __m128i oklo, okhi, zm_lo, zm_hi;
+     const __m128i lo = spu__x86_trunc0(_mm_add_pd(spu__x86_lo_d(x), spu__x86_lo_d(y)),
+                                        &oklo, &zm_lo, NULL);
+@@ -989,8 +1016,9 @@ SPU__X86_INLINE __m128i spu__x86_fm(__m128i x, __m128i y) {
+                                        &oklo, &zm_lo, NULL);
+     const __m128i hi = spu__x86_trunc0(_mm_mul_pd(spu__x86_hi_d(x), spu__x86_hi_d(y)),
+                                        &okhi, &zm_hi, NULL);
+-    const __m128i ok = _mm_and_si128(_mm_and_si128(spu__x86_plain0(x), spu__x86_plain0(y)),
+-                                     spu__x86_pack4(oklo, okhi));
++    const __m128i nd = _mm_and_si128(spu__x86_notden(x, spu__x86_truezero(x)),
++                                     spu__x86_notden(y, spu__x86_truezero(y)));
++    const __m128i ok = _mm_and_si128(nd, spu__x86_pack4(oklo, okhi));
+     __m128i r = spu__x86_pos0(spu__x86_combine(lo, hi), spu__x86_pack4(zm_lo, zm_hi));
+     if (!spu__x86_all4(ok)) r = spu__x86_fm_fix(r, ok, x, y);
+     return r;
+@@ -1014,9 +1042,11 @@ SPU__X86_INLINE __m128i spu__x86_fma(__m128i xa, __m128i y, __m128i zc,
+     __m128i oklo, okhi, zm_lo, zm_hi;
+     const __m128i lo = spu__x86_trunc0(slo, &oklo, &zm_lo, &elo);
+     const __m128i hi = spu__x86_trunc0(shi, &okhi, &zm_hi, &ehi);
+-    const __m128i ok = _mm_and_si128(
+-        _mm_and_si128(_mm_and_si128(spu__x86_plain0(x), spu__x86_plain0(y)), spu__x86_plain0(z)),
+-        spu__x86_pack4(oklo, okhi));
++    const __m128i nd = _mm_and_si128(
++        _mm_and_si128(spu__x86_notden(x, spu__x86_truezero(x)),
++                      spu__x86_notden(y, spu__x86_truezero(y))),
++        spu__x86_notden(z, spu__x86_truezero(z)));
++    const __m128i ok = _mm_and_si128(nd, spu__x86_pack4(oklo, okhi));
+     __m128i r = spu__x86_pos0(spu__x86_combine(lo, hi), spu__x86_pack4(zm_lo, zm_hi));
+     if (!spu__x86_all4(ok)) r = spu__x86_fma_fix(r, ok, xa, y, zc, negp, negc);
+     return r;
+@@ -1028,6 +1058,66 @@ SPU__X86_INLINE __m128i spu__x86_fma(__m128i xa, __m128i y, __m128i zc,
+  * and lost to instruction-cache pressure (a forced-inline attempt regressed
+  * ~45% on both Bink loops). The inner fast path stays always_inline from
+  * load to store, so each out-of-line wrapper is one compact vector body. */
++/* ps3recomp-lbp-spufp2: the out-of-line wrappers take/return a 16-byte vector
++ * type so the operands stay in XMM registers. With the u128 aggregate, the
++ * Windows x64 ABI passes both operands by hidden pointer and the result via a
++ * stack return buffer (call site: 2 stack copies + pointer setup + result
++ * reload per FP op; SysV passes two GPR pairs), which was 25-30% of the job
++ * module's hot loops. The public spu_* helper stays a ~4-instruction inline
++ * wrapper (u128 -> vector -> call -> store): no code growth in large loops
++ * (full inlining measured 2-4x code size and regressed one loop by 3%), while
++ * the single out-of-line body is shared by every call site. SysV x86-64 passes
++ * a 16-byte vector in XMM for free; Windows needs __vectorcall. Other hosts
++ * (and non-clang Windows) keep the original aggregate wrappers. */
++#if (defined(_WIN32) && defined(__clang__)) || \
++    (!defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)))
++typedef int spu__v4i __attribute__((vector_size(16)));
++#if defined(_WIN32)
++#  define SPU__X86_VCALL __attribute__((vectorcall))
++#else
++#  define SPU__X86_VCALL
++#endif
++static const spu__v4i spu__x86_signv = {
++    -2147483647 - 1, -2147483647 - 1, -2147483647 - 1, -2147483647 - 1
++};
++SPU__X86_INLINE spu__v4i spu__x86_ldv(u128 a) { spu__v4i v; memcpy(&v, &a, 16); return v; }
++SPU__X86_INLINE u128 spu__x86_stv(spu__v4i v) { u128 r; memcpy(&r, &v, 16); return r; }
++__attribute__((noinline, unused)) SPU__X86_VCALL
++static spu__v4i spu__x86_fa_v(spu__v4i xa, spu__v4i yb) {
++    __m128i x, y; memcpy(&x, &xa, 16); memcpy(&y, &yb, 16);
++    spu__v4i o; __m128i r = spu__x86_fa(x, y, 0); memcpy(&o, &r, 16); return o;
++}
++__attribute__((noinline, unused)) SPU__X86_VCALL
++static spu__v4i spu__x86_fm_v(spu__v4i x, spu__v4i y) {
++    __m128i a, b; memcpy(&a, &x, 16); memcpy(&b, &y, 16);
++    spu__v4i o; __m128i r = spu__x86_fm(a, b); memcpy(&o, &r, 16); return o;
++}
++__attribute__((noinline, unused)) SPU__X86_VCALL
++static spu__v4i spu__x86_fma_v(spu__v4i x, spu__v4i y, spu__v4i z) {
++    __m128i a, b, c; memcpy(&a, &x, 16); memcpy(&b, &y, 16); memcpy(&c, &z, 16);
++    spu__v4i o; __m128i r = spu__x86_fma(a, b, c, 0, 0); memcpy(&o, &r, 16); return o;
++}
++static inline u128 spu_fa(u128 a, u128 b) {
++    return spu__x86_stv(spu__x86_fa_v(spu__x86_ldv(a), spu__x86_ldv(b)));
++}
++static inline u128 spu_fs(u128 a, u128 b) {
++    return spu__x86_stv(spu__x86_fa_v(spu__x86_ldv(a), spu__x86_ldv(b) ^ spu__x86_signv));
++}
++static inline u128 spu_fm(u128 a, u128 b) {
++    return spu__x86_stv(spu__x86_fm_v(spu__x86_ldv(a), spu__x86_ldv(b)));
++}
++static inline u128 spu_fma(u128 a, u128 b, u128 c) {
++    return spu__x86_stv(spu__x86_fma_v(spu__x86_ldv(a), spu__x86_ldv(b), spu__x86_ldv(c)));
++}
++static inline u128 spu_fms(u128 a, u128 b, u128 c) {
++    return spu__x86_stv(spu__x86_fma_v(spu__x86_ldv(a), spu__x86_ldv(b),
++                                       spu__x86_ldv(c) ^ spu__x86_signv));
++}
++static inline u128 spu_fnms(u128 a, u128 b, u128 c) {
++    return spu__x86_stv(spu__x86_fma_v(spu__x86_ldv(a) ^ spu__x86_signv,
++                                       spu__x86_ldv(b), spu__x86_ldv(c)));
++}
++#else
+ static __attribute__((noinline, unused)) u128 spu_fa(u128 a, u128 b) {
+     return spu__x86_st(spu__x86_fa(spu__x86_ld(a), spu__x86_ld(b), 0));
+ }
+@@ -1046,6 +1136,7 @@ static __attribute__((noinline, unused)) u128 spu_fms(u128 a, u128 b, u128 c) {
+ static __attribute__((noinline, unused)) u128 spu_fnms(u128 a, u128 b, u128 c) {
+     return spu__x86_st(spu__x86_fma(spu__x86_ld(a), spu__x86_ld(b), spu__x86_ld(c), 0x80000000u, 0));
+ }
++#endif
+ #else
+ static inline u128 spu_fa(u128 a, u128 b) { return spu__fa_s(a, b); }
+ static inline u128 spu_fs(u128 a, u128 b) { return spu__fs_s(a, b); }
+diff --git a/runtime/spu/tests/test_spu_fp_diff.c b/runtime/spu/tests/test_spu_fp_diff.c
+new file mode 100644
+index 0000000..c422070
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_fp_diff.c
+@@ -0,0 +1,194 @@
++/*
++ * Differential test for the spufp2 micro-optimisations of the SPU helpers
++ * (ps3recomp-lbp-spufp2; runtime/spu/spu_helpers.h).
++ *
++ * Adapted from the spufp2 prototype harness (.tmp/n4/jobmod/bench/difftest.c):
++ * it compiles the public helpers (spu_fa/fs/fm/fma/fms/fnms, spu_shufb,
++ * spu_selb, spu_rotqbyi, spu_cflts/cfltu/csflt/cuflt) against the exact scalar
++ * reference implementations (spu_*_ref) that the pre-spufp2 helpers were
++ * proven bit-identical to, on the same primitive-value corpus:
++ *   - uniform random bits, special float words (zeros, SPU denormals, min
++ *     normal, exponent-255 extended range, +-Smax, powers of two, ...),
++ *     typical normals and exponents at the edges;
++ *   - cancellation / near-tie operand pairs around the 29-bit exponent gap
++ *     and exact-sign-cancellation cases;
++ *   - every 32-bit word position independently, mixed per vector;
++ *   - all 256 uniform shufb selectors and 256 mixed selector patterns.
++ *
++ * Build (the python wrapper tools/test_spu_fp_diff.py does the variants):
++ *   cc -O2 -std=c17 -msse4.1 -ffp-contract=off -fno-strict-aliasing -fwrapv \
++ *      -I runtime/spu -I include runtime/spu/tests/test_spu_fp_diff.c -lm
++ * Run: ./a.out [vectors=50000] [seed]
++ * Exit code 0 with "failures=0", 1 otherwise.
++ */
++#include "spu_helpers.h"
++#include <stdio.h>
++#include <stdint.h>
++#include <string.h>
++#include <stdlib.h>
++
++#if defined(EXPECT_X86_SIMD)
++#  if !defined(SPU_X86_FP_SIMD)
++#    error "expected the x86 SSE4.1 FP vector path"
++#  endif
++#  if !defined(SPU_NO_X86_SIMD) && !defined(SPU_X86_SIMD)
++#    error "expected the x86 SSE4.1 integer permute path"
++#  endif
++#elif defined(EXPECT_SCALAR)
++#  if defined(SPU_X86_FP_SIMD)
++#    error "expected the scalar helper fallback"
++#  endif
++#endif
++
++/* Old == exact scalar reference (spu_*_ref); new == public helper. */
++static u128 old_fa(u128 a, u128 b) { return spu_fa_ref(a, b); }
++static u128 old_fs(u128 a, u128 b) { return spu_fs_ref(a, b); }
++static u128 old_fm(u128 a, u128 b) { return spu_fm_ref(a, b); }
++static u128 old_fma(u128 a, u128 b, u128 c) { return spu_fma_ref(a, b, c); }
++static u128 old_fms(u128 a, u128 b, u128 c) { return spu_fms_ref(a, b, c); }
++static u128 old_fnms(u128 a, u128 b, u128 c) { return spu_fnms_ref(a, b, c); }
++static u128 old_shufb(u128 a, u128 b, u128 c) { return spu_shufb_ref(a, b, c); }
++static u128 old_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b, c); }
++static u128 old_rotqbyi(u128 a, int sh) { return spu_rotqbyi_ref(a, sh); }
++static u128 old_cflts(u128 a, int i8) { return spu_cflts_ref(a, i8); }
++static u128 old_cfltu(u128 a, int i8) { return spu_cfltu_ref(a, i8); }
++static u128 old_csflt(u128 a, int i8) { return spu_csflt_ref(a, i8); }
++static u128 old_cuflt(u128 a, int i8) { return spu_cuflt_ref(a, i8); }
++
++static u128 new_fa(u128 a, u128 b) { return spu_fa(a, b); }
++static u128 new_fs(u128 a, u128 b) { return spu_fs(a, b); }
++static u128 new_fm(u128 a, u128 b) { return spu_fm(a, b); }
++static u128 new_fma(u128 a, u128 b, u128 c) { return spu_fma(a, b, c); }
++static u128 new_fms(u128 a, u128 b, u128 c) { return spu_fms(a, b, c); }
++static u128 new_fnms(u128 a, u128 b, u128 c) { return spu_fnms(a, b, c); }
++static u128 new_shufb(u128 a, u128 b, u128 c) { return spu_shufb(a, b, c); }
++static u128 new_selb(u128 a, u128 b, u128 c) { return spu_selb(a, b, c); }
++static u128 new_rotqbyi(u128 a, int sh) { return spu_rotqbyi(a, sh); }
++static u128 new_cflts(u128 a, int i8) { return spu_cflts(a, i8); }
++static u128 new_cfltu(u128 a, int i8) { return spu_cfltu(a, i8); }
++static u128 new_csflt(u128 a, int i8) { return spu_csflt(a, i8); }
++static u128 new_cuflt(u128 a, int i8) { return spu_cuflt(a, i8); }
++
++static uint64_t s = 0x123456789abcdefULL;
++static uint32_t r32(void) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return (uint32_t)(s >> 16); }
++
++static const uint32_t specials[] = {
++    0x00000000u, 0x80000000u, 0x00000001u, 0x00400000u, 0x007fffffu,
++    0x00800000u, 0x01000000u, 0x3f800000u, 0xbf800000u, 0x3f7fffffu,
++    0x3f800001u, 0x40000000u, 0x7f7fffffu, 0xff7fffffu, 0x7f800000u,
++    0xff800000u, 0x7fc00000u, 0x7fffffffu, 0xffffffffu, 0x7f000000u,
++    0x0d000000u, 0x33000000u, 0x33800000u, 0x34000000u, 0x33800001u,
++};
++static uint32_t gen_word(int mode) {
++    uint32_t r = r32();
++    switch (mode) {
++    case 0: return r32();                                    /* uniform bits */
++    case 1: return specials[r % (sizeof specials / 4)];      /* special values */
++    case 2: {                                                /* typical normals */
++        uint32_t e = 110u + (r % 40u);
++        return ((r32() & 0x80000000u) | (e << 23) | (r32() & 0x7fffffu));
++    }
++    case 3: {                                                /* exponents at edges */
++        uint32_t e = (r & 7) == 0 ? 0 : (r & 7) == 1 ? 255 : (r & 7) == 2 ? 1 : (r & 7) == 3 ? 254
++                   : (r >> 8) % 256;
++        uint32_t m = (r & 0x30) == 0 ? 0 : (r & 0x30) == 0x10 ? 0x7fffffu : r32() & 0x7fffffu;
++        return ((r32() & 0x80000000u) | (e << 23) | m);
++    }
++    default: return r32();
++    }
++}
++static u128 gen_vec(int mode) {
++    u128 v;
++    for (int i = 0; i < 4; i++) v._u32[i] = gen_word(mode);
++    return v;
++}
++static u128 gen_near(int mode) {                            /* cancellation / near-tie cases */
++    u128 v;
++    for (int i = 0; i < 4; i++) {
++        uint32_t x = gen_word(mode);
++        uint32_t e = (x >> 23) & 0xff;
++        uint32_t de = (uint32_t)(r32() % 35);                /* exponent gap around 29 */
++        uint32_t e2 = (de > e) ? 0 : e - de;
++        uint32_t y = ((x ^ 0x80000000u) & 0x80000000u) | (e2 << 23) | (r32() & 0x7fffff);
++        if ((r32() & 3) == 0) y = x ^ 0x80000000u;           /* exact cancel */
++        if ((r32() & 3) == 1) y = x ^ (r32() & 0x80000000u);
++        v._u32[i] = (r32() & 1) ? x : y;                    /* pack x or y for operand A/B mix */
++        if (r32() & 1) v._u32[i] = x;
++        else v._u32[i] = y;
++    }
++    return v;
++}
++
++#define DIFF2(name, a, b) do { \
++    u128 x = old_##name((a), (b)), y = new_##name((a), (b)); \
++    if (memcmp(&x, &y, 16)) { \
++        if (fails < 12) printf("%s fail a=%08x%08x%08x%08x b=%08x%08x%08x%08x old=%08x%08x%08x%08x new=%08x%08x%08x%08x\n", \
++            #name, (a)._u32[0], (a)._u32[1], (a)._u32[2], (a)._u32[3], \
++            (b)._u32[0], (b)._u32[1], (b)._u32[2], (b)._u32[3], \
++            x._u32[0], x._u32[1], x._u32[2], x._u32[3], \
++            y._u32[0], y._u32[1], y._u32[2], y._u32[3]); \
++        fails++; \
++    } \
++} while (0)
++#define DIFF3(name, a, b, c) do { \
++    u128 x = old_##name((a), (b), (c)), y = new_##name((a), (b), (c)); \
++    if (memcmp(&x, &y, 16)) { \
++        if (fails < 12) printf("%s fail\n", #name); \
++        fails++; \
++    } \
++} while (0)
++
++int main(int argc, char** argv) {
++    long long n = argc > 1 ? atoll(argv[1]) : 50000;
++    if (argc > 2) s = (uint64_t)strtoull(argv[2], NULL, 0);
++    long long fails = 0;
++    for (long long i = 0; i < n; i++) {
++        int mode = (int)(i % 4);
++        u128 a = gen_near(mode);
++        u128 b = gen_near(mode);
++        int mix = (int)(r32() % 3);
++        if (mix == 0) { a = gen_vec(mode); b = gen_vec(mode); }
++        u128 c = (r32() & 1) ? gen_vec(mode) : gen_near(mode);
++        if ((r32() & 7) == 0) c = b;
++        u128 x, y;
++        DIFF2(fa, a, b);
++        DIFF2(fs, a, b);
++        DIFF2(fm, a, b);
++        DIFF3(fma, a, b, c);
++        DIFF3(fms, a, b, c);
++        DIFF3(fnms, a, b, c);
++        DIFF3(shufb, a, b, c);
++        DIFF3(selb, a, b, c);
++        int sh = (int)(r32() % 16);
++        x = old_rotqbyi(a, sh); y = new_rotqbyi(a, sh);
++        if (memcmp(&x, &y, 16)) { if (fails < 12) printf("rotqbyi fail\n"); fails++; }
++        int i8 = (int)(r32() % 256);
++        x = old_cflts(a, i8); y = new_cflts(a, i8);
++        if (memcmp(&x, &y, 16)) { if (fails < 12) printf("cflts fail\n"); fails++; }
++        x = old_cfltu(a, i8); y = new_cfltu(a, i8);
++        if (memcmp(&x, &y, 16)) { if (fails < 12) printf("cfltu fail\n"); fails++; }
++        x = old_csflt(a, i8); y = new_csflt(a, i8);
++        if (memcmp(&x, &y, 16)) { if (fails < 12) printf("csflt fail\n"); fails++; }
++        x = old_cuflt(a, i8); y = new_cuflt(a, i8);
++        if (memcmp(&x, &y, 16)) { if (fails < 12) printf("cuflt fail\n"); fails++; }
++    }
++
++    /* shufb: every uniform selector byte, plus mixed special/normal controls */
++    {
++        u128 a, b;
++        for (int i = 0; i < 4; i++) { a._u32[i] = r32(); b._u32[i] = r32(); }
++        for (int v = 0; v < 256; v++) {
++            u128 c; for (int i = 0; i < 16; i++) c._u8[i] = (uint8_t)v;
++            u128 x = old_shufb(a, b, c), y = new_shufb(a, b, c);
++            if (memcmp(&x, &y, 16)) { printf("shufb uniform fail v=%d\n", v); fails++; }
++        }
++        for (int v = 0; v < 256; v++) {
++            u128 c; for (int i = 0; i < 16; i++) c._u8[i] = (uint8_t)((v * 37 + i * 101) & 0xff);
++            a._u32[0] = r32(); b._u32[1] = r32();
++            u128 x = old_shufb(a, b, c), y = new_shufb(a, b, c);
++            if (memcmp(&x, &y, 16)) { printf("shufb mixed fail v=%d\n", v); fails++; }
++        }
++    }
++    printf("difftest: %lld vectors x 13 ops + shufb exhaustive, failures=%lld\n", n, fails);
++    return fails ? 1 : 0;
++}
+diff --git a/tools/test_spu_fp_diff.py b/tools/test_spu_fp_diff.py
+new file mode 100644
+index 0000000..1a09644
+--- /dev/null
++++ b/tools/test_spu_fp_diff.py
+@@ -0,0 +1,97 @@
++#!/usr/bin/env python3
++"""Differential test for the spufp2 SPU helper optimisations
++(ps3recomp-lbp-spufp2; runtime/spu/spu_helpers.h).
++
++Compiles runtime/spu/tests/test_spu_fp_diff.c, which compares the public
++helpers (spu_fa/fs/fm/fma/fms/fnms, spu_shufb, spu_selb, spu_rotqbyi,
++spu_cflts/cfltu/csflt/cuflt) against the exact scalar reference
++implementations (spu_*_ref) on the spufp2 prototype corpus (uniform bits,
++special values, typical normals, edge exponents, near-cancellation pairs,
++plus exhaustive uniform/mixed shufb selectors), and checks:
++
++  * -msse4.1 build (new vector-ABI FP wrappers, slimmed FP fast paths,
++    host-order shufb, SSE selb) has 0 mismatches;
++  * SPU_NO_X86_FP_SIMD and -mno-sse4.1 fallbacks still compile and are
++    bit-identical on the same corpus;
++  * the EXPECT_X86_SIMD / EXPECT_SCALAR compile-time guards hold, so the
++    test cannot silently pass on the wrong code path.
++
++Default CI iteration count is small (50000 vectors/op); a heavy run takes
++the count from the first command-line argument or SPU_FP_DIFF_ITERS (for
++example SPU_FP_DIFF_ITERS=3000000 python3 tools/test_spu_fp_diff.py). The
++optional second argument / SPU_FP_DIFF_SEED overrides the RNG seed.
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic spu_helpers fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++cc = os.environ.get('CC') or shutil.which('clang') or shutil.which('cc') or shutil.which('gcc')
++if not cc:
++    print('SKIP: no C compiler')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++INC = ['-I', str(ROOT / 'runtime/spu'), '-I', str(ROOT / 'include')]
++FIXTURE = ROOT / 'runtime/spu/tests/test_spu_fp_diff.c'
++STD_FLAGS = ['-O2', '-std=c17', '-ffp-contract=off', '-fno-strict-aliasing', '-fwrapv']
++
++ITERS = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get('SPU_FP_DIFF_ITERS', '50000'))
++SEED = sys.argv[2] if len(sys.argv) > 2 else os.environ.get('SPU_FP_DIFF_SEED')
++
++
++def run(cmd):
++    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++
++
++def run_variant(tmp, name, flags, iters):
++    src = tmp / f'{name}.c'
++    exe = tmp / name
++    src.write_text(FIXTURE.read_text())
++    r = run([cc, *STD_FLAGS, *flags, *INC, str(src), '-o', str(exe), '-lm'])
++    if r.returncode != 0:
++        out = r.stdout
++        if ('unsupported option' in out or 'unrecognized command-line option' in out or
++                'unknown argument' in out):
++            print(f'SKIP: compiler does not support the required x86 flags: {out.strip().splitlines()[0:1]}')
++            raise SystemExit(0)
++        print(f'test_spu_fp_diff: FAIL compile {name}:\n{out}')
++        raise SystemExit(1)
++    cmd = [str(exe), str(iters)]
++    if SEED:
++        cmd.append(SEED)
++    r = run(cmd)
++    if r.returncode != 0:
++        print(f'test_spu_fp_diff: FAIL run {name}:\n{r.stdout}')
++        raise SystemExit(1)
++    lines = [l for l in r.stdout.strip().splitlines() if l.strip()]
++    last = lines[-1] if lines else ''
++    print(f'  {name}: {last}')
++    if 'failures=0' not in last:
++        print(f'test_spu_fp_diff: FAIL {name}: missing failures=0 in {last!r}')
++        raise SystemExit(1)
++
++
++def main():
++    with tempfile.TemporaryDirectory(prefix='spu_fp_diff_') as td:
++        tmp = Path(td)
++        # 1) SSE4.1 vector paths (the spufp2 change).
++        run_variant(tmp, 'simd', ['-msse4.1', '-DEXPECT_X86_SIMD'], ITERS)
++        # 2) FP kill switch and non-SSE4.1 scalar fallback.
++        small = min(ITERS, 10000)
++        run_variant(tmp, 'kill', ['-msse4.1', '-DSPU_NO_X86_FP_SIMD', '-DEXPECT_SCALAR'], small)
++        run_variant(tmp, 'nosse41', ['-mno-sse4.1', '-DEXPECT_SCALAR'], small)
++        # 3) Integer kill switch (spusimd) must not disturb the FP path.
++        run_variant(tmp, 'intkill', ['-msse4.1', '-DSPU_NO_X86_SIMD', '-DEXPECT_X86_SIMD'], small)
++    print('test_spu_fp_diff: PASS')
++    return 0
++
++
++if __name__ == '__main__':
++    sys.exit(main())
