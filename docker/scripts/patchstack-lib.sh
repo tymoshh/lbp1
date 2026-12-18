@@ -111,7 +111,9 @@ patchstack_verify_sentinels() {
            tools/test_spu_fp_simd.py \
            runtime/spu/tests/test_spu_fp_simd.c \
            tools/test_spu_fp_diff.py \
-           runtime/spu/tests/test_spu_fp_diff.c; do
+           runtime/spu/tests/test_spu_fp_diff.c \
+           tools/test_spuchan.py \
+           runtime/spu/tests/test_spu_spuchan.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -200,7 +202,16 @@ patchstack_verify_sentinels() {
              "spurs_workload_arg9_maxcont:libs/spurs/cellSpurs.c" \
              "PS3_SPURS_LANES:libs/spurs/cellSpurs.c" \
              "hle_cellSpursWorkloadAttributeInitialize:runtime/ppu/ppu_sysprx.cpp" \
-             "spurs_workload_arg9_maxcont:tests/test_spurs_scheduler.c"; do
+             "spurs_workload_arg9_maxcont:tests/test_spurs_scheduler.c" \
+             "spu_wrch_mfc_op:runtime/spu/spu_channels.c" \
+             "Fast path for the MFC parameter registers:runtime/spu/spu_channels.c" \
+             "spu_dma_has_poison:runtime/spu/spu_dma.h" \
+             "g_spu_ls_watch_n != 0:runtime/spu/spu_dma.h" \
+             "g_spu_ls_watch_n:runtime/spu/tests/test_mfc_resume_elements.c" \
+             "PS3_GPROF_TOP:runtime/diag/hostprof.c" \
+             "hostprof_gprof_top:runtime/diag/hostprof.h" \
+             "HOSTPROF_TOP_MAX 64:runtime/diag/hostprof.h" \
+             "hostprof_gprof_top:runtime/ppu/tests/boot_main.cpp"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
