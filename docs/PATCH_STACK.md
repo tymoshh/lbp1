@@ -53,8 +53,9 @@ so it is part of the base for the runtime patches below.
 
 | 34 (applied after 40) | `ps3recomp-lbp-fmodlift2.patch` | both | Corrected opt-in FMOD DSP plugin lift (`PS3_FMOD_LIFT=1`, runtime default OFF; the Windows launcher ships it OFF with commented `rem set PS3_FMOD_LIFT=1` / `PS3_FMOD_LIFT_VERIFY=64` pending a real Windows audio demonstration): plugins are lifted once at natural ELF addresses with `spu_lifter.py --plugin-base-rel` (`ctx->ls_base`-relative constants; private function table) so any runtime LS base works; an MFC GET matching the content signature + full executable-segment hash registers a resident instance **owned by that context** (embedded per-context instances/token; another context is never served or poisoned); overlapping instances resolve by live content; the gate covers the entire executable PT_LOAD and is invalidated per-context by every overlapping GET/PUT/atomic/direct LS store through one inline `spu_fmod_ls_dirty(ctx,lsa,len)` span guard (direct stores 4/16 bytes; unaligned straddles caught; LV2 `write_ls`/image-load/group-start, policy KBE32/PM image, jobdrain and lifted-thread/image writers all covered; structural `tools/test_spu_ls_writers.py`; functional hook outside `SPU_LS_NO_PROBES`), with a packed global range guard + page mask/generation; `spu_drain_call` resume uses the gated `spu_lifted_lookup`; `PS3_FMOD_LIFT_VERIFY=N` self-checks the first N invocations of each entry with a side-effect-isolated shadow (local MFC shim/no guest writes/read-only GET, PUT bytes compared, reference result applied once, channel state + MFC command log + GPR/LS/pc/status/stop_code compared; shadow interpreter fallback runs in TLS shadow mode with no event consumption/global counters/traces/HLE/profiler/print side effects; no 64-hop cap, generous-budget exhaustion is inconclusive and refunds the verify slot; any real mismatch including abort-path pc/stop_code disables the plugin permanently and logs `[FMODLIFT] MISMATCH`); plugin-only lifted `heqi` abort emits `spu_fmod_halt_assert` (pc = halt instruction, stop_code = 0x1000, status HALT) while the main lifted tree stays byte-identical. Not in `PATCH_HASH` or `VK_PATCH_HASH` (like 23; generated plugin sources come from the lift step; a `LBP_DIST_REUSE=1` tree from before 34 must relift because the generated registration/helper ABI changed). See the section at the end. |
 | 38 (applied after 34) | `ps3recomp-lbp-negrejoin.patch` | both | Negative rejoin cache for the fast SPU interpreter (`PS3_SPU_INTERP_FAST`): per-fiber/thread 256-entry (4 KiB, 16-byte entries with a 64-bit epoch) direct-mapped negative table appended to the existing decode-cache allocation, keyed on `ctx->image_id` + global `g_spu_lifted_gen`; the generation counter is bumped with **release semantics after the state write** by every mutator that can change a `spu_lifted_lookup()` answer (`spu_register_function`, overlay source/sig/region registration, overlay `note_get` when it actually evicts/assigns resident code or overlay state, `resident_task` residency in `spu_channels.c`; FMOD plugin/function/instance registration, gate invalidation via `fmod_invalidate_range`, `register_instance` and `disable_plugin` in `spu_fmod_lift.c`), and the fast loop reads it with acquire semantics; the cache is invalidated by a generation bump, `image_id` change, new run or the 0xA70 HLE syscall. Kill switch `PS3_SPU_NEGREJOIN=0` (default ON; bit-exact differential test runs both); legacy loop untouched; measured 11.10 -> 5.92 ns/step on the real FMOD plugin loop (~0.18-0.20 core saved). Runtime-only, all backends, NOT in `PATCH_HASH` or `VK_PATCH_HASH`. Slot 38, applied after the existing stack (`33 -> 35 -> 36 -> 40 -> 34 -> 38`; cannot go before 34 because 34 rewrites `spu_fmod_lift.c` and updates `spu_interp.c/.h` + `tools/test_spu_interp_fast.py`). See the section at the end. |
-| 41 (applied after 38) | `ps3recomp-lbp-spursarg9.patch` | both | SPURS workload `maxContention` (9th argument at guest SP+0x70) recovery behind default-OFF knobs: `PS3_SPURS_WK_ARG9=1` (read the real arg9 via ctx handlers for both `_cellSpursWorkloadAttributeInitialize` NID 0xEFEB2679 and `cellSpursWorkloadAttributeInitialize` NID 0xFD4204D7), `PS3_SPURS_PM_MAXCONT=1..8` (effective maxContention override, `0` stays disabled in `SetMaxContention`), `PS3_SPURS_PM_PRIO_ALL=1` (eligibility A/B); plus `[SPURSLANES]` per-lane busy/nopend/maxcont/prio/nopm ms once per second (`PS3_SPURS_LANES=1` or implied under `PS3_SPUJOB_PROF`/`PS3_HOSTPROF`). The guest stores arg9 with `std r0,0x70(r1)` (big-endian doubleword, value right-justified), so it is read with `vm_read64` (a 32-bit read at SP+0x70 sees the zero high half). Default OFF keeps the legacy hardcoded `maxContention=1` that serialized LBP's 14 WWS job queues to one lane each. Runtime-only, all backends, not in lift `PATCH_HASH` or `VK_PATCH_HASH`; coordinator host test covers maxContention 1 vs 5 cap + readyCount consumption and the SP+0x70 layout. See the section at the end. |
-| 39 (applied after 41) | `ps3recomp-lbp-fmodreplay.patch` | both | FMOD self-check GET/time-input replay (`PS3_FMOD_LIFT_VERIFY=N` only; runtime default OFF, lift still ships OFF; not in `PATCH_HASH`/`VK_PATCH_HASH`, no relift; applied after patch 41 `spursarg9`, order `36 spufp -> 40 spufp2 -> 34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 39 fmodreplay`): reference GET-input capture post-transfer (`spu_fmod_verify_note_get` from `mfc_do_transfer`; `spu_fmod_verify_note_atomic` for GETLLAR line + atomic_stat/resv_valid after the atomic op), shadow replay by ordinal MFC pairing (cmd/lsa/ea/size/tag must match; 128 KiB cap + list-element GETs = inconclusive; a shadow GET-sequence divergence = `replay` mismatch), plus `spu_rdch` capture/compare and replay of SPU_RdDec + SPU_RdEventStat (reference pre-read AND post-poll event_status/resv_valid snapshot; event wrch log for SPU_WrEventAck/SPU_WrEventMask; mismatches `rdch_count`/`rdch@i`/`rdch_state`/`evw_count`/`evw@i`); fixes the old `!bad_reg` bug that hid mfc/rdch log differences on a clean GPR compare. **Proven**: image 65 `ls@0x258FD` is a GET bounce-buffer race (fixed). Image 70 `ls@0x2D101` is an SPU_RdDec time-accumulator divergence (addressed by time-input replay, expected fixed; not yet re-run in-game). Image 86 `ls@0x27035` (spu_0022, no DMA, lifted==interp in 2,000 + 1.4M random cross-SIMD/scalar states) remains **unexplained**; `PS3_FMOD_LIFT_DUMP=<N>` (1=16) prints pre-entry GPR args + first N differing LS bytes (interp vs lifted) on mismatch for the next real run. Extends `tools/fmod_gate_test.c` (68 checks in verify pass) with guest-RAM-change GET replay, corrupted-consumer negative, GETLLAR+PUTLLC replay, GET pairing-guard negatives (extra/missing/reordered/mis-sized/wrong EA/LSA/tag with unchanged RAM), RdDec/EventStat replay + legitimate-WrEventAck positive + extra/reordered/wrong-WrEventAck negatives, and links `win32_compat.c` for the live-fallback VirtualQuery. See the section at the end. |
+| 41 (applied after 38) | `ps3recomp-lbp-spursarg9.patch` | both | SPURS workload `maxContention` (9th argument at guest SP+0x70) recovery behind default-OFF knobs: `PS3_SPURS_WK_ARG9=1` (read the real arg9 via ctx handlers for both `_cellSpursWorkloadAttributeInitialize` NID 0xEFEB2679 and `cellSpursWorkloadAttributeInitialize` NID 0xFD4204D7), `PS3_SPURS_PM_MAXCONT=1..8` (effective maxContention override, `0` stays disabled in `SetMaxContention`), `PS3_SPURS_PM_PRIO_ALL=1` (eligibility A/B); plus `[SPURSLANES]` per-lane busy/nopend/maxcont/prio/nopm ms once per second (`PS3_SPURS_LANES=1` or implied under `PS3_SPUJOB_PROF`/`PS3_HOSTPROF`). The guest stores arg9 with `std r0,0x70(r1)` (big-endian doubleword, value right-justified), so it is read with `vm_read64` (a 32-bit read at SP+0x70 sees the zero high half). Default OFF keeps the legacy hardcoded `maxContention=1` that serialized LBP's 14 WWS job queues to one lane each. Runtime-only, all backends, not in lift `PATCH_HASH` or `VK_PATCH_HASH`; coordinator host test covers maxContention 1 vs 5 cap + readyCount consumption and the SP+0x70 layout. Slot 42 `spuchan` follows. See the section at the end. |
+| 42 (applied after 41, last) | `ps3recomp-lbp-spuchan.patch` | both | SPU hot-channel/DMA/profile fast paths, runtime-only, bit-exact, three separable parts (each with its own `patchstack-lib.sh` sentinel): **A** `spu_channels.c` out-of-line `noinline spu_wrch_mfc_op` for `MFC_Cmd`/`WrTagUpdate`/stall-ack/other MFC channels plus an early inline switch for the six plain MFC parameter registers (`MFC_LSA`, `MFC_EAH`, `MFC_EAL`, `MFC_Size`, `MFC_TagID` masked `0x1F`, `MFC_WrTagMask`) after the unchanged fmod-verify/SPU_CHHIST/hostprof/pmwait hooks (removes the ~1.2 KB frame and 6-register save from every channel write; measured `MFC_EAL` wrch 9.2 -> 3.8 ns, DMA GET/PUT 64 B 112/113 -> 86/87 ns); **B** `spu_dma.h` `spu_dma_has_poison()` SIMD POISON-DMA word scan (SSE2 16 B/compare + scalar tail, `__SSE2__ && !__ARM_NEON`, identical result and `[POISON-DMA]` log; PUT 16 KB 2380 -> 1120 ns) and `g_spu_ls_watch_n` fast gate skipping `spu_ls_watch_list` on ordinary GETs; **C** `hostprof.[ch]` + `boot_main.cpp` `PS3_GPROF_TOP=<1..64>` (default 8, clamped, garbage warns once and uses 8) for `[GPROF2]` top-N rows with `HOSTPROF_TOP_MAX` 8 -> 64 and `hostprof_gprof_top()`, plus host test `tools/test_spuchan.py` + `runtime/spu/tests/test_spu_spuchan.c` (seq hash/diagnostics, POISON scan differential, wrch fast path, LS-watch gate, `PS3_GPROF_TOP`). Not in `PATCH_HASH` or `VK_PATCH_HASH` (runtime-only, no lifter/lifted-output/compile-flag change, no relift). Applied last after slots 38 and 41 (33 -> 35 -> 36 -> 40 -> 34 -> 38 -> 41 -> 42; 38 also edits `spu_channels.c`; hunks disjoint, patch regenerated against the post-38 stack). See the section at the end. |
+| 39 (applied after 42) | `ps3recomp-lbp-fmodreplay.patch` | both | FMOD self-check GET/time-input replay (`PS3_FMOD_LIFT_VERIFY=N` only; runtime default OFF, lift still ships OFF; not in `PATCH_HASH`/`VK_PATCH_HASH`, no relift; applied after patch 42 `spuchan`, order `36 spufp -> 40 spufp2 -> 34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 42 spuchan -> 39 fmodreplay`): reference GET-input capture post-transfer (`spu_fmod_verify_note_get` from `mfc_do_transfer`; `spu_fmod_verify_note_atomic` for GETLLAR line + atomic_stat/resv_valid after the atomic op), shadow replay by ordinal MFC pairing (cmd/lsa/ea/size/tag must match; 128 KiB cap + list-element GETs = inconclusive; a shadow GET-sequence divergence = `replay` mismatch), plus `spu_rdch` capture/compare and replay of SPU_RdDec + SPU_RdEventStat (reference pre-read AND post-poll event_status/resv_valid snapshot; event wrch log for SPU_WrEventAck/SPU_WrEventMask; mismatches `rdch_count`/`rdch@i`/`rdch_state`/`evw_count`/`evw@i`); fixes the old `!bad_reg` bug that hid mfc/rdch log differences on a clean GPR compare. **Proven**: image 65 `ls@0x258FD` is a GET bounce-buffer race (fixed). Image 70 `ls@0x2D101` is an SPU_RdDec time-accumulator divergence (addressed by time-input replay, expected fixed; not yet re-run in-game). Image 86 `ls@0x27035` (spu_0022, no DMA, lifted==interp in 2,000 + 1.4M random cross-SIMD/scalar states) remains **unexplained**; `PS3_FMOD_LIFT_DUMP=<N>` (1=16) prints pre-entry GPR args + first N differing LS bytes (interp vs lifted) on mismatch for the next real run. Extends `tools/fmod_gate_test.c` (68 checks in verify pass) with guest-RAM-change GET replay, corrupted-consumer negative, GETLLAR+PUTLLC replay, GET pairing-guard negatives (extra/missing/reordered/mis-sized/wrong EA/LSA/tag with unchanged RAM), RdDec/EventStat replay + legitimate-WrEventAck positive + extra/reordered/wrong-WrEventAck negatives, and links `win32_compat.c` for the live-fallback VirtualQuery. See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -164,9 +165,17 @@ headers/sources rebuild the runtime objects.
 Patch 41 (`ps3recomp-lbp-spursarg9`) is runtime-only (no lifter or
 lifted-output change, no compile-flag change) and is applied all-backends
 after slot 38 `negrejoin` (authoritative order 33 -> 35 -> 36 -> 40 -> 34 -> 38 ->
-41); it is in neither
+41 -> 42); it is in neither
 `PATCH_HASH` nor `VK_PATCH_HASH`, so a `LBP_DIST_REUSE=1` lift stays valid
 and CMake rebuilds only the changed runtime/test objects.
+Patch 42 (`ps3recomp-lbp-spuchan`) is runtime-only (`spu_channels.c`,
+`spu_dma.h`, `hostprof.c/.h`, `boot_main.cpp` + tests) and applies last, after
+slots 38 and 41 (33 -> 35 -> 36 -> 40 -> 34 -> 38 -> 41 -> 42; 38 also edits
+`spu_channels.c`; the hunks are disjoint and the patch was regenerated against
+the post-38 stack). It changes no lifter, lifted
+output, compile flag or lifted-output tooling, so it is in neither
+`PATCH_HASH` nor `VK_PATCH_HASH`: a `LBP_DIST_REUSE=1` lift marker stays valid
+and the changed headers/sources rebuild the runtime objects.
 
 
 ## Build-time requirements for 15
@@ -2035,8 +2044,8 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `tests/test_spurs_scheduler.c`, `tools/test_spurs_scheduler.py`). No new TU,
   no fixture source-list change, no CMake change, no LittleBigRecomp half.
 - **Order / wiring:** applied all-backends **after slot 38 `negrejoin`**
-  (authoritative order 33 -> 35 -> 36 -> 40 -> 34 -> 38 -> 41; patch 38 applies
-  after 34 `fmodlift2`, patch 41 after 38, disjoint hunks). Added to the
+  (authoritative order 33 -> 35 -> 36 -> 40 -> 34 -> 38 -> 41 -> 42; patch 38 applies
+  after 34 `fmodlift2`, patch 41 after 38, disjoint hunks; patch 42 `spuchan` follows 41). Added to the
   `dist-win.sh` preflight `for _p` list and to
   `patchstack-lib.sh` sentinels (`spurs_workload_arg9_maxcont` in
   `cellSpurs.c` and `tests/test_spurs_scheduler.c`, `PS3_SPURS_LANES` in
@@ -2184,12 +2193,150 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   verdict **PASS** (0 blockers; mechanical merge precondition resolved: merged
   `main` `5709407` (patch 38 negrejoin), order ... -> 34 -> 38 -> 41, wiring
   conflict union-resolved; no code changes to the patch).
+## ps3recomp-lbp-spuchan (patch 42; SPU channel/DMA/profile fast paths; APPLIED LAST AFTER 38, 41)
 
-## ps3recomp-lbp-fmodreplay (patch 39; FMOD self-check GET/time-input replay; APPLIED AFTER 41 spursarg9)
+- **Files:** `docker/patches/ps3recomp-lbp-spuchan.patch` modifies
+  `runtime/spu/spu_channels.c` (part A: `spu_wrch` MFC parameter fast path +
+  out-of-line `spu_wrch_mfc_op`), `runtime/spu/spu_dma.h` (part B:
+  `spu_dma_has_poison` SIMD POISON-DMA scan + `g_spu_ls_watch_n` fast gate),
+  `runtime/diag/hostprof.c`, `runtime/diag/hostprof.h` and
+  `runtime/ppu/tests/boot_main.cpp` (part C: `PS3_GPROF_TOP`/`HOSTPROF_TOP_MAX`
+  64/`hostprof_gprof_top`), and adds `runtime/spu/tests/test_spu_spuchan.c` +
+  `tools/test_spuchan.py` (plus the part-A fixture expectation update in
+  `runtime/spu/tests/test_spufast.c`: plain parameter-register stores are
+  fast-path field writes and no longer allocate the MFC engine; plus the
+  reviewer-advisory `int g_spu_ls_watch_n = 0;` stub in
+  `runtime/spu/tests/test_mfc_resume_elements.c` so that fixture links at
+  `-O0`/debug too). Top-level MR
+  files: `docker/scripts/container/dist-win.sh`
+  (preflight + slot 42 `apply_patch`), `docker/scripts/patchstack-lib.sh`
+  (sentinels), `docs/PATCH_STACK.md` (this row/section + lift-hash note).
+- **Order / wiring:** slot **42 is applied last, right after slot 38
+  `negrejoin` and slot 41 `spursarg9`** (`33 lsnoprobe -> 35 spufast -> 36
+  spufp -> 34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 42 spuchan`, both
+  backends). Patch 38 also edits
+  `spu_channels.c` (generation bumps), so the three source diffs from
+  `.tmp/n4/mixer/` were regenerated against the post-38 patched stack; the
+  hunks are disjoint. `dist-win.sh` preflight `for _p` lists the patch; the
+  slot-42 `apply_patch` is after slots 38 and 41. **Not in `PATCH_HASH` or
+  `VK_PATCH_HASH`:** runtime-only (only `spu_channels.c`, `spu_dma.h`,
+  `hostprof.[ch]`, `boot_main.cpp` and tests; no lifter, lifted output,
+  compile flag or lift tooling), so a `LBP_DIST_REUSE=1` lift stays valid and
+  the changed headers/sources rebuild the runtime objects. The three parts
+  are independent (disjoint files) and each has its own sentinels so a
+  reviewer can drop any one part by deleting its hunks from the patch file,
+  its `patchstack-lib.sh` sentinels, its test coverage and its docs lines.
+- **Design:**
+  1. **Part A — `spu_wrch` MFC parameter fast path (`spu_channels.c`).**
+     `spu_wrch` previously inlined
+     `mfc_channel_write -> mfc_submit -> mfc_do_transfer`, giving every
+     channel write a ~0x498-byte stack frame and a 6-register save/restore
+     (measured 9-14 ns even for a plain `MFC_EAL` store). The MFC command /
+     tag-update / stall-ack / other MFC channels now go to a
+     `static __attribute__((noinline)) void spu_wrch_mfc_op(ctx, channel, v,
+     _hp_on)` whose body is the original block verbatim (atomic line-op
+     check/PMWAIT atomic site, `mfc_channel_write` submit, exact GET/PUT
+     opcode-class hostprof events, PMWAIT DMA notes, `MFC_WrTagUpdate` event
+     raise + wake). The six plain parameter registers (`MFC_LSA`, `MFC_EAH`,
+     `MFC_EAL`, `MFC_Size`, `MFC_TagID` masked `& 0x1F`, `MFC_WrTagMask`)
+     take an early inline switch that stores the field and returns. The
+     hooks before the split are unchanged and run in the same order/logic for
+     every channel: fmod shadow/verify capture, `SPU_CHHIST` counter, `v =
+     value._u32[0]`, `hostprof_is_on()`, `spu_hp_channel_tick`, PMWAIT
+     `spu_pmwait_note_wrch`. Non-MFC channels fall through to the unchanged
+     `switch (channel)`. No env knob: pure equivalent refactor.
+  2. **Part B — SIMD POISON-DMA scan + LS-watch gate (`spu_dma.h`).**
+     `spu_dma_has_poison(const void*, uint32_t)` replaces the per-4-byte-word
+     scalar loop that ran on every PUT (`mfc_do_transfer`): under
+     `__SSE2__ && !__ARM_NEON` it compares 16 bytes/iteration
+     (`_mm_loadu_si128` + `_mm_cmpeq_epi32` + `_mm_movemask_epi8`) and then
+     scans the <16-byte tail (and any non-SSE2/NEON build keeps the scalar
+     loop); every 4-byte-aligned word in `[0,size)` is tested exactly once,
+     so the boolean result is identical. The surrounding `[POISON-DMA]` log
+     (region check, `_n < 12` cap, exact format/text) is unchanged; only
+     comment wording and the helper boundary changed. On the GET path
+     `spu_ls_watch_list` is now only called when `g_spu_ls_watch_n != 0`
+     (the variable is `-1` until the first call, so the first GET still
+     initialises it from `SPU_LS_WATCH`; afterwards the common zero case
+     skips the call; armed watches log exactly as before).
+  3. **Part C — `PS3_GPROF_TOP` (`hostprof.c/.h`, `boot_main.cpp`).**
+     `HOSTPROF_TOP_MAX` is raised from 8 to 64 (`picked[HOSTPROF_TOP_MAX]`
+     in `hostprof_hist_top`), and `hostprof_gprof_top()` parses
+     `PS3_GPROF_TOP` once and caches it: default/unset/empty = 8, positive
+     integer clamped to `1..HOSTPROF_TOP_MAX`, garbage/<=0/trailing junk
+     warns once on stderr (`[GPROF2] PS3_GPROF_TOP='...' is not a positive
+     integer; using 8`) and falls back to 8. The 1 Hz reporter
+     (`guest_prof_thread` in `boot_main.cpp`) passes
+     `(unsigned)hostprof_gprof_top()` as `max` to `hostprof_hist_top` instead
+     of the fixed `HOSTPROF_TOP_MAX`, so `PS3_GPROF_TOP=64` names the
+     scattered SPU lifted PCs the default top-8 hides. The default (8) is
+     unchanged; diagnostics only (requires `PS3_HOSTPROF=1`).
+- **Performance (source proposal `.tmp/n4/mixer/report.md`, Linux clang 22
+  microbench, taskset -c 2, min of 3):** part A: `MFC_EAL` wrch 9.2 -> 3.8 ns,
+  DMA GET 64 B 112 -> 86 ns, PUT 64 B 113 -> 87 ns (2 KB PUT 396 -> 209 ns
+  combined with B); part B: PUT 16 KB 2380 -> 1120 ns (-53%), PUT 2 KB
+  396 -> 209 ns (-47%), PUT 512 B 184 -> 117 ns; combined estimate in-game
+  ~0.13 ms/block DMA + ~0.03-0.05 ms/block listed mix loops (honest: the
+  plugin interpreter remains the dominant term; see the report). Part C is a
+  diagnostic knob (no hot-path effect beyond one cached int call per [GPROF2]
+  row per second).
+- **Tests / evidence (this MR; 2026-12-18; worktree `agent/spuchan-1`):**
+  - `tools/test_spuchan.py` (new, run by `make ci-tests`): **PASS** —
+    seq: 200,000-op deterministic channel/DMA sequence state hash
+    `E909A174650C5CEC` and exact stderr sha256 (20 lines incl. 12
+    `[POISON-DMA]` hits) identical with and without the patch and with
+    `PS3_HOSTPROF=1 PS3_PMWAIT_PROF=1 PS3_PMWAIT_SITES=1` (same hash + stderr);
+    poison: 143,904 `spu_dma_has_poison` cases vs scalar reference 0
+    mismatches; wrch: 13 targeted checks (six register stores, TagID mask,
+    GET + tag completion, WrTagUpdate mask/event, outbox/SRR0); watch: unarmed
+    zero-skip + `SPU_LS_WATCH=0x1000` armed log; gprof_top: 10
+    parse/clamp/warn cases + 20-bucket histogram with max 64.
+  - `tools/test_spufast.py` (existing fixture, updated for the part-A
+    parameter-register semantics): **PASS**; `runtime/spu/tests/test_mfc_resume_elements.c`
+    now also compiles/links at `-O0` with the `g_spu_ls_watch_n` stub
+    (verified: `clang -O0 ... test_mfc_resume_elements.c` links).
+  - `make patch-check` (`LBP_PS3RECOMP_SRC`/`LBP_LBR_SRC` set): **PASS**
+    (46 patches: 40 ps3recomp + 6 LittleBigRecomp in order, reverse-check +
+    sentinels + docs complete).
+  - `nice -n 19 make ci-tests`: **82 pass, 0 fail, 4 skip (86 total)**
+    (new `test_spuchan.py`; includes `test_hostprof.py`, `test_spufast.py`,
+    `test_spu_fmod_lift.py`, `test_spu_ls_writers.py`, etc.).
+  - `make fmod-gate-test`: **PASS** (8 passes, 220 checks, 0 fail).
+  - `nice -n 19 make linux-vk-patched` (`MODE=full`): **PASS**, patched tree
+    built, ctest **11/11** passed (re-verified after merging main 919d094, patch
+    40 spufp2; order `... -> 36 -> 40 -> 34 -> 38 -> 41 -> 42`).
+  - `bash -n` on all `docker/scripts/**/*.sh`: OK; `python3 -m py_compile`
+    on `tools/test_spuchan.py`: OK.
+  - `clang --target=x86_64-pc-windows-msvc -fsyntax-only` against
+    `~/.local/share/xwin` headers: `spu_channels.c` (which includes
+    `spu_dma.h`, `-msse4.1`), `hostprof.c`, `test_spu_spuchan.c` and
+    `boot_main.cpp` (with the scaffold `ppu_recomp.h` stub) rc=0, no
+    diagnostics.
+  - NOT run: `make pkg`, `make wine-test`, real game/RTX/audio run (runtime-only
+    fast paths; measured numbers are host microbench, not an in-game run).
+- **How to disable / roll back:** no run-time kill switch is needed for A/B
+  (bit-exact refactors; part C defaults to the old top-8 when `PS3_GPROF_TOP`
+  is unset). To drop one part: remove its hunks from
+  `docker/patches/ps3recomp-lbp-spuchan.patch`, its sentinel patterns (and test
+  file entries if dropping tests) from `docker/scripts/patchstack-lib.sh`, and
+  its docs lines. To remove patch 42 entirely: delete
+  `docker/patches/ps3recomp-lbp-spuchan.patch`, its preflight entry and
+  `apply_patch` line in `docker/scripts/container/dist-win.sh`, the
+  `spu_wrch_mfc_op` / `Fast path for the MFC parameter registers`,
+  `spu_dma_has_poison` / `g_spu_ls_watch_n != 0`, `PS3_GPROF_TOP` /
+  `hostprof_gprof_top` sentinels and the `test_spuchan` file sentinels in
+  `docker/scripts/patchstack-lib.sh`, this row/section + lift-hash note, and
+  the patch's test files (they are inside the patch snapshot, not the
+  superproject) plus the part-A expectation update in `test_spufast.c`, or
+  `git revert -m 1 <merge>`; nothing else in the stack depends on it.
+- **Review state:** unreviewed; shared-runtime patch (SPU channel/DMA hot
+  path), independent NSSub+ review required before merge.
+
+## ps3recomp-lbp-fmodreplay (patch 39; FMOD self-check GET/time-input replay; APPLIED AFTER 42 spuchan)
 
 - **Files:** `docker/patches/ps3recomp-lbp-fmodreplay.patch` (applied after
-  patch 41 `spursarg9`; both backends; order `36 spufp -> 40 spufp2 ->
-  34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 39 fmodreplay`) updates `runtime/spu/spu_fmod_lift.c` (GET
+  patch 42 `spuchan`; both backends; order `36 spufp -> 40 spufp2 ->
+  34 fmodlift2 -> 38 negrejoin -> 41 spursarg9 -> 42 spuchan -> 39 fmodreplay`) updates `runtime/spu/spu_fmod_lift.c` (GET
   replay + post-execution capture hooks, `spu_rdch` channel log/replay,
   PRE-read + post EventStat state guard, `SPU_WrEventAck`/`SPU_WrEventMask`
   wrch log compare, `PS3_FMOD_LIFT_DUMP` mismatch dump, `bad_reg < 0`
@@ -2204,7 +2351,7 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   stub list) and `tools/test_spu_ls_writers.py` (two allowlist entries for the
   shadow-only replay `memcpy`s).
 - **Order / wiring:** base preflight `for _p` list and `apply_patch "$PS3"`
-  list after patch 41 (`ps3recomp-lbp-spursarg9.patch`); sentinels in
+  list after patch 42 (`ps3recomp-lbp-spuchan.patch`); sentinels in
   `docker/scripts/patchstack-lib.sh` cover replay cap, GET/atomic/RdDec hooks,
   event-wrch hooks / `pre_event_status`, `FMOD_CH_LOG_MAX`, `rdch_count`,
   `rdch_state`, `evw_count`, `bad_reg < 0` and `PS3_FMOD_LIFT_DUMP`.
