@@ -99,6 +99,7 @@ patchstack_verify_sentinels() {
            tools/test_spu_interp_fast.py \
            runtime/spu/spu_pmwait.h \
            tools/test_pmwait.py \
+           tools/test_spumon.py \
            tools/test_spu_simd.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
@@ -137,6 +138,14 @@ patchstack_verify_sentinels() {
              "PS3_PM_SLOTCACHE:runtime/spu/spurs_policy.c" \
              "spu_pmwait_lockline_spin:runtime/spu/spu_coherency.c" \
              "spu_pmwait_note_interrupt:runtime/spu/spu_drain.c" \
+             "PS3_THREADS_MAX:runtime/platform/ps3_thread_prof.c" \
+             "ps3_threads_select_rows:runtime/platform/ps3_thread_prof.c" \
+             "spu-task img=%d:runtime/spu/spu_workload.c" \
+             "spu_job_prof_active_tick:runtime/spu/spu_job_prof.c" \
+             "hostprof_jobs_tick:runtime/diag/hostprof.c" \
+             "hostprof_spu_event:runtime/spu/spu_channels.c" \
+             "hostprof_spu_set_pc:runtime/spu/spu_drain.c" \
+             "SPUTASK:runtime/ppu/tests/boot_main.cpp" \
              "SPU_X86_SIMD:runtime/spu/spu_helpers.h" \
              "SPU_NO_X86_SIMD:runtime/spu/spu_helpers.h" \
              "spu__x86_perm:runtime/spu/spu_helpers.h" \
