@@ -51,6 +51,7 @@ so it is part of the base for the runtime patches below.
 | 36 | `ps3recomp-lbp-spufp.patch` | both | x86 SSE4.1/SSE2 vector fast paths (four lanes at once) for the SPU single-precision FP helpers in `runtime/spu/spu_helpers.h`: `fa`/`fs`/`fm`/`fma`/`fms`/`fnms` (double-precision fast path mirrored from the NEON code with per-lane scalar fix-up; no FMA contraction), `fceq`/`fcgt`/`fcmeq`/`fcmgt`, `cflts`/`cfltu`/`csflt`/`cuflt` (all 256 scales, double exact power-of-two scaling + SPU pack rules), `fi` (two 64-bit integer halves), `frest` (pshufb byte-plane 32-entry LUT) and `frsqest` (vector exponent + 64-entry LUT gather); guarded by `__SSE4_1__` with the scalar helpers as fallback (NEON path untouched; double-precision helpers and `fesd`/`frds` stay scalar) and compile-time kill switch `SPU_NO_X86_FP_SIMD`, plus host test `tools/test_spu_fp_simd.py` + `runtime/spu/tests/test_spu_fp_simd.c`. Runtime-only, all backends, header-inline only: no lifted-output or compile-flag change (lifted SPU TUs already build with `-msse4.1` from slot 31 `spusimd`), so NOT in `PATCH_HASH` or `VK_PATCH_HASH` and no relift. Slot 36, applied after slot 35. Patch 34 `fmodlift2` applies after 36 (authoritative order 33 -> 35 -> 36 -> 34; patch 36 touches only `runtime/spu/spu_helpers.h` + new tests, disjoint). See the section at the end. |
 
 | 34 (applied after 36) | `ps3recomp-lbp-fmodlift2.patch` | both | Corrected opt-in FMOD DSP plugin lift (`PS3_FMOD_LIFT=1`, runtime default OFF; the Windows launcher ships it OFF with commented `rem set PS3_FMOD_LIFT=1` / `PS3_FMOD_LIFT_VERIFY=64` pending a real Windows audio demonstration): plugins are lifted once at natural ELF addresses with `spu_lifter.py --plugin-base-rel` (`ctx->ls_base`-relative constants; private function table) so any runtime LS base works; an MFC GET matching the content signature + full executable-segment hash registers a resident instance **owned by that context** (embedded per-context instances/token; another context is never served or poisoned); overlapping instances resolve by live content; the gate covers the entire executable PT_LOAD and is invalidated per-context by every overlapping GET/PUT/atomic/direct LS store through one inline `spu_fmod_ls_dirty(ctx,lsa,len)` span guard (direct stores 4/16 bytes; unaligned straddles caught; LV2 `write_ls`/image-load/group-start, policy KBE32/PM image, jobdrain and lifted-thread/image writers all covered; structural `tools/test_spu_ls_writers.py`; functional hook outside `SPU_LS_NO_PROBES`), with a packed global range guard + page mask/generation; `spu_drain_call` resume uses the gated `spu_lifted_lookup`; `PS3_FMOD_LIFT_VERIFY=N` self-checks the first N invocations of each entry with a side-effect-isolated shadow (local MFC shim/no guest writes/read-only GET, PUT bytes compared, reference result applied once, channel state + MFC command log + GPR/LS/pc/status/stop_code compared; shadow interpreter fallback runs in TLS shadow mode with no event consumption/global counters/traces/HLE/profiler/print side effects; no 64-hop cap, generous-budget exhaustion is inconclusive and refunds the verify slot; any real mismatch including abort-path pc/stop_code disables the plugin permanently and logs `[FMODLIFT] MISMATCH`); plugin-only lifted `heqi` abort emits `spu_fmod_halt_assert` (pc = halt instruction, stop_code = 0x1000, status HALT) while the main lifted tree stays byte-identical. Not in `PATCH_HASH` or `VK_PATCH_HASH` (like 23; generated plugin sources come from the lift step; a `LBP_DIST_REUSE=1` tree from before 34 must relift because the generated registration/helper ABI changed). See the section at the end. |
+| 39 (applied after 34) | `ps3recomp-lbp-fmodreplay.patch` | both | FMOD self-check GET-input replay (`PS3_FMOD_LIFT_VERIFY=N` only; runtime default OFF, lift still ships OFF; not in `PATCH_HASH`/`VK_PATCH_HASH`, no relift): the reference interpreter pass now captures the exact GET bytes the reference read from LS after each GET transfer (plain/list GET via `spu_fmod_verify_note_get` in `mfc_do_transfer`, GETLLAR line + atomic state via `spu_fmod_verify_note_atomic` after the atomic op) and the authoritative atomic_stat/resv_valid outcome; the side-effect-isolated shadow replays those recorded inputs (128 KiB cap, overflow = inconclusive; list-element GETs stay live and mark the call inconclusive; a shadow GET sequence divergence is a `replay` mismatch) instead of re-reading live guest memory that the call's own PUTs or another thread changed (fixes the 3 v17 real-game false MISMATCHes at ls@0x258FD/0x27035/0x2D101). Extends `tools/fmod_gate_test.c` (57 checks in the verify pass) with a guest-RAM-change GET replay pass, a corrupted-replay-consumer negative control, and a GETLLAR+PUTLLC outcome-replay check; updates the `test_spu_ls_writers.py` allowlist for the two shadow-only replay copies and the inert hooks in `runtime/spu/tests/test_mfc_resume_elements.c`. See the section at the end. |
 
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
@@ -1700,3 +1701,108 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   interpreter); split code loads not covered by one GET stay on the
   interpreter; only observed entries/random-state paths plus targeted synthetic
   tests are covered, not every branch of all 2256 functions.
+
+
+## ps3recomp-lbp-fmodreplay (patch 39; FMOD self-check GET-input replay; APPLIED AFTER 34 fmodlift2)
+
+- **Files:** `docker/patches/ps3recomp-lbp-fmodreplay.patch` (applied after
+  patch 34 `fmodlift2`; both backends) updates `runtime/spu/spu_fmod_lift.c`
+  (replay buffer + post-execution capture hooks + shadow replay/mirroring),
+  `runtime/spu/spu_fmod_lift.h` (two capture hook declarations),
+  `runtime/spu/spu_dma.h` (POST-GET capture call in `mfc_do_transfer`, incl.
+  the skip-null zeroing branch), `runtime/spu/spu_channels.c` (POST-atomic
+  capture call when `spu_mfc_atomic_hp` handles GETLLAR/PUTLLC/PUTLLUC),
+  `runtime/spu/tests/test_mfc_resume_elements.c` (inert `g_spu_fmod_verify_active`
+  + hook stubs for the fixture that includes `spu_dma.h` with a hand-written
+  stub list) and `tools/test_spu_ls_writers.py` (two allowlist entries for the
+  shadow-only replay `memcpy`s).
+- **Order / wiring:** added to the base preflight `for _p` list and the
+  `apply_patch "$PS3"` list immediately after patch 34 `fmodlift2`
+  (authoritative order `... -> 36 spufp -> 34 fmodlift2 -> 39 fmodreplay`).
+  Sentinel patterns in `docker/scripts/patchstack-lib.sh` cover the replay cap,
+  both capture hooks in `spu_fmod_lift.c`/`.h`, the `spu_dma.h` GET hook, the
+  `spu_channels.c` atomic hook and `replay_bad`. Runtime/tooling only, **not in
+  `PATCH_HASH` or `VK_PATCH_HASH`**: no lifter or lifted-output change, no
+  relift; `PS3_FMOD_LIFT` stays default OFF and the Windows launcher still
+  ships it OFF (no displayed knob/default change).
+- **Root cause verified in code (the 3 real-game MISMATCHes):** the v17
+  Wine run (`PS3_FMOD_LIFT=1 PS3_FMOD_LIFT_VERIFY=64`, `.tmp/v17-on.log`)
+  logged `[FMODLIFT] MISMATCH image=86 entry=0x252F8 first_diff=ls@0x27035`
+  (spu_0022 data), `image=65 entry=0x25370 first_diff=ls@0x258FD` (spu_0001)
+  and `image=70 entry=0x2A968 first_diff=ls@0x2D101` (spu_0006). All three
+  offsets are inside each plugin's own data/.bss DMA bounce buffer: for
+  image 65, base `0x252E0`, `0x258FD - 0x252E0 = 0x61D`, byte 29 of the
+  32-byte GET destination `base + 0x600 = 0x258E0` issued at `0x25424`
+  (`MFC_LSA = base+0x600`, `MFC_Size = 32`, `MFC_Cmd = 0x40`), and the
+  disassembly reads the buffer back with `lqr 0x258E0`. The differing state is
+  exactly the GET source bytes, not a register/computed result; the reference
+  interpreter pass executes first (applying its PUTs to guest memory) and the
+  shadow lifted pass then re-read live guest memory at its GETs, so any
+  own-PUT ordering or concurrent host-thread update (FMOD mixer/stream state)
+  between the passes changes the GET input. This is a self-check isolation
+  artifact, not a lifted-code semantic bug and not dead stack.
+- **Fix / replay soundness:**
+  1. The reference pass captures inputs **at the actual execution point**,
+     after the transfer, not before the channel write: `mfc_do_transfer`
+     calls `spu_fmod_verify_note_get` after the GET copy (copies the bytes
+     that landed in LS, so own earlier PUTs, `SPU_DSP_IMAGE_EA` substitution
+     and the `LBP_SKIP_NULL_DMA` zeroing branch are all represented exactly);
+     `spu_wrch` calls `spu_fmod_verify_note_atomic` after
+     `spu_mfc_atomic_hp` handles an atomic command, capturing the 128-byte
+     GETLLAR line from LS plus the authoritative `atomic_stat`/`resv_valid`
+     outcome. A plain GET's captured bytes no longer depend on a tiny
+     capture-to-read window.
+  2. The shadow pairs its MFC_Cmd op with the reference op at the same
+     ordinal only when `cmd/lsa/ea/size/tag` all match; otherwise no replay
+     is supplied and the existing op-log compare flags the field divergence.
+     Replay chunks must have the exact expected transfer length; a leftover
+     or overrun sets `replay_bad`, reported as a `replay` MISMATCH (a lifted
+     GET-sequence divergence, not a guest-memory race). The 128 KiB capture
+     buffer cap makes `replay_ovf` **inconclusive** (keeps interpreter
+     result, refunds the slot, never disables the plugin).
+  3. GETLLAR replay copies the captured line into shadow LS/resv_line and
+     mirrors the reference `resv_valid`/`atomic_stat`/`dbg_getllar`;
+     PUTLLC/PUTLLUC/PUTQLLUC mirror the reference atomic outcome and
+     reservation state instead of re-evaluating `PUTLLC` against live RAM or
+     writing guest memory a second time (the reference already applied the
+     successful write exactly once). PUT source-byte digests and ordered
+     command-log compare are unchanged. Replay supplies only inputs the
+     reference already observed, so it cannot mask a lifted-code divergence
+     in registers/LS/commands (proven by the gate-test negative control).
+  4. List GET elements are deliberately **not** byte-replayed (a stalled list
+     resumes from its parked element after the command-log entry); a call
+     with a list GET marks the verification inconclusive rather than risking
+     a false MISMATCH from live memory. Residual: list-GET entries remain on
+     the interpreter with verify inconclusive (opt-in diagnostic only).
+- **Knobs:** no new knob. Existing `PS3_FMOD_LIFT` (default OFF) still gates
+  everything; `PS3_FMOD_LIFT_VERIFY=N` (default 0) is the only path that
+  captures/replays. Launcher defaults unchanged.
+- **Tests / evidence:** `make patch-check` PASS (all patches applied incl.
+  39 after 34, sentinels + docs complete); `make fmod-gate-test` PASS, all
+  8 passes 231 checks / 0 fail (verify pass 57 checks / 0 fail; new checks:
+  guest-RAM-change GET replay verifies with no false mismatch and plugin
+  stays enabled; intact live-guest trap armed; corrupted replayed consumer
+  negative control counts mismatch + disables plugin; GETLLAR+PUTLLC replay
+  verifies with reference success mirrored after the guest line moved);
+  `make ci-tests` PASS **80 pass / 0 fail / 4 skip (84 total)** (baseline
+  preserved; `test_spu_ls_writers.py` PASS with 43 audited entries / 13
+  structural hook sites; `test_mfc_resume_elements.py` PASS);
+  `make linux-vk-patched` PASS (MODE=full, ctest 11/11); `bash -n` clean on
+  `docker/scripts/container/dist-win.sh` and
+  `docker/scripts/patchstack-lib.sh`; Python syntax of the patched
+  `tools/test_spu_ls_writers.py` exercised by ci-tests. NOT run: `make pkg`,
+  `make wine-test`, Windows game/RTX run, so the three real-game MISMATCHes
+  are expected fixed but not yet re-run in-game (lift still OFF by default).
+- **How to disable / roll back:** at runtime leave `PS3_FMOD_LIFT` unset/0.
+  `PS3_FMOD_LIFT_VERIFY=0` (default) makes the capture hooks dead branches.
+  To remove the patch: delete its `apply_patch` line and preflight entry, its
+  sentinel lines, this row/section, and revert
+  `docker/scripts/fmod-gate-test.sh` comments / `docker/README.md` wording;
+  patch 34 remains valid on its own (its self-check re-reads live memory and
+  would again false-MISMATCH the 3 real-game entries). No relift is needed
+  (runtime/tool only).
+- **Review state:** **unreviewed** — touches shared SPU runtime
+  (`spu_fmod_lift.c`, `spu_dma.h`, `spu_channels.c`); NSSub+ review required
+  before merge. Risk: low-to-medium (only the opt-in self-check path changes;
+  lift/verify defaults OFF; shadow-only LS copies added to the LS-writer
+  audit allowlist; list-GET verification now inconclusive).

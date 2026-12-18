@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Host wrapper for `make fmod-gate-test`: build and run the synthetic gate
-# test for the opt-in FMOD plugin lift path (patch 34 fmodlift2, PS3_FMOD_LIFT=1).
+# test for the opt-in FMOD plugin lift path (patch 34 fmodlift2, PS3_FMOD_LIFT=1;
+# patch 39 fmodreplay GET/GETLLAR/PUTLLC replay included in the verify pass).
 #
 # It uses the patched tree from `make patch-check` (same cached tree, rebuilt when
 # stale), compiles tools/fmod_gate_test.c against runtime/spu on the host with
@@ -20,7 +21,10 @@
 #   6 + PS3_FMOD_LIFT_CONFIRM=0    (content scan without a confirming GET)
 #   7 + PS3_FMOD_LIFT_HEARTBEAT=5  (the quiet-line interval is read once and cached)
 #   8 + PS3_FMOD_LIFT_VERIFY=1     (self-check: match passes, wrong lifted function
-#                                    disabled permanently + mismatch counter)
+#                                    disabled permanently + mismatch counter;
+#                                    GET/GETLLAR/PUTLLC replay avoids a false
+#                                    mismatch after guest RAM changes yet a
+#                                    corrupted replayed consumer is still caught)
 # No Docker, no game data, no game run.
 #
 # Only spu_workload_fingerprint() and the gate itself are exercised, so the link
@@ -58,7 +62,7 @@ if [ "${LBP_DRY_RUN:-0}" = "1" ]; then
   echo "  1. build/refresh the patched tree via patchstack_build_tree (out/patch-check/)"
   echo "  2. $CC_BIN -std=gnu11 -Wall -Wextra -DSPU_LS_NO_PROBES -I include -I runtime/spu tools/fmod_gate_test.c \\"
   echo "       runtime/spu/spu_fmod_lift.c runtime/spu/spu_workload.c -o out/fmod-gate-test/fmod_gate_test"
-  echo "  3. run it in eight passes: knob unset, knob 0, knob 1, +ONLY=65, +MAX=1, +CONFIRM=0, +HEARTBEAT=5, +VERIFY=1"
+  echo "  3. run it in eight passes: knob unset, knob 0, knob 1, +ONLY=65, +MAX=1, +CONFIRM=0, +HEARTBEAT=5, +VERIFY=1 (incl. replay checks)"
   exit 0
 fi
 

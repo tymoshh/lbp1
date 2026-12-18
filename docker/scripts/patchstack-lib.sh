@@ -89,7 +89,8 @@ patchstack_patch_targets() {
 # Prints one SENTINEL FAIL line per missing marker; returns non-zero if any.
 # Slot 34 is tools/test_spu_fmod_lift.py + tools/test_spu_ls_writers.py plus
 # the spu_fmod_lift.c/context/interp/lifter patterns below (after the patch 32
-# spumon / 33 lsnoprobe ones).
+# spumon / 33 lsnoprobe ones). Slot 39 fmodreplay adds the GET-replay capture
+# markers in spu_fmod_lift.c/.h, spu_dma.h and spu_channels.c.
 patchstack_verify_sentinels() {
   local base="$1" fail=0 f fpath pat
   for f in libs/video/rsx_shader_cache.c \
@@ -185,7 +186,15 @@ patchstack_verify_sentinels() {
              "g_spu_interp_shadow_mode:runtime/spu/spu_interp.h" \
              "spu_fmod_halt_assert:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_halt_assert:tools/spu_lifter.py" \
-             "plugin_base_rel:tools/spu_lifter.py"; do
+             "plugin_base_rel:tools/spu_lifter.py" \
+             "FMOD_VERIFY_REPLAY_MAX:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_get:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_atomic:runtime/spu/spu_fmod_lift.c" \
+             "replay_bad:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_verify_note_get:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_verify_note_atomic:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_verify_note_get:runtime/spu/spu_dma.h" \
+             "spu_fmod_verify_note_atomic:runtime/spu/spu_channels.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
