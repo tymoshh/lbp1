@@ -2427,3 +2427,15 @@ index 5386e46..be0622e 100644
 +        str(ROOT/'runtime/diag/hostprof.c'),
          *linker,'-pthread','-lm','-o',str(binary)],check=True)
      subprocess.run([str(binary)],check=True,timeout=10,cwd=tmp)
+diff --git a/tests/test_spu_fnms_zero_extended.py b/tests/test_spu_fnms_zero_extended.py
+index e4adb35..b0679c5 100644
+--- a/tests/test_spu_fnms_zero_extended.py
++++ b/tests/test_spu_fnms_zero_extended.py
+@@ -31,6 +31,7 @@ def main():
+         cmd += ["-I"+str(x) for x in (temp,ROOT/"runtime",ROOT/"include",ROOT/"runtime/spu")]
+         cmd += [str(ROOT/"tests/test_spu_fnms_zero_extended.c"),str(ROOT/"runtime/spu/spu_interp.c"),
+                 str(ROOT/"runtime/spu/spu_job_prof.c"),  # ps3recomp-lbp-diagcounters
++                str(ROOT/"runtime/diag/hostprof.c"),     # ps3recomp-lbp-hostprof
+                 "-lm","-o",str(temp/"fixture")]
+         subprocess.run(cmd,env=env,check=True,timeout=60)
+         return subprocess.run([str(temp/"fixture")],env=env,timeout=15).returncode
