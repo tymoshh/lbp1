@@ -1082,10 +1082,10 @@ index 108d4f9..fcec0d7 100644
      if (indices && index_count) {
 diff --git a/libs/video/tests/test_vk_batch_stream.c b/libs/video/tests/test_vk_batch_stream.c
 new file mode 100644
-index 0000000..dc3293e
+index 0000000..643609d
 --- /dev/null
 +++ b/libs/video/tests/test_vk_batch_stream.c
-@@ -0,0 +1,907 @@
+@@ -0,0 +1,936 @@
 +/*
 + * ps3recomp - Vulkan batched-draw fast-path equivalence test (lavapipe/ctest)
 + *
@@ -1727,7 +1727,8 @@ index 0000000..dc3293e
 +    uint32_t center;
 +    int n, sets, upds, rpbeg, bars, dchit, dcmiss, fast;
 +    int bad_open, bad_cache, cclr_rel, cclr_grow, cclr_full;
-+    int have_counters;
++    int d_n, d_sets, d_dchit, d_dcmiss, d_rpbeg, d_bars;
++    int have_counters, have_draw;
 +    int have_mid;
 +    int llvmpipe;
 +} run_result;
@@ -1779,6 +1780,7 @@ index 0000000..dc3293e
 +        setenv("PS3RECOMP_VK_BATCH", "1", 1);
 +        setenv("PS3RECOMP_VK_SHADER_CACHE", "0", 1);
 +        setenv("PS3RECOMP_VK_STATS", "1", 1);
++        setenv("PS3_VK_DRAW_PHASES", "1", 1);
 +        unsetenv("PS3RECOMP_VK_BATCH_RING_KB");
 +        unsetenv("PS3RECOMP_VK_BATCH_MAX_DRAWS");
 +        unsetenv("PS3RECOMP_VK_BATCH_POOL_SETS");
@@ -1832,6 +1834,16 @@ index 0000000..dc3293e
 +                              &res->cclr_full);
 +            }
 +        }
++        const char* dl = strstr(err, "[RSX vulkan][DRAW] total ");
++        if (dl) {
++            res->have_draw = 1;
++            parse_line_uint(dl, "n=", &res->d_n);
++            parse_line_uint(dl, "sets=", &res->d_sets);
++            parse_line_uint(dl, "rpbeg=", &res->d_rpbeg);
++            parse_line_uint(dl, "bars=", &res->d_bars);
++            parse_line_uint(dl, "dchit=", &res->d_dchit);
++            parse_line_uint(dl, "dcmiss=", &res->d_dcmiss);
++        }
 +    }
 +    free(out); free(err);
 +    unlink(out_path); unlink(err_path); unlink(ppm_path);
@@ -1860,6 +1872,23 @@ index 0000000..dc3293e
 +    if (off->cclr_rel <= 0 || on->cclr_rel <= 0) {
 +        printf("FAIL %s: release cache-clear not seen (cclr_rel off=%d on=%d)\n",
 +               what, off->cclr_rel, on->cclr_rel);
++        bad++;
++    }
++    if (!off->have_draw || !on->have_draw) {
++        printf("FAIL %s: missing [RSX vulkan][DRAW] total line (off=%d on=%d)\n",
++               what, off->have_draw, on->have_draw);
++        bad++;
++    } else if (off->d_n != off->n || on->d_n != on->n ||
++               off->d_sets != off->sets || on->d_sets != on->sets ||
++               off->d_dchit != off->dchit || on->d_dchit != on->dchit ||
++               off->d_dcmiss != off->dcmiss || on->d_dcmiss != on->dcmiss ||
++               off->d_rpbeg != off->rpbeg || on->d_rpbeg != on->rpbeg ||
++               off->d_bars != off->bars || on->d_bars != on->bars) {
++        printf("FAIL %s: [DRAW] total != [BATCH] counters: off[DRAW n=%d set=%d "
++               "hit=%d miss=%d rp=%d bar=%d] on[DRAW n=%d set=%d hit=%d miss=%d rp=%d bar=%d]\n",
++               what, off->d_n, off->d_sets, off->d_dchit, off->d_dcmiss,
++               off->d_rpbeg, off->d_bars, on->d_n, on->d_sets, on->d_dchit,
++               on->d_dcmiss, on->d_rpbeg, on->d_bars);
 +        bad++;
 +    }
 +    if (off->draws < 100 || on->draws != off->draws ||
