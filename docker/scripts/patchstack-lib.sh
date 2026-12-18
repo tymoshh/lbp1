@@ -91,7 +91,10 @@ patchstack_patch_targets() {
 # the spu_fmod_lift.c/context/interp/lifter patterns below (after the patch 32
 # spumon / 33 lsnoprobe ones). Slot 39 fmodreplay adds the GET-replay +
 # RdDec/EventStat channel-replay + dump-limit markers in spu_fmod_lift.c/.h,
-# spu_dma.h and spu_channels.c.
+# spu_dma.h and spu_channels.c. Slot 45 usleepprecise adds tools/
+# test_usleep_precise.py + tests/test_usleep_precise.c plus the
+# PS3_USLEEP_PRECISE / sleep_precise_timer / sleep_precise_posix / o1000p99
+# markers in runtime/syscalls/sys_timer.c.
 patchstack_verify_sentinels() {
   local base="$1" fail=0 f fpath pat
   for f in libs/video/rsx_shader_cache.c \
@@ -118,7 +121,9 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_spu_spuchan.c \
            runtime/diag/frametime.c \
            runtime/diag/frametime.h \
-           tools/test_frametime.py; do
+           tools/test_frametime.py \
+           tools/test_usleep_precise.py \
+           tests/test_usleep_precise.c; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -264,7 +269,11 @@ patchstack_verify_sentinels() {
              "frametime_print_window:runtime/host/host_posix.c" \
              "gd_verdict:runtime/host/host_posix.c" \
              "vk_host_metrics:CMakeLists.txt" \
-             "FAIL_REGULAR_EXPRESSION:CMakeLists.txt"; do
+             "FAIL_REGULAR_EXPRESSION:CMakeLists.txt" \
+             "PS3_USLEEP_PRECISE:runtime/syscalls/sys_timer.c" \
+             "sleep_precise_timer:runtime/syscalls/sys_timer.c" \
+             "sleep_precise_posix:runtime/syscalls/sys_timer.c" \
+             "o1000p99:runtime/syscalls/sys_timer.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
