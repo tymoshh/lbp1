@@ -477,17 +477,24 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodlift2.patch"
 # spu_interp.c/.h + tools/test_spu_interp_fast.py, so a pre-34 slot would
 # conflict with it. See docs/PATCH_STACK.md.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-negrejoin.patch"
-# SLOT 39: ps3recomp-lbp-fmodreplay -- FMOD self-check GET-input replay
-# (applied AFTER 34 fmodlift2; touches spu_fmod_lift.c/.h, spu_dma.h and
+# SLOT 39: ps3recomp-lbp-fmodreplay -- FMOD self-check input replay
+# (applied AFTER patch 38 negrejoin, i.e. 36 spufp -> 34 fmodlift2 -> 38
+# negrejoin -> 39 fmodreplay; touches spu_fmod_lift.c/.h, spu_dma.h and
 # spu_channels.c). The PS3_FMOD_LIFT_VERIFY shadow now replays the exact GET
-# bytes the reference interpreter pass read (captured from LS after the
-# transfer, incl. GETLLAR lines) and the reference's atomic GETLLAR/PUTLLC
-# outcome, instead of re-reading live guest memory that the call's own PUTs or
-# another host thread changed; 128 KiB capture cap and list-element GETs are
-# inconclusive, never a mismatch; a shadow GET sequence divergence is a
-# `replay` mismatch. Runtime only, off by default (PS3_FMOD_LIFT unset/0,
-# VERIFY default 0); not in PATCH_HASH or VK_PATCH_HASH (no lifter/lifted
-# output change, no relift).
+# bytes the reference interpreter pass read post-transfer (incl. GETLLAR
+# lines) + the reference GETLLAR/PUTLLC atomic outcome, and records/replays
+# spu_rdch SPU_RdDec + SPU_RdEventStat time/host-state inputs with a
+# channel-sequence pairing guard (rdch_count / rdch@i mismatches). Proven
+# case: image 65 GET bounce buffer (ls@0x258FD); image 70 is an SPU_RdDec
+# time-accumulator divergence (ls@0x2D101); image 86 (ls@0x27035, no DMA,
+# lifted==interp in random differentials) remains unexplained - the dump
+# knob PS3_FMOD_LIFT_DUMP=<N> prints pre-entry GPR args + first N differing
+# LS bytes on mismatch for the next real run. 128 KiB GET cap/overflow and
+# list-element GETs are inconclusive, never a mismatch; op-log compare also
+# fixes the old `!bad_reg` bug that hid mfc/rdch log diffs on a clean GPR
+# compare. Runtime only, off by default (PS3_FMOD_LIFT unset/0, VERIFY 0);
+# not in PATCH_HASH or VK_PATCH_HASH (no lifter/lifted output change, no
+# relift).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodreplay.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
