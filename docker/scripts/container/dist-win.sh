@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -663,7 +663,18 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vblankbeat.patch"
 # every other syscall unchanged; [USLEEP] b0 counts unaffected). Adds
 # tools/test_profhot.py. Runtime-only: NOT in PATCH_HASH or VK_PATCH_HASH.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-profhot.patch"
-# SLOT 49 (Vulkan only, applied last after 53 profhot):
+# SLOT 51 (all backends, applied after 47/50/52/53):
+# ps3recomp-lbp-pmnative -- opt-in native (SSE4.1/optional FMA3 + plain-C
+# fallback) replacements of jobmod_a091e6316980_eC798 image 229 functions
+# 0x6940/0xA9E0/0x88D8,
+# keyed by (module signature, function entry), guarded by a runtime hash of
+# the function's LS code bytes, hooked at the lifted-function dispatch.
+# Knobs default OFF: PS3_PM_NATIVE=1 enables; PS3_PM_NATIVE_VERIFY=N shadow-
+# checks the first N calls and disables permanently on mismatch. Runtime +
+# host tests only, no lifter/lifted-output/compile-flag change: NOT in
+# PATCH_HASH or VK_PATCH_HASH, no relift.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmnative.patch"
+# SLOT 49 (Vulkan only, applied last after 51 pmnative):
 # ps3recomp-lbp-snaprel2 -- snapshot ultra-heavy phase: adaptive pool sizing
 # (PS3RECOMP_VK_SNAP_POOL/RETIRE unset = grow on demand, 256 MB default cap
 # capped at 1/16 device-local VRAM (1/32 UMA), PS3RECOMP_VK_SNAP_POOL_MB
@@ -674,9 +685,9 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-profhot.patch"
 # views across recycle, merged colour-copy pre-barriers, per-snapshot CPU
 # stats and snapshot counters on [STATS]/[SNAP]. Adds the lavapipe ctests
 # vk_snap_workload (60 snapshots/frame at 1280x720) and vk_snap_cert
-# (30-case adversarial certificate/wrap/reuse guard) and extends
+# (29-case adversarial certificate/wrap/reuse guard) and extends
 # vk_snap_stream. Runtime/test only, no lifter or lifted-output change: NOT in
-# PATCH_HASH, in VK_PATCH_HASH; no relift. Final order ... 46 -> 47 -> 50 -> 52 -> 53 -> 49.
+# PATCH_HASH, in VK_PATCH_HASH; no relift. Final order ... 46 -> 47 -> 50 -> 52 -> 53 -> 51 -> 49.
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-snaprel2.patch"
 fi

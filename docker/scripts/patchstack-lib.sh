@@ -134,7 +134,14 @@ patchstack_verify_sentinels() {
            tools/test_usleep_precise.py \
            tests/test_usleep_precise.c \
            tools/test_vblank_beat.py \
-           tools/test_profhot.py; do
+           tools/test_profhot.py \
+           runtime/spu/spu_pm_native.c \
+           runtime/spu/spu_pm_native.h \
+           runtime/spu/tests/test_spu_pm_native.c \
+           runtime/spu/tests/test_spu_pm_native_lifted.c \
+           runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c \
+           runtime/spu/tests/test_spu_pm_native_88d8_lifted.c \
+           tools/test_spu_pm_native.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -380,6 +387,20 @@ patchstack_verify_sentinels() {
              "rsxbind engine checks=%u failures=%u:libs/video/tests/test_rsx_engine_opt.c" \
              "vk_rsxbind display=%016llx:libs/video/tests/test_vk_rsxbind.c" \
              "vk_depth_edge display=%016llx:libs/video/tests/test_vk_depth_edge.c" \
+             "PS3_PM_NATIVE:runtime/spu/spu_pm_native.c" \
+             "PS3_PM_NATIVE_VERIFY:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_resolve:runtime/spu/spu_context.h" \
+             "spu_pm_native_filter:runtime/spu/spu_context.h" \
+             "spu_pm_native_on_register:runtime/spu/spu_channels.c" \
+             "spu_pm_native_filter:runtime/spu/spu_dispatch_mt.c" \
+             "spu_pm_native_filter:runtime/spu/spu_drain.c" \
+             "spu_pm_native_filter:runtime/spu/spu_interp.c" \
+             "spu_pm_native_6940:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_a9e0:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_88d8:runtime/spu/spu_pm_native.c" \
+             "spu_pm_lookup_helper:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_test_disable:runtime/spu/spu_pm_native.c" \
+             "spu_fmod_ls_dirty(ctx, 0, SPU_LS_SIZE):runtime/spu/spu_pm_native.c" \
              "test_rsx_engine_opt.c:tools/test_rsx_engine_opt.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then

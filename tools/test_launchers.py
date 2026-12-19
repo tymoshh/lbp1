@@ -22,6 +22,7 @@ Guards (no Windows/cmd needed; pure text checks):
 
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +44,8 @@ EXP_EXTRA = {
     "PS3_VK_GPU_TIME": "1",
     "PS3RECOMP_VK_STATS": "1",
     "PS3_VK_DRAW_PHASES": "1",
+    "PS3_PM_NATIVE": "1",
+    "PS3_PM_NATIVE_VERIFY": "64",
 }
 EXPERIMENTAL_EXPECTED = dict(FAST_EXPECTED, **EXP_EXTRA)
 
@@ -68,6 +71,88 @@ def check(cond, msg):
 def read_bytes(path):
     check(path.is_file(), "%s exists" % path.relative_to(ROOT))
     return path.read_bytes() if path.is_file() else b""
+
+
+WRAPPER_VERBS = {
+    "echo", "setlocal", "set", "if", "call", "exit", "goto",
+}
+MAIN_VERBS = WRAPPER_VERBS | {
+    "for", "title", "cd", "pushd", "popd", "mkdir", "mklink", "findstr",
+    "where", "powershell", "del", "pause",
+}
+
+
+def batch_syntax_errors(data, verbs, allow_blocks):
+    """Return [(lineno, line)] for lines that are not a known cmd construct.
+
+    Every non-blank, non-rem/:: line must start with a known command word
+    (or be a :label). Parenthesised-block bookkeeping is only accepted when
+    allow_blocks is True (the baseline launcher uses if(...) blocks; the
+    wrappers must not, keeping their check strict). A comment continuation
+    line that lost its "rem " prefix (e.g. "calls against ...") has no known
+    command word and is reported - cmd would try to execute it.
+    """
+    errors = []
+    text = data.decode("ascii", errors="replace")
+    depth = 0
+    for lineno, raw in enumerate(text.split("\r\n"), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith("rem ") or low == "rem" or line.startswith("::"):
+            continue
+        body = line[1:].strip() if line.startswith("@") else line
+        if body in (")", ") else ("):
+            if not allow_blocks:
+                errors.append((lineno, line))
+                continue
+            if depth <= 0:
+                errors.append((lineno, line))
+            elif body == ")":
+                depth -= 1
+            continue
+        m_label = re.match(r"^:[A-Za-z0-9_]+$", body)
+        if m_label:
+            continue
+        # A line opening a parenthesised block ("if ... (") must still start
+        # with a known command, then is counted as a block opener.
+        opener = False
+        if body.endswith("(") and not body.endswith("^("):
+            opener = True
+            body_cmd = body[:-1].rstrip()
+        else:
+            body_cmd = body
+        m = re.match(r"^([A-Za-z]+)(?:\b|[.(\s])", body_cmd)
+        token = m.group(1).lower() if m else ""
+        if opener and not allow_blocks:
+            errors.append((lineno, line))
+            continue
+        if token in verbs or re.match(r'^"[^"]+\.exe"', body_cmd, re.I):
+            if opener:
+                depth += 1
+            continue
+        if body_cmd.startswith(">") or body_cmd.startswith("<"):
+            # Redirection-prefixed command: the redirect target then a known
+            # command word (e.g. > "%ERRLOG%" echo [launcher] ...).
+            rm = re.match(r'^[<>]+\s*("[^"]*"|\S+)\s+(.*)$', body_cmd)
+            if rm:
+                rtok = re.match(r"^([A-Za-z]+)(?:\b|[.(\s])", rm.group(2))
+                if rtok and rtok.group(1).lower() in verbs:
+                    continue
+        errors.append((lineno, line))
+    if allow_blocks and depth != 0:
+        errors.append((len(text.split("\r\n")), "<unbalanced parentheses: depth %d>" % depth))
+    return errors
+
+
+def check_batch_syntax(label, data, verbs, allow_blocks):
+    errors = batch_syntax_errors(data, verbs, allow_blocks)
+    for lineno, line in errors:
+        check(False, "%s line %d: not a known cmd construct: %r" % (label, lineno, line))
+    check(not errors,
+          "%s: every non-blank line starts with a known cmd construct%s"
+          % (label, " (no parenthesised blocks)" if not allow_blocks else ""))
 
 
 def check_crlf(path, data):
@@ -148,6 +233,34 @@ def main():
         if b:
             check_crlf(p, b)
 
+    # ---- cmd syntax: every non-blank line starts with a known construct -----
+    # Guards the merged EXPERIMENTAL bug class: a comment continuation line
+    # that lost its "rem " prefix (e.g. "calls against ...") would make cmd
+    # try to execute "calls". Wrappers are strict (no parenthesised blocks);
+    # the baseline launcher is checked with its block syntax allowed.
+    check_batch_syntax("LittleBigRecomp-FAST.bat", fast_b, WRAPPER_VERBS, allow_blocks=False)
+    check_batch_syntax("LittleBigRecomp-EXPERIMENTAL.bat", exp_b, WRAPPER_VERBS, allow_blocks=False)
+    check_batch_syntax("LittleBigRecomp.bat", main_b, MAIN_VERBS, allow_blocks=True)
+
+    # ---- cmd syntax mutation self-checks -----------------------------------
+    # (a) drop "rem " from the real EXPERIMENTAL comment continuation line;
+    # (b) insert a bare "calls against ..." line into a temp copy. Both must
+    # be flagged, so the syntax guard above cannot silently rot.
+    unremmed = exp_b.replace(b"rem calls against", b"calls against")
+    check(unremmed != exp_b, "mutation check removed the rem prefix line")
+    mut_errs = batch_syntax_errors(unremmed, WRAPPER_VERBS, allow_blocks=False)
+    check(any("calls against" in l for _, l in mut_errs) and len(mut_errs) == 1,
+          "mutation check: EXPERIMENTAL with un-remed comment line is flagged (%r)" % mut_errs)
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td) / "LittleBigRecomp-EXPERIMENTAL-mutant.bat"
+        tp.write_bytes(exp_b.replace(
+            b"@echo off\r\n",
+            b"@echo off\r\ncalls against the lifted code and permanently disables on mismatch.\r\n",
+            1))
+        bare_errs = batch_syntax_errors(tp.read_bytes(), WRAPPER_VERBS, allow_blocks=False)
+    check(any("calls against the lifted code" in l for _, l in bare_errs),
+          "mutation check: bare 'calls against' line in a temp copy is flagged (%r)" % bare_errs)
+
     # ---- wrapper shape -----------------------------------------------------
     for p, b in ((FAST_BAT, fast_b), (EXP_BAT, exp_b)):
         rel = p.relative_to(ROOT)
@@ -221,7 +334,6 @@ def main():
     # ---- typo-guard mutation check -----------------------------------------
     # A temp copy of the FAST wrapper with a one-letter knob typo must be
     # parsed as an unknown knob (so the guard above cannot silently rot).
-    import tempfile
     mutated = fast_b.replace(b"PS3RECOMP_VK_BATCH_FAST", b"PS3RECOMP_VK_BATCH_FASTS")
     check(mutated != fast_b, "mutation check changed the knob name")
     with tempfile.TemporaryDirectory() as td:

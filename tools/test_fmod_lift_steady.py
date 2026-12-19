@@ -52,7 +52,8 @@ RUNTIME = [
     'runtime/spu/spurs_job.c', 'runtime/spu/spu_tsp_weak.c',
     'runtime/spu/spu_vm_pagemap.c', 'runtime/spu/spurs_policy_blob_weak.c',
     'runtime/spu/spu_interp.c', 'runtime/spu/spu_fmod_lift.c',
-    'runtime/spu/spu_job_prof.c', 'runtime/platform/ps3_thread_prof.c',
+    'runtime/spu/spu_job_prof.c', 'runtime/spu/spu_pm_native.c',
+    'runtime/platform/ps3_thread_prof.c',
     'runtime/diag/hostprof.c', 'runtime/ps3_log.c',
     'runtime/platform/win32_compat.c',
 ]

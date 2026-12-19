@@ -65,8 +65,8 @@ so it is part of the base for the runtime patches below.
 | 50 (applied after 47, Vulkan) | `ps3recomp-lbp-rsxbind.patch` | Vulkan only | GPU depth-sampling extension + exact engine memoisation (`libs/video/rsx_draw_engine.[ch]`, `libs/video/rsx_vulkan_backend.c`). **A:** `PS3RECOMP_RSX_DEPTH_GPU` (default ON; `=0` restores the pre-patch decision rules byte-for-byte) extends **only the `depth_argb_snapshot` (A8R8G8B8) path**: (i) a cleared-only zeta (`had_write || cleared`; both paths read the same host depth attachment), (ii) any 32-bit depth pack (`zfmt != 1`, same 24-bit CPU packing), (iii) a linear top-left crop `t.width/height <= min(used,z)` whose guest decode row stride equals the zeta pitch and whose used clip covers it (shader texelFetch at (0,0) is the exact crop). Legacy ARGB-accepted cases stay first (exact extent + Z24S8 + had_write). `DEPTH24_D8`/R32F is **not extended**: the current-zeta case stays rejected (`rejcur`, host D32F float depth is not the 24-bit quantized guest value) and cleared-only R32F is rejected (`rejunw`) because the resolve is the whole host target while the guest pack covers only the used clip and Z16 packs 2 B/px vs the 4 B/px decode (review A1 reproducer: `vk_depth_edge`). Snapshot extent cache `argb_w/h`, single-owner release (backend does not release a replaced destination; engine does, no deferred `bad_double`), source depth barrier after the resolve pass. Fall-through classified into `depth_rej_*` counters (`format zfmt size unwritten cube rgba current backend be_return other`) and `dargb/dr32/dguest` appended to `[STATS]`; `[zsample]` prints `zrej=`. `PS3RECOMP_VK_SNAPSHOT_VERIFY=guest` adds the legacy guest-memory decode oracle (`depth_sample_hint` geometry -> pack used clip + decode texture with legacy stride): `depth_argb_guest` and `depth_r32f_guest` (the latter reports the pre-existing D32F raw-float-vs-quantised gap A2, documented). **B:** `PS3RECOMP_RSX_MEMO` (default ON; `=0` disables the two result memos, hash indexes stay) memoises `sink_bind_textures` (32 sets x 4 ways; key = `tex_used` texture-unit regs + target set/tex_used/current_zslot + `surf_gen`/`zd_gen`; guest texture slots re-resolved and per-frame content-hashed on hits; own-target feedback excluded) and `eng_pipeline_get` (16 sets x 4 ways; key = render state, unit/vtex/control regs, layout plan, target format/count and the actual VP/FP program bytes; fp_constants snapshot capped at 32, only used values copied); `eng_texture_slot` 1024-bucket exact-key hash chain replaces the 1024-entry scan and pipeline lookup uses an open-addressed exact-key table. `PS3RECOMP_RSX_MEMO_VERIFY=1` recomputes every call and asserts equality (`merr=`, 0 expected). **Tests:** `tools/test_rsx_engine_opt.py` (stub backend, `libs/video/tests/test_rsx_engine_opt.c`: 54 checks default/verify, 51 memo-off, 47 depth-legacy; also runs `test_snapshot_engine` in four env variants), lavapipe ctest `vk_rsxbind` (5 children ON/ON+verify/OFF/OFF+verify/ON+FAST: identical display hash, duplicate-draw bind memo hit, verify summaries, counters, `merr=0`, `[SNAP]` invariants `bad_double/bad_reuse/bad_key/live/pool/retire=0`) and `vk_depth_edge` (4 children: cleared-only Z24S8/Z16 R32F-A1 bands + cleared-only full ARGB + written R32F; ext ON/OFF pixel-identical, `depth_r32f_guest` reported under `=guest`). Runtime/test only, not in `PATCH_HASH`, in `VK_PATCH_HASH`, no relift. See the section at the end. |
 | 52 (applied after 47, all backends) | `ps3recomp-lbp-vblankbeat.patch` | both | Dedicated 60 Hz vblank/flip beat thread behind default-OFF `PS3_VBLANK_BEAT=1` (runtime owner A/B; prints one `[PACE] vblank_beat=1` startup line only when ON; default output byte-identical). `boot_main.cpp`: `vblank_beater` thread started by / stopping with `vblank_ticker` (created inside the ticker; fallback to the in-ticker beat loop if creation fails; stop flag + stop event + join on ticker exit), sleeping on one high-resolution waitable timer + stop event per beat (Windows; `Sleep` fallback when no timer) or absolute `CLOCK_MONOTONIC` + relative `nanosleep` (POSIX, Switch-safe), never spinning; emits the same legacy 16 ms / `PS3_VBLANK_HZ` QPC beat schedule (`pace_vblank_next_due`, catch-up cap 240 + resync), calls only the lock-free `cellGcmTickVBlank`/`cellGcmTickFlip` primitives (atomic status + single-slot pending bitmask; no lock, no draw-engine/drain access) and counts `PACE_BEATS`. With the knob ON the ticker skips its beat loop and only presents/drains the FIFO; default OFF keeps the original loop byte-identical. Rationale (verified in `cellGcmSys.c` + owner log `logs/errors-10114332-6552.log`): flip status DONE is delivered by `ppu_gcm_pump` bit 2, set only by `cellGcmTickFlip`, which the ticker called only between drains; when the drain saturated (drain 982-1100 ms/s) beats/s fell to 9-11 and main spent 63% of the frame in `func_00379EB8` flip polling. Catch-up burst still completes at most one pending flip (flip ordering unchanged). Host test `tools/test_vblank_beat.py` (fake clock + condvar: 60 Hz during a simulated 100 ms drain vs 9-10 beats/s legacy stall, burst cap/flip-ordering/stop, POSIX wait never-early). Runtime-only, no lifter/lifted-output/compile-flag change: NOT in `PATCH_HASH` or `VK_PATCH_HASH` (no relift). See the section at the end. |
 | 53 (applied after 52, all backends) | `ps3recomp-lbp-profhot.patch` | both | Knob-free micro-optimisation in `runtime/ppu/ppu_loader.cpp`: **1** per-thread (`PPU_THREAD_LOCAL`) last-RA cache in `ppu_prof_resolve_host()` (called on every lv2 syscall and HLE call; binary search (<= 18 steps over the 4 MiB host->guest inverse table) -> one pointer compare on the hot repeat; pure function of `ra`, NULL never cached; table still built lazily on first call); **2** skip the timed `lv2_syscall` path for `usleep(0)` (`ps3_sc_usleep0(num, r3)`: syscall 141 with r3==0 = guest scheduler yield; no two `ps3_qpc_us()` reads, no SCBLOCK/BLOCKSUM accumulators, no `ps3_sc_account` on a 100k-500k/s main poll loop; non-zero usleeps and every other syscall keep the exact old timing/accounting). Diagnostic semantics change (documented): `[FRAMEBRK] sys141_ms`, `[THREADS] blocked_ms_s` and the `[BLOCKSUM]`/sc141 accumulators no longer include `usleep(0)` time (previously ~0.3-0.5 us/call = up to ~140-180 ms/s on main in heavy); `[USLEEP]` b0 counts (in `sys_timer_usleep`) and all other counters are unchanged. Host test `tools/test_profhot.py` (60k-function table equivalence vs independent binary search incl. collisions/inside/between/NULL/random/two threads; helper + timed-predicate matrix incl. high-32-bit r3; source guards; fixture timing printed only (informational, no wall-clock assertion)). Runtime-only: NOT in `PATCH_HASH` or `VK_PATCH_HASH` (no relift). See the section at the end. |
-| 47 (applied last, all backends) | `ps3recomp-lbp-lift86.patch` | both | FMOD DSP plugin lift correctness + steady-state performance (follow-up to 34/39; runs after 46): (1) **multi-GET plugin registration**: `spu_fmod_note_get()` now accumulates coverage of a plugin's executable segment across several GETs in a per-context tracker (`spu_fmod_partial`, 16-byte granule bitmap, 4 slots); a GET starting at the segment start that matches the plugin's content signature opens it, later aligned GETs inside/extend past the segment mark granules, and once complete the content signature AND full-segment gate hash are verified before `register_instance()`. Non-GET LS writes (`fmod_invalidate_range`), MFC PUTs and invalid overlapping GETs reset the tracker. Registers image 69 / `spu_0005` (ADPCM, code_size 0x6430 > 16 KiB `MFC_MAX_DMA_SIZE`), which was silently never registered. (2) **exact-range gate invalidation + stale-instance drop**: `fmod_invalidate_instances()` tests the write against each instance's exact `[code_start, code_start+code_size)` range instead of a 4 KiB page mask (same-page plugin data/BSS writes no longer bump `ctx->fmod_ls_gen` / global `g_spu_lifted_gen` and defeat patch 38's negative rejoin cache); `state==2` instances are skipped and `eval_gate()` drops a plugin instance whose gate hash fails (`fmod_drop_instance()` clears it, recomputes masks, bumps `g_spu_lifted_gen`) so a stale/overwritten overlapping instance cannot keep invalidating / rehashing or misattributing interpreted dispatches. Measured interpreted plugin step cost with lift ON drops from ~2991-3038 ns/step (163,637 gen bumps + 600,000 lookups / 600k steps) to ~5.7-5.8 ns/step (lift OFF baseline 4.3-4.6; 0 bumps, 11 warm-up lookups). (3) **self-check shadow status normalization**: `verify_entry()` sets `shadow->status = SPU_STATUS_RUNNING` before the shadow run, matching the reference interpreter's entry normalization (`spu_interp_run_until_budget`). Fixes the owner-log image 86 entry 0x252F8 false MISMATCH at `ls@0x27035` (exactly the 4-lane table write at base+0x1EB0, 6 bytes): the mixer's first plugin call has a non-RUNNING pre-entry status, so the shadow entry only set its trampoline and `spu_fmod_shadow_drain` returned on `status != RUNNING`; reproduced bit-identically in a host harness with pre-status 0/8. Runtime/tests only, no lifter or lifted-output change: NOT in `PATCH_HASH` or `VK_PATCH_HASH`, no relift. Tests: `tools/fmod_gate_test.c` extended (multi-GET positive/negative/corrupt-completion/signature/ordering/reset, exact-range invalidation, stale drop, non-RUNNING trampoline verify; 8 passes total 409 checks: 3+3+69+15+73+70+69+107) and new repo test `tools/test_fmod_lift_steady.py` + `tools/fmod_steady_test.c` (fails before: 2991 ns/step, 163637 bumps, 600k lookups; passes after: 0 bumps, 11 lookups, ~5.7 ns/step). See the section at the end. |
-| 49 (applied last after 53, Vulkan) | `ps3recomp-lbp-snaprel2.patch` | Vulkan only | Snapshot ultra-heavy phase follow-up (`libs/video/rsx_draw_engine.c/.h`, `libs/video/rsx_vulkan_backend.c`): adaptive pool sizing (unset `PS3RECOMP_VK_SNAP_POOL`/`RETIRE` grow on demand up to the byte cap; default `PS3RECOMP_VK_SNAP_POOL_MB` 256 MB capped at 1/16 of device-local VRAM (1/32 on UMA/integrated), `PS3RECOMP_VK_SNAP_IDLE_FRAMES` shrinks after idle frames; retire back-pressure now evicts idle pooled entries first and counts retire bytes only), bounded colour snapshot copies (`PS3RECOMP_SNAP_PARTIAL`, optional `color_snapshot_rect` backend seam; statically proven sampled texel rect from a direct-TEX/direct-TC+VP-MOV certificate, full-copy fallback otherwise), reusable snapshots (`PS3RECOMP_SNAP_REUSE`, per-target write serial bumped in ONE `eng_surface_wrote` helper used by draws/clears/NV3089 guest->surface uploads/target recreation; reuse only when serial unchanged and copied rect covers the draw), cut views kept alive across recycle, colour-copy pre-barriers merged into one `vkCmdPipelineBarrier`, per-snapshot copy/reuse/CPU counters on `[STATS]`/`[SNAP]` (`snpart snfullp snrcand snrhit sncopykb snus`, `sn_reuse_candidates sn_reuse_hits sn_partial sn_full cpu_us poolmode retiremode idlemax viewhits shrunk`); new lavapipe ctests `vk_snap_workload` (60 snapshots/frame at 1280x720, old vs adaptive defaults, idle shrink) and `vk_snap_cert` (29-case adversarial certificate/wrap/reuse/view-cap/object-table guard), extended `vk_snap_stream` (partial-copy neighbour cases, non-provable shader fallback, reuse, NV3089 writer serial case, REUSE=0/PARTIAL=0 hash-equivalence variants). Runtime/test only, not in `PATCH_HASH`, in `VK_PATCH_HASH`, no relift. See the section at the end. |
+| 51 | `ps3recomp-lbp-pmnative.patch` | both | Opt-in native SPU overrides for hot lifted job-module functions (`PS3_PM_NATIVE=1`, default OFF; `PS3_PM_NATIVE_VERIFY=N` shadow self-check). Pilot: `jobmod_a091e6316980_eC798` (image 229) functions 0x6940 (~26% of active SPU policy-module compute), 0xA9E0 (~21%) and 0x88D8 (~15%): hand-written SSE4.1/optional FMA3 kernels with plain-C fallback, keyed by (job module 16-byte signature, function entry), bound at `spu_register_function`, hooked at the lifted dispatch (`spu_indirect_branch` / `spu_indirect_branch_mt` / `SPU_DRAIN` / `spu_drain_call` / `spu_dispatch`) and guarded per call by a runtime hash of the function's LS code bytes. SPU truncating single-precision arithmetic is reproduced with MXCSR round-toward-zero + FTZ + DAZ `subps` and exact per-lane fallback for extended/denormal/NaN/overflow lanes; bit-exact vs the lifted function on millions of random+structured states. Runtime + host tests only, not in `PATCH_HASH`/`VK_PATCH_HASH`, no relift. See the section at the end. |
+| 49 (applied last after 51, Vulkan) | `ps3recomp-lbp-snaprel2.patch` | Vulkan only | Snapshot ultra-heavy phase follow-up (`libs/video/rsx_draw_engine.c/.h`, `libs/video/rsx_vulkan_backend.c`): adaptive pool sizing (unset `PS3RECOMP_VK_SNAP_POOL`/`RETIRE` grow on demand up to the byte cap; default `PS3RECOMP_VK_SNAP_POOL_MB` 256 MB capped at 1/16 of device-local VRAM (1/32 on UMA/integrated), `PS3RECOMP_VK_SNAP_IDLE_FRAMES` shrinks after idle frames; retire back-pressure now evicts idle pooled entries first and counts retire bytes only), bounded colour snapshot copies (`PS3RECOMP_SNAP_PARTIAL`, optional `color_snapshot_rect` backend seam; statically proven sampled texel rect from a direct-TEX/direct-TC+VP-MOV certificate, full-copy fallback otherwise), reusable snapshots (`PS3RECOMP_SNAP_REUSE`, per-target write serial bumped in ONE `eng_surface_wrote` helper used by draws/clears/NV3089 guest->surface uploads/target recreation; reuse only when serial unchanged and copied rect covers the draw), cut views kept alive across recycle, colour-copy pre-barriers merged into one `vkCmdPipelineBarrier`, per-snapshot copy/reuse/CPU counters on `[STATS]`/`[SNAP]` (`snpart snfullp snrcand snrhit sncopykb snus`, `sn_reuse_candidates sn_reuse_hits sn_partial sn_full cpu_us poolmode retiremode idlemax viewhits shrunk`); new lavapipe ctests `vk_snap_workload` (60 snapshots/frame at 1280x720, old vs adaptive defaults, idle shrink) and `vk_snap_cert` (29-case adversarial certificate/wrap/reuse/view-cap/object-table guard), extended `vk_snap_stream` (partial-copy neighbour cases, non-provable shader fallback, reuse, NV3089 writer serial case, REUSE=0/PARTIAL=0 hash-equivalence variants). Runtime/test only, not in `PATCH_HASH`, in `VK_PATCH_HASH`, no relift. See the section at the end. |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -2881,7 +2881,7 @@ run, so no gate decision has ever been made on the bytes the game really loads a
 - **Evidence level:** code-read + host unit test + fixture microbench; `make patch-check`/`ci-tests` PASS, Windows xwin syntax check. NOT run on Windows/RTX or a game run; the real in-game gain (ns per syscall/HLE call on the owner PC) is unmeasured.
 ## ps3recomp-lbp-snaprel2 (patch 49; snapshot pool sizing, bounded copies, reuse, per-snapshot cost)
 
-- **Files:** `docker/patches/ps3recomp-lbp-snaprel2.patch` (`libs/video/rsx_draw_engine.c`, `libs/video/rsx_draw_engine.h`, `libs/video/rsx_vulkan_backend.c`, `CMakeLists.txt`, `libs/video/tests/test_vk_snap_stream.c`, new `libs/video/tests/test_vk_snap_workload.c`). Applied last, after 46 `snaprelease`, 47 `lift86`, 50 `rsxbind`, 52 `vblankbeat`, 53 `profhot` (slot 49; merged tree final order 46 -> 47 -> 50 -> 52 -> 53 -> 49).
+- **Files:** `docker/patches/ps3recomp-lbp-snaprel2.patch` (`libs/video/rsx_draw_engine.c`, `libs/video/rsx_draw_engine.h`, `libs/video/rsx_vulkan_backend.c`, `CMakeLists.txt`, `libs/video/tests/test_vk_snap_stream.c`, new `libs/video/tests/test_vk_snap_workload.c`). Applied last, after 46 `snaprelease`, 47 `lift86`, 50 `rsxbind`, 52 `vblankbeat`, 53 `profhot`, 51 `pmnative` (slot 49; merged tree final order 46 -> 47 -> 50 -> 52 -> 53 -> 51 -> 49). Patch 49 touches only `libs/video` + `CMakeLists.txt`, so it applies unchanged after 51 (SPU files) with no regeneration.
 - **Problem (measured, `.tmp/n7/logs/report.md` §4 + owner log `logs/errors-10114332-6552.log` ultra phase seconds 137-152):** patch 46 cut `VK_FL_DESTROY` flushes (189 -> 12/s) and raised batch size (22 -> 70 draws) but ultra stayed at 9.7 fps: 569 colour snapshots/s (~57 per ~10 fps frame) against patch-46 defaults POOL=4 / RETIRE=16 / 96 MB produced 340 new 3.7 MB images/s and 36 forced waits/s (ticker drain 997 ms/s, `[DRAW] b_other` 591 ms/s).
 - **Knobs:**
   - `PS3RECOMP_VK_SNAP_POOL` / `PS3RECOMP_VK_SNAP_RETIRE` — unset now means **adaptive** sizing (VK_SNAP_FREE_MAX/VK_SNAP_RET_MAX 256 entries, byte cap is the only bound) so the pool grows on demand to the in-flight working set; an explicit value keeps the fixed-count behaviour (0 disables recycling).
@@ -2911,6 +2911,198 @@ run, so no gate decision has ever been made on the bytes the game really loads a
 - **Rollback:** `PS3RECOMP_SNAP_REUSE=0`, `PS3RECOMP_SNAP_PARTIAL=0`, `PS3RECOMP_VK_SNAP_POOL=4 PS3RECOMP_VK_SNAP_RETIRE=16 PS3RECOMP_VK_SNAP_POOL_MB=96` restore patch-46 numbers at runtime; full rollback removes the patch, slot 49 apply line/preflight/VK_PATCH_HASH entry, sentinels, `vk_snap_workload` from `linux-vk-patched.sh`, this row/section.
 - **Round 3 (rebased on patch 50 `rsxbind`; merged main `fa005c1` = 47+50+52+53; final order 46 -> 47 -> 50 -> 52 -> 53 -> 49):** patch 49 regenerated against the patched tree including 50. Semantic overlaps resolved: (1) **bind memo vs snapshot reuse**: patch 50's bind-textures memo still excludes any draw with an own-target feedback unit (`excluded = 1`, never inserted in `g.bind_memo`), so a `PS3RECOMP_SNAP_REUSE` hit is decided fresh every draw from `feedback_serial == color_serial` and the copied-rect coverage check and is never hidden by or stored in the bind memo; snapshot replacement bumps `g.surf_gen` as patch 50 did, guest->surface writes bump both `eng_surface_wrote` and `g.surf_gen`, colour sets bump `zd_gen` only when a zeta shares the address; `eng_surface_get` keeps both the feedback-serial reset and `surf_gen++`. (2) **pipeline memo vs certificate**: `eng_pipeline_get` now takes `u32* out_pipe_idx`; patch 50's pipeline memo carries `pipe_idx` (stored, returned on hits, compared under `MEMO_VERIFY`), and the certificate is computed in `eng_pipeline_get_impl` before `eng_pipeline_insert` / `g.n_pipelines++`, so memo hits return the right `g.pipelines[]` index for `eng_snapshot_cert_rect`. (3) **pool/release invariants**: patch 50's single-owner depth destination release (engine releases the replaced `z->surface`/`z->argb_snap`; backend must not) is preserved unchanged; patch 49's deferred/recycle ownership for colour+argb destinations is unchanged (`bad_double` guard still 0). (4) **stats lines**: patch 49's fields are appended after patch 50's on `[STATS]` (`snpart/snfullp/snrcand/snrhit/sncopykb/snus` after `dargb..merr`) and on `[SNAP]`; patch 50's fields untouched. Tests on merged branch: `make linux-vk-patched` 25/25 (22 patch-50 set + `vk_snap_workload` + `vk_snap_cert`), `MEMO_VERIFY=1`, `PARTIAL=0 REUSE=0` and `MEMO_VERIFY=1 + PARTIAL=0 REUSE=0` VK ctest runs pass with 0 `MEMO VERIFY FAIL` lines; all 14 mutations (M1-M6 + B1a-d/B2a-b/B3/B4) rebuilt against merged tree still fail committed ctests.
 - **Evidence level:** lavapipe ctest + workload counters below; no NVIDIA/RTX run; the snapshot-reuse hit count on the real ultra phase needs the owner's next `[STATS] snrcand/snrhit` log (the v22 logs have no per-draw serial trace, so the kill rate of goal (4) could only be estimated by instrumentation, added as `sn_reuse_candidates`/`sn_reuse_hits`).
+
+## ps3recomp-lbp-pmnative (patch 51; opt-in native SPU replacements for jobmod a091 functions 0x6940/0xA9E0/0x88D8, `PS3_PM_NATIVE`)
+
+- **Files:** `docker/patches/ps3recomp-lbp-pmnative.patch` adds
+  `runtime/spu/spu_pm_native.c` and `runtime/spu/spu_pm_native.h`, host tests
+  `runtime/spu/tests/test_spu_pm_native.c`,
+  `runtime/spu/tests/test_spu_pm_native_lifted.c`,
+  `runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c`,
+  `runtime/spu/tests/test_spu_pm_native_88d8_lifted.c` and
+  `tools/test_spu_pm_native.py`, and edits `runtime/spu/spu_context.h`
+  (dispatch filter declaration + `SPU_DRAIN` hook), `runtime/spu/spu_channels.c`
+  (`spu_register_function` binding hook + `spu_indirect_branch` filter),
+  `runtime/spu/spu_dispatch_mt.c`, `runtime/spu/spu_drain.c`,
+  `runtime/spu/spu_interp.c` (`spu_dispatch`), the fixed source lists of the
+  existing synthetic SPU tool tests (`tools/test_spu_{chan,fast,fmod_lift,
+  context_registries,machine_status,sdcrz,interpreter_handoff,interp_fast,
+  program_pipeline,spurs_scheduler}.py`, `runtime/spu/tests/spu_interp_selftest.c`,
+  `runtime/spu/tests/test_spu_interpreter_ilh.c`,
+  `tests/test_spu_fnms_zero_extended.c`, `tests/bench/spu/run_spu_bench.sh`) to
+  link/define the inert dispatch-filter hooks, and adds the rollback LS-write
+  allowlist entry in `tools/test_spu_ls_writers.py`. Applied last to ps3recomp (all
+  backends; merged order `... 46 -> 47 -> 50 -> 52 -> 53 -> 51`), no
+  lifter/lifted-output/build-flag change.
+- **Knobs:**
+  - `PS3_PM_NATIVE=1` — default **OFF** (unset/0 = hooks inert; the filter
+    compares a NULL target slot and returns the lifted function). Enables the
+    native overrides once the module registration binds the lifted pointer.
+  - `PS3_PM_NATIVE_VERIFY=N` — with `PS3_PM_NATIVE=1`, for the first N calls of
+    each override run the lifted function on a shadow context + 256 KB LS copy,
+    compare every GPR, pc, stop_code/status, LS and trampoline presence; on
+    mismatch restore the lifted result (GPRs/pc/LS/trampoline) into the real
+    context and disable that override permanently (`MISMATCH` + `DISABLED` log
+    lines). Clean completion logs `verify OK ... calls=N mismatches=0`.
+  Startup logs `[pmnative] PS3_PM_NATIVE=1 ...` and
+  `[pmnative] armed image=229 entry=0x06940 hash=4c2ad788828c3818 ...`; a
+  different module version/overlay logs `DISABLED ... module header or code
+  hash mismatch` and keeps using the lifted function.
+- **Overrides:** `jobmod_a091e6316980_eC798` (image 229, module header
+  signature `43ee280242cf40824350610242dc5582`):
+  - entry 0x6940, 352 code bytes 0x6940..0x6AA0, code hash `4c2ad788828c3818`;
+  - entry 0xA9E0, 320 code bytes 0xA9E0..0xAB20, code hash `2af8e50df3d0d333`
+    (16 `fa`, 4 `fm`, 8 `shufb`, sliding 64-byte block loop; its post-loop
+    synchronous `brsl 0x4528` helper is resolved through `spu_lookup` with
+    the dispatch residency order so the call bracket and `spu_drain_call` are
+    reproduced exactly);
+  - entry 0x88D8, 704 code bytes 0x88D8..0x8B98, code hash `f25ad9b57f15a10f`
+    (32 self-`shufb`, 24 `rotqbyi`, 16 `shli`, 13 `fm`, 12 `fma/fms/fnms`,
+    4 each `fa`/`fs`/`fcgt`/`selb`, 2 `cflts`/`cuflt`, 19 LS reads; loop-carried
+    r31/r32/r33/r34; post-loop synchronous `brsl 0x4EA0` helper resolved via
+    `spu_lookup`).
+  The 6940 native
+  kernel reproduces the exact loop and exit (`r16/r18/r19` 4-lane `ai`,
+  `ceqi` r76 loop, all ~63 written scratch GPRs, the two exit LS stores, tail
+  pc 0x6AD8/0x68C8/0x6AA0 via `spu_indirect_branch`). It deduplicates the 7
+  sliding A loads (lifted loads 15), precomputes both `shufb` selector plans
+  (2 pshufb + 2 OR each, bit-exact general/special selectors), and computes
+  the 15 `fs` operations per iteration with SSE `subps` while MXCSR has
+  round-toward-zero + FTZ + DAZ set (per-thread, saved/restored with compiler
+  barriers); every lane whose x86 result is `>= FLT_MAX` (SPU extended
+  exponent 255 / NaN / Inf / x86 RZ overflow clamp) goes to the exact integer
+  reference `spu__fa_lane(x, y ^ 0x80000000)`, and negative-zero results are
+  cleared to +0. A one-time circular-range alias guard falls back to the
+  faithful plain-C helper loop whenever the 5 output slots could overlap the
+  A/B read ranges (including LS wrap) so load/store ordering is preserved.
+  The plain-C fallback is also the whole kernel on non-x86 / non-SSE4.1 builds
+  (`SPU_NO_X86_FP_SIMD`). The A9E0 kernel uses the same MXCSR RZ+FTZ+DAZ
+  single-instruction method for `fa` (`addps`) and `fm` (`mulps`) with exact
+  `spu__fa_lane`/`spu__fm_lane` per-lane fallback and zero-sign clearing; its
+  loop keeps the lifted load-then-store order (no alias guard needed, all loads
+  precede the four end-of-iteration stores) and stores the complete final
+  register set on its last iteration. The 88D8 kernel precomputes one
+  self-`shufb` plan (`pshufb + OR`, 2 ops), pshufb rotate masks (`rotqbyi`),
+  SSE `shli`/`mpyi`/`fcgt`/`selb` and calls the existing vector helpers for
+  `cflts`/`cuflt`. `fma`/`fms`/`fnms` use the same RZ+FTZ+DAZ single-rounding
+  method with `_mm_fmadd_ps` under a runtime-dispatched `target("avx,fma")`
+  function (CPUID AVX/FMA + XCR0 OS check); on CPUs without FMA3 the exact
+  plain-C lifted-order fallback runs. The FMA fast path was verified bit-exact
+  against `spu__fma_lane` on 120,432,000 lane checks (0 mismatches).
+- **Code-signature guard:** resolve matches the lifted function pointer bound
+  at `spu_register_function` for one of the three (image 229, entry) pairs,
+  then verifies `memcmp(ctx->ls + 0x4000, module_sig, 16)` and the FNV-1a
+  4-chain hash over that function's LS code bytes (352 at 0x6940, 320 at
+  0xA9E0, 704 at 0x88D8). Any mismatch returns the lifted function and disables
+  that override permanently.
+- **Verification (host, measured on Ryzen 5 5500, clang 22):**
+  - Kernel/fs differential: `fs_rz` vs `spu__fa_lane` 134,745,600 lane checks
+    (exhaustive special pairs: zeros/denormals/exp255/NaN/Inf/FLT_MAX/
+    cancellation + 30M structured/random vectors): 0 mismatches.
+  - Real lifted function 0x6940 vs native: 2,000,000 random + structured
+    LS/register states (normal floats, random bits, zeros/denormals/extended
+    exp255, cancellation pairs, random/special shufb selectors, overlapping
+    aliases, LS wrap, 1-12 loop iterations): 0 mismatches on all 128 GPRs, pc,
+    LS windows, MXCSR restore and trampoline presence (also 500k states through
+    `tools/test_spu_pm_native.py` with `LBP_JOBMOD_LIFTED_DIR` set, plus
+    synthetic SSE4.1 and fallback builds: 20/20 checks PASS).
+  - A9E0 kernel/fa/fm differential: direct 164,608,000 lane checks
+    (exhaustive special pairs + 20M random/structured vectors) vs
+    `spu__fa_lane`/`spu__fm_lane`: 0 mismatches; real lifted A9E0 vs native
+    500k random+structured states (1-5 loop iterations): 0 mismatches.
+  - 88D8 kernel/fma differential: direct FMA3 `pm_fma_rz` 120,432,000 lane
+    checks (all specials, random bits, zeros/denormals/exp255/FLT_MAX,
+    near-cancellation, fma/fms/fnms) vs `spu__fma_lane`: 0 mismatches;
+    synthetic FMA-vs-fallback 20k states and real lifted 88D8 vs native 250k
+    random+structured states (1-3 loop iterations, special shufb selectors,
+    edge address windows): 0 mismatches.
+  - Microbench (lifted flags `-O2 -msse4.1 -DSPU_LS_NO_PROBES
+    -fno-strict-aliasing -fwrapv -ffp-contract=off`, min of 5 runs, reset
+    subtracted, realistic normal-float LS, repeated runs on a quiet and a
+    loaded host): 6940 (6 inner iterations/call) lifted 562-577 ns/call ->
+    native 146-169 ns/call = **3.4-3.9x**; A9E0 (64 iterations/call realistic
+    reset) lifted ~9.3 us/call -> native ~3.4 us/call = **2.3-2.7x**; 88D8
+    (33 iterations/call realistic reset) lifted ~9.0-13.8 us/call -> native
+    ~2.8-4.5 us/call = **3.1-3.3x** (all target >= 1.8x; lowest observed
+    ratio any run was 2.29x).. Non-FP 6940 remainder ~84 ns/call; the 15 fs/iter cost dropped
+    from ~70 ns/iter to ~10 ns/iter via the RZ+FTZ+DAZ `subps` fast path.
+  - Expected heavy-phase saving [G]: in the n5/v18 heavy log 6940 is 26.0%,
+    A9E0 22.9% and 88D8 16.1% of active PM time (138 PM runs/frame at
+    ~0.590 ms avg = ~81 ms work/frame at achieved concurrency ~1.7 -> ~48 ms
+    frame). Cutting them ~3.8x / ~2.5x / ~3.2x removes
+    26.0%*(1-1/3.8)=19.2%, 22.9%*(1-1/2.5)=13.7% and
+    16.1%*(1-1/3.2)=11.1% = ~44% of active PM work -> work/frame ~45 ms,
+    frame ~27 ms at unchanged concurrency (~37 fps from 21.6; the achieved
+    concurrency and the RSX ticker then become the ceilings). The older
+    0.741 ms log scales similarly (85.6 ms -> ~48 ms work/frame). Owner A/B
+    is the real measurement (knob default OFF; all three overrides active).
+- **How to disable / roll back:** leave `PS3_PM_NATIVE` unset/0 (hooks inert,
+  zero targets). Full rollback: remove the `apply_patch` line and preflight
+  entry from `docker/scripts/container/dist-win.sh`, the file/sentinel markers
+  from `docker/scripts/patchstack-lib.sh`, the patch file, this row/section;
+  the fixture list edits live in the patch itself and revert with it.
+- **Order / hashes:** runtime + host tests only, all backends; no lifter,
+  lifted-output or compile-flag change -> NOT in `PATCH_HASH` or
+  `VK_PATCH_HASH`, no relift. Applied last to ps3recomp after 47 lift86 /
+  50 rsxbind (Vulkan) / 52 vblankbeat / 53 profhot; its edits to
+  `spu_channels.c`/`spu_context.h`/`spu_drain.c`/`spu_interp.c` are small
+  hook lines generated against the merged stack (slot 51).
+- **Review round-1 fixes (B1-B4, follow-up commit):**
+  - **B1 verify race:** `spu_pm_verify_native()` now finds its entry by verify
+    thunk ignoring `disabled`; if the entry was disabled between resolve and
+    the verify call it executes the entry's lifted function (never skips the
+    guest call). Budget-exhausted / pending-interrupt / alloc-failure paths also
+    re-check `disabled` and serve lifted when disabled. Deterministic test:
+    resolve returns verify thunk, `spu_pm_native_test_disable(999,0x1234)`,
+    call thunk -> lifted ran (native 0). Test seam
+    `spu_pm_native_test_disable`; synthetic `verify` pass.
+  - **B2 helper resolution:** A9E0's 0x4528 and 88D8's 0x4EA0 helpers are
+    registered descriptors keyed by `(module 16-byte signature, address)` with
+    the same LS-header + code-hash guard as the kernels (hashes
+    0x4528/len 0x18/`5e10fb33681c0cd1`, 0x4EA0/len 0x30/`6b7753bbfe0e2797`);
+    `spu_pm_lookup_helper()` scans only these descriptors (never
+    residency/wildcards). Registration binds only image 229's own helper
+    (`spu_pm_native_on_register`); a different image's registration is ignored.
+    On any miss/mismatch the kernel wrapper runs the entry's lifted function
+    for the WHOLE call (`spu_pm_run_lifted`), never partially. Tests: synthetic
+    A9E0/88D8 helper unresolved, helper code-byte mismatch, module-header
+    mismatch -> lifted stub ran once, helper 0 times, no partial native state;
+    helper-code-hash function fixed to round-robin tail 8-byte words consistently
+    for 24/48-byte helpers; image-998 binding ignored / image-229 binds test in
+    `on` pass; real lifted harnesses include generated module header/helper bytes
+    and bind helpers via `spu_pm_native_test_add_helper`.
+  - **B3 shadow side effects:** verify shadow clears `int_enable`, `event_mask`,
+    `irq_frame`, `drain_ret_pc` before running lifted (interrupt/event handler
+    dispatch and stale host-frame resume are inert). If the real context has a
+    pending interrupt (`int_enable && (event_status & event_mask)`), the verify
+    thunk skips shadow verification for that call and runs native once (no
+    budget consumed, no double handler effects). Tests: shadow lifted sees
+    `int_enable==0` while real native sees 1 (drain probe records 0 then 1);
+    pending interrupt -> lifted shadow 0 calls, native 1 call, one drain probe
+    with `int_enable==1`, budget remains armed.
+  - **B4 CRLF:** `spu_drain.c` restored from original bytes; patch is now
+    `1 addition, 0 deletions` (single `fn = spu_pm_native_filter(ctx, fn);`
+    line, original CRLF/LF endings kept).
+  - **Merged / re-verified after `main` fa005c1 (patches 47/50/52/53):** resolved
+    union wiring/docs order `46 -> 47 -> 50 -> 52 -> 53 -> 51`; added
+    `runtime/spu/spu_pm_native.c` to main's `tools/test_fmod_lift_steady.py`
+    runtime list (it compiles spu_drain.c). Gates: patch-check PASS; ci-tests
+    **90 pass / 0 fail / 4 skip (94)**; fmod-gate-test **107 checks, 0 fail**;
+    linux-vk-patched **ctest 23/23**; tool test 20/20 with real lifted
+    differentials **2,000,000 / 500,000 / 250,000** states (6940/A9E0/88D8, 0
+    mismatches; low/high microbench **3.38x / 2.77x / 3.13x** in that run,
+    repeated 3.1-3.9x / 2.3-2.7x / 3.1-3.3x overall). Mutation tests (scratch):
+    6940 add80 80->81, shufb b3 3->2, 88D8 FMA RZ bit cleared, 88D8 selb mask
+    inverted, plus B1 disabled-check removal, B2 helper-hash check removal and
+    B3 shadow `int_enable=0` removal: **all 7 caught (rc=1)** by the committed
+    suite. Windows clang-cl `/Zs` on touched runtime/test files rc=0; bash -n
+    and py_compile OK.
+- **Evidence level:** kernel bit-exactness + 3.8-3.9x microbench measured on
+  host (not yet measured on the owner's Windows/RTX machine or in a game
+  frame; per-frame saving is an extrapolation from the logged 26% share).
+  Guard cost measured by reviewer: 14.3/12.5/25.5 ns per call for 352/320/704
+  byte function hashes plus ~2 ns header compare (we said ~10 ns; ~6-12% of
+  6940 native time).
 
 ## Windows launcher variants (`docker/dist-win/LittleBigRecomp-FAST.bat`, `LittleBigRecomp-EXPERIMENTAL.bat`)
 
