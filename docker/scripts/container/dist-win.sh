@@ -605,10 +605,10 @@ fi
 # colour-feedback snapshot release + bounded snapshot-image recycle pool in
 # libs/video/rsx_vulkan_backend.c behind PS3RECOMP_VK_SNAP_DEFER (default ON,
 # "0" restores the old synchronous quiesce-and-destroy release path) with
-# PS3RECOMP_VK_SNAP_POOL (default 8) / PS3RECOMP_VK_SNAP_RETIRE (default 32)
-# caps; optional engine reuse guard PS3RECOMP_SNAP_REUSE=1 (default OFF) in
-# rsx_draw_engine.c. Adds the lavapipe ctest vk_snap_stream and stats fields
-# ([STATS] snnew/snrec/sndef/snfw/snpool/snret, shutdown [SNAP] line).
+# PS3RECOMP_VK_SNAP_POOL (default 4), PS3RECOMP_VK_SNAP_RETIRE (default 16)
+# and PS3RECOMP_VK_SNAP_POOL_MB (default 96 MB across pool+retire) caps and
+# stale-target eviction. Adds the lavapipe ctest vk_snap_stream and stats
+# fields ([STATS] snnew/snrec/sndef/snfw/snpool/snret, shutdown [SNAP] line).
 # Runtime/test only, no lifter or lifted-output change: NOT in PATCH_HASH,
 # in VK_PATCH_HASH; no relift. Final order ... 39 -> 45 -> 43 -> 44 -> 46.
 if [ "$RSX_BACKEND" = "vulkan" ]; then

@@ -270,9 +270,12 @@ patchstack_verify_sentinels() {
              "bad_reuse=%llu:libs/video/rsx_vulkan_backend.c" \
              "[RSX vulkan][SNAP]:libs/video/rsx_vulkan_backend.c" \
              "snnew=%llu:libs/video/rsx_vulkan_backend.c" \
-             "PS3RECOMP_SNAP_REUSE:libs/video/rsx_draw_engine.c" \
-             "feedback_serial:libs/video/rsx_draw_engine.c" \
-             "eng_snap_reuse_on:libs/video/rsx_draw_engine.c" \
+             "PS3RECOMP_VK_SNAP_POOL_MB:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_SNAP_TEST_USAGE_ALT:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_key_match:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_key_full_equal:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_pool_purge_colour_target:libs/video/rsx_vulkan_backend.c" \
+             "bad_key=%llu:libs/video/rsx_vulkan_backend.c" \
              "PS3_FRAMETIME:runtime/diag/frametime.c" \
              "[FRAMETIME]:runtime/diag/frametime.c" \
              "frametime_print_total:runtime/diag/frametime.c" \

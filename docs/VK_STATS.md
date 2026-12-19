@@ -350,10 +350,12 @@ NVIDIA/RTX speedup is not measured by these tests.
 `vk_bat_quiesce` + destroy per released snapshot) defers colour-feedback
 snapshot image destruction until the submission that last used the image has
 completed, and recycles completed images through a bounded pool
-(`PS3RECOMP_VK_SNAP_POOL`, default 8; `PS3RECOMP_VK_SNAP_RETIRE`, default 32
-pending retires before a bounded back-pressure submit+wait). The optional
-engine guard `PS3RECOMP_SNAP_REUSE=1` (default OFF) skips a fresh snapshot when
-no colour write happened since the previous one.
+(`PS3RECOMP_VK_SNAP_POOL`, default 4; `PS3RECOMP_VK_SNAP_RETIRE`, default 16
+pending retires before a bounded back-pressure submit+wait;
+`PS3RECOMP_VK_SNAP_POOL_MB`, default 96 MB hard byte cap across pool+retire).
+Pool entries are keyed by format, extent, usage and render-pass/framebuffer;
+entries for a released render target (resize/HDR switch) are evicted, and
+stale entries are preferred victims when the pool is full.
 
 With `PS3RECOMP_VK_STATS=1`:
 
@@ -364,22 +366,26 @@ With `PS3RECOMP_VK_STATS=1`:
   sizes. The existing `sn=depth/colour` field is unchanged (engine callback
   counts).
 - Shutdown prints one total line
-  `[RSX vulkan][SNAP] new= recycled= deferred= forced_wait= destroyed= live=
-  pool= retire= bad_reuse= waits= defer= poolmax= retiremax=`: cumulative
-  snapshot destinations created, recycled, deferred releases, forced waits,
-  images destroyed, live snapshot image objects (must be 0 after engine
-  shutdown), remaining pool/retire entries (must be 0), the independent
-  fence-check invariant `bad_reuse` (must be 0: a recycled image must have
-  completed its retire submission), successful submit+wait count, and the
-  knob/cap values.
+  `[RSX vulkan][SNAP] new= recycled= deferred= forced_wait= destroyed=
+  evicted= live= pool= retire= poolmb= bad_reuse= bad_key= waits= defer=
+  poolmax= retiremax= poolmbmax=`: cumulative snapshot destinations created,
+  recycled, deferred releases, forced waits, images destroyed, stale pool
+  entries evicted, live snapshot image objects (must be 0 after engine
+  shutdown), remaining pool/retire entries (must be 0), pool+retire MB at
+  shutdown (0) and the configured byte cap, the independent key-verification
+  invariant `bad_key` and fence-reuse invariant `bad_reuse` (both must be 0), a
+  successful submit+wait count, and the knob/cap values.
 - A healthy deferred run shows `recycled > 0`, `deferred ==` snapshot releases,
-  `forced_wait` small (0 when snapshots per batch stay below
-  `PS3RECOMP_VK_SNAP_RETIRE`), `VK_FL_DESTROY` (`fl=` sixth field, `d`) far
-  below the old path, `bad_reuse=0`, `live=0`, `pool=retire=0`. The patch 43
+  `forced_wait` small/bounded (count/byte caps), `evicted > 0` after a target
+  resize, `VK_FL_DESTROY` (`fl=` sixth field, `d`) far below the old path,
+  `bad_reuse=bad_key=0`, `live=0`, `pool=retire=poolmb=0`. The patch 43
   `[DRAW]` line and the patch 44 `[BATCH]` line are unchanged; `cclr` release
   clears still occur (now at reap/wait time for snapshot images).
 - `vk_snap_stream` (ctest on lavapipe) runs the DEFER x FAST matrix on a
-  104-own-target-sampling-draw stream (with RT A/B/A, resize and mid-stream
-  readbacks) and asserts image equality, the invariants above, the wait/flush
-  drop and bounded `forced_wait`, plus `RETIRE=64/2`, `POOL=0` and
-  `PS3RECOMP_SNAP_REUSE=1` variants.
+  135-draw stream (RGBA8/RGBA16F colour feedback, depth R32F/RGBA8 resolve
+  destinations, display full-resolution feedback, RT A/B/A, 128->64 and
+  96->48 resizes, mid-stream readbacks) and asserts image equality, the
+  invariants above, the wait/flush drop, bounded `forced_wait`, stale
+  eviction, the byte cap, plus `RETIRE=64/2`, `POOL=0`, `POOL_MB=1` and
+  `BATCH=0` variants (test-only seam `PS3RECOMP_VK_SNAP_TEST_USAGE_ALT=1`
+  alternates a colour-copy usage bit to cover the usage key).
