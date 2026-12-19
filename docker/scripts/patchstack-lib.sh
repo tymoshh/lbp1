@@ -133,6 +133,7 @@ patchstack_verify_sentinels() {
            tools/test_frametime.py \
            tools/test_usleep_precise.py \
            tests/test_usleep_precise.c \
+           tools/test_audio_guest_miss.py \
            tools/test_vblank_beat.py \
            tools/test_profhot.py \
            runtime/spu/spu_pm_native.c \
@@ -401,6 +402,12 @@ patchstack_verify_sentinels() {
              "spu_pm_lookup_helper:runtime/spu/spu_pm_native.c" \
              "spu_pm_native_test_disable:runtime/spu/spu_pm_native.c" \
              "spu_fmod_ls_dirty(ctx, 0, SPU_LS_SIZE):runtime/spu/spu_pm_native.c" \
+             "return s_vblank_count;:libs/video/cellGcmSys.c" \
+             "hp_guest_zero:libs/audio/cellAudio.c" \
+             "slot_hash:libs/audio/cellAudio.c" \
+             "guest_zero:runtime/diag/hostprof.h" \
+             "guest_zero/s=:runtime/ppu/tests/boot_main.cpp" \
+             "guest_stale/s=:runtime/ppu/tests/boot_main.cpp" \
              "test_rsx_engine_opt.c:tools/test_rsx_engine_opt.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
