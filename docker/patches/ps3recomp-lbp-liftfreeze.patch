@@ -1,0 +1,751 @@
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 4490891..69071e7 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -204,6 +204,48 @@ static HANDLE lwm_sem(uint32_t addr)
+     }
+     return nullptr;   /* table full (raise LWM_HASH) */
+ }
++/* Stuck-lwmutex diagnostic (quiet-safe, bounded): a PPU thread that has
++ * waited >2 s on a contended lwmutex prints ONE line naming the mutex, the
++ * guest owner tid and the waiter's guest call stack (stack-scan of its own
++ * saved return addresses), then every 5 s while still stuck (max 8 lines per
++ * wait / 48 total). This is the "parked on a lock held by a thread parked on
++ * a dead SPU task" case (FMOD mixer holds two FMOD lwm's across its
++ * cellSpursEventFlagWait; a dead image-4 task leaves main parked here). */
++extern "C" { extern uint32_t g_sc_inflight[]; extern const char* g_hle_inflight[]; }
++static void lwm_log_stuck(ppu_context* ctx, uint32_t lwm, uint32_t self,
++                          unsigned long long waited_ms, unsigned long long timeout_us)
++{
++    static int _n = 0;
++    if (_n >= 48) return;
++    _n++;
++    uint32_t owner = vm_read32(lwm + LWM_OWNER);
++    const char* oin = "-";
++    if (owner && owner < 64u) {
++        if (g_sc_inflight[owner]) oin = "sys";
++        else if (g_hle_inflight[owner]) oin = g_hle_inflight[owner];
++    }
++    fprintf(stderr, "[LWM-STUCK] tid=%u self=%u lwm=0x%08X owner=%u owner-in=%s recur=%u waited_ms=%llu tmo=%lluus"
++                    " waiter-pc=0x%08X\n",
++            (unsigned)ctx->thread_id, self, lwm, owner, oin,
++            vm_read32(lwm + LWM_RECUR), waited_ms, (unsigned long long)timeout_us,
++            ppu_thread_prof_pc((unsigned)ctx->thread_id));
++    {
++        uint32_t sp = (uint32_t)ctx->gpr[1];
++        char b[1024]; int p = snprintf(b, sizeof b, "[LWM-STUCK]   waiter-bt sp=0x%08X codeptrs:", sp);
++        uint32_t prev = 0; int found = 0;
++        /* bound the scan so a garbage r1 near 4 GiB cannot wrap the loop */
++        if (sp < 0xFFFFE000u)
++        for (uint32_t o = 0; o < 0x2000u && found < 32; o += 4) {
++            uint32_t a = sp + o;
++            uint32_t v = vm_read32(a);
++            if (v >= 0x00010000u && v < 0x00900000u && v != prev) {
++                p += snprintf(b + p, sizeof b - p, " %08X", v); prev = v; found++;
++            }
++        }
++        fprintf(stderr, "%s\n", b);
++    }
++    fflush(stderr);
++}
+ /* Contention-probe window flag: 0 by default (prints stay bounded). A title's
+  * diagnostic code may set it around a suspect wait to uncap the [LWM-BLOCK]
+  * logging during that window only (park hunts: gate on state, not counts). */
+@@ -243,7 +285,33 @@ static void sys_lwmutex_lock(ppu_context* ctx)
+             long long _blk_start = lwm_trace() ? lwm_now_us() : 0;
+             DWORD ms = INFINITE;
+             if (timeout_us) { uint64_t m = (timeout_us + 999) / 1000; ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m; }
+-            DWORD wr = WaitForSingleObject(s, ms);
++            DWORD wr;
++            if (ms == INFINITE || ms > 1000) {
++                /* Long/infinite wait: poll READINESS in <=1 s chunks only so a
++                 * permanently stuck lock can print [LWM-STUCK]; wakes still
++                 * return immediately (the wait object is the semaphore) and the
++                 * timeout semantics are unchanged (ETIMEDOUT at the requested
++                 * deadline). No lock, no new thread. */
++                const long long _t0 = lwm_now_us();
++                long long _next_log = 2000, _logged = 0;
++                DWORD _rem = ms;
++                for (;;) {
++                    DWORD chunk = (ms == INFINITE || _rem > 1000) ? 1000 : _rem;
++                    wr = WaitForSingleObject(s, chunk);
++                    if (wr != WAIT_TIMEOUT) break;   /* 0 = acquired; other = stop */
++                    const long long el = (lwm_now_us() - _t0) / 1000;
++                    if (el >= _next_log && _logged < 8) {
++                        lwm_log_stuck(ctx, lwm, self, (unsigned long long)el, timeout_us);
++                        _logged++; _next_log = el + 5000;
++                    }
++                    if (ms != INFINITE) {
++                        if ((unsigned long long)el >= (unsigned long long)ms) break;
++                        _rem = ms - (DWORD)el;
++                    }
++                }
++            } else {
++                wr = WaitForSingleObject(s, ms);
++            }
+             if (wr == WAIT_TIMEOUT) {           /* honor the timeout: ETIMEDOUT, no acquire */
+                 if (lwm_trace()) fprintf(stderr, "[LWM-CONVOY] tid=%llu TIMED-OUT on lwm=0x%08X after %lldus (ETIMEDOUT, retry)\n",
+                     (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 1469ff7..37da817 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -2522,8 +2522,9 @@ static DWORD WINAPI hang_watchdog(LPVOID)
+           { t1 = a; t2 = b; explicit_at = 1; } }
+     /* The two full thread-stack dumps are ~900 lines each and suspend every
+      * host thread to read its context; that is a visible hitch during boot.
+-     * Keep them for trace level or an explicit WATCHDOG_AT; the 60 s [HANG]
+-     * dump below still runs in quiet mode. */
++     * Keep them for trace level or an explicit WATCHDOG_AT; the
++     * PS3RECOMP_HANG_SECS (default 12 s) [HANG] dump below still runs in
++     * quiet mode. */
+     if (!explicit_at && !ps3_log_verbose()) return 0;
+     char lbl[64];
+     Sleep((DWORD)t1 * 1000);
+@@ -2533,16 +2534,18 @@ static DWORD WINAPI hang_watchdog(LPVOID)
+     return 0;
+ }
+ 
++extern "C" unsigned spu_fmod_mixer_dead_pc(void);
+ /* RSX-progress hang watchdog: a title that stops flipping/presenting has hung
+  * (as opposed to crashed). If neither the guest flip count nor the present
+- * count advances for PS3RECOMP_HANG_SECS (default 60; 0 disables), print the
+- * per-thread guest stacks once so a hang is distinguishable from a crash and
+- * from a still-animating loading screen. Re-arms if activity resumes and stops
++ * count advances for PS3RECOMP_HANG_SECS (default 12 -- short enough to fire
++ * in the ~20-30 s before an owner presses Ctrl-C on a frozen window; 0
++ * disables), print the per-thread guest stacks once so a hang is
++ * distinguishable from a crash and from a still-animating loading screen. Re-arms if activity resumes and stops
+  * again. */
+ static DWORD WINAPI hang_progress_watchdog(LPVOID)
+ {
+     ps3_thread_claim("hang-prog-wd", 0);
+-    int secs = 60;
++    int secs = 12;
+     { const char* e = getenv("PS3RECOMP_HANG_SECS");
+       if (e && *e) { int v = atoi(e); if (v <= 0) return 0; secs = v; } }
+     HMODULE self = NULL;
+@@ -2573,7 +2576,8 @@ static DWORD WINAPI hang_progress_watchdog(LPVOID)
+         char hdr[256];
+         int n = snprintf(hdr, sizeof hdr,
+                 "\n[HANG] no RSX flip/present activity for %d s (uptime %llu s, "
+-                "flips=%u presents=%ld last HLE=0x%08X %s) -- dumping guest threads once\n",
++                "flips=%u presents=%ld last HLE=0x%08X %s) -- live deadlock/freeze, "
++                "not a crash; dumping guest threads once\n",
+                 secs, (unsigned long long)((now - started) / 1000ull), flips, (long)presents,
+                 g_last_hle_nid, g_last_hle_name ? g_last_hle_name : "");
+         if (n > 0) {
+@@ -2582,6 +2586,14 @@ static DWORD WINAPI hang_progress_watchdog(LPVOID)
+             fwrite(hdr, 1, len, stderr);
+             fflush(stderr);
+         }
++        { unsigned mdp = spu_fmod_mixer_dead_pc();
++          if (mdp)
++              fprintf(stderr, "[HANG] note: the FMOD mixer SPU task (image 4) ended "
++                              "earlier via a synthesised stop at LS 0x%05X while the "
++                              "FMOD plugin lift was ON; its PPU mixer/stream threads "
++                              "hold FMOD lwmutexes across cellSpursEventFlagWait, so "
++                              "main (sys_lwmutex_lock) and the WWS job pipeline hang. "
++                              "Restart with PS3_FMOD_LIFT=0.\n", mdp); }
+         char lbl[128];
+         snprintf(lbl, sizeof lbl,
+                  "no RSX flip/present for %d s (flips=%u presents=%ld)",
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index c6c515a..fee57e3 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2732,9 +2732,45 @@ void spu_indirect_branch(spu_context* ctx)
+             if ((w >> 21) == 0u) {                 /* stop / stopd */
+                 ctx->stop_code = w & 0x3FFFu;
+                 static int _n = 0;
+-                if (_n++ < 8)
+-                    fprintf(stderr, "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X\n",
+-                            ctx->image_id, ctx->stop_code, p0);
++                if (_n++ < 8) {
++                    /* A synthesised stop is an exit at an address that is NOT
++                     * a task-exit syscall: the word there only decodes as
++                     * stop/stopd (a zero word = stop 0). Record the raw word,
++                     * the link and the last 8 dispatched PCs so a next log
++                     * shows HOW the pc got here (e.g. LS 0xA74 = the planted
++                     * taskset syscallAddr 0xA70 + 4, zero in our LS: a bad
++                     * return/branch target out of lifted code). */
++                    fprintf(stderr, "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X "
++                                    "word=0x%08X lr/r0=0x%05X r3=0x%08X r4=0x%08X ls_base=0x%05X "
++                                    "syscallAddr@27C4=0x%08X\n",
++                            ctx->image_id, ctx->stop_code, p0, w,
++                            ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->gpr[3]._u32[0],
++                            ctx->gpr[4]._u32[0], ctx->ls_base,
++                            ((uint32_t)ctx->ls[0x27C4] << 24) | ((uint32_t)ctx->ls[0x27C5] << 16) |
++                            ((uint32_t)ctx->ls[0x27C6] << 8) | ctx->ls[0x27C7]);
++                    fprintf(stderr, "      last dispatched PCs (oldest first):");
++                    for (unsigned q = 0; q < 8; q++) {
++                        unsigned idx = (g_spu_pch_n + q) & 7u;
++                        if (g_spu_pch_n > q || g_spu_pch[idx])
++                            fprintf(stderr, " 0x%05X", g_spu_pch[idx]);
++                    }
++                    fprintf(stderr, "\n");
++                    { uint32_t a[2]; a[0] = p0; a[1] = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++                      for (int k = 0; k < 2; k++) {
++                          fprintf(stderr, "      LS[0x%05X]:", a[k]);
++                          for (uint32_t o = 0; o < 32 && a[k] + o + 3 < SPU_LS_SIZE; o += 4)
++                              fprintf(stderr, " %02X%02X%02X%02X",
++                                      ctx->ls[a[k]+o], ctx->ls[a[k]+o+1],
++                                      ctx->ls[a[k]+o+2], ctx->ls[a[k]+o+3]);
++                          fprintf(stderr, "\n");
++                      } }
++                    fflush(stderr);
++                }
++                /* patch 56 liftfreeze: if this is the FMOD mixer SPU task
++                 * dying while the plugin lift is on, log/remember it and
++                 * disable the lift for the rest of the run (a restarted
++                 * task then runs interpreted). */
++                spu_fmod_mixer_exit_note(ctx, p0);
+                 spu_halt(ctx);
+                 return;
+             }
+diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
+index 169b891..1e6cb34 100644
+--- a/runtime/spu/spu_fmod_lift.c
++++ b/runtime/spu/spu_fmod_lift.c
+@@ -85,6 +85,20 @@
+ FMOD_TLS int g_spu_interp_shadow_mode = 0;
+ FMOD_TLS int g_spu_interp_shadow_evt_valid = 0;
+ FMOD_TLS uint32_t g_spu_interp_shadow_evt[3];
++/* Verify reference/shadow interpreter fence (patch 56 liftfreeze; declared in
++ * spu_interp.h). Active only inside verify_entry: the interpreter pass may
++ * not execute outside [fence_lo, fence_hi) unless it reached the expected
++ * stop address, so the self-check can never run caller code (the image-4
++ * taskset syscall wrapper at LS 0xA70 is not HLE'd by the image-4 interpreter
++ * path; executing its zero word left the real context stopped at 0xA74 and
++ * killed the FMOD mixer task). */
++FMOD_TLS uint32_t g_spu_interp_fence_lo = 0;
++FMOD_TLS uint32_t g_spu_interp_fence_hi = 0;
++FMOD_TLS int g_spu_interp_fenced = 0;
++/* Set by claim_verify when the claimed slot came from PS3_FMOD_LIFT_REVERIFY:
++ * an inconclusive re-check must not refund it, or the slot would stay armed
++ * and verify (and interpret) every subsequent call forever. */
++FMOD_TLS int g_spu_claimed_reverify = 0;
+ #define FMOD_VERIFY_SHADOW_HOPS 2000000ull   /* generous trampoline/rejoin hop budget */
+ #define FMOD_LOG_CAP    96
+ #define FMOD_MFC_LOG_MAX 512
+@@ -104,6 +118,7 @@ typedef struct {
+     uint32_t   addr;         /* natural ELF address (lsa - instance base) */
+     spu_fmod_fn fn;
+     uint32_t   verify_left;  /* remaining self-check invocations */
++    uint32_t   reverify_ctr; /* periodic re-verify call counter (PS3_FMOD_LIFT_REVERIFY) */
+ } fmod_fn_entry;
+ 
+ typedef struct {
+@@ -198,6 +213,9 @@ static unsigned      s_func_count;
+ static int           s_reg_plugin = -1;
+ static unsigned      s_log_n;
+ static uint32_t      s_next_token = 1;
++/* Mixer-death safety net (patch 56 liftfreeze): see spu_fmod_mixer_exit_note. */
++static uint32_t      s_mixer_dead_pc;
++static int           s_mixer_dead;
+ 
+ /* One per-thread verify state. Two mixer threads can verify concurrently:
+  * their shadow contexts, channel/MFC shims and command logs are thread-local,
+@@ -227,6 +245,13 @@ static unsigned long long s_max_lifted;
+ static int s_confirm = 1;
+ static unsigned s_heartbeat;
+ static unsigned s_verify;
++/* PS3_FMOD_LIFT_REVERIFY=<N> (default 0/unset = OFF): after an entry's initial
++ * verify_left budget is exhausted, re-arm one self-check every N invocations.
++ * A mismatch disables the plugin and prints [FMODLIFT] MISMATCH + DUMP (the
++ * reference interpreter result stays on the real context), so a latent lifted
++ * divergence is caught on a later, not first-64, call path and falls back to
++ * the interpreter instead of corrupting the task. */
++static unsigned s_reverify_period;
+ 
+ unsigned spu_fmod_only_count(void) { return s_only_count; }
+ unsigned long long spu_fmod_max_lifted(void) { return s_max_lifted; }
+@@ -270,6 +295,11 @@ static void parse_bisect(void)
+         long n = strtol(v, 0, 0);
+         if (n > 0) s_verify = (unsigned)(n > (long)FMOD_VERIFY_MAX ? FMOD_VERIFY_MAX : n);
+     }
++    const char* rv = getenv("PS3_FMOD_LIFT_REVERIFY");
++    if (rv && *rv) {
++        long n = strtol(rv, 0, 0);
++        if (n > 0) s_reverify_period = (unsigned)(n > 1000000000L ? 1000000000L : n);
++    }
+ }
+ 
+ int spu_fmod_lift_on(void)
+@@ -460,6 +490,7 @@ void spu_fmod_register_function(uint32_t addr, spu_fmod_fn fn)
+     s_funcs[i].addr = addr;
+     s_funcs[i].fn = fn;
+     s_funcs[i].verify_left = s_verify;
++    s_funcs[i].reverify_ctr = 0;
+     p->fn_count++;
+     spu_lifted_bump();
+ }
+@@ -1710,8 +1741,31 @@ static int claim_verify(fmod_fn_entry* fe)
+     unsigned v = __atomic_load_n(&fe->verify_left, __ATOMIC_RELAXED);
+     while (v > 0) {
+         if (__atomic_compare_exchange_n(&fe->verify_left, &v, v - 1u, 0,
+-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++            g_spu_claimed_reverify = 0;
+             return 1;
++        }
++    }
++    /* Periodic re-verification (PS3_FMOD_LIFT_REVERIFY=N, default OFF): after
++     * the first-N budget is spent, re-arm ONE slot on every Nth call of this
++     * entry so a later-path divergence is caught. An inconclusive re-check
++     * does NOT refund its slot (g_spu_claimed_reverify), otherwise the slot
++     * would stay armed and verify every subsequent call forever -- the knob
++     * is opt-in for the next owner run (N=1024..8192), not a default. */
++    if (s_reverify_period) {
++        uint32_t c = __atomic_add_fetch(&fe->reverify_ctr, 1u, __ATOMIC_RELAXED);
++        if (c % s_reverify_period == 0) {
++            unsigned expect = 0;
++            if (__atomic_compare_exchange_n(&fe->verify_left, &expect, 1u, 0,
++                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++                expect = 1;
++                if (__atomic_compare_exchange_n(&fe->verify_left, &expect, 0u, 0,
++                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++                    g_spu_claimed_reverify = 1;
++                    return 1;
++                }
++            }
++        }
+     }
+     return 0;
+ }
+@@ -1735,6 +1789,10 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+     uint32_t pre_pc = ctx->pc, pre_ls_base = ctx->ls_base;
+     memcpy(pre_gpr, ctx->gpr, sizeof pre_gpr);
+     if (s_vrun) return 0;              /* nested verify on this thread: fall back */
++    /* The verified plugin's executable segment: the interpreter passes below
++     * are fenced to this range (patch 56 liftfreeze). */
++    const uint32_t fence_lo = (h->base + p->code_va) & SPU_LS_MASK;
++    const uint32_t fence_hi = fence_lo + p->code_size;
+ 
+     void* block = malloc(sizeof(spu_context) + sizeof(fmod_verify_run));
+     if (!block) {
+@@ -1784,15 +1842,60 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+     uint32_t prev_ev[3] = { g_spu_interp_shadow_evt[0], g_spu_interp_shadow_evt[1],
+                             g_spu_interp_shadow_evt[2] };
+     g_spu_interp_shadow_mode = 2;
++    g_spu_interp_fence_lo = fence_lo;
++    g_spu_interp_fence_hi = fence_hi;
++    g_spu_interp_fenced = 0;
+     int exceeded = 0;
+     (void)spu_interp_run_until_budget(ctx, lsa, stop, FMOD_VERIFY_STEP_BUDGET, 1,
+                                       &exceeded);
++    int ref_fenced = g_spu_interp_fenced;
++    g_spu_interp_fenced = 0;
++    if (ref_fenced) {
++        /* patch 56 liftfreeze: the reference interpreter ran the plugin call
++         * out of its executable segment without reaching `stop` (the stop
++         * address was not this call's return). The fence stopped it BEFORE
++         * any caller/other code executed, so the real context now holds the
++         * complete interpreted result of the call at its real return address:
++         * keep it, skip the shadow compare, do not refund the slot (a
++         * refunded slot would retry the same un-verifiable call forever).
++         * This is the defence-in-depth path; spu_fmod_dispatch normally skips
++         * verification when the stop is an inner plugin address. */
++        g_spu_interp_fence_lo = 0;
++        g_spu_interp_fence_hi = 0;
++        g_spu_claimed_reverify = 0;
++        run->mode = 0;
++        s_vrun = 0;
++        __atomic_sub_fetch(&g_spu_fmod_verify_active, 1, __ATOMIC_RELAXED);
++        g_spu_interp_shadow_mode = prev_shadow_mode;
++        g_spu_interp_shadow_evt_valid = prev_ev_valid;
++        g_spu_interp_shadow_evt[0] = prev_ev[0];
++        g_spu_interp_shadow_evt[1] = prev_ev[1];
++        g_spu_interp_shadow_evt[2] = prev_ev[2];
++        { static unsigned _logged;
++          if (fmod_log_allow() && __atomic_fetch_add(&_logged, 1u, __ATOMIC_RELAXED) < 8) {
++              fprintf(stderr, "[FMODLIFT] verify fence image=%d entry=0x%05X "
++                      "stop=0x%05X left plugin segment [0x%05X,0x%05X) pc=0x%05X: "
++                      "kept interpreted result (inconclusive)\n",
++                      p->image_id, lsa, stop, fence_lo, fence_hi,
++                      (uint32_t)ctx->pc & SPU_LS_MASK);
++              fflush(stderr);
++          } }
++        __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_last_interp_pc, lsa, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_last_interp_img, p->image_id, __ATOMIC_RELAXED);
++        free(block);
++        print_window();
++        return 1;
++    }
+     if (exceeded) {
+         /* Reference interpreter ran out of budget mid-entry. Finish it from
+          * the stopped pc with the same reference-verify quiet mode (never
+          * restore/replay, so no duplicate PUTs), keep the plugin enabled and
+          * treat the call as an inconclusive verification: skip the compare,
+          * refund the verify budget slot, keep the interpreter result. */
++        g_spu_interp_fence_lo = 0;
++        g_spu_interp_fence_hi = 0;
++        g_spu_interp_fenced = 0;
+         run->mode = 0;
+         s_vrun = 0;
+         __atomic_sub_fetch(&g_spu_fmod_verify_active, 1, __ATOMIC_RELAXED);
+@@ -1804,7 +1907,11 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+         g_spu_interp_shadow_evt[0] = prev_ev[0];
+         g_spu_interp_shadow_evt[1] = prev_ev[1];
+         g_spu_interp_shadow_evt[2] = prev_ev[2];
+-        __atomic_fetch_add(&fe->verify_left, 1u, __ATOMIC_RELAXED);
++        /* A periodic-reverify slot must not stay armed after an inconclusive
++         * re-check (it would verify every subsequent call forever). */
++        if (!g_spu_claimed_reverify)
++            __atomic_fetch_add(&fe->verify_left, 1u, __ATOMIC_RELAXED);
++        g_spu_claimed_reverify = 0;
+         __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
+         __atomic_store_n(&s_last_interp_pc, lsa, __ATOMIC_RELAXED);
+         __atomic_store_n(&s_last_interp_img, p->image_id, __ATOMIC_RELAXED);
+@@ -1844,8 +1951,15 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+     shadow->status = SPU_STATUS_RUNNING;
+     void (*saved_tramp)(spu_context*) = g_spu_trampoline_fn;
+     g_spu_trampoline_fn = 0;
++    g_spu_interp_fence_lo = fence_lo;
++    g_spu_interp_fence_hi = fence_hi;
++    g_spu_interp_fenced = 0;
+     h->fn(shadow);
+     spu_fmod_shadow_drain(shadow, stop);
++    int sh_fenced = g_spu_interp_fenced;
++    g_spu_interp_fenced = 0;
++    g_spu_interp_fence_lo = 0;
++    g_spu_interp_fence_hi = 0;
+     g_spu_trampoline_fn = saved_tramp;
+     g_spu_interp_shadow_mode = prev_shadow_mode;
+     g_spu_interp_shadow_evt_valid = prev_ev_valid;
+@@ -1853,16 +1967,20 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+     g_spu_interp_shadow_evt[1] = prev_ev[1];
+     g_spu_interp_shadow_evt[2] = prev_ev[2];
+     int inconclusive = run->shadow_inconclusive || run->replay_ovf ||
+-                       run->replay_unavailable || run->ch_ovf || run->evw_ovf;
++                       run->replay_unavailable || run->ch_ovf || run->evw_ovf ||
++                       sh_fenced;
+     run->mode = 0;
+     s_vrun = 0;
+     __atomic_sub_fetch(&g_spu_fmod_verify_active, 1, __ATOMIC_RELAXED);
+ 
+     if (inconclusive) {
+-        /* Budget exhausted while running the shadow: NOT a mismatch. Skip
+-         * verification of this call, refund the verify budget slot and keep
+-         * the reference interpreter result on the real context. */
+-        __atomic_fetch_add(&fe->verify_left, 1u, __ATOMIC_RELAXED);
++        /* Budget exhausted (or the shadow left the plugin segment) while
++         * running the shadow: NOT a mismatch. Skip verification of this call,
++         * refund the verify budget slot (not a re-verify slot) and keep the
++         * reference interpreter result on the real context. */
++        if (!g_spu_claimed_reverify)
++            __atomic_fetch_add(&fe->verify_left, 1u, __ATOMIC_RELAXED);
++        g_spu_claimed_reverify = 0;
+         __atomic_fetch_add(&s_interp, 1ull, __ATOMIC_RELAXED);
+         __atomic_store_n(&s_last_interp_pc, lsa, __ATOMIC_RELAXED);
+         __atomic_store_n(&s_last_interp_img, p->image_id, __ATOMIC_RELAXED);
+@@ -1870,6 +1988,7 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+         print_window();
+         return 1;
+     }
++    g_spu_claimed_reverify = 0;
+ 
+     int bad_reg = -1, bad_ls = -1;
+     for (int r = 0; r < 128; r++) {
+@@ -2059,9 +2178,26 @@ int spu_fmod_dispatch(spu_context* ctx, uint32_t lsa, spu_fmod_fn* fn_out)
+     if (spu_fmod_cap_hit()) return 0;
+ 
+     fmod_fn_entry* fe = &s_funcs[h.fn_index];
+-    if (s_verify && claim_verify(fe)) {
+-        if (verify_entry(ctx, &h, lsa)) return 2;
+-        return 0;                      /* disabled + real context untouched */
++    if (s_verify) {
++        /* patch 56 liftfreeze: verify_entry's reference interpreter stops at
++         * the caller return address (gpr[0] at entry, `stop`). A plugin's
++         * own computed jump (`bi $rX` switch table) can be dispatched while
++         * gpr[0] still holds the return address of an inner helper call
++         * inside this plugin's executable segment. Using that as stop lets
++         * the no-rejoin reference pass run past the plugin's real return into
++         * caller code and execute the image-4 taskset syscall wrapper at
++         * LS 0xA70 with the interpreter (which does not HLE it for image 4):
++         * the zero word there is decoded as `stop 0`, leaving the real
++         * context stopped at pc=0xA74 -> mixer task death. Inner-link entries
++         * are not verifiable this way (and the outer entry's check already
++         * covers the call): skip the self-check rather than run it. */
++        uint32_t stop = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
++        uint32_t cs = h.base + p->code_va;
++        int inner = (stop >= cs && (uint32_t)(stop - cs) < p->code_size);
++        if (!inner && claim_verify(fe)) {
++            if (verify_entry(ctx, &h, lsa)) return 2;
++            return 0;                  /* disabled + real context untouched */
++        }
+     }
+     ctx->ls_base = h.base;
+     if (fn_out) *fn_out = h.fn;
+@@ -2284,6 +2420,48 @@ void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
+     fmod_invalidate_range((spu_context*)ctx, lsa, size);
+ }
+ 
++/* ---- mixer-death safety net + lift disable (patch 56 liftfreeze) -------- */
++
++void spu_fmod_lift_disable_all(const char* reason)
++{
++    int any = 0;
++    for (unsigned i = 0; i < s_plugin_count; i++) {
++        if (!s_plugins[i].registered) continue;
++        if (!__atomic_exchange_n(&s_plugins[i].disabled, 1, __ATOMIC_RELAXED)) any = 1;
++    }
++    if (!any) return;
++    spu_lifted_bump();
++    if (reason && *reason) {
++        fprintf(stderr, "[FMODLIFT] WARNING: %s -- disabled every lifted FMOD "
++                        "plugin for the rest of this run (remaining calls run "
++                        "interpreted)\n", reason);
++        fflush(stderr);
++    }
++}
++
++void spu_fmod_mixer_exit_note(spu_context* ctx, uint32_t ls_pc)
++{
++    if (!ctx || ctx->image_id != 4) return;
++    if (!g_spu_fmod_armed || !spu_fmod_lift_on()) return;
++    ls_pc &= SPU_LS_MASK;
++    if (s_mixer_dead) return;
++    s_mixer_dead = 1;
++    s_mixer_dead_pc = ls_pc;
++    if (fmod_log_allow()) {
++        fprintf(stderr, "[FMODLIFT] SAFETY: FMOD mixer SPU task (image 4) ended via "
++                        "a synthesised stop at LS 0x%05X with the plugin lift ON -- "
++                        "this is the lift-corruption exit signature; a restarted "
++                        "mixer task will run interpreted\n", ls_pc);
++        fflush(stderr);
++    }
++    spu_fmod_lift_disable_all("FMOD mixer task exited unexpectedly (synthesised stop)");
++}
++
++uint32_t spu_fmod_mixer_dead_pc(void)
++{
++    return __atomic_load_n(&s_mixer_dead, __ATOMIC_RELAXED) ? s_mixer_dead_pc : 0;
++}
++
+ /* ---- test accessors ----------------------------------------------------- */
+ 
+ int spu_fmod_plugin_disabled(int image_id)
+diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
+index 945b9a3..c45d1b2 100644
+--- a/runtime/spu/spu_fmod_lift.h
++++ b/runtime/spu/spu_fmod_lift.h
+@@ -176,6 +176,16 @@ void spu_fmod_verify_note_event_wrch(spu_context* ctx, uint32_t channel, uint32_
+  * (or with VERIFY=0). Generated plugin TUs call this instead of printing. */
+ void spu_fmod_halt_assert(spu_context* ctx, uint32_t ls_pc, const char* mnemonic);
+ 
++/* Mixer-death safety net (patch 56 liftfreeze). A synthesised stop ending
++ * image 4 (the FMOD mixer SPU task) while the plugin lift is active is the
++ * failure signature of a lifted plugin call corrupting the task: remember the
++ * stop pc for the hang watchdog, say so loudly, and permanently disable every
++ * lifted plugin for the rest of the process so a restarted mixer task runs
++ * interpreted. Idempotent; inert when the lift is off or image != 4. */
++void spu_fmod_mixer_exit_note(spu_context* ctx, uint32_t ls_pc);
++uint32_t spu_fmod_mixer_dead_pc(void);
++void spu_fmod_lift_disable_all(const char* reason);
++
+ /* Test accessors (tools/fmod_gate_test.c and tools/test_spu_fmod_lift.py). */
+ int spu_fmod_plugin_disabled(int image_id);
+ unsigned long long spu_fmod_counter(int which); /* 0 lifted,1 interp,2 mismatch,3 verified */
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index 475dd6f..22686e6 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -978,10 +978,20 @@ static uint32_t spu_interp_run_fast_budget(spu_context* ctx, uint32_t start_lsa,
+         if (__builtin_expect(pc == 0xA70u, 0)) {
+             uint32_t sc = ((uint32_t)ls[0x27C4]<<24)|((uint32_t)ls[0x27C5]<<16)
+                         | ((uint32_t)ls[0x27C6]<<8) | ls[0x27C7];
+-            if (ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
++            /* Match spu_indirect_branch's standalone gate (patch 56 liftfreeze):
++             * a non-policy context with no lifted function at 0xA70 also HLEs
++             * the task syscall here. The lifted dispatcher already does exactly
++             * this for the mixer tasks (image 4); the interpreter executing the
++             * zero word at 0xA70 as `stop 0` instead was the escape mechanism
++             * that killed the FMOD task. */
++            int standalone = !ctx->policy_mode && sc == 0xA70u &&
++                             spu_lifted_lookup(ctx, 0xA70u) == NULL;
++            if (ctx->image_id == 22 || standalone ||
++                (ctx->policy_mode && sc == 0xA70u)) {
+                 if (g_spu_interp_shadow_mode != 1) {   /* shadow: no HLE/global side effects */
+                     extern void spu_spurs_taskset_syscall(spu_context*);
+-                    int _save = ctx->image_id; ctx->image_id = 22;
++                    int _save = ctx->image_id;
++                    if (!standalone) ctx->image_id = 22; /* legacy CRI/policy convention */
+                     ctx->pc = pc;
+                     spu_spurs_taskset_syscall(ctx);
+                     ctx->image_id = _save;
+@@ -1015,7 +1025,19 @@ static uint32_t spu_interp_run_fast_budget(spu_context* ctx, uint32_t start_lsa,
+         int _rejoin = 0;
+         if (stop_lsa && pc == stop_lsa && (no_rejoin || ctx->image_id >= 0)) {
+             _rejoin = 1;
+-        } else if (!no_rejoin && ctx->image_id >= 0) {
++        } else if (__builtin_expect(no_rejoin != 0, 0)) {
++            /* Self-check reference pass fence (patch 56 liftfreeze): never
++             * execute outside the verified plugin's executable segment (the
++             * stop address is the only legitimate exit). Checked only on the
++             * no_rejoin paths, so normal interpretation has no extra work. */
++            if (__builtin_expect(g_spu_interp_fence_hi != 0 &&
++                (pc < g_spu_interp_fence_lo || pc >= g_spu_interp_fence_hi), 0)) {
++                g_spu_interp_fenced = 1;
++                ctx->pc = pc;
++                if (!g_spu_interp_shadow_mode) g_spu_interp_last_pc = pc;
++                return 0;
++            }
++        } else if (ctx->image_id >= 0) {
+             if (__builtin_expect(!neg_on, 0)) {
+                 if (__builtin_expect(spu_lifted_lookup(ctx, pc) != NULL, 0)) _rejoin = 1;
+             } else {
+@@ -1431,10 +1453,16 @@ static uint32_t spu_interp_run_legacy_budget(spu_context* ctx, uint32_t start_ls
+         if (ctx->pc == 0xA70u) {
+             uint32_t sc = ((uint32_t)ctx->ls[0x27C4]<<24)|((uint32_t)ctx->ls[0x27C5]<<16)
+                         | ((uint32_t)ctx->ls[0x27C6]<<8) | ctx->ls[0x27C7];
+-            if (ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
++            /* Standalone gate: same contract as spu_indirect_branch and the
++             * fast loop above (patch 56 liftfreeze). */
++            int standalone = !ctx->policy_mode && sc == 0xA70u &&
++                             spu_lifted_lookup(ctx, 0xA70u) == NULL;
++            if (ctx->image_id == 22 || standalone ||
++                (ctx->policy_mode && sc == 0xA70u)) {
+                 if (g_spu_interp_shadow_mode != 1) {   /* shadow: no HLE/global side effects */
+                     extern void spu_spurs_taskset_syscall(spu_context*);
+-                    int _save = ctx->image_id; ctx->image_id = 22;
++                    int _save = ctx->image_id;
++                    if (!standalone) ctx->image_id = 22; /* legacy CRI/policy convention */
+                     spu_spurs_taskset_syscall(ctx);
+                     ctx->image_id = _save;
+                     ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;   /* resume at link r0 */
+@@ -1447,8 +1475,22 @@ static uint32_t spu_interp_run_legacy_budget(spu_context* ctx, uint32_t start_ls
+          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
+          * another image's functions that happen to share an LS address. */
+         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
+-        if ((stop_lsa && ctx->pc == stop_lsa && (no_rejoin || ctx->image_id >= 0)) ||
+-            (!no_rejoin && ctx->image_id >= 0 && spu_lifted_lookup(ctx, ctx->pc))) {
++        int _rj = 0;
++        if (stop_lsa && ctx->pc == stop_lsa && (no_rejoin || ctx->image_id >= 0)) {
++            _rj = 1;
++        } else if (__builtin_expect(no_rejoin != 0, 0)) {
++            /* Self-check reference pass fence (patch 56 liftfreeze): same
++             * contract as the fast loop above. */
++            if (__builtin_expect(g_spu_interp_fence_hi != 0 &&
++                (ctx->pc < g_spu_interp_fence_lo || ctx->pc >= g_spu_interp_fence_hi), 0)) {
++                g_spu_interp_fenced = 1;
++                if (!_shadow) g_spu_interp_last_pc = ctx->pc;
++                return ctx->pc;
++            }
++        } else if (ctx->image_id >= 0 && spu_lifted_lookup(ctx, ctx->pc)) {
++            _rj = 1;
++        }
++        if (_rj) {
+             if (!_shadow) {
+                 g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc;
+                 if (spu_job_prof_enabled()) spu_job_prof_interp_steps(ctx->image_id, steps);
+diff --git a/runtime/spu/spu_interp.h b/runtime/spu/spu_interp.h
+index 4a5f46d..57a928a 100644
+--- a/runtime/spu/spu_interp.h
++++ b/runtime/spu/spu_interp.h
+@@ -61,6 +61,17 @@ uint32_t spu_interp_run_until_budget(spu_context* ctx, uint32_t start_lsa, uint3
+ extern SPU_THREAD_LOCAL int g_spu_interp_shadow_mode;
+ extern SPU_THREAD_LOCAL int g_spu_interp_shadow_evt_valid;
+ extern SPU_THREAD_LOCAL uint32_t g_spu_interp_shadow_evt[3];
++/* Verify reference/shadow fence (patch 56 liftfreeze; defined in
++ * spu_fmod_lift.c, same TLS-owning TU as the shadow mode above): when hi is
++ * non-zero, a no_rejoin=1 interpreter pass stops as soon as pc leaves
++ * [lo, hi) (the verified plugin's executable segment) without reaching
++ * stop_lsa, sets g_spu_interp_fenced and returns. Keeps the self-check from
++ * ever running caller code (image 4's taskset syscall wrapper at LS 0xA70 is
++ * not HLE'd by the image-4 interpreter path; executing its zero word used to
++ * leave the real context stopped at 0xA74 and kill the mixer task). */
++extern SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_lo;
++extern SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_hi;
++extern SPU_THREAD_LOCAL int g_spu_interp_fenced;
+ /* Test oracle: hash of the global call-trace ring + write index. */
+ uint64_t spu_interp_trace_state(void);
+ 
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index d31593a..dc34315 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -812,7 +812,11 @@ static void spu_async_run(spu_async_job* j)
+                   if (f) { fwrite(ls, 1, SPU_LS_SIZE, f); fclose(f);
+                       fprintf(stderr, "[spu_workload] wrote local store -> %s\n", path); } } }
+             fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
+-                    "(job ran to completion, did not loop)\n", j->image_id, rc);
++                    "(job ran to completion, did not loop) taskset=0x%08X task=%u%s\n",
++                    j->image_id, rc, j->taskset_ea, j->taskid,
++                    j->taskset_ea ? " -- WARNING: taskset task ended (persistent SPU "
++                                    "worker died; PPU event-flag/lwmutex waiters may hang)" : "");
++            fflush(stderr);
+             spu_serial_release();
+             if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
+         }
+diff --git a/runtime/spu/tests/spu_interp_diff_test.c b/runtime/spu/tests/spu_interp_diff_test.c
+index ee4c9cd..3458ba1 100644
+--- a/runtime/spu/tests/spu_interp_diff_test.c
++++ b/runtime/spu/tests/spu_interp_diff_test.c
+@@ -56,6 +56,9 @@ int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_mode = 0;
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_evt_valid = 0;
+ SPU_THREAD_LOCAL uint32_t g_spu_interp_shadow_evt[3];
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_lo = 0;
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_hi = 0;
++SPU_THREAD_LOCAL int g_spu_interp_fenced = 0;
+ /* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert range guard). */
+ unsigned long long g_spu_fmod_ls_range;
+ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }
+diff --git a/runtime/spu/tests/spu_interp_selftest.c b/runtime/spu/tests/spu_interp_selftest.c
+index 9a4be14..bf0a74b 100644
+--- a/runtime/spu/tests/spu_interp_selftest.c
++++ b/runtime/spu/tests/spu_interp_selftest.c
+@@ -23,6 +23,9 @@ int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_mode = 0;
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_evt_valid = 0;
+ SPU_THREAD_LOCAL uint32_t g_spu_interp_shadow_evt[3];
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_lo = 0;
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_hi = 0;
++SPU_THREAD_LOCAL int g_spu_interp_fenced = 0;
+ /* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert range guard). */
+ unsigned long long g_spu_fmod_ls_range;
+ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }
+diff --git a/runtime/spu/tests/test_spu_interpreter_ilh.c b/runtime/spu/tests/test_spu_interpreter_ilh.c
+index 02ed9fc..b0c0366 100644
+--- a/runtime/spu/tests/test_spu_interpreter_ilh.c
++++ b/runtime/spu/tests/test_spu_interpreter_ilh.c
+@@ -15,6 +15,9 @@ int g_spu_ls_watch_n, g_spu_ls_probe, g_wws_read_probe, g_wws_code_probe, g_spu_
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_mode = 0;
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_evt_valid = 0;
+ SPU_THREAD_LOCAL uint32_t g_spu_interp_shadow_evt[3];
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_lo = 0;
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_hi = 0;
++SPU_THREAD_LOCAL int g_spu_interp_fenced = 0;
+ /* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert range guard). */
+ unsigned long long g_spu_fmod_ls_range;
+ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }
+diff --git a/tests/test_spu_fnms_zero_extended.c b/tests/test_spu_fnms_zero_extended.c
+index deaca28..d6827a2 100644
+--- a/tests/test_spu_fnms_zero_extended.c
++++ b/tests/test_spu_fnms_zero_extended.c
+@@ -10,6 +10,9 @@ int g_spu_ls_watch_n,g_spu_ls_probe,g_wws_read_probe,g_wws_code_probe,g_spu_smc_
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_mode = 0;
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_evt_valid = 0;
+ SPU_THREAD_LOCAL uint32_t g_spu_interp_shadow_evt[3];
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_lo = 0;
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_hi = 0;
++SPU_THREAD_LOCAL int g_spu_interp_fenced = 0;
+ /* ps3recomp-lbp-fmodlift2.patch: spu_ls_write128 hook (inert range guard). */
+ unsigned long long g_spu_fmod_ls_range;
+ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }
+diff --git a/tools/test_spu_interp_fast.py b/tools/test_spu_interp_fast.py
+index 497c0e1..2b93192 100644
+--- a/tools/test_spu_interp_fast.py
++++ b/tools/test_spu_interp_fast.py
+@@ -396,6 +396,9 @@ int g_spu_ls_watch_n = -1;
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_mode = 0;
+ SPU_THREAD_LOCAL int g_spu_interp_shadow_evt_valid = 0;
+ SPU_THREAD_LOCAL uint32_t g_spu_interp_shadow_evt[3];
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_lo = 0;
++SPU_THREAD_LOCAL uint32_t g_spu_interp_fence_hi = 0;
++SPU_THREAD_LOCAL int g_spu_interp_fenced = 0;
+ /* patch 34 fmodlift2: spu_ls_write128 calls the gated plugin LS-store hook. */
+ unsigned long long g_spu_fmod_ls_range;
+ int spu_fmod_shadow_ctx(const spu_context* c) { (void)c; return 0; }

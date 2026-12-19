@@ -177,7 +177,7 @@ to `quiet` in this runtime; developers who want a direct redirected log use
 
 - `WATCHDOG_AT=a,b` still forces the two thread-stack sample dumps at the given
   seconds even in quiet mode.
-- `PS3RECOMP_HANG_SECS` (default 60, 0 disables) controls the `[HANG]` dump;
+- `PS3RECOMP_HANG_SECS` (default 12, 0 disables) controls the `[HANG]` dump;
   the `[HANG]` header and dump always print (stderr) regardless of log level.
 - `PS3RECOMP_CRASH_TEST=1` self-test hook still fires the `[CRASH]` path. The
   raw `[CRASH]` header is written first, then buffered stdout is flushed with

@@ -37,7 +37,7 @@ RPCS3 oracle reaches at `0:02:13`.
 `func_XXXXXXXX+off`, host + guest thread id/name, last HLE breadcrumb, guest
 registers, host backtrace, `dbghelp` `MiniDumpWriteDump` to `crash\`, stdout/
 stderr flush) and an RSX-progress hang watchdog (`PS3RECOMP_HANG_SECS`, default
-60 s) which prints per-thread guest stacks once using the `PS3_DEBUG threads`
+12 s) which prints per-thread guest stacks once using the `PS3_DEBUG threads`
 path.  It fired in the post-fix Wine run when RSX activity later stopped,
 proving it distinguishes a hang from a crash.
 
@@ -303,7 +303,7 @@ Files: `runtime/ppu/tests/boot_main.cpp`, `runtime/ppu/ppu_loader.cpp`,
 - Hang watchdog (`hang_progress_watchdog`): monitors both
   `cellGcm_flip_request_count()` and a new total-present counter
   (`g_any_present`, incremented in `rsx_present_frame` and the pre-first-flip
-  backend present path); `PS3RECOMP_HANG_SECS` (default 60, 0 disables)
+  backend present path); `PS3RECOMP_HANG_SECS` (default 12, 0 disables)
   prints one `[HANG]` header and calls the existing `dump_threads` (with a
   `HANG` tag, and `ppu_report_guest_lrs_tag` now appends guest thread names),
   then re-arms if activity resumes.  It is separate from the two fixed
@@ -457,7 +457,7 @@ docker run --rm --user 1000:1000 --security-opt label=disable \
 # Crash self-test:
 #   add -e PS3RECOMP_CRASH_TEST=1; look for [CRASH] and run/g/crash/*.dmp
 # Hang watchdog knobs:
-#   PS3RECOMP_HANG_SECS=0 disables; default 60
+#   PS3RECOMP_HANG_SECS=0 disables; default 12
 #   PS3RECOMP_MINIDUMP=0 disables dump; =<dir> redirects; =<file>.dmp exact
 ```
 

@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-liftfreeze.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -691,6 +691,26 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmnative.patch"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-snaprel2.patch"
 fi
+# SLOT 56 (all backends, applied after 49; pending 54 adpcm / 55 pmnfix sit
+# before it once merged):
+# ps3recomp-lbp-liftfreeze -- root-cause fix for the FMOD mixer task death
+# ("[spu] img=4 exit: synthesised stop 0x0000 at LS 0x00A74" -> PPU FMOD mixer
+# lwmutex deadlock) with the plugin lift ON: the self-check reference
+# interpreter used gpr[0] as stop, but a computed jump (bi $rX switch table)
+# inside a plugin can run with gpr[0] = an inner helper return address inside
+# the plugin segment; the no-rejoin reference pass then ran past the plugin's
+# real return into caller code and executed the image-4 taskset syscall
+# wrapper at LS 0xA70 (the interpreter does not HLE it for image 4) whose zero
+# word decoded as `stop 0`, leaving the real context STOPPED at pc=0xA74.
+# Fix: skip self-check for inner-stop entries + fence reference/shadow
+# interpreter passes to the plugin executable segment. Also adds the hang
+# monitoring diagnostics ([LWM-STUCK], PS3RECOMP_HANG_SECS default 12,
+# synthesised-stop PC/word/LS dump, async RETURNED taskset warning), the
+# opt-in PS3_FMOD_LIFT_REVERIFY=N periodic re-check (with no-refund on
+# inconclusive re-checks), and the mixer-death safety net (loud log + disable
+# the lift for the rest of the run + [HANG] note). Runtime/test only, not in
+# PATCH_HASH or VK_PATCH_HASH, no relift. See docs/PATCH_STACK.md.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-liftfreeze.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \
