@@ -161,7 +161,7 @@ if [ -z "$ctest_total" ] || [ -z "$ctest_failed" ]; then
 fi
 ctest_passed=$((ctest_total - ctest_failed))
 # The existing Vulkan host tests must be among the tests that ran.
-for t in shader_cache rsx_bisect vk_batch_stream vk_batch_stress vk_snap_stream vk_host_depthsnap vk_host_colorsnap; do
+for t in shader_cache rsx_bisect vk_batch_stream vk_batch_stress vk_snap_stream vk_rsxbind vk_host_depthsnap vk_host_colorsnap; do
   if ! grep -qE "(Test #[0-9]+: $t|Start +[0-9]+: $t)" "$OUT/ctest.log"; then
     summary_fail ctest "expected test '$t' did not run (see $OUT/ctest.log)"
   fi

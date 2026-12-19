@@ -122,6 +122,9 @@ patchstack_verify_sentinels() {
            libs/video/tests/test_vk_batch_stream.c \
            libs/video/tests/test_vk_batch_stress.c \
            libs/video/tests/test_vk_snap_stream.c \
+           libs/video/tests/test_rsx_engine_opt.c \
+           libs/video/tests/test_vk_rsxbind.c \
+           tools/test_rsx_engine_opt.py \
            runtime/diag/frametime.c \
            runtime/diag/frametime.h \
            tools/test_frametime.py \
@@ -309,7 +312,24 @@ patchstack_verify_sentinels() {
              "PS3_USLEEP_PRECISE:runtime/syscalls/sys_timer.c" \
              "sleep_precise_timer:runtime/syscalls/sys_timer.c" \
              "sleep_precise_posix:runtime/syscalls/sys_timer.c" \
-             "o1000p99:runtime/syscalls/sys_timer.c"; do
+             "o1000p99:runtime/syscalls/sys_timer.c" \
+             "PS3RECOMP_RSX_DEPTH_GPU:libs/video/rsx_draw_engine.c" \
+             "PS3RECOMP_RSX_MEMO:libs/video/rsx_draw_engine.c" \
+             "eng_bind_replay:libs/video/rsx_draw_engine.c" \
+             "eng_pipeline_lookup:libs/video/rsx_draw_engine.c" \
+             "eng_tex_table_insert:libs/video/rsx_draw_engine.c" \
+             "depth_argb_taken:libs/video/rsx_draw_engine.c" \
+             "depth_rej_size:libs/video/rsx_draw_engine.c" \
+             "depth_rej_current:libs/video/rsx_draw_engine.c" \
+             "eng_bind_key:libs/video/rsx_draw_engine.c" \
+             "dargb=%llu:libs/video/rsx_vulkan_backend.c" \
+             "rejoth=%llu:libs/video/rsx_vulkan_backend.c" \
+             "mhit=%llu:libs/video/rsx_vulkan_backend.c" \
+             "test_vk_rsxbind:CMakeLists.txt" \
+             "vk_rsxbind:CMakeLists.txt" \
+             "rsxbind engine checks=%u failures=%u:libs/video/tests/test_rsx_engine_opt.c" \
+             "vk_rsxbind display=%016llx:libs/video/tests/test_vk_rsxbind.c" \
+             "test_rsx_engine_opt.c:tools/test_rsx_engine_opt.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
