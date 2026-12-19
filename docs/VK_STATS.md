@@ -343,3 +343,43 @@ variants, lavapipe OFF goldens),
 `vk_host_mrt`, `vk_host_cube` with `PS3RECOMP_VK_BATCH_FAST=1` and
 `FAIL_REGULAR_EXPRESSION` guards on `bad_open`/`bad_cache`/`MISMATCH`.
 NVIDIA/RTX speedup is not measured by these tests.
+
+## Snapshot release/recycle stats (`PS3RECOMP_VK_SNAP_DEFER`, patch 46)
+
+`PS3RECOMP_VK_SNAP_DEFER` (default ON; `=0` restores the old synchronous
+`vk_bat_quiesce` + destroy per released snapshot) defers colour-feedback
+snapshot image destruction until the submission that last used the image has
+completed, and recycles completed images through a bounded pool
+(`PS3RECOMP_VK_SNAP_POOL`, default 8; `PS3RECOMP_VK_SNAP_RETIRE`, default 32
+pending retires before a bounded back-pressure submit+wait). The optional
+engine guard `PS3RECOMP_SNAP_REUSE=1` (default OFF) skips a fresh snapshot when
+no colour write happened since the previous one.
+
+With `PS3RECOMP_VK_STATS=1`:
+
+- `[RSX vulkan][STATS]` appends
+  `snnew=N snrec=N sndef=N snfw=N snpool=N snret=N`: snapshot images created /
+  recycled from the pool / releases deferred to the retire list / forced
+  back-pressure waits in the window, and the current free-list / retire-list
+  sizes. The existing `sn=depth/colour` field is unchanged (engine callback
+  counts).
+- Shutdown prints one total line
+  `[RSX vulkan][SNAP] new= recycled= deferred= forced_wait= destroyed= live=
+  pool= retire= bad_reuse= waits= defer= poolmax= retiremax=`: cumulative
+  snapshot destinations created, recycled, deferred releases, forced waits,
+  images destroyed, live snapshot image objects (must be 0 after engine
+  shutdown), remaining pool/retire entries (must be 0), the independent
+  fence-check invariant `bad_reuse` (must be 0: a recycled image must have
+  completed its retire submission), successful submit+wait count, and the
+  knob/cap values.
+- A healthy deferred run shows `recycled > 0`, `deferred ==` snapshot releases,
+  `forced_wait` small (0 when snapshots per batch stay below
+  `PS3RECOMP_VK_SNAP_RETIRE`), `VK_FL_DESTROY` (`fl=` sixth field, `d`) far
+  below the old path, `bad_reuse=0`, `live=0`, `pool=retire=0`. The patch 43
+  `[DRAW]` line and the patch 44 `[BATCH]` line are unchanged; `cclr` release
+  clears still occur (now at reap/wait time for snapshot images).
+- `vk_snap_stream` (ctest on lavapipe) runs the DEFER x FAST matrix on a
+  104-own-target-sampling-draw stream (with RT A/B/A, resize and mid-stream
+  readbacks) and asserts image equality, the invariants above, the wait/flush
+  drop and bounded `forced_wait`, plus `RETIRE=64/2`, `POOL=0` and
+  `PS3RECOMP_SNAP_REUSE=1` variants.

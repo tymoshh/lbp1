@@ -121,6 +121,7 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_spu_spuchan.c \
            libs/video/tests/test_vk_batch_stream.c \
            libs/video/tests/test_vk_batch_stress.c \
+           libs/video/tests/test_vk_snap_stream.c \
            runtime/diag/frametime.c \
            runtime/diag/frametime.h \
            tools/test_frametime.py \
@@ -257,7 +258,21 @@ patchstack_verify_sentinels() {
              "bad_cache=%llu:libs/video/rsx_vulkan_backend.c" \
              "test_vk_batch_stream:CMakeLists.txt" \
              "test_vk_batch_stress:CMakeLists.txt" \
+             "test_vk_snap_stream:CMakeLists.txt" \
+             "vk_snap_stream:CMakeLists.txt" \
              "depthsnap colorsnap depthtex rtt mrt cube:CMakeLists.txt" \
+             "PS3RECOMP_VK_SNAP_DEFER:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_SNAP_POOL:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_SNAP_RETIRE:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_retire:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_reap:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_pool_shutdown:libs/video/rsx_vulkan_backend.c" \
+             "bad_reuse=%llu:libs/video/rsx_vulkan_backend.c" \
+             "[RSX vulkan][SNAP]:libs/video/rsx_vulkan_backend.c" \
+             "snnew=%llu:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_SNAP_REUSE:libs/video/rsx_draw_engine.c" \
+             "feedback_serial:libs/video/rsx_draw_engine.c" \
+             "eng_snap_reuse_on:libs/video/rsx_draw_engine.c" \
              "PS3_FRAMETIME:runtime/diag/frametime.c" \
              "[FRAMETIME]:runtime/diag/frametime.c" \
              "frametime_print_total:runtime/diag/frametime.c" \
