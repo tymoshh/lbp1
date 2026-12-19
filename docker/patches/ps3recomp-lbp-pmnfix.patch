@@ -1,5 +1,5 @@
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index c6c515a..25125d4 100644
+index c6c515a..a72aed6 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -185,7 +185,7 @@ static SPU_TLS int     s_spu_halt_armed = 0;
@@ -20,15 +20,16 @@ index c6c515a..25125d4 100644
      /* Register/context dump at halt-asserts: the WWS job's parameter guard
       * (heqi 0x1650 in job_wws_7BD900) checks (r12 bit0) & (r9 16-aligned) &
       * (r15 != 0) -- job descriptor/ABI values our execute path must supply.
-@@ -1916,6 +1916,7 @@ void spu_register_stack_reset_entry(uint32_t entry, int image_id)
+@@ -1916,6 +1916,8 @@ void spu_register_stack_reset_entry(uint32_t entry, int image_id)
  void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*))
  {
      if (!ctx->host_depth || !s_spu_halt_armed || ctx->policy_mode) return;
-+    if (spu_pm_native_shadow_suppress(ctx)) return;
++    if (__builtin_expect(g_spu_pm_native_on, 0) &&
++        spu_pm_native_shadow_suppress(ctx)) return;
      for (unsigned i = 0; i < s_stack_reset_count; ++i)
          if (ctx->pc == s_stack_reset[i].entry &&
              fn == spu_lookup(ctx->pc, s_stack_reset[i].image_id)) {
-@@ -2642,7 +2643,8 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -2642,7 +2644,8 @@ void spu_indirect_branch(spu_context* ctx)
      } else {
          int ti = spu_taskset_resident_image(ctx);
          if (ti && !ctx->resident_task && ctx->host_depth &&
@@ -39,7 +40,7 @@ index c6c515a..25125d4 100644
               * its saved PC. Its host frames still belong to the scheduler or
               * an earlier task invocation; none can satisfy this task's return.
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
-index 0ff1806..b9df4be 100644
+index 0ff1806..1bfa609 100644
 --- a/runtime/spu/spu_drain.c
 +++ b/runtime/spu/spu_drain.c
 @@ -9,6 +9,7 @@
@@ -50,16 +51,17 @@ index 0ff1806..b9df4be 100644
  #include "../diag/hostprof.h"  /* PS3_HOSTPROF=1 SPU PC sampling (spumon) */
  #include <setjmp.h>
  
-@@ -288,6 +289,7 @@ void spu_irq_regs_forget(spu_context* ctx)
+@@ -288,6 +289,8 @@ void spu_irq_regs_forget(spu_context* ctx)
  
  int spu_irq_regs_maybe_restore(spu_context* ctx)
  {
-+    if (spu_pm_native_shadow_suppress(ctx)) { ctx->irq_saved = 0; return 0; }
++    if (__builtin_expect(g_spu_pm_native_on, 0) &&
++        spu_pm_native_shadow_suppress(ctx)) { ctx->irq_saved = 0; return 0; }
      {
          if (ctx->irq_saved) {
              if ((ctx->pc & SPU_LS_MASK) == (ctx->irq_resume_pc & SPU_LS_MASK) &&
 diff --git a/runtime/spu/spu_pm_native.c b/runtime/spu/spu_pm_native.c
-index 6eaef85..69ad62a 100644
+index 6eaef85..987c5c6 100644
 --- a/runtime/spu/spu_pm_native.c
 +++ b/runtime/spu/spu_pm_native.c
 @@ -35,6 +35,21 @@
@@ -157,7 +159,7 @@ index 6eaef85..69ad62a 100644
          if (__atomic_load_n(&e->disabled, __ATOMIC_ACQUIRE)) return lifted;
          if (!spu_pm_sig_ok(ctx, e)) {
              spu_pm_disable(e, "module header or code hash mismatch");
-@@ -326,17 +372,33 @@ spu_pm_native_fn spu_pm_native_resolve(spu_context* ctx, spu_pm_native_fn lifted
+@@ -326,17 +372,40 @@ spu_pm_native_fn spu_pm_native_resolve(spu_context* ctx, spu_pm_native_fn lifted
   * Verification mode (PS3_PM_NATIVE_VERIFY=N): shadow-run the lifted function
   * and compare the complete architectural result.
   * ===========================================================================*/
@@ -180,14 +182,21 @@ index 6eaef85..69ad62a 100644
 +     * matches ctx->pc; keep the first pointer match as the synthetic-test
 +     * fallback (tests add one entry at a time and do not set pc). */
 +    spu_pm_entry* fallback = NULL;
++    spu_pm_entry* same_pc = NULL;
 +    const uint32_t pc = ctx ? (ctx->pc & SPU_LS_MASK) : 0u;
 +    for (int i = 0; i < s_nentries; i++) {
 +        spu_pm_entry* e = &s_entries[i];
 +        if (e->verify != verify_fn || !e->lifted) continue;
-+        if (ctx && e->entry == pc) return e;
++        if (ctx && e->entry == pc) {
++            /* Same LS entry armed by two images: prefer the image the context
++             * is actually running; otherwise keep the first as fallback. */
++            if (!ctx->image_id || e->image_id == ctx->image_id) return e;
++            if (!same_pc) same_pc = e;
++            continue;
++        }
 +        if (!fallback) fallback = e;
 +    }
-+    return fallback;
++    return same_pc ? same_pc : fallback;
  }
  
  static void spu_pm_verify_native(spu_context* ctx, spu_pm_native_fn verify_fn)
@@ -197,7 +206,7 @@ index 6eaef85..69ad62a 100644
      if (!e || !e->native) return; /* unreachable: resolve only returns e->verify */
      /* B1: a concurrent disable between resolve() and this lookup must not skip
       * the guest function. Use the same entry decision and serve lifted. */
-@@ -375,11 +437,26 @@ static void spu_pm_verify_native(spu_context* ctx, spu_pm_native_fn verify_fn)
+@@ -375,11 +444,26 @@ static void spu_pm_verify_native(spu_context* ctx, spu_pm_native_fn verify_fn)
       * host-frame resume state; helper code contains no MFC/channel ops. */
      sh->int_enable = 0;
      sh->event_mask = 0;
@@ -225,10 +234,14 @@ index 6eaef85..69ad62a 100644
      g_spu_trampoline_fn = 0;
      e->native(ctx);
 diff --git a/runtime/spu/spu_pm_native.h b/runtime/spu/spu_pm_native.h
-index 3269d91..f069f06 100644
+index 3269d91..c01d8d6 100644
 --- a/runtime/spu/spu_pm_native.h
 +++ b/runtime/spu/spu_pm_native.h
-@@ -29,6 +29,16 @@ void spu_pm_native_init(void);
+@@ -26,9 +26,20 @@ extern "C" {
+ 
+ int spu_pm_native_enabled(void);
+ void spu_pm_native_init(void);
++extern int g_spu_pm_native_on; /* 0 unless PS3_PM_NATIVE=1 */
  void spu_pm_native_on_register(int image_id, uint32_t addr, spu_pm_native_fn lifted);
  spu_pm_native_fn spu_pm_native_resolve(spu_context* ctx, spu_pm_native_fn lifted);
  

@@ -124,7 +124,8 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     design fast-path opt-ins. It prints a short
                                     "[launcher] knobs: ..." banner first, then
                                     calls LittleBigRecomp.bat:
-      PS3_FMOD_LIFT=1               opt-in FMOD DSP plugin lift
+      PS3_FMOD_LIFT=0               opt-in FMOD DSP plugin lift, OFF by
+                                    default (see the note below)
       PS3_FMOD_LIFT_VERIFY=64       self-checking verify: the first 64 calls
                                     of every lifted entry are compared with the
                                     interpreter; a mismatching plugin is
@@ -134,10 +135,12 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
       PS3RECOMP_VK_BATCH_FAST=1     Vulkan batched-draw fast path (descriptor-
                                     set cache, persistent render pass, bind
                                     elision)
-  LittleBigRecomp-EXPERIMENTAL.bat  FAST + knobs not yet validated on Windows
+  LittleBigRecomp-EXPERIMENTAL.bat  FAST (including the FMOD lift OFF default
+                                    above) + knobs not yet validated on Windows
                                     hardware (SPURS lane fix, precise sleep,
-                                    GPU time, draw phases, native policy-
-                                    module kernels with self-check), plus
+                                    GPU time, draw phases; native policy-
+                                    module kernels are NOT included for
+                                    now), plus
                                     extra monitoring lines for tester logs:
       PS3_SPURS_WK_ARG9=1           SPURS maxContention fix (more SPU lanes)
       PS3_USLEEP_PRECISE=1          precise timed usleep for sleeps >= 1 ms
@@ -146,16 +149,13 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     (already the baseline default)
       PS3_VK_DRAW_PHASES=1          per-draw phase timing lines ([RSX
                                     vulkan][DRAW]; needs PS3RECOMP_VK_STATS=1)
-      PS3_PM_NATIVE=1               native policy-module kernels (patch
-                                    51): native replacements for the 3
-                                    hottest SPURS policy-module functions
-                                    (0x6940, 0xA9E0, 0x88D8), guarded by a
-                                    per-call LS code hash
-      PS3_PM_NATIVE_VERIFY=64       self-checking native kernels: the
-                                    first 64 calls of each overridden
-                                    function are shadow-compared against
-                                    the lifted code; a mismatch disables
-                                    the native kernel permanently and logs
+
+The FMOD DSP plugin lift (PS3_FMOD_LIFT) is OFF by default in both FAST and
+EXPERIMENTAL because the real game froze after 60-78 s with it on (the FMOD
+SPU task exited at LS 0xA74 while holding the mixer lwmutexes, and main then
+blocked in sys_lwmutex_lock). To opt in for an A/B run, add
+`set "PS3_FMOD_LIFT=1"` before the call in the wrapper, or run
+`set "PS3_FMOD_LIFT=1"` in cmd before launching the wrapper.
 
 Both wrappers only set variables that are not already defined ("if not
 defined"), so `set PS3_...=0` (or a different value) before launching, or
