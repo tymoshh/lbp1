@@ -126,7 +126,12 @@ patchstack_verify_sentinels() {
            runtime/diag/frametime.h \
            tools/test_frametime.py \
            tools/test_usleep_precise.py \
-           tests/test_usleep_precise.c; do
+           tests/test_usleep_precise.c \
+           runtime/spu/spu_pm_native.c \
+           runtime/spu/spu_pm_native.h \
+           runtime/spu/tests/test_spu_pm_native.c \
+           runtime/spu/tests/test_spu_pm_native_lifted.c \
+           tools/test_spu_pm_native.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -267,6 +272,16 @@ patchstack_verify_sentinels() {
              "vk_snap_retire:libs/video/rsx_vulkan_backend.c" \
              "vk_snap_reap:libs/video/rsx_vulkan_backend.c" \
              "vk_snap_pool_shutdown:libs/video/rsx_vulkan_backend.c" \
+             "PS3_PM_NATIVE:runtime/spu/spu_pm_native.c" \
+             "PS3_PM_NATIVE_VERIFY:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_resolve:runtime/spu/spu_context.h" \
+             "spu_pm_native_filter:runtime/spu/spu_context.h" \
+             "spu_pm_native_on_register:runtime/spu/spu_channels.c" \
+             "spu_pm_native_filter:runtime/spu/spu_dispatch_mt.c" \
+             "spu_pm_native_filter:runtime/spu/spu_drain.c" \
+             "spu_pm_native_filter:runtime/spu/spu_interp.c" \
+             "spu_pm_native_6940:runtime/spu/spu_pm_native.c" \
+             "spu_fmod_ls_dirty(ctx, 0, SPU_LS_SIZE):runtime/spu/spu_pm_native.c" \
              "bad_reuse=%llu:libs/video/rsx_vulkan_backend.c" \
              "[RSX vulkan][SNAP]:libs/video/rsx_vulkan_backend.c" \
              "snnew=%llu:libs/video/rsx_vulkan_backend.c" \
