@@ -8,21 +8,21 @@ rem TO USE" and docs\PATCH_STACK.md.
 setlocal EnableExtensions DisableDelayedExpansion
 
 rem --- same verified-safe-by-design opt-ins as LittleBigRecomp-FAST.bat ------
-rem PS3_FMOD_LIFT / PS3_FMOD_LIFT_VERIFY / PS3_FMOD_LIFT_DUMP (patches 34/39):
-rem opt-in FMOD DSP plugin lift with self-checking verify (the first 64 calls
-rem of each lifted entry are compared against the interpreter on a side-effect
-rem isolated copy; any mismatch permanently disables that plugin and logs
-rem [FMODLIFT] MISMATCH, so a failing plugin degrades safely to the
-rem interpreter) plus a 16-byte mismatch dump for the log.
-rem 2026-12-19: default here switched 1 -> 0. Owner win-v24 EXPERIMENTAL logs
-rem (16290609, 16304102): the FMOD SPU task (image 4) returned/exited at
-rem LS 0xA74 after 60-78 s with lift ON (baseline lift OFF ran 187 s alive),
-rem leaving the mixer thread in cellSpursEventFlagWait holding two FMOD
-rem lwmutexes; main then blocked in sys_lwmutex_lock and the window froze.
-rem Set PS3_FMOD_LIFT=1 before launching to opt back in for the A/B.
-if not defined PS3_FMOD_LIFT set "PS3_FMOD_LIFT=0"
+rem PS3_FMOD_LIFT / PS3_FMOD_LIFT_VERIFY / PS3_FMOD_LIFT_DUMP (patches 34/39)
+rem and PS3_FMOD_LIFT_REVERIFY (patch 56): FMOD DSP plugin lift ON by default
+rem with self-checking verify (the first 64 calls of each lifted entry are
+rem compared against the interpreter on a side-effect isolated copy; any
+rem mismatch permanently disables that plugin and logs [FMODLIFT] MISMATCH,
+rem so a failing plugin degrades safely to the interpreter) plus a 16-byte
+rem mismatch dump for the log, and periodic re-verification of every 4096th
+rem call after the initial 64 calls.
+rem History: win-v24 froze at 60-78 s because the self-check's reference pass
+rem escaped the plugin segment; fixed in patch 56. Set PS3_FMOD_LIFT=0 before
+rem launching to opt out.
+if not defined PS3_FMOD_LIFT set "PS3_FMOD_LIFT=1"
 if not defined PS3_FMOD_LIFT_VERIFY set "PS3_FMOD_LIFT_VERIFY=64"
 if not defined PS3_FMOD_LIFT_DUMP set "PS3_FMOD_LIFT_DUMP=16"
+if not defined PS3_FMOD_LIFT_REVERIFY set "PS3_FMOD_LIFT_REVERIFY=4096"
 rem PS3RECOMP_VK_BATCH_FAST (patch 44): Vulkan batched-draw fast path.
 if not defined PS3RECOMP_VK_BATCH_FAST set "PS3RECOMP_VK_BATCH_FAST=1"
 
@@ -44,13 +44,17 @@ if not defined PS3RECOMP_VK_STATS set "PS3RECOMP_VK_STATS=1"
 rem PS3_VK_DRAW_PHASES (patch 43): extra per-draw phase timing lines
 rem ([RSX vulkan][DRAW]) for the owner's logs (requires PS3RECOMP_VK_STATS=1).
 if not defined PS3_VK_DRAW_PHASES set "PS3_VK_DRAW_PHASES=1"
-rem PS3_PM_NATIVE / PS3_PM_NATIVE_VERIFY (patch 51): disabled until the
-rem early-exit bug under investigation is fixed (patch 51); the native
-rem policy-module kernels are not enabled by this wrapper for now.
+rem PS3_PM_NATIVE / PS3_PM_NATIVE_VERIFY (patch 51; verify fix patch 55):
+rem native SPU policy-module kernels for the hot lifted job-module functions
+rem with a 64-call shadow verify. Patch 55 fixes the lld-link ICF fold of the
+rem verify wrappers (the game crashed ~19 s in before). Set PS3_PM_NATIVE=0
+rem before launching to opt out.
+if not defined PS3_PM_NATIVE set "PS3_PM_NATIVE=1"
+if not defined PS3_PM_NATIVE_VERIFY set "PS3_PM_NATIVE_VERIFY=64"
 
 rem Effective knob list shown in the banner and written by LittleBigRecomp.bat
 rem as the first line of logs\errors-*.log in the default quiet mode.
-set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES%"
+set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY%"
 
 echo [launcher] LittleBigRecomp-EXPERIMENTAL (testers): FAST opt-ins + not-yet-validated knobs + extra monitoring
 echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
