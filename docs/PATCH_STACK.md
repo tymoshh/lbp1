@@ -2980,9 +2980,48 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `VK_PATCH_HASH`, no relift. Applied last to ps3recomp; its edits to
   `spu_channels.c`/`spu_context.h`/`spu_drain.c`/`spu_interp.c` are small
   hook lines generated against the current merged stack (slot 51).
+- **Review round-1 fixes (B1-B4, follow-up commit):**
+  - **B1 verify race:** `spu_pm_verify_native()` now finds its entry by verify
+    thunk ignoring `disabled`; if the entry was disabled between resolve and
+    the verify call it executes the entry's lifted function (never skips the
+    guest call). Budget-exhausted / pending-interrupt / alloc-failure paths also
+    re-check `disabled` and serve lifted when disabled. Deterministic test:
+    resolve returns verify thunk, `spu_pm_native_test_disable(999,0x1234)`,
+    call thunk -> lifted ran (native 0). Test seam
+    `spu_pm_native_test_disable`; synthetic `verify` pass.
+  - **B2 helper resolution:** A9E0's 0x4528 and 88D8's 0x4EA0 helpers are
+    registered descriptors keyed by `(module 16-byte signature, address)` with
+    the same LS-header + code-hash guard as the kernels (hashes
+    0x4528/len 0x18/`5e10fb33681c0cd1`, 0x4EA0/len 0x30/`6b7753bbfe0e2797`);
+    `spu_pm_lookup_helper()` scans only these descriptors (never
+    residency/wildcards). Registration binds only image 229's own helper
+    (`spu_pm_native_on_register`); a different image's registration is ignored.
+    On any miss/mismatch the kernel wrapper runs the entry's lifted function
+    for the WHOLE call (`spu_pm_run_lifted`), never partially. Tests: synthetic
+    A9E0/88D8 helper unresolved, helper code-byte mismatch, module-header
+    mismatch -> lifted stub ran once, helper 0 times, no partial native state;
+    helper-code-hash function fixed to round-robin tail 8-byte words consistently
+    for 24/48-byte helpers; image-998 binding ignored / image-229 binds test in
+    `on` pass; real lifted harnesses include generated module header/helper bytes
+    and bind helpers via `spu_pm_native_test_add_helper`.
+  - **B3 shadow side effects:** verify shadow clears `int_enable`, `event_mask`,
+    `irq_frame`, `drain_ret_pc` before running lifted (interrupt/event handler
+    dispatch and stale host-frame resume are inert). If the real context has a
+    pending interrupt (`int_enable && (event_status & event_mask)`), the verify
+    thunk skips shadow verification for that call and runs native once (no
+    budget consumed, no double handler effects). Tests: shadow lifted sees
+    `int_enable==0` while real native sees 1 (drain probe records 0 then 1);
+    pending interrupt -> lifted shadow 0 calls, native 1 call, one drain probe
+    with `int_enable==1`, budget remains armed.
+  - **B4 CRLF:** `spu_drain.c` restored from original bytes; patch is now
+    `1 addition, 0 deletions` (single `fn = spu_pm_native_filter(ctx, fn);`
+    line, original CRLF/LF endings kept).
 - **Evidence level:** kernel bit-exactness + 3.8-3.9x microbench measured on
-  host (node: not yet measured on the owner's Windows/RTX machine or in a game
+  host (not yet measured on the owner's Windows/RTX machine or in a game
   frame; per-frame saving is an extrapolation from the logged 26% share).
+  Guard cost measured by reviewer: 14.3/12.5/25.5 ns per call for 352/320/704
+  byte function hashes plus ~2 ns header compare (we said ~10 ns; ~6-12% of
+  6940 native time).
 
 ## Windows launcher variants (`docker/dist-win/LittleBigRecomp-FAST.bat`, `LittleBigRecomp-EXPERIMENTAL.bat`)
 

@@ -285,6 +285,8 @@ patchstack_verify_sentinels() {
              "spu_pm_native_6940:runtime/spu/spu_pm_native.c" \
              "spu_pm_native_a9e0:runtime/spu/spu_pm_native.c" \
              "spu_pm_native_88d8:runtime/spu/spu_pm_native.c" \
+             "spu_pm_lookup_helper:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_test_disable:runtime/spu/spu_pm_native.c" \
              "spu_fmod_ls_dirty(ctx, 0, SPU_LS_SIZE):runtime/spu/spu_pm_native.c" \
              "bad_reuse=%llu:libs/video/rsx_vulkan_backend.c" \
              "[RSX vulkan][SNAP]:libs/video/rsx_vulkan_backend.c" \
