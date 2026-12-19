@@ -33,7 +33,7 @@ EXP_BAT = DIST / "LittleBigRecomp-EXPERIMENTAL.bat"
 README = DIST / "README-WIN.txt"
 
 FAST_EXPECTED = {
-    "PS3_FMOD_LIFT": "1",
+    "PS3_FMOD_LIFT": "0",
     "PS3_FMOD_LIFT_VERIFY": "64",
     "PS3_FMOD_LIFT_DUMP": "16",
     "PS3RECOMP_VK_BATCH_FAST": "1",
@@ -392,6 +392,9 @@ def main():
         check(name in readme_text, "README-WIN.txt mentions %s" % name)
     for knob in all_knobs:
         check(knob in readme_text, "README-WIN.txt mentions %s" % knob)
+    check("OFF by default" in readme_text
+          and 'set "PS3_FMOD_LIFT=1"' in readme_text,
+          "README-WIN.txt documents the FMOD lift OFF default and its opt-in")
 
     # ---- packaging ---------------------------------------------------------
     dist_win = (ROOT / "docker" / "scripts" / "container" / "dist-win.sh").read_text()

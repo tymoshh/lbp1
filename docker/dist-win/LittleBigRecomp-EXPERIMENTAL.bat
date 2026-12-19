@@ -9,9 +9,18 @@ setlocal EnableExtensions DisableDelayedExpansion
 
 rem --- same verified-safe-by-design opt-ins as LittleBigRecomp-FAST.bat ------
 rem PS3_FMOD_LIFT / PS3_FMOD_LIFT_VERIFY / PS3_FMOD_LIFT_DUMP (patches 34/39):
-rem self-checking FMOD DSP plugin lift (a failing plugin is disabled safely and
-rem logged) plus a 16-byte mismatch dump.
-if not defined PS3_FMOD_LIFT set "PS3_FMOD_LIFT=1"
+rem opt-in FMOD DSP plugin lift with self-checking verify (the first 64 calls
+rem of each lifted entry are compared against the interpreter on a side-effect
+rem isolated copy; any mismatch permanently disables that plugin and logs
+rem [FMODLIFT] MISMATCH, so a failing plugin degrades safely to the
+rem interpreter) plus a 16-byte mismatch dump for the log.
+rem 2026-12-19: default here switched 1 -> 0. Owner win-v24 EXPERIMENTAL logs
+rem (16290609, 16304102): the FMOD SPU task (image 4) returned/exited at
+rem LS 0xA74 after 60-78 s with lift ON (baseline lift OFF ran 187 s alive),
+rem leaving the mixer thread in cellSpursEventFlagWait holding two FMOD
+rem lwmutexes; main then blocked in sys_lwmutex_lock and the window froze.
+rem Set PS3_FMOD_LIFT=1 before launching to opt back in for the A/B.
+if not defined PS3_FMOD_LIFT set "PS3_FMOD_LIFT=0"
 if not defined PS3_FMOD_LIFT_VERIFY set "PS3_FMOD_LIFT_VERIFY=64"
 if not defined PS3_FMOD_LIFT_DUMP set "PS3_FMOD_LIFT_DUMP=16"
 rem PS3RECOMP_VK_BATCH_FAST (patch 44): Vulkan batched-draw fast path.

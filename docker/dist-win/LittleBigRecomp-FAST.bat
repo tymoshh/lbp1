@@ -15,7 +15,12 @@ rem isolated copy; any mismatch permanently disables that plugin and logs
 rem [FMODLIFT] MISMATCH, so a failing plugin degrades safely to the
 rem interpreter) plus a 16-byte mismatch dump for the log. Ships OFF in the
 rem baseline launcher.
-if not defined PS3_FMOD_LIFT set "PS3_FMOD_LIFT=1"
+rem 2026-12-19: default here switched 1 -> 0 (owner win-v24 EXPERIMENTAL logs:
+rem FMOD SPU task image 4 exited at LS 0xA74 after 60-78 s with lift ON ->
+rem mixer thread stuck in EventFlagWait holding FMOD lwmutexes -> main stuck
+rem in sys_lwmutex_lock -> window frozen; baseline lift OFF ran 187 s alive).
+rem Set PS3_FMOD_LIFT=1 before launching to opt back in for the A/B.
+if not defined PS3_FMOD_LIFT set "PS3_FMOD_LIFT=0"
 if not defined PS3_FMOD_LIFT_VERIFY set "PS3_FMOD_LIFT_VERIFY=64"
 if not defined PS3_FMOD_LIFT_DUMP set "PS3_FMOD_LIFT_DUMP=16"
 rem PS3RECOMP_VK_BATCH_FAST (patch 44): Vulkan batched-draw fast path
