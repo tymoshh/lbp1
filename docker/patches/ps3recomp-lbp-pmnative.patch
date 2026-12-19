@@ -29,10 +29,10 @@ index 55a9cad..c6c515a 100644
           * Bink decoder's per-command dispatch does) must not grow the host
           * stack -- a plain call here leaked a resolver+callee frame per
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index 6d3b888..04d4df9 100644
+index cc18ae4..b1fdabf 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
-@@ -983,6 +983,25 @@ static inline void spu_pchist_tick(const spu_context* ctx)
+@@ -1004,6 +1004,25 @@ static inline void spu_pchist_tick(const spu_context* ctx)
      }
  }
  
@@ -58,7 +58,7 @@ index 6d3b888..04d4df9 100644
  /* Drain the pending trampoline chain: run each queued transfer target until
   * none remain. The one central hook site for the faithful execution model.
   *
-@@ -1037,6 +1056,7 @@ static inline void spu_pchist_tick(const spu_context* ctx)
+@@ -1058,6 +1077,7 @@ static inline void spu_pchist_tick(const spu_context* ctx)
              spu_pchist_tick(ctx);                              \
              g_spu_pch[g_spu_pch_n++ & 7u] =                    \
                  (uint32_t)((ctx)->pc & SPU_LS_MASK);           \

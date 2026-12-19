@@ -189,14 +189,14 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-pmnative.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   [ -f "$PATCHES/ps3recomp-lbp-vkwin.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin.patch (required for LBP_RSX_BACKEND=vulkan)"
   [ -f "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin-m3.patch (required for LBP_RSX_BACKEND=vulkan)"
   [ -f "$PATCHES/littlebigrecomp-win-vkcond.patch" ] || die "missing $PATCHES/littlebigrecomp-win-vkcond.patch (required for LBP_RSX_BACKEND=vulkan)"
-  for _p in ps3recomp-lbp-wposfix.patch ps3recomp-lbp-vksnap.patch ps3recomp-lbp-shadercache.patch ps3recomp-lbp-vkbatch.patch ps3recomp-lbp-bisect.patch ps3recomp-lbp-bisecttestfix.patch ps3recomp-lbp-vkbatchfast.patch ps3recomp-lbp-snaprelease.patch; do
+  for _p in ps3recomp-lbp-wposfix.patch ps3recomp-lbp-vksnap.patch ps3recomp-lbp-shadercache.patch ps3recomp-lbp-vkbatch.patch ps3recomp-lbp-bisect.patch ps3recomp-lbp-bisecttestfix.patch ps3recomp-lbp-vkbatchfast.patch ps3recomp-lbp-snaprelease.patch ps3recomp-lbp-rsxbind.patch; do
     [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p (required for LBP_RSX_BACKEND=vulkan)"
   done
 fi
@@ -215,7 +215,7 @@ EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # build-info.txt instead.
 PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
 if [ "$RSX_BACKEND" = "vulkan" ]; then
-  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch" "$PATCHES/ps3recomp-lbp-vkbatchfast.patch" "$PATCHES/ps3recomp-lbp-snaprelease.patch" | sha256sum | awk '{print $1}')
+  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch" "$PATCHES/ps3recomp-lbp-vkbatchfast.patch" "$PATCHES/ps3recomp-lbp-snaprelease.patch" "$PATCHES/ps3recomp-lbp-rsxbind.patch" | sha256sum | awk '{print $1}')
 else
   VK_PATCH_HASH=none
 fi
@@ -614,9 +614,59 @@ fi
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-snaprelease.patch"
 fi
-# SLOT 51 (all backends, applied last to ps3recomp): ps3recomp-lbp-pmnative --
-# opt-in native (SSE4.1 + plain-C fallback) replacement of the hottest lifted
-# SPU job-module function (jobmod_a091e6316980_eC798 image 229 entry 0x6940),
+# SLOT 47 (all backends, applied last): ps3recomp-lbp-lift86 -- FMOD DSP plugin
+# lift correctness + steady-state performance (patch 34/39 follow-up), runtime
+# only, no lifted-output change. (1) multi-GET plugin load accumulation: a
+# plugin whose executable segment exceeds one MFC DMA (image 69 / spu_0005
+# code_size 0x6430 > 16 KiB) is registered once its GET chunks cover the whole
+# segment and the content signature + full-segment gate hash match; any non-GET
+# LS write or invalid overlapping GET resets the partial tracker. (2) exact-
+# range gate invalidation (no 4 KiB-page false invalidation on plugin data in a
+# shared page) + drop an instance whose gate hash fails instead of keeping it
+# invalidating/rehashing forever (fixes interpreted plugin ~50 ns/step ->
+# ~10 ns/step with PS3_FMOD_LIFT=1). (3) self-check shadow status normalized to
+# SPU_STATUS_RUNNING like the reference interpreter, fixing the owner-log
+# image 86 entry 0x252F8 ls@0x27035 false MISMATCH (trampoline target skipped).
+# Runtime-only: NOT in PATCH_HASH or VK_PATCH_HASH, no relift.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-lift86.patch"
+# SLOT 50 (Vulkan only, applied after 47 and before 52/53): ps3recomp-lbp-rsxbind -- GPU depth
+# sampling extension (cleared-only zeta, linear top-left crop with matching
+# row stride, Z16/format reject counters; PS3RECOMP_RSX_DEPTH_GPU default ON,
+# "0" restores the old decision rules) plus exact engine memoisation
+# (texture-slot hash index, pipeline-key hash table, bind-textures state memo
+# and pipeline result memo; PS3RECOMP_RSX_MEMO default ON, "0" disables the
+# memos, PS3RECOMP_RSX_MEMO_VERIFY=1 recomputes and asserts equality), the
+# depth rejection + memo counters on the [STATS] line, engine tests
+# (tools/test_rsx_engine_opt.py) and the lavapipe ctest vk_rsxbind. Runtime
+# and test only, no lifter or lifted-output change: NOT in PATCH_HASH, in
+# VK_PATCH_HASH; no relift. Final order ... 43 -> 44 -> 46 -> 47 -> 50 -> 52 -> 53.
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-rsxbind.patch"
+fi
+# SLOT 52 (all backends, applied after 47): ps3recomp-lbp-vblankbeat --
+# PS3_VBLANK_BEAT=1 (runtime default OFF; owner A/B) moves the 60 Hz
+# cellGcmTickVBlank/TickFlip beat generation out of vblank_ticker into a
+# dedicated high-resolution-timer-sleeping vblank/beat thread, so a long FIFO
+# drain no longer postpones the guest's flip (owner log ultra phase: drain
+# 982-1100 ms/s, beats/s collapsed 60 -> 9-11, main 63% in the flip poll).
+# Ticker keeps present + drain; OFF keeps the original in-ticker loop
+# byte-identical. Adds tools/test_vblank_beat.py. Runtime-only: no lifter,
+# lifted-output or compile-flag change, so NOT in PATCH_HASH or VK_PATCH_HASH
+# (no relift).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vblankbeat.patch"
+# SLOT 53 (all backends, applied after 52): ps3recomp-lbp-profhot -- knob-free
+# micro-optimisation in runtime/ppu/ppu_loader.cpp: per-thread last-RA cache
+# in ppu_prof_resolve_host() (called on every lv2 syscall/HLE call: binary search (<= 18
+# steps over the 4 MiB inverse table) -> one compare on repeat) and
+# skip the timed lv2_syscall path for usleep(0) (syscall 141 r3==0, the guest
+# yield: no two QPC reads, no SCBLOCK/trow accounting; non-zero usleeps and
+# every other syscall unchanged; [USLEEP] b0 counts unaffected). Adds
+# tools/test_profhot.py. Runtime-only: NOT in PATCH_HASH or VK_PATCH_HASH.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-profhot.patch"
+# SLOT 51 (all backends, applied last to ps3recomp after 47/50/52/53):
+# ps3recomp-lbp-pmnative -- opt-in native (SSE4.1/optional FMA3 + plain-C
+# fallback) replacements of jobmod_a091e6316980_eC798 image 229 functions
+# 0x6940/0xA9E0/0x88D8,
 # keyed by (module signature, function entry), guarded by a runtime hash of
 # the function's LS code bytes, hooked at the lifted-function dispatch.
 # Knobs default OFF: PS3_PM_NATIVE=1 enables; PS3_PM_NATIVE_VERIFY=N shadow-

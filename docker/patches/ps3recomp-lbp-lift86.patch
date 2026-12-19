@@ -1,0 +1,406 @@
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 6d3b888..cc18ae4 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -238,6 +238,26 @@ typedef struct spu_fmod_inst {
+ } spu_fmod_inst;
+ #define SPU_FMOD_INST_MAX 32
+ 
++/* Multi-GET plugin load accumulation (patch 47 lift86). A plugin whose
++ * executable segment is larger than one MFC DMA (MFC_MAX_DMA_SIZE = 16 KiB,
++ * e.g. spu_0005 image 69 code_size 0x6430) arrives as several contiguous
++ * GETs. An open tracker records the candidate plugin, its runtime segment
++ * start and a bitmap of 16-byte granules written so far; when every granule
++ * is covered the runtime verifies the content signature AND the full-segment
++ * gate hash before the existing register_instance() path runs. Any LS write
++ * (non-GET DMA/direct store/PUT/atomic or a GET that is not a valid
++ * continuation) into the candidate range drops the tracker so a partially
++ * loaded plugin is never trusted. Context-local like the instance table. */
++#define SPU_FMOD_PARTIAL_MAX 4
++#define SPU_FMOD_PARTIAL_BITS 2048          /* 16-byte granules: 32 KiB max code */
++#define SPU_FMOD_PARTIAL_WORDS (SPU_FMOD_PARTIAL_BITS / 32)
++typedef struct spu_fmod_partial {
++    uint32_t plugin;        /* plugin index + 1, 0 = slot unused */
++    uint32_t code_start;    /* runtime LS address of executable segment (base + code_va) */
++    uint32_t code_size;
++    uint32_t covered[SPU_FMOD_PARTIAL_WORDS]; /* bit = 16-byte granule written by GETs */
++} spu_fmod_partial;
++
+ /* ---------------------------------------------------------------------------
+  * SPU execution context
+  * -----------------------------------------------------------------------*/
+@@ -485,6 +505,7 @@ struct spu_context {
+     uint32_t fmod_pad;
+     uint64_t fmod_page_mask;
+     spu_fmod_inst fmod_inst[SPU_FMOD_INST_MAX];
++    spu_fmod_partial fmod_partial[SPU_FMOD_PARTIAL_MAX];
+ };
+ 
+ /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 14ee4bb..f60706d 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -666,7 +666,11 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+           } }
+         /* GET: main memory -> local store */
+         memcpy(ls_ptr, ea_ptr, size);
+-        spu_fmod_ls_dirty(spu, lsa, size);
++        /* patch 47 lift86: FMOD gate/partial-load invalidation for GETs is
++         * handled by spu_fmod_note_get() (via spu_overlay_note_get below),
++         * which tells a multi-GET load continuation from an unrelated write;
++         * a GET must not reset partial_load accumulation through the generic
++         * direct-store hook. */
+         /* Self-check GET input replay (patch 39): called AFTER the copy so the
+          * reference pass records exactly the bytes that landed in LS (what
+          * this GET read, after any own-PUT ordering or env substitution), not
+diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
+index 4705024..169b891 100644
+--- a/runtime/spu/spu_fmod_lift.c
++++ b/runtime/spu/spu_fmod_lift.c
+@@ -545,6 +545,33 @@ static int fmod_ls_in_range(uint32_t lsa)
+     return lsa >= (uint32_t)r && lsa < (uint32_t)(r >> 32);
+ }
+ 
++/* ---- multi-GET partial-load trackers (patch 47 lift86) ------------------ */
++
++/* Drop any partially loaded plugin whose candidate segment overlaps the
++ * written range [lsa, lsa+size): an LS write into a partially loaded plugin
++ * invalidates the accumulation, so the loader has to start that load over. */
++static void fmod_partial_reset_range(spu_context* ctx, uint32_t lsa, uint32_t size)
++{
++    if (!ctx || !ctx->ls || ctx->ls != ctx->ls_store || !size) return;
++    uint32_t a = lsa & SPU_LS_MASK;
++    if (a >= SPU_LS_SIZE) return;
++    uint64_t e = (uint64_t)a + size;
++    if (e > SPU_LS_SIZE) e = SPU_LS_SIZE;
++    for (unsigned i = 0; i < SPU_FMOD_PARTIAL_MAX; i++) {
++        spu_fmod_partial* pt = &ctx->fmod_partial[i];
++        if (!pt->plugin) continue;
++        uint64_t cs = pt->code_start, ce = cs + pt->code_size;
++        if (cs < e && ce > a)
++            memset(pt, 0, sizeof *pt);
++    }
++}
++
++static void fmod_partial_clear(spu_context* ctx, unsigned slot)
++{
++    if (!ctx || slot >= SPU_FMOD_PARTIAL_MAX) return;
++    memset(&ctx->fmod_partial[slot], 0, sizeof ctx->fmod_partial[slot]);
++}
++
+ /* ---- resident instances (per context) ----------------------------------- */
+ 
+ static void register_instance(spu_context* ctx, int plugin_idx, uint32_t base,
+@@ -557,6 +584,9 @@ static void register_instance(spu_context* ctx, int plugin_idx, uint32_t base,
+     if ((uint64_t)code_start + p->code_size > SPU_LS_SIZE) return;
+     if (code_start != base + p->code_va) return;      /* internal consistency */
+     fmod_touch_ctx(ctx);
++    /* A complete matching segment supersedes any partial-load accumulation
++     * for it (and any tracker whose candidate range it overwrites). */
++    fmod_partial_reset_range(ctx, code_start, p->code_size);
+ 
+     /* A fresh copy of a plugin's executable segment overwrites whatever
+      * overlapped it in THIS context: drop those stale instances (never
+@@ -638,6 +668,25 @@ static void register_instance(spu_context* ctx, int plugin_idx, uint32_t base,
+     }
+ }
+ 
++/* Drop an instance from this context's table: its live bytes no longer match
++ * the lifted executable segment, so it can never serve again until a fresh
++ * matching GET registers it. Keeping a stale instance would (a) let LS writes
++ * that overlap its old range keep bumping the context generation/rejoin epoch
++ * (measured ~50 ns/step interpreted regression, n7-logs report) and (b) keep
++ * misattributing interpreted dispatches to it. Called only from non-readonly
++ * lookups (the shadow self-check copy never mutates its instance state). */
++static void fmod_drop_instance(spu_context* ctx, spu_fmod_inst* in)
++{
++    if (!ctx || !in || in < &ctx->fmod_inst[0] ||
++        in >= &ctx->fmod_inst[SPU_FMOD_INST_MAX]) return;
++    if (!in->plugin) return;
++    in->plugin = 0;
++    in->state = 0;
++    in->state_gen = 0;
++    fmod_recompute_page_mask(ctx);
++    spu_lifted_bump();
++}
++
+ /* Re-hash an instance's entire executable segment. Real lookups cache the
+  * verdict per context LS generation; shadow lookups are read-only (never
+  * write the shared instance state). Returns 1 when live LS bytes equal the
+@@ -648,10 +697,7 @@ static int eval_gate(spu_context* ctx, spu_fmod_inst* in, int readonly)
+     int plugin_idx = (int)in->plugin - 1;
+     if (plugin_idx < 0 || plugin_idx >= (int)s_plugin_count) return 0;
+     if (!ctx->ls || (uint64_t)in->code_start + in->code_size > SPU_LS_SIZE) {
+-        if (!readonly) {
+-            in->state = 2;
+-            in->state_gen = ctx->fmod_ls_gen;
+-        }
++        if (!readonly) fmod_drop_instance(ctx, in);
+         return 0;
+     }
+     if (!readonly) {
+@@ -659,38 +705,67 @@ static int eval_gate(spu_context* ctx, spu_fmod_inst* in, int readonly)
+         unsigned st = in->state;
+         if (in->state_gen == gen) {
+             if (st == 1) return 1;
+-            if (st == 2) return 0;
++            if (st == 2) { fmod_drop_instance(ctx, in); return 0; }
+         }
+         uint64_t fp = spu_workload_fingerprint(ctx->ls + in->code_start, in->code_size);
+         st = (unsigned)(fp == in->gate_fp ? 1 : 2);
+         in->state = (uint8_t)st;
+         in->state_gen = gen;
+-        if (st == 2 && fmod_log_allow()) {
+-            const fmod_plugin* p = &s_plugins[plugin_idx];
+-            fprintf(stderr, "[FMODLIFT] %s image %d LS 0x%05X size 0x%X: "
+-                    "byte mismatch, interpreter keeps it\n",
+-                    p->name, p->image_id, in->code_start, in->code_size);
+-            fflush(stderr);
++        if (st == 2) {
++            if (fmod_log_allow()) {
++                const fmod_plugin* p = &s_plugins[plugin_idx];
++                fprintf(stderr, "[FMODLIFT] %s image %d LS 0x%05X size 0x%X: "
++                        "byte mismatch, interpreter keeps it\n",
++                        p->name, p->image_id, in->code_start, in->code_size);
++                fflush(stderr);
++            }
++            fmod_drop_instance(ctx, in);
++            return 0;
+         }
+-        return st == 1;
++        return 1;
+     }
+     uint64_t fp = spu_workload_fingerprint(ctx->ls + in->code_start, in->code_size);
+     return fp == in->gate_fp;
+ }
+ 
+-static void fmod_invalidate_range(spu_context* ctx, uint32_t lsa, uint32_t size)
++/* Exact-range gate invalidation: a write only changes bytes the gate proves
++ * when it overlaps [code_start, code_start + code_size). The old 4 KiB page
++ * mask invalidated on every store into a shared page (plugin data/BSS next to
++ * the code segment, or another plugin's data living in an overlapping
++ * segment), bumping ctx->fmod_ls_gen and the global negative-rejoin epoch on
++ * each store and forcing a full lookup (and often a full-segment rehash) per
++ * interpreted step. Skip state==2 (stale) instances entirely: they cannot
++ * serve and are dropped on their next lookup. */
++static void fmod_invalidate_instances(spu_context* ctx, uint32_t lsa, uint32_t size)
+ {
+-    if (!ctx || !ctx->ls || ctx->ls != ctx->ls_store) return;
++    if (!ctx || !ctx->ls || ctx->ls != ctx->ls_store || !size) return;
+     uint32_t a = lsa & SPU_LS_MASK;
+-    if (a >= SPU_LS_SIZE || !size) return;
+-    uint64_t pm = fmod_pages_mask(a, size);
+-    if (!pm) return;
+-    if (__atomic_load_n(&ctx->fmod_page_mask, __ATOMIC_RELAXED) & pm) {
+-        __atomic_add_fetch(&ctx->fmod_ls_gen, 1u, __ATOMIC_RELAXED);
+-        spu_lifted_bump();     /* cached gate verdict may flip on next lookup */
++    if (a >= SPU_LS_SIZE) return;
++    uint64_t e = (uint64_t)a + size;
++    if (e > SPU_LS_SIZE) e = SPU_LS_SIZE;
++    uint32_t im = __atomic_load_n(&ctx->fmod_inst_mask, __ATOMIC_RELAXED);
++    for (; im; im &= im - 1u) {
++        unsigned i = (unsigned)__builtin_ctz(im);
++        if (i >= SPU_FMOD_INST_MAX) break;
++        const spu_fmod_inst* in = &ctx->fmod_inst[i];
++        if (!in->plugin || in->state == 2) continue;
++        uint64_t cs = in->code_start, ce = cs + in->code_size;
++        if (cs < e && ce > a) {
++            __atomic_add_fetch(&ctx->fmod_ls_gen, 1u, __ATOMIC_RELAXED);
++            spu_lifted_bump();     /* cached gate verdict may flip on next lookup */
++            return;
++        }
+     }
+ }
+ 
++/* Every non-GET LS write: invalidate overlapping gate verdicts AND reset any
++ * overlapping multi-GET partial-load accumulation. */
++static void fmod_invalidate_range(spu_context* ctx, uint32_t lsa, uint32_t size)
++{
++    fmod_invalidate_instances(ctx, lsa, size);
++    fmod_partial_reset_range(ctx, lsa, size);
++}
++
+ /* Find the plugin entry for lsa in ctx's own instance table. Overlapping
+  * instances are each checked by their own full-segment hash; exactly one must
+  * match. When PS3_FMOD_LIFT_CONFIRM=0 and no instance exists, content-scan the
+@@ -1747,6 +1822,26 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+     g_spu_interp_shadow_evt[0] = run->ref_ev[0];
+     g_spu_interp_shadow_evt[1] = run->ref_ev[1];
+     g_spu_interp_shadow_evt[2] = run->ref_ev[2];
++    /* The reference interpreter normalizes ctx->status = RUNNING on entry
++     * (spu_interp_run_until_budget). The shadow copy was taken BEFORE that
++     * reference pass; mirror the normalization here or a lifted entry whose
++     * caller is not RUNNING (first mixer plugin call after task start) merely
++     * sets its trampoline and returns, then spu_fmod_shadow_drain() exits on
++     * status != RUNNING leaving the rest of the entry unexecuted. Owner log
++     * image 86 entry 0x252F8 ls@0x27035: exactly the four-lane table write at
++     * base+0x1EB0 missing, 6 bytes vs interpreter.
++     * Production asymmetry (documented in docs/PATCH_STACK.md slot 47, not
++     * hidden by this check): the real lifted dispatch path leaves ctx->status
++     * exactly as the caller had it (spu_run_lifted_job_abi contexts start at
++     * SPU_STATUS_STOPPED=0), while the interpreter reference normalizes it to
++     * RUNNING. The host drain paths reachable after a lifted plugin returns
++     * (spu_drain_call / SPU_DRAIN trampoline loops, spu_smc_microstep,
++     * spu_run_with_halt) do not gate trampoline execution on ctx->status; the
++     * only status check is the interpreter's own RUNNING rejoin test after it
++     * sets status on entry. Verify normalizes the shadow like the reference
++     * interpreter so the comparison is over architectural output, not the
++     * pre-existing status side-effect difference. */
++    shadow->status = SPU_STATUS_RUNNING;
+     void (*saved_tramp)(spu_context*) = g_spu_trampoline_fn;
+     g_spu_trampoline_fn = 0;
+     h->fn(shadow);
+@@ -2007,6 +2102,57 @@ void spu_fmod_count_interp(const spu_context* ctx, uint32_t lsa)
+ 
+ /* ---- MFC GET / PUT / direct-store hooks --------------------------------- */
+ 
++static void fmod_partial_mark(spu_fmod_partial* pt, uint32_t off, uint32_t len,
++                              uint32_t code_size)
++{
++    if (off >= code_size) return;
++    uint64_t e = (uint64_t)off + len;
++    if (e > code_size) e = code_size;
++    uint32_t b0 = off >> 4;
++    uint32_t b1 = (uint32_t)((e + 15u) >> 4);
++    if (b1 > SPU_FMOD_PARTIAL_BITS) b1 = SPU_FMOD_PARTIAL_BITS;
++    for (uint32_t b = b0; b < b1; b++)
++        pt->covered[b >> 5] |= 1u << (b & 31);
++}
++
++/* All granules covered -> verify the content signature AND the full-segment
++ * gate hash before registering (same proof as the single-GET path), then
++ * clear the tracker; a hash mismatch just drops the accumulation. */
++static void fmod_partial_try_complete(spu_context* ctx, unsigned slot)
++{
++    spu_fmod_partial* pt = &ctx->fmod_partial[slot];
++    if (!pt->plugin || pt->plugin > (uint32_t)s_plugin_count) return;
++    int pi = (int)pt->plugin - 1;
++    const fmod_plugin* p = &s_plugins[pi];
++    if (!p->registered || !p->fn_count) { fmod_partial_clear(ctx, slot); return; }
++    uint32_t code_start = pt->code_start;
++    uint32_t nbits = (p->code_size + 15u) >> 4;
++    if (nbits > SPU_FMOD_PARTIAL_BITS) { fmod_partial_clear(ctx, slot); return; }
++    for (uint32_t i = 0; i < nbits; i++)
++        if (!(pt->covered[i >> 5] & (1u << (i & 31)))) return;
++    if (code_start < p->code_va) { fmod_partial_clear(ctx, slot); return; }
++    if (spu_fmod_signature_fp(ctx->ls + code_start, p->code_size) != p->sig_fp ||
++        spu_workload_fingerprint(ctx->ls + code_start, p->code_size) != p->gate_fp) {
++        fmod_partial_clear(ctx, slot);
++        return;
++    }
++    uint32_t base = code_start - p->code_va;
++    fmod_partial_clear(ctx, slot);
++    register_instance(ctx, pi, base, code_start);
++}
++
++/* A plugin whose executable segment is larger than one MFC DMA
++ * (MFC_MAX_DMA_SIZE = 0x4000: image 69 / spu_0005 code_size 0x6430) arrives
++ * as several GETs. Accumulate their coverage in ctx->fmod_partial[]:
++ *  - a GET starting at the segment start that matches the plugin's content
++ *    signature opens a tracker;
++ *  - subsequent 16-byte aligned GETs inside (or extending past) the segment
++ *    mark granules; once every granule is written the signature AND the
++ *    full-segment gate hash are verified before register_instance();
++ *  - a GET overlapping a tracker it is not a valid continuation of, and any
++ *    non-GET LS write into the candidate segment (fmod_invalidate_range ->
++ *    fmod_partial_reset_range), drops the tracker.
++ * Partial-load state is per context like the instance table. */
+ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+ {
+     if (!spu_fmod_lift_on() || !ctx || !ctx->ls || !size) return;
+@@ -2016,12 +2162,13 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+     if (ctx->ls != ctx->ls_store) return;      /* raw SPU: no instance ownership */
+     if (lsa >= SPU_LS_SIZE || (uint64_t)lsa + size > SPU_LS_SIZE) return;
+ 
+-    /* Any write inside a gated instance's executable segment can change the
+-     * bytes the gate proves: drop the cached verdict for the whole context.
+-     * fmod_invalidate_range()/register_instance() bump g_spu_lifted_gen after
+-     * their own state writes (release), so no entry bump belongs here. */
+     spu_context* mc = (spu_context*)ctx;
+-    fmod_invalidate_range(mc, lsa, size);
++
++    /* Any GET inside a gated instance's executable segment can change the
++     * bytes the gate proves: drop the cached verdict for the whole context.
++     * (Non-GET writes also reset partial trackers; a GET may be extending
++     * one, so partial reset is handled explicitly below.) */
++    fmod_invalidate_instances(mc, lsa, size);
+ 
+     /* Content-signature registration: the GET wrote the whole executable
+      * segment of a known plugin at some runtime code_start (= base + code_va).
+@@ -2043,14 +2190,74 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+         const fmod_plugin* p = &s_plugins[match_p];
+         uint32_t base = lsa - p->code_va;
+         register_instance(mc, match_p, base, lsa);
+-    } else if (n_match > 1) {
++        return;
++    }
++    if (n_match > 1) {
+         static unsigned warned;
+         if (__atomic_fetch_add(&warned, 1u, __ATOMIC_RELAXED) < 4) {
+             fprintf(stderr, "[FMODLIFT] ambiguous signature match at LS 0x%05X (%d plugins); "
+                             "refusing registration\n", lsa, n_match);
+             fflush(stderr);
+         }
++        return;
++    }
++
++    /* No single GET owns the segment: extend/reset existing partial trackers. */
++    int cont_done = 0;
++    for (unsigned slot = 0; slot < SPU_FMOD_PARTIAL_MAX; slot++) {
++        spu_fmod_partial* pt = &mc->fmod_partial[slot];
++        if (!pt->plugin) continue;
++        if (pt->plugin > (uint32_t)s_plugin_count) { fmod_partial_clear(mc, slot); continue; }
++        const fmod_plugin* p = &s_plugins[pt->plugin - 1];
++        if (!p->registered || !p->fn_count) { fmod_partial_clear(mc, slot); continue; }
++        uint64_t ts = pt->code_start, te = ts + p->code_size;
++        uint64_t ge = (uint64_t)lsa + size;
++        if (ge <= ts || (uint64_t)lsa >= te) continue;        /* no overlap */
++        int cont = (lsa >= ts && (uint64_t)lsa < te &&
++                    ((lsa - (uint32_t)ts) & 15u) == 0 && (size & 15u) == 0);
++        if (!cont) {
++            fmod_partial_clear(mc, slot);
++            continue;
++        }
++        fmod_partial_mark(pt, lsa - (uint32_t)ts, size, p->code_size);
++        fmod_partial_try_complete(mc, slot);
++        cont_done = 1;
++    }
++    if (cont_done) return;
++
++    /* Maybe this GET starts a multi-GET load: its first min(256, code_size)
++     * bytes match a registered plugin's content signature for its size, but
++     * the chunk is smaller than the whole segment. */
++    int open_p = -1, open_n = 0;
++    for (unsigned pi = 0; pi < s_plugin_count; pi++) {
++        const fmod_plugin* p = &s_plugins[pi];
++        if (!p->registered || !p->fn_count) continue;
++        if (size >= p->code_size) continue;              /* full GET handled above */
++        if (p->code_size > (uint32_t)(SPU_FMOD_PARTIAL_BITS * 16)) continue;
++        uint32_t sig_n = p->code_size < 256 ? p->code_size : 256;
++        if (size < sig_n) continue;
++        if ((lsa & 15u) || (size & 15u)) continue;
++        if (lsa < p->code_va) continue;
++        if ((uint64_t)lsa + p->code_size > SPU_LS_SIZE) continue;
++        if (spu_fmod_signature_fp(ctx->ls + lsa, p->code_size) != p->sig_fp) continue;
++        open_n++;
++        if (open_n == 1) open_p = (int)pi;
++        else break;
+     }
++    if (open_n != 1) return;
++    const fmod_plugin* p = &s_plugins[open_p];
++    int slot = -1;
++    for (unsigned i = 0; i < SPU_FMOD_PARTIAL_MAX; i++)
++        if (!mc->fmod_partial[i].plugin) { slot = (int)i; break; }
++    if (slot < 0) { slot = 0; fmod_partial_clear(mc, 0); }
++    spu_fmod_partial* pt = &mc->fmod_partial[slot];
++    memset(pt, 0, sizeof *pt);
++    pt->plugin = (uint32_t)(open_p + 1);
++    pt->code_start = lsa;
++    pt->code_size = p->code_size;
++    fmod_partial_mark(pt, 0, size, p->code_size);
++    fmod_update_range(lsa, lsa + p->code_size);
++    fmod_partial_try_complete(mc, (unsigned)slot);
+ }
+ 
+ void spu_fmod_note_put(const spu_context* ctx, uint32_t lsa, uint32_t size)
