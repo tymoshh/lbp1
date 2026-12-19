@@ -3,7 +3,9 @@
 # tests/test_*.py (the CMake test fixtures include tests/test_spu_fnms_zero_extended.py)
 # from the PATCHED tree built by `make patch-check` (same cached tree; rebuilt
 # automatically when stale) with CI=1, cwd = the patched ps3recomp root (the
-# tests locate runtime sources relative to their own location). Prints
+# tests locate runtime sources relative to their own location), PLUS the
+# farm-repo tools/test_*.py tests (tools/test_launchers.py: Windows launcher
+# CRLF/knob guards) run from the repo root. Prints
 # `ci-tests: N pass, M fail, K skip`; exits non-zero if anything failed or if
 # ZERO tests were found (never a false green). No Docker involved.
 #
@@ -23,6 +25,7 @@ if [ "${LBP_DRY_RUN:-0}" = "1" ]; then
   echo "DRY RUN: make ci-tests would:"
   echo "  1. build/refresh the patched tree via patchstack_build_tree (out/patch-check/)"
   echo "  2. run: cd <tree>/ps3recomp && for t in tools/test_*.py tests/test_*.py; do CI=1 timeout ${LBP_CI_TEST_TIMEOUT:-300} python3 \"\$t\"; done"
+  echo "  2b. run the repo tools/test_*.py (e.g. tools/test_launchers.py) from the repo root"
   echo "  3. host compile-only syntax check of the patched libs/video/rsx_vulkan_backend.c + rsx_draw_engine.c (SKIP when the host lacks vulkan/vulkan.h or SDL2/SDL.h)"
   echo "  4. print 'ci-tests: N pass, M fail, K skip' (0 tests found = FAIL)"
   exit 0
@@ -88,6 +91,33 @@ for t in "${tests[@]}"; do
     fail=$((fail + 1))
     reason="rc=$r"; [ "$r" -eq 124 ] && reason="timeout"
     printf 'FAIL   %s (%s)\n' "$t" "$reason"
+    tail -5 "$log" | sed 's/^/       | /'
+    rc=1
+  fi
+done
+
+# ---- repo-level tests (farm repo tools/test_*.py, e.g. test_launchers.py) ---
+# These live in the superproject (the repo checked out at $ROOT_DIR), not in
+# the patched ps3recomp tree; they need no game data and no patched sources.
+shopt -s nullglob
+repo_tests=("$ROOT_DIR"/tools/test_*.py)
+shopt -u nullglob
+echo "ci-tests: repo tests in tools/: ${#repo_tests[@]} file(s)"
+for t in "${repo_tests[@]}"; do
+  rel="${t#"$ROOT_DIR"/}"
+  log="$logs/repo__${rel//\//__}.log"
+  set +e
+  (cd "$ROOT_DIR" && timeout "$TIMEOUT" python3 "$rel") > "$log" 2>&1
+  r=$?
+  set -e
+  if [ "$r" -eq 77 ] || grep -q '^SKIP' "$log"; then
+    skip=$((skip + 1)); printf 'SKIP   repo/%s\n' "$rel"
+  elif [ "$r" -eq 0 ]; then
+    pass=$((pass + 1)); printf 'PASS   repo/%s\n' "$rel"
+  else
+    fail=$((fail + 1))
+    reason="rc=$r"; [ "$r" -eq 124 ] && reason="timeout"
+    printf 'FAIL   repo/%s (%s)\n' "$rel" "$reason"
     tail -5 "$log" | sed 's/^/       | /'
     rc=1
   fi
