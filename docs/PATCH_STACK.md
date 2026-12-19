@@ -3126,12 +3126,16 @@ deleted and reported as "No stderr diagnostics were saved", exactly like an
 empty baseline log.
 
 - `LittleBigRecomp-FAST.bat` (recommended): verified-safe-by-design opt-ins
-  `PS3_FMOD_LIFT=1`, `PS3_FMOD_LIFT_VERIFY=64`, `PS3_FMOD_LIFT_DUMP=16`
+  `PS3_FMOD_LIFT=0` (OFF by default since 2026-12-19: owner win-v24
+  EXPERIMENTAL logs show the real game froze after 60-78 s with the lift ON,
+  FMOD SPU task exited at LS 0xA74; opt back in with `set "PS3_FMOD_LIFT=1"`
+  before launching), `PS3_FMOD_LIFT_VERIFY=64`, `PS3_FMOD_LIFT_DUMP=16`
   (self-checking audio plugin lift from patches 34/39: a mismatching plugin is
   disabled permanently and logged, never trusted) and
   `PS3RECOMP_VK_BATCH_FAST=1` (Vulkan batch fast path, patch 44; runtime
   default OFF).
-- `LittleBigRecomp-EXPERIMENTAL.bat` (testers): the FAST knobs plus
+- `LittleBigRecomp-EXPERIMENTAL.bat` (testers): the FAST knobs (FMOD lift
+  also OFF by default) plus
   not-yet-hardware-validated knobs `PS3_SPURS_WK_ARG9=1` (patch 41 SPURS
   maxContention), `PS3_USLEEP_PRECISE=1` (patch 45), `PS3_VK_GPU_TIME=1`
   (patch 43), `PS3RECOMP_VK_STATS=1` (patch 10; already the baseline default)
@@ -3174,7 +3178,7 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Production status asymmetry (advisory, documented not silently masked):** `verify_entry()` normalizes the shadow `status` to `RUNNING` exactly like the reference interpreter's entry (`spu_interp_run_until_budget`), so image 86 is fixed. Production `spu_fmod_dispatch()` still leaves the caller's `ctx->status` unchanged: contexts created by `spu_run_lifted_job_abi()` start at `SPU_STATUS_STOPPED` (0), so a real lifted plugin call can leave status 0 where the interpreter path leaves `RUNNING`. This is a pre-existing lifted-vs-interpreter side-effect difference; verification cannot observe it now because both sides start RUNNING. Checked host paths reachable after a lifted plugin returns: `spu_drain_call` / `SPU_DRAIN` trampoline loops, `spu_smc_microstep`, and `spu_run_with_halt` do not gate trampoline execution on `ctx->status`; the one `status & RUNNING` rejoin test (`spu_channels.c:2473`) runs after the interpreter itself sets RUNNING on entry. No observed functional divergence; production status normalization is deliberately left out of slot 47 (keeps the opt-in lift behavior and scope minimal).
 - **Out-of-scope pre-existing item (A5):** the end-to-end harness found `spu_smc_microstep()`'s `bisl` / `brsl`/`brasl` link writes use `spu_splat_u32()` instead of `spu_link()` (preferred word only, other lanes zero). It is unrelated to slot 47 (microstep not enabled by it); worth a separate patch, not touched here.
   - Real-loader chunking shape (0x4000 + remainder, aligned, first chunk >= 256 B) is inferred from `MFC_MAX_DMA_SIZE` and the mixer's 16384-byte DMA chunk cap; all mismatches fall back safely to the interpreter (false negative). In-game `[FMODLIFT] spu_0005 image 69 loaded` line to confirm.
-- **How to disable / roll back:** runtime has no new knob; the fixes are behavior corrections for the existing `PS3_FMOD_LIFT=1` opt-in (lift still ships OFF in the baseline launcher and ON in FAST/EXPERIMENTAL). Full rollback: remove the `apply_patch ... ps3recomp-lbp-lift86.patch` line + preflight entry from `docker/scripts/container/dist-win.sh`, the sentinels in `docker/scripts/patchstack-lib.sh` (`SPU_FMOD_PARTIAL_MAX`, `fmod_partial_reset_range`, `fmod_partial_try_complete`, `fmod_invalidate_instances`, `fmod_drop_instance`, `normalize`, the spu_dma.h marker, `shadow->status = SPU_STATUS_RUNNING`), the patch file, this row/section; also revert the related changes in `tools/fmod_gate_test.c` / delete `tools/test_fmod_lift_steady.py` + `tools/fmod_steady_test.c`. No relift required; no hunk overlap with earlier slots except disjoint regions of `spu_fmod_lift.c`/`spu_context.h` (last edited by 39/34).
+- **How to disable / roll back:** runtime has no new knob; the fixes are behavior corrections for the existing `PS3_FMOD_LIFT=1` opt-in (lift ships OFF in the baseline, FAST and EXPERIMENTAL launchers since 2026-12-19; opt in with `PS3_FMOD_LIFT=1`). Full rollback: remove the `apply_patch ... ps3recomp-lbp-lift86.patch` line + preflight entry from `docker/scripts/container/dist-win.sh`, the sentinels in `docker/scripts/patchstack-lib.sh` (`SPU_FMOD_PARTIAL_MAX`, `fmod_partial_reset_range`, `fmod_partial_try_complete`, `fmod_invalidate_instances`, `fmod_drop_instance`, `normalize`, the spu_dma.h marker, `shadow->status = SPU_STATUS_RUNNING`), the patch file, this row/section; also revert the related changes in `tools/fmod_gate_test.c` / delete `tools/test_fmod_lift_steady.py` + `tools/fmod_steady_test.c`. No relift required; no hunk overlap with earlier slots except disjoint regions of `spu_fmod_lift.c`/`spu_context.h` (last edited by 39/34).
 - **Review state:** round-1 CONDITIONAL (1 blocker: completion-gate negative tests; advisories A1/A2 docs, A5 out of scope). Block-1 tests added in round-2; awaiting re-review.
 
 ## ps3recomp-lbp-rsxbind (patch 50; GPU depth sampling extension + engine memoisation)
