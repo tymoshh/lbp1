@@ -3050,6 +3050,20 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   - **B4 CRLF:** `spu_drain.c` restored from original bytes; patch is now
     `1 addition, 0 deletions` (single `fn = spu_pm_native_filter(ctx, fn);`
     line, original CRLF/LF endings kept).
+  - **Merged / re-verified after `main` fa005c1 (patches 47/50/52/53):** resolved
+    union wiring/docs order `46 -> 47 -> 50 -> 52 -> 53 -> 51`; added
+    `runtime/spu/spu_pm_native.c` to main's `tools/test_fmod_lift_steady.py`
+    runtime list (it compiles spu_drain.c). Gates: patch-check PASS; ci-tests
+    **90 pass / 0 fail / 4 skip (94)**; fmod-gate-test **107 checks, 0 fail**;
+    linux-vk-patched **ctest 23/23**; tool test 20/20 with real lifted
+    differentials **2,000,000 / 500,000 / 250,000** states (6940/A9E0/88D8, 0
+    mismatches; low/high microbench **3.38x / 2.77x / 3.13x** in that run,
+    repeated 3.1-3.9x / 2.3-2.7x / 3.1-3.3x overall). Mutation tests (scratch):
+    6940 add80 80->81, shufb b3 3->2, 88D8 FMA RZ bit cleared, 88D8 selb mask
+    inverted, plus B1 disabled-check removal, B2 helper-hash check removal and
+    B3 shadow `int_enable=0` removal: **all 7 caught (rc=1)** by the committed
+    suite. Windows clang-cl `/Zs` on touched runtime/test files rc=0; bash -n
+    and py_compile OK.
 - **Evidence level:** kernel bit-exactness + 3.8-3.9x microbench measured on
   host (not yet measured on the owner's Windows/RTX machine or in a game
   frame; per-frame saving is an extrapolation from the logged 26% share).
