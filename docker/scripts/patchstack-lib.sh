@@ -122,6 +122,8 @@ patchstack_verify_sentinels() {
            libs/video/tests/test_vk_batch_stream.c \
            libs/video/tests/test_vk_batch_stress.c \
            libs/video/tests/test_vk_snap_stream.c \
+           libs/video/tests/test_vk_snap_workload.c \
+           libs/video/tests/test_vk_snap_cert.c \
            libs/video/tests/test_rsx_engine_opt.c \
            libs/video/tests/test_vk_rsxbind.c \
            libs/video/tests/test_vk_depth_edge.c \
@@ -331,6 +333,28 @@ patchstack_verify_sentinels() {
              "normalize:runtime/spu/spu_fmod_lift.c" \
              "shadow->status = SPU_STATUS_RUNNING:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_note_get() (via spu_overlay_note_get:runtime/spu/spu_dma.h" \
+             "PS3RECOMP_SNAP_REUSE:libs/video/rsx_draw_engine.c" \
+             "PS3RECOMP_SNAP_PARTIAL:libs/video/rsx_draw_engine.c" \
+             "eng_surface_wrote:libs/video/rsx_draw_engine.c" \
+             "eng_snapshot_cert_rect:libs/video/rsx_draw_engine.c" \
+             "rsx_draw_engine_snap_totals:libs/video/rsx_draw_engine.c" \
+             "color_snapshot_rect:libs/video/rsx_draw_engine.h" \
+             "test_vk_snap_workload:CMakeLists.txt" \
+             "vk_snap_workload:CMakeLists.txt" \
+             "PS3RECOMP_VK_SNAP_IDLE_FRAMES:libs/video/rsx_vulkan_backend.c" \
+             "vk_eng_color_snapshot_rect:libs/video/rsx_vulkan_backend.c" \
+             "vk_barrier_image_pair:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_idle_tick:libs/video/rsx_vulkan_backend.c" \
+             "sn_reuse_candidates=%llu:libs/video/rsx_vulkan_backend.c" \
+             "snpart=%llu:libs/video/rsx_vulkan_backend.c" \
+             "poolmode=%d:libs/video/rsx_vulkan_backend.c" \
+             "sn_partial:libs/video/rsx_vulkan_backend.c" \
+             "test_vk_snap_cert:CMakeLists.txt" \
+             "vk_snap_cert:CMakeLists.txt" \
+             "PS3RECOMP_VK_TEST_OBJ_LIMIT:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_evict_pooled_views:libs/video/rsx_vulkan_backend.c" \
+             "umamode=%d:libs/video/rsx_vulkan_backend.c" \
+             "objfail=%llu:libs/video/rsx_vulkan_backend.c" \
              "PS3_VBLANK_BEAT:runtime/ppu/tests/boot_main.cpp" \
              "vblank_beater:runtime/ppu/tests/boot_main.cpp" \
              "vblank_beat_wait:runtime/ppu/tests/boot_main.cpp" \
