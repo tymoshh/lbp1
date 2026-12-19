@@ -61,7 +61,7 @@ so it is part of the base for the runtime patches below.
 
 | 44 (applied after 43, before 46) | `ps3recomp-lbp-vkbatchfast.patch` | Vulkan only | Batched-draw fast path behind default-OFF `PS3RECOMP_VK_BATCH_FAST=1` (requires the patch-16 `PS3RECOMP_VK_BATCH` master, default on): UBO bindings become `UNIFORM_BUFFER_DYNAMIC`; bounded descriptor-set cache keyed on resolved descriptor contents (views/samplers/UBO ring handle/ranges; hash match also compares the full resolved fields -> `bad_cache`; sets never rewritten while a batch may name them; invalidated on view release, ring grow and table-full; capacity knob `PS3RECOMP_VK_BATCH_CACHE_SETS`); render pass kept open across consecutive same-target draws with `vk_bat_close_pass()` before every non-draw command, snapshot, readback, upload, clear, present and before feedback draws, plus debug invariant counters `bad_open` (any non-draw path/CB end/feedback guard with pass still open; feedback expectation computed independently from the seam/detection) and `fb` (attachment-detection hits); pipeline/viewport/scissor/stencil-ref/depth-bounds bind elision; OFF path is the old per-draw sequence. Counters appended to the shutdown `[RSX vulkan][BATCH]` vkstats line: `fast= sets= dchit= dcmiss= rpbeg= bars= bad_open= bad_cache= cclr=R,G,F fb=N`; patch 43's `[DRAW]` `dchit/dcmiss` placeholders are fed the real cache hits/misses and its `sets/upds/rpbeg/bars` count actual set allocations/updates/pass opens/barrier batches. Tests: `vk_batch_stream` (146-draw stream incl. displayed/read-back-visible per-draw UBO-constant draws, OFF/ON, ring32/cap/cache4/feedback/self_sample variants, goldens), `vk_batch_stress` (reviewer randomized 160-173-draw stress, 3 seeds + ring32/cap/cache4 variants) and host-mode ctests `vk_host_depthsnap/colorsnap/depthtex/rtt/mrt/cube` with `FAIL_REGULAR_EXPRESSION` on `bad_open=/bad_cache=/MISMATCH`. Runtime/test only, not in `PATCH_HASH`, in `VK_PATCH_HASH`, no relift. Final order `... 39 fmodreplay -> 45 usleepprecise -> 43 metrics -> 44 vkbatchfast`. See the section at the end. |
 | 46 (applied last, Vulkan) | `ps3recomp-lbp-snaprelease.patch` | Vulkan only | Deferred colour-feedback snapshot release + bounded snapshot-image recycle pool (`libs/video/rsx_vulkan_backend.c`) behind `PS3RECOMP_VK_SNAP_DEFER` (default ON; `=0` restores the old synchronous `vk_bat_quiesce`/submit+wait release path): released snapshot destinations go to a retire list tagged with the submission epoch and are destroyed/recycled only after the fence wait in `vk_bat_after_wait`; recycle pool keyed by `(format, extent, usage, render-pass/framebuffer key)` (all fields checked by `vk_snap_key_match` and independently by `vk_snap_key_full_equal` -> `bad_key` invariant), capped by `PS3RECOMP_VK_SNAP_POOL` (default **4**), `PS3RECOMP_VK_SNAP_RETIRE` (default **16** pending retires) and `PS3RECOMP_VK_SNAP_POOL_MB` (default **96 MB** across pool+retire, whichever hits first); stale pool entries (extent/format of a released render target, e.g. resize) are evicted; pooled images keep VkImage/view/framebuffer alive (no ABA), cut views die after the descriptor-cache release clear, recycled images reset `snap_ready=0` (UNDEFINED transition). Pending snapshot ops only force a flush in `vk_snap_retire` when they actually name the released image (`vk_snap_pend_refs`). Stats: `[STATS]` appends `snnew/snrec/sndef/snfw/snpool/snret`; shutdown `[RSX vulkan][SNAP]` totals (`new recycled deferred forced_wait destroyed evicted live pool retire poolmb peakmb bad_reuse bad_key bad_double waits defer poolmax retiremax poolmbcap`); patch 43 `[DRAW]` line untouched. New lavapipe ctest `vk_snap_stream` (136 draws incl. RGBA8/RGBA16F colour feedback, depth R32F/RGBA8 snapshot destinations, ZETA depth-target recreate 1280->1408 with snapshots outstanding, display feedback, RT A/B/A, resizes 128->64 and RT_C 96->48, mid readbacks, DEFER x FAST combos, variants RETIRE=64/2, POOL=0, POOL_MB=1, BATCH=0; `bad_open/bad_cache/bad_reuse/bad_key/bad_double/live=0`, measured peak bytes; 3 key-field-drop mutations + early-recycle/missed-close/leak mutations caught; depth-recreate regression fails before the fix, passes after). Runtime/test only, not in `PATCH_HASH`, in `VK_PATCH_HASH`, no relift. See the section at the end. |
-| 51 | `ps3recomp-lbp-pmnative.patch` | both | Opt-in native SPU overrides for hot lifted job-module functions (`PS3_PM_NATIVE=1`, default OFF; `PS3_PM_NATIVE_VERIFY=N` shadow self-check). Pilot: `jobmod_a091e6316980_eC798` (image 229) functions 0x6940 (~26% of active SPU policy-module compute) and 0xA9E0 (~21%): hand-written SSE4.1 kernels with plain-C fallback, keyed by (job module 16-byte signature, function entry), bound at `spu_register_function`, hooked at the lifted dispatch (`spu_indirect_branch` / `spu_indirect_branch_mt` / `SPU_DRAIN` / `spu_drain_call` / `spu_dispatch`) and guarded per call by a runtime hash of the function's LS code bytes. SPU truncating single-precision arithmetic is reproduced with MXCSR round-toward-zero + FTZ + DAZ `subps` and exact per-lane fallback for extended/denormal/NaN/overflow lanes; bit-exact vs the lifted function on millions of random+structured states. Runtime + host tests only, not in `PATCH_HASH`/`VK_PATCH_HASH`, no relift. See the section at the end. |
+| 51 | `ps3recomp-lbp-pmnative.patch` | both | Opt-in native SPU overrides for hot lifted job-module functions (`PS3_PM_NATIVE=1`, default OFF; `PS3_PM_NATIVE_VERIFY=N` shadow self-check). Pilot: `jobmod_a091e6316980_eC798` (image 229) functions 0x6940 (~26% of active SPU policy-module compute), 0xA9E0 (~21%) and 0x88D8 (~15%): hand-written SSE4.1/optional FMA3 kernels with plain-C fallback, keyed by (job module 16-byte signature, function entry), bound at `spu_register_function`, hooked at the lifted dispatch (`spu_indirect_branch` / `spu_indirect_branch_mt` / `SPU_DRAIN` / `spu_drain_call` / `spu_dispatch`) and guarded per call by a runtime hash of the function's LS code bytes. SPU truncating single-precision arithmetic is reproduced with MXCSR round-toward-zero + FTZ + DAZ `subps` and exact per-lane fallback for extended/denormal/NaN/overflow lanes; bit-exact vs the lifted function on millions of random+structured states. Runtime + host tests only, not in `PATCH_HASH`/`VK_PATCH_HASH`, no relift. See the section at the end. |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -2847,13 +2847,14 @@ run, so no gate decision has ever been made on the bytes the game really loads a
 - **How to disable / roll back:** runtime: set `PS3RECOMP_VK_SNAP_DEFER=0` (old synchronous path byte-for-byte). Full rollback: remove the `apply_patch` line, preflight entry and `VK_PATCH_HASH` entry from `docker/scripts/container/dist-win.sh`, the sentinels (`PS3RECOMP_VK_SNAP_DEFER`, `PS3RECOMP_VK_SNAP_POOL`, `PS3RECOMP_VK_SNAP_RETIRE`, `PS3RECOMP_VK_SNAP_POOL_MB`, `PS3RECOMP_VK_SNAP_TEST_USAGE_ALT`, `vk_snap_retire`, `vk_snap_reap`, `vk_snap_pool_shutdown`, `vk_snap_key_match`, `vk_snap_key_full_equal`, `vk_snap_pool_purge_colour_target`, `bad_reuse=%llu`, `bad_key=%llu`, `[RSX vulkan][SNAP]`, `snnew=%llu`, `test_vk_snap_stream`, `vk_snap_stream`) from `docker/scripts/patchstack-lib.sh`, `vk_snap_stream` from `docker/scripts/container/linux-vk-patched.sh`, the patch file, this row/section and the docs/VK_STATS.md note. No relift required.
 - **Evidence level:** lavapipe ctest (llvmpipe LLVM 20.1.2) PASS 21/21; counters below; no NVIDIA/RTX measurement. Default ON chosen on the identity matrix + mutation coverage; owner A/B with `PS3RECOMP_VK_STATS=1` (`PS3RECOMP_VK_SNAP_DEFER=0` vs default) is the real measurement.
 
-## ps3recomp-lbp-pmnative (patch 51; opt-in native SPU replacement for jobmod a091 function 0x6940, `PS3_PM_NATIVE`)
+## ps3recomp-lbp-pmnative (patch 51; opt-in native SPU replacements for jobmod a091 functions 0x6940/0xA9E0/0x88D8, `PS3_PM_NATIVE`)
 
 - **Files:** `docker/patches/ps3recomp-lbp-pmnative.patch` adds
   `runtime/spu/spu_pm_native.c` and `runtime/spu/spu_pm_native.h`, host tests
   `runtime/spu/tests/test_spu_pm_native.c`,
   `runtime/spu/tests/test_spu_pm_native_lifted.c`,
-  `runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c` and
+  `runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c`,
+  `runtime/spu/tests/test_spu_pm_native_88d8_lifted.c` and
   `tools/test_spu_pm_native.py`, and edits `runtime/spu/spu_context.h`
   (dispatch filter declaration + `SPU_DRAIN` hook), `runtime/spu/spu_channels.c`
   (`spu_register_function` binding hook + `spu_indirect_branch` filter),
@@ -2888,8 +2889,13 @@ run, so no gate decision has ever been made on the bytes the game really loads a
     (16 `fa`, 4 `fm`, 8 `shufb`, sliding 64-byte block loop; its post-loop
     synchronous `brsl 0x4528` helper is resolved through `spu_lookup` with
     the dispatch residency order so the call bracket and `spu_drain_call` are
-    reproduced exactly).
- The native
+    reproduced exactly);
+  - entry 0x88D8, 704 code bytes 0x88D8..0x8B98, code hash `f25ad9b57f15a10f`
+    (32 self-`shufb`, 24 `rotqbyi`, 16 `shli`, 13 `fm`, 12 `fma/fms/fnms`,
+    4 each `fa`/`fs`/`fcgt`/`selb`, 2 `cflts`/`cuflt`, 19 LS reads; loop-carried
+    r31/r32/r33/r34; post-loop synchronous `brsl 0x4EA0` helper resolved via
+    `spu_lookup`).
+  The 6940 native
   kernel reproduces the exact loop and exit (`r16/r18/r19` 4-lane `ai`,
   `ceqi` r76 loop, all ~63 written scratch GPRs, the two exit LS stores, tail
   pc 0x6AD8/0x68C8/0x6AA0 via `spu_indirect_branch`). It deduplicates the 7
@@ -2909,12 +2915,20 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   `spu__fa_lane`/`spu__fm_lane` per-lane fallback and zero-sign clearing; its
   loop keeps the lifted load-then-store order (no alias guard needed, all loads
   precede the four end-of-iteration stores) and stores the complete final
-  register set on its last iteration.
+  register set on its last iteration. The 88D8 kernel precomputes one
+  self-`shufb` plan (`pshufb + OR`, 2 ops), pshufb rotate masks (`rotqbyi`),
+  SSE `shli`/`mpyi`/`fcgt`/`selb` and calls the existing vector helpers for
+  `cflts`/`cuflt`. `fma`/`fms`/`fnms` use the same RZ+FTZ+DAZ single-rounding
+  method with `_mm_fmadd_ps` under a runtime-dispatched `target("avx,fma")`
+  function (CPUID AVX/FMA + XCR0 OS check); on CPUs without FMA3 the exact
+  plain-C lifted-order fallback runs. The FMA fast path was verified bit-exact
+  against `spu__fma_lane` on 120,432,000 lane checks (0 mismatches).
 - **Code-signature guard:** resolve matches the lifted function pointer bound
-  at `spu_register_function` for (image 229, entry 0x6940), then verifies
-  `memcmp(ctx->ls + 0x4000, module_sig, 16)` and the FNV-1a 4-chain hash over
-  the 352 LS code bytes at 0x6940. Any mismatch returns the lifted function and
-  disables the override permanently.
+  at `spu_register_function` for one of the three (image 229, entry) pairs,
+  then verifies `memcmp(ctx->ls + 0x4000, module_sig, 16)` and the FNV-1a
+  4-chain hash over that function's LS code bytes (352 at 0x6940, 320 at
+  0xA9E0, 704 at 0x88D8). Any mismatch returns the lifted function and disables
+  that override permanently.
 - **Verification (host, measured on Ryzen 5 5500, clang 22):**
   - Kernel/fs differential: `fs_rz` vs `spu__fa_lane` 134,745,600 lane checks
     (exhaustive special pairs: zeros/denormals/exp255/NaN/Inf/FLT_MAX/
@@ -2925,28 +2939,37 @@ run, so no gate decision has ever been made on the bytes the game really loads a
     aliases, LS wrap, 1-12 loop iterations): 0 mismatches on all 128 GPRs, pc,
     LS windows, MXCSR restore and trampoline presence (also 500k states through
     `tools/test_spu_pm_native.py` with `LBP_JOBMOD_LIFTED_DIR` set, plus
-    synthetic SSE4.1 and fallback builds: 13/13 checks PASS).
+    synthetic SSE4.1 and fallback builds: 20/20 checks PASS).
   - A9E0 kernel/fa/fm differential: direct 164,608,000 lane checks
     (exhaustive special pairs + 20M random/structured vectors) vs
     `spu__fa_lane`/`spu__fm_lane`: 0 mismatches; real lifted A9E0 vs native
-    100k-150k random+structured states (1-5 loop iterations): 0 mismatches.
+    500k random+structured states (1-5 loop iterations): 0 mismatches.
+  - 88D8 kernel/fma differential: direct FMA3 `pm_fma_rz` 120,432,000 lane
+    checks (all specials, random bits, zeros/denormals/exp255/FLT_MAX,
+    near-cancellation, fma/fms/fnms) vs `spu__fma_lane`: 0 mismatches;
+    synthetic FMA-vs-fallback 20k states and real lifted 88D8 vs native 250k
+    random+structured states (1-3 loop iterations, special shufb selectors,
+    edge address windows): 0 mismatches.
   - Microbench (lifted flags `-O2 -msse4.1 -DSPU_LS_NO_PROBES
     -fno-strict-aliasing -fwrapv -ffp-contract=off`, min of 5 runs, reset
-    subtracted, realistic normal-float LS): 6940 (6 inner iterations/call)
-    lifted 562-567 ns/call -> native 146-150 ns/call = **3.8-3.9x**; A9E0
-    (64 iterations/call realistic reset) lifted ~9.4-9.5 us/call -> native
-    ~3.7-3.9 us/call = **2.45-2.58x** (both target >= 1.8x). Non-FP 6940
-    remainder ~84 ns/call; the 15 fs/iter cost dropped from ~70 ns/iter to
-    ~10 ns/iter via the RZ+FTZ+DAZ `subps` fast path.
-  - Expected heavy-phase saving [G]: in the n5/v18 heavy log 6940 is 26.0%
-    and A9E0 22.9% of active PM time (138 PM runs/frame at ~0.590 ms avg =
-    ~81 ms work/frame at achieved concurrency ~1.7 -> ~48 ms frame).
-    Cutting 6940 ~3.8x and A9E0 ~2.5x removes 26.0%*(1-1/3.8) = 19.2% plus
-    22.9%*(1-1/2.5) = 13.7% of active PM work = ~33% -> work/frame ~54 ms,
-    frame ~32 ms at the same concurrency (~30-32 fps from 21.6; the achieved
-    concurrency and RSX ticker are the next ceilings). The older 0.741 ms
-    log scales similarly (85.6 ms -> ~57 ms work/frame). Owner A/B is the
-    real measurement (knob default OFF).
+    subtracted, realistic normal-float LS, repeated runs on a quiet and a
+    loaded host): 6940 (6 inner iterations/call) lifted 562-577 ns/call ->
+    native 146-169 ns/call = **3.4-3.9x**; A9E0 (64 iterations/call realistic
+    reset) lifted ~9.3 us/call -> native ~3.4 us/call = **2.3-2.7x**; 88D8
+    (33 iterations/call realistic reset) lifted ~9.0-13.8 us/call -> native
+    ~2.8-4.5 us/call = **3.1-3.3x** (all target >= 1.8x; lowest observed
+    ratio any run was 2.29x).. Non-FP 6940 remainder ~84 ns/call; the 15 fs/iter cost dropped
+    from ~70 ns/iter to ~10 ns/iter via the RZ+FTZ+DAZ `subps` fast path.
+  - Expected heavy-phase saving [G]: in the n5/v18 heavy log 6940 is 26.0%,
+    A9E0 22.9% and 88D8 16.1% of active PM time (138 PM runs/frame at
+    ~0.590 ms avg = ~81 ms work/frame at achieved concurrency ~1.7 -> ~48 ms
+    frame). Cutting them ~3.8x / ~2.5x / ~3.2x removes
+    26.0%*(1-1/3.8)=19.2%, 22.9%*(1-1/2.5)=13.7% and
+    16.1%*(1-1/3.2)=11.1% = ~44% of active PM work -> work/frame ~45 ms,
+    frame ~27 ms at unchanged concurrency (~37 fps from 21.6; the achieved
+    concurrency and the RSX ticker then become the ceilings). The older
+    0.741 ms log scales similarly (85.6 ms -> ~48 ms work/frame). Owner A/B
+    is the real measurement (knob default OFF; all three overrides active).
 - **How to disable / roll back:** leave `PS3_PM_NATIVE` unset/0 (hooks inert,
   zero targets). Full rollback: remove the `apply_patch` line and preflight
   entry from `docker/scripts/container/dist-win.sh`, the file/sentinel markers

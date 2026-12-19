@@ -203,10 +203,10 @@ index f6b8540..475dd6f 100644
              return;
 diff --git a/runtime/spu/spu_pm_native.c b/runtime/spu/spu_pm_native.c
 new file mode 100644
-index 0000000..da2536f
+index 0000000..fe8a6ac
 --- /dev/null
 +++ b/runtime/spu/spu_pm_native.c
-@@ -0,0 +1,987 @@
+@@ -0,0 +1,1638 @@
 +/* ps3recomp-lbp-pmnative (patch 51): opt-in native SPU overrides.
 + *
 + * Registry of hand-written native replacements for lifted job-module
@@ -315,6 +315,9 @@ index 0000000..da2536f
 +#define SPU_PM_A091_A9E0_CODE_ADDR  0xA9E0u
 +#define SPU_PM_A091_A9E0_CODE_LEN   0x140u
 +#define SPU_PM_A091_A9E0_CODE_HASH  0x2af8e50df3d0d333ull
++#define SPU_PM_A091_88D8_CODE_ADDR  0x88D8u
++#define SPU_PM_A091_88D8_CODE_LEN   0x2C0u
++#define SPU_PM_A091_88D8_CODE_HASH  0xf25ad9b57f15a10full
 +
 +uint64_t spu_pm_native_hash_code(const uint8_t* p, uint32_t len)
 +{
@@ -378,6 +381,10 @@ index 0000000..da2536f
 +                            SPU_PM_A091_A9E0_CODE_ADDR, SPU_PM_A091_A9E0_CODE_LEN,
 +                            SPU_PM_A091_A9E0_CODE_HASH,
 +                            spu_pm_native_a9e0, spu_pm_native_a9e0_verify);
++    spu_pm_native_add_entry(229, SPU_PM_A091_88D8_CODE_ADDR, s_a091_sig,
++                            SPU_PM_A091_88D8_CODE_ADDR, SPU_PM_A091_88D8_CODE_LEN,
++                            SPU_PM_A091_88D8_CODE_HASH,
++                            spu_pm_native_88d8, spu_pm_native_88d8_verify);
 +}
 +
 +void spu_pm_native_init(void)
@@ -556,6 +563,11 @@ index 0000000..da2536f
 +    spu_pm_verify_native(ctx, spu_pm_native_a9e0_verify);
 +}
 +
++void spu_pm_native_88d8_verify(spu_context* ctx)
++{
++    spu_pm_verify_native(ctx, spu_pm_native_88d8_verify);
++}
++
 +void spu_pm_native_test_reset(void)
 +{
 +    s_nentries = 0;
@@ -666,6 +678,191 @@ index 0000000..da2536f
 +    if (ctx->gpr[23]._u32[0] == 0) { spu_pm_tail(ctx, 0xA9C0); return; }
 +    spu_pm_tail(ctx, 0xAB20);
 +}
++
++void spu_pm_native_88d8_fallback(spu_context* ctx)
++{
++    spu_pm_native_fn helper = spu_pm_lookup_lifted(ctx, 0x4EA0);
++    if (!helper) return;
++
++loc_000088D8:
++        ctx->gpr[33] = spu_ai(ctx->gpr[33], 1);
++        ctx->gpr[57] = spu_ls_read128(ctx, ctx->gpr[32]._u32[0] + ctx->gpr[82]._u32[0]);
++        /* nop */;
++        ctx->gpr[56] = spu_ls_read128(ctx, ctx->gpr[32]._u32[0] + ctx->gpr[83]._u32[0]);
++        ctx->gpr[55] = spu_fnms(ctx->gpr[85], ctx->gpr[57], ctx->gpr[35]);
++        /* branch hint (ignored) */;
++        ctx->gpr[54] = spu_fm(ctx->gpr[85], ctx->gpr[56]);
++        ctx->gpr[53] = spu_ceqi(ctx->gpr[33], 33);
++        ctx->gpr[32] = spu_ai(ctx->gpr[32], 16);
++        ctx->gpr[19] = spu_fa(ctx->gpr[55], ctx->gpr[89]);
++        ctx->gpr[52] = spu_fms(ctx->gpr[34], ctx->gpr[92], ctx->gpr[54]);
++        ctx->gpr[34] = spu_fa(ctx->gpr[34], ctx->gpr[93]);
++        ctx->gpr[51] = spu_fcgt(ctx->gpr[19], ctx->gpr[87]);
++        ctx->gpr[47] = spu_fa(ctx->gpr[52], ctx->gpr[90]);
++        ctx->gpr[49] = spu_selb(ctx->gpr[19], ctx->gpr[87], ctx->gpr[51]);
++        ctx->gpr[50] = spu_fcgt(ctx->gpr[49], ctx->gpr[84]);
++        ctx->gpr[8] = spu_selb(ctx->gpr[84], ctx->gpr[49], ctx->gpr[50]);
++        ctx->gpr[48] = spu_fcgt(ctx->gpr[47], ctx->gpr[91]);
++        ctx->gpr[43] = spu_cflts(ctx->gpr[8], 173);
++        ctx->gpr[45] = spu_selb(ctx->gpr[47], ctx->gpr[91], ctx->gpr[48]);
++        ctx->gpr[46] = spu_fcgt(ctx->gpr[45], ctx->gpr[84]);
++        ctx->gpr[10] = spu_selb(ctx->gpr[84], ctx->gpr[45], ctx->gpr[46]);
++        ctx->gpr[44] = spu_ai(ctx->gpr[43], 1);
++        ctx->gpr[11] = spu_cflts(ctx->gpr[10], 173);
++        ctx->gpr[42] = spu_mpyi(ctx->gpr[44], 130);
++        ctx->gpr[39] = spu_mpyi(ctx->gpr[43], 130);
++        ctx->gpr[41] = spu_cuflt(ctx->gpr[43], 155);
++        ctx->gpr[40] = spu_ai(ctx->gpr[11], 1);
++        ctx->gpr[13] = spu_a(ctx->gpr[11], ctx->gpr[42]);
++        ctx->gpr[29] = spu_a(ctx->gpr[40], ctx->gpr[42]);
++        ctx->gpr[78] = spu_fs(ctx->gpr[8], ctx->gpr[41]);
++        ctx->gpr[18] = spu_rotqbyi(ctx->gpr[13], 12);
++        ctx->gpr[6] = spu_a(ctx->gpr[40], ctx->gpr[39]);
++        ctx->gpr[38] = spu_rotqbyi(ctx->gpr[29], 12);
++        ctx->gpr[30] = spu_cuflt(ctx->gpr[11], 155);
++        ctx->gpr[15] = spu_rotqbyi(ctx->gpr[29], 4);
++        ctx->gpr[59] = spu_a(ctx->gpr[11], ctx->gpr[39]);
++        ctx->gpr[20] = spu_rotqbyi(ctx->gpr[29], 8);
++        ctx->gpr[25] = spu_shufb(ctx->gpr[29], ctx->gpr[29], ctx->gpr[80]);
++        ctx->gpr[37] = spu_shufb(ctx->gpr[38], ctx->gpr[38], ctx->gpr[80]);
++        ctx->gpr[52] = spu_fs(ctx->gpr[88], ctx->gpr[78]);
++        ctx->gpr[24] = spu_shufb(ctx->gpr[15], ctx->gpr[15], ctx->gpr[80]);
++        ctx->gpr[72] = spu_ori(ctx->gpr[78], 0);
++        ctx->gpr[21] = spu_shufb(ctx->gpr[20], ctx->gpr[20], ctx->gpr[80]);
++        ctx->gpr[36] = spu_shli(ctx->gpr[25], 4);
++        ctx->gpr[74] = spu_rotqbyi(ctx->gpr[6], 12);
++        ctx->gpr[26] = spu_shli(ctx->gpr[37], 4);
++        ctx->gpr[14] = spu_rotqbyi(ctx->gpr[13], 4);
++        ctx->gpr[12] = spu_shli(ctx->gpr[24], 4);
++        ctx->gpr[22] = spu_rotqbyi(ctx->gpr[13], 8);
++        ctx->gpr[27] = spu_shli(ctx->gpr[21], 4);
++        ctx->gpr[3] = spu_rotqbyi(ctx->gpr[6], 4);
++        ctx->gpr[30] = spu_fs(ctx->gpr[10], ctx->gpr[30]);
++        ctx->gpr[77] = spu_rotqbyi(ctx->gpr[6], 8);
++        ctx->gpr[62] = spu_rotqbyi(ctx->gpr[78], 12);
++        ctx->gpr[66] = spu_rotqbyi(ctx->gpr[78], 4);
++        ctx->gpr[63] = spu_rotqbyi(ctx->gpr[78], 8);
++        ctx->gpr[28] = spu_shufb(ctx->gpr[13], ctx->gpr[13], ctx->gpr[80]);
++        /* nop */;
++        ctx->gpr[2] = spu_shufb(ctx->gpr[14], ctx->gpr[14], ctx->gpr[80]);
++        ctx->gpr[78] = spu_fs(ctx->gpr[88], ctx->gpr[30]);
++        ctx->gpr[5] = spu_shufb(ctx->gpr[22], ctx->gpr[22], ctx->gpr[80]);
++        /* nop */;
++        ctx->gpr[17] = spu_shufb(ctx->gpr[18], ctx->gpr[18], ctx->gpr[80]);
++        ctx->gpr[4] = spu_shli(ctx->gpr[28], 4);
++        ctx->gpr[86] = spu_shufb(ctx->gpr[6], ctx->gpr[6], ctx->gpr[80]);
++        ctx->gpr[16] = spu_shli(ctx->gpr[2], 4);
++        ctx->gpr[79] = spu_shufb(ctx->gpr[3], ctx->gpr[3], ctx->gpr[80]);
++        ctx->gpr[9] = spu_shli(ctx->gpr[5], 4);
++        ctx->gpr[76] = spu_shufb(ctx->gpr[77], ctx->gpr[77], ctx->gpr[80]);
++        ctx->gpr[7] = spu_shli(ctx->gpr[17], 4);
++        ctx->gpr[73] = spu_shufb(ctx->gpr[74], ctx->gpr[74], ctx->gpr[80]);
++        ctx->gpr[71] = spu_shli(ctx->gpr[86], 4);
++        ctx->gpr[67] = spu_ls_read128(ctx, ctx->gpr[36]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[70] = spu_shli(ctx->gpr[79], 4);
++        ctx->gpr[58] = spu_ls_read128(ctx, ctx->gpr[26]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[69] = spu_shli(ctx->gpr[76], 4);
++        ctx->gpr[61] = spu_ls_read128(ctx, ctx->gpr[12]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[68] = spu_shli(ctx->gpr[73], 4);
++        ctx->gpr[60] = spu_ls_read128(ctx, ctx->gpr[27]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[44] = spu_rotqbyi(ctx->gpr[59], 12);
++        ctx->gpr[48] = spu_rotqbyi(ctx->gpr[59], 4);
++        ctx->gpr[46] = spu_rotqbyi(ctx->gpr[59], 8);
++        ctx->gpr[64] = spu_shufb(ctx->gpr[72], ctx->gpr[72], ctx->gpr[80]);
++        ctx->gpr[56] = spu_shufb(ctx->gpr[66], ctx->gpr[66], ctx->gpr[80]);
++        ctx->gpr[54] = spu_shufb(ctx->gpr[63], ctx->gpr[63], ctx->gpr[80]);
++        /* nop */;
++        ctx->gpr[19] = spu_shufb(ctx->gpr[62], ctx->gpr[62], ctx->gpr[80]);
++        ctx->gpr[25] = spu_fm(ctx->gpr[64], ctx->gpr[67]);
++        ctx->gpr[49] = spu_shufb(ctx->gpr[59], ctx->gpr[59], ctx->gpr[80]);
++        ctx->gpr[26] = spu_fm(ctx->gpr[56], ctx->gpr[61]);
++        ctx->gpr[36] = spu_rotqbyi(ctx->gpr[52], 12);
++        ctx->gpr[27] = spu_fm(ctx->gpr[54], ctx->gpr[60]);
++        ctx->gpr[37] = spu_rotqbyi(ctx->gpr[52], 4);
++        ctx->gpr[28] = spu_fm(ctx->gpr[19], ctx->gpr[58]);
++        ctx->gpr[15] = spu_rotqbyi(ctx->gpr[52], 8);
++        ctx->gpr[41] = spu_shli(ctx->gpr[49], 4);
++        ctx->gpr[47] = spu_shufb(ctx->gpr[48], ctx->gpr[48], ctx->gpr[80]);
++        ctx->gpr[45] = spu_shufb(ctx->gpr[46], ctx->gpr[46], ctx->gpr[80]);
++        ctx->gpr[43] = spu_shufb(ctx->gpr[44], ctx->gpr[44], ctx->gpr[80]);
++        /* nop */;
++        ctx->gpr[65] = spu_ls_read128(ctx, ctx->gpr[4]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[40] = spu_shli(ctx->gpr[47], 4);
++        ctx->gpr[57] = spu_ls_read128(ctx, ctx->gpr[16]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[39] = spu_shli(ctx->gpr[45], 4);
++        ctx->gpr[55] = spu_ls_read128(ctx, ctx->gpr[9]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[29] = spu_shli(ctx->gpr[43], 4);
++        ctx->gpr[51] = spu_ls_read128(ctx, ctx->gpr[7]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[38] = spu_ls_read128(ctx, ctx->gpr[71]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[12] = spu_ls_read128(ctx, ctx->gpr[70]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[20] = spu_fm(ctx->gpr[64], ctx->gpr[65]);
++        ctx->gpr[13] = spu_ls_read128(ctx, ctx->gpr[69]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[18] = spu_fm(ctx->gpr[56], ctx->gpr[57]);
++        ctx->gpr[14] = spu_ls_read128(ctx, ctx->gpr[68]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[8] = spu_fm(ctx->gpr[54], ctx->gpr[55]);
++        ctx->gpr[21] = spu_shufb(ctx->gpr[52], ctx->gpr[52], ctx->gpr[80]);
++        ctx->gpr[16] = spu_fm(ctx->gpr[19], ctx->gpr[51]);
++        ctx->gpr[6] = spu_shufb(ctx->gpr[37], ctx->gpr[37], ctx->gpr[80]);
++        ctx->gpr[11] = spu_shufb(ctx->gpr[15], ctx->gpr[15], ctx->gpr[80]);
++        ctx->gpr[7] = spu_shufb(ctx->gpr[36], ctx->gpr[36], ctx->gpr[80]);
++        ctx->gpr[9] = spu_fma(ctx->gpr[21], ctx->gpr[38], ctx->gpr[25]);
++        ctx->gpr[5] = spu_rotqbyi(ctx->gpr[30], 12);
++        ctx->gpr[3] = spu_fma(ctx->gpr[6], ctx->gpr[12], ctx->gpr[26]);
++        ctx->gpr[4] = spu_rotqbyi(ctx->gpr[30], 4);
++        ctx->gpr[77] = spu_fma(ctx->gpr[11], ctx->gpr[13], ctx->gpr[27]);
++        ctx->gpr[10] = spu_rotqbyi(ctx->gpr[30], 8);
++        ctx->gpr[74] = spu_fma(ctx->gpr[7], ctx->gpr[14], ctx->gpr[28]);
++        ctx->gpr[24] = spu_ls_read128(ctx, ctx->gpr[41]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[22] = spu_ls_read128(ctx, ctx->gpr[40]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[17] = spu_ls_read128(ctx, ctx->gpr[39]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[2] = spu_ls_read128(ctx, ctx->gpr[29]._u32[0] + ctx->gpr[81]._u32[0]);
++        ctx->gpr[86] = spu_shufb(ctx->gpr[30], ctx->gpr[30], ctx->gpr[80]);
++        ctx->gpr[73] = spu_shufb(ctx->gpr[5], ctx->gpr[5], ctx->gpr[80]);
++        ctx->gpr[79] = spu_shufb(ctx->gpr[4], ctx->gpr[4], ctx->gpr[80]);
++        ctx->gpr[69] = spu_fma(ctx->gpr[21], ctx->gpr[24], ctx->gpr[20]);
++        ctx->gpr[76] = spu_shufb(ctx->gpr[10], ctx->gpr[10], ctx->gpr[80]);
++        ctx->gpr[66] = spu_fma(ctx->gpr[6], ctx->gpr[22], ctx->gpr[18]);
++        ctx->gpr[72] = spu_rotqbyi(ctx->gpr[78], 12);
++        ctx->gpr[63] = spu_fma(ctx->gpr[11], ctx->gpr[17], ctx->gpr[8]);
++        ctx->gpr[71] = spu_rotqbyi(ctx->gpr[78], 4);
++        ctx->gpr[60] = spu_fma(ctx->gpr[7], ctx->gpr[2], ctx->gpr[16]);
++        ctx->gpr[70] = spu_rotqbyi(ctx->gpr[78], 8);
++        ctx->gpr[68] = spu_fm(ctx->gpr[86], ctx->gpr[9]);
++        ctx->gpr[67] = spu_shufb(ctx->gpr[78], ctx->gpr[78], ctx->gpr[80]);
++        ctx->gpr[65] = spu_fm(ctx->gpr[79], ctx->gpr[3]);
++        ctx->gpr[58] = spu_shufb(ctx->gpr[72], ctx->gpr[72], ctx->gpr[80]);
++        ctx->gpr[62] = spu_fm(ctx->gpr[76], ctx->gpr[77]);
++        ctx->gpr[64] = spu_shufb(ctx->gpr[71], ctx->gpr[71], ctx->gpr[80]);
++        ctx->gpr[59] = spu_fm(ctx->gpr[73], ctx->gpr[74]);
++        ctx->gpr[61] = spu_shufb(ctx->gpr[70], ctx->gpr[70], ctx->gpr[80]);
++        ctx->gpr[57] = spu_fma(ctx->gpr[67], ctx->gpr[69], ctx->gpr[68]);
++        ctx->gpr[56] = spu_fma(ctx->gpr[64], ctx->gpr[66], ctx->gpr[65]);
++        ctx->gpr[55] = spu_fma(ctx->gpr[61], ctx->gpr[63], ctx->gpr[62]);
++        ctx->gpr[54] = spu_fma(ctx->gpr[58], ctx->gpr[60], ctx->gpr[59]);
++        spu_ls_write128(ctx, ctx->gpr[31]._u32[0] + 0x10, ctx->gpr[57]);
++        spu_ls_write128(ctx, ctx->gpr[31]._u32[0] + 0x20, ctx->gpr[56]);
++        spu_ls_write128(ctx, ctx->gpr[31]._u32[0] + 0x30, ctx->gpr[55]);
++        spu_ls_write128(ctx, ctx->gpr[31]._u32[0] + 0x40, ctx->gpr[54]);
++        ctx->gpr[31] = spu_ai(ctx->gpr[31], 64);
++        if (ctx->gpr[53]._u32[0] == 0) goto loc_000088D8;
++        ctx->gpr[5] = spu_ori(ctx->gpr[94], 0);
++        ctx->gpr[3] = spu_shlqbyi(ctx->gpr[97], 0);
++        ctx->gpr[4] = spu_ori(ctx->gpr[101], 0);
++        /* nop */;
++        ctx->gpr[95] = spu_ai(ctx->gpr[95], 1);
++        ctx->gpr[0] = spu_link(0x8B70); { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++; helper(ctx); spu_drain_call(ctx, 0x8B70); ctx->host_depth--; spu_img_restore(ctx, _si); }
++        ctx->gpr[86] = spu_fa(ctx->gpr[96], ctx->gpr[88]);
++        /* branch hint (ignored) */;
++        ctx->gpr[94] = spu_a(ctx->gpr[94], ctx->gpr[107]);
++        ctx->gpr[31] = spu_ls_read128(ctx, ctx->gpr[1]._u32[0] + 0x520);
++        ctx->gpr[96] = spu_cgt(ctx->gpr[31], ctx->gpr[95]);
++        if (ctx->gpr[96]._u32[0] == 0) { spu_pm_tail(ctx, 0x8B98); return; }
++        ctx->gpr[83] = spu_a(ctx->gpr[83], ctx->gpr[102]);
++        ctx->gpr[96] = spu_shlqbyi(ctx->gpr[86], 0);
++        ctx->gpr[82] = spu_a(ctx->gpr[82], ctx->gpr[102]);
++        { spu_pm_tail(ctx, 0x88C0); return; }
++}
++
 +#if defined(_MSC_VER)
 +#define SPU_PM_CSR_BARRIER() _ReadWriteBarrier()
 +#else
@@ -785,6 +982,7 @@ index 0000000..da2536f
 +    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
 +#define SPU_PM_HAS_SSE41 1
 +/* ---------------- SSE4.1 fast path ---------------- */
++#include <immintrin.h>
 +#define SPU_PMI __attribute__((always_inline)) static inline
 +static const uint8_t pm_bswap_bytes[16] = {3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12};
 +SPU_PMI __m128i pm_bs(void) { return _mm_loadu_si128((const __m128i*)pm_bswap_bytes); }
@@ -819,7 +1017,7 @@ index 0000000..da2536f
 +    return _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(A, p->idxA),
 +                                     _mm_shuffle_epi8(B, p->idxB)), p->fill);
 +}
-+SPU_PMI __m128i spu_pm_fs_rz(__m128i a, __m128i b) {
++SPU_PMI __m128i pm_fs_rz(__m128i a, __m128i b) {
 +    const __m128i zero = _mm_setzero_si128();
 +    const __m128i signmask = _mm_set1_epi32((int)0x80000000u);
 +    const __m128i absmask = _mm_set1_epi32(0x7FFFFFFF);
@@ -989,12 +1187,12 @@ index 0000000..da2536f
 +    const unsigned int old_mxcsr = _mm_getcsr();
 +    _mm_setcsr((old_mxcsr & ~0xE040u) | 0xE040u); /* RZ | FTZ | DAZ */
 +    SPU_PM_CSR_BARRIER();
-+    SPU_PM_BODY(spu_pm_fs_rz)
++    SPU_PM_BODY(pm_fs_rz)
 +}
 +
 +/* A9E0 fast paths: fa/fm with the same MXCSR RZ+FTZ+DAZ single-op method as
-+ * spu_pm_fs_rz, exact integer per-lane fallback for non-normal/overflow lanes. */
-+SPU_PMI __m128i spu_pm_fa_rz(__m128i a, __m128i b)
++ * pm_fs_rz, exact integer per-lane fallback for non-normal/overflow lanes. */
++SPU_PMI __m128i pm_fa_rz(__m128i a, __m128i b)
 +{
 +    const __m128i zero = _mm_setzero_si128();
 +    const __m128i signmask = _mm_set1_epi32((int)0x80000000u);
@@ -1017,7 +1215,7 @@ index 0000000..da2536f
 +    r = _mm_andnot_si128(_mm_and_si128(zm, signmask), r);
 +    return r;
 +}
-+SPU_PMI __m128i spu_pm_fm_rz(__m128i a, __m128i b)
++SPU_PMI __m128i pm_fm_rz(__m128i a, __m128i b)
 +{
 +    const __m128i zero = _mm_setzero_si128();
 +    const __m128i signmask = _mm_set1_epi32((int)0x80000000u);
@@ -1080,14 +1278,14 @@ index 0000000..da2536f
 +        __m128i d3 = pm_ld_db(ls, b20 + 0x30), d4 = pm_ld_db(ls, b20 + 0x40);
 +        __m128i d5 = pm_ld_db(ls, b20 + 0x50);
 +        __m128i e0 = pm_ld_db(ls, b25 + off80);
-+        __m128i r64 = spu_pm_fa_rz(a1, b1);
-+        __m128i r61 = spu_pm_fa_rz(a2, b2);
-+        __m128i r58 = spu_pm_fa_rz(a3, b3);
-+        __m128i r54 = spu_pm_fa_rz(a4, b4);
-+        __m128i r52 = spu_pm_fa_rz(r64, c1);
-+        __m128i r50 = spu_pm_fa_rz(r61, c2);
-+        __m128i r48 = spu_pm_fa_rz(r58, c3);
-+        __m128i r46 = spu_pm_fa_rz(r54, c4);
++        __m128i r64 = pm_fa_rz(a1, b1);
++        __m128i r61 = pm_fa_rz(a2, b2);
++        __m128i r58 = pm_fa_rz(a3, b3);
++        __m128i r54 = pm_fa_rz(a4, b4);
++        __m128i r52 = pm_fa_rz(r64, c1);
++        __m128i r50 = pm_fa_rz(r61, c2);
++        __m128i r48 = pm_fa_rz(r58, c3);
++        __m128i r46 = pm_fa_rz(r54, c4);
 +        __m128i r49 = pm_shufb(&s85, d2, d3);
 +        __m128i r51 = pm_shufb(&s85, d1, d2);
 +        __m128i r47 = pm_shufb(&s85, d3, d4);
@@ -1096,18 +1294,18 @@ index 0000000..da2536f
 +        __m128i r45 = pm_shufb(&s84, d1, d2);
 +        __m128i r43 = pm_shufb(&s84, d2, d3);
 +        __m128i r41 = pm_shufb(&s84, d3, d4);
-+        __m128i r40 = spu_pm_fa_rz(r48, r49);
-+        __m128i r42 = spu_pm_fa_rz(r50, r51);
-+        __m128i r38 = spu_pm_fa_rz(r46, r47);
-+        __m128i r44 = spu_pm_fa_rz(r52, r53);
-+        __m128i r36 = spu_pm_fa_rz(r42, r43);
-+        __m128i r35 = spu_pm_fa_rz(r40, r41);
-+        __m128i r37 = spu_pm_fa_rz(r44, r45);
-+        __m128i r34 = spu_pm_fa_rz(r38, r39);
-+        __m128i r32 = spu_pm_fm_rz(r36, C81);
-+        __m128i r31 = spu_pm_fm_rz(r35, C81);
-+        __m128i r33 = spu_pm_fm_rz(r37, C81);
-+        __m128i r30 = spu_pm_fm_rz(r34, C81);
++        __m128i r40 = pm_fa_rz(r48, r49);
++        __m128i r42 = pm_fa_rz(r50, r51);
++        __m128i r38 = pm_fa_rz(r46, r47);
++        __m128i r44 = pm_fa_rz(r52, r53);
++        __m128i r36 = pm_fa_rz(r42, r43);
++        __m128i r35 = pm_fa_rz(r40, r41);
++        __m128i r37 = pm_fa_rz(r44, r45);
++        __m128i r34 = pm_fa_rz(r38, r39);
++        __m128i r32 = pm_fm_rz(r36, C81);
++        __m128i r31 = pm_fm_rz(r35, C81);
++        __m128i r33 = pm_fm_rz(r37, C81);
++        __m128i r30 = pm_fm_rz(r34, C81);
 +        pm_st_sse(ctx, b21 + 0x20, r32);
 +        pm_st_sse(ctx, b21 + 0x30, r31);
 +        pm_st_sse(ctx, b21 + 0x10, r33);
@@ -1174,6 +1372,429 @@ index 0000000..da2536f
 +    spu_pm_tail(ctx, 0xAB20);
 +}
 +
++
++/* --- 88D8 helpers --- */
++SPU_PMI __m128i pm_selb(__m128i a, __m128i b, __m128i c)
++{
++    return _mm_or_si128(_mm_andnot_si128(c, a), _mm_and_si128(b, c));
++}
++SPU_PMI __m128i pm_fcgt(__m128i a, __m128i b)
++{
++    return _mm_cmpgt_epi32(spu__x86_fkey(a), spu__x86_fkey(b));
++}
++SPU_PMI __m128i pm_mpyi(__m128i x, int imm)
++{
++    const __m128i lo = _mm_srai_epi32(_mm_slli_epi32(x, 16), 16);
++    return _mm_mullo_epi32(lo, _mm_set1_epi32(imm));
++}
++SPU_PMI __m128i pm_cflts(__m128i x, int i8)
++{
++    u128 u; memcpy(&u, &x, 16);
++    u128 o = spu_cflts(u, i8);
++    __m128i r; memcpy(&r, &o, 16);
++    return r;
++}
++SPU_PMI __m128i pm_cuflt(__m128i x, int i8)
++{
++    u128 u; memcpy(&u, &x, 16);
++    u128 o = spu_cuflt(u, i8);
++    __m128i r; memcpy(&r, &o, 16);
++    return r;
++}
++SPU_PMI __m128i pm_shufb_self(const pm_shuf* p, __m128i X)
++{
++    const __m128i idx = _mm_and_si128(p->idxA, p->idxB);
++    return _mm_or_si128(_mm_shuffle_epi8(X, idx), p->fill);
++}
++
++#define SPU_PM_FMA_TARGET __attribute__((target("avx,fma")))
++SPU_PM_FMA_TARGET static inline __m128i pm_fma_rz(__m128i xa, __m128i y, __m128i zc,
++                                                  uint32_t negp, uint32_t negc)
++{
++    const __m128i zero = _mm_setzero_si128();
++    const __m128i signmask = _mm_set1_epi32((int)0x80000000u);
++    const __m128i absmask = _mm_set1_epi32(0x7FFFFFFF);
++    const __m128i x = _mm_xor_si128(xa, _mm_set1_epi32((int)negp));
++    const __m128i z = _mm_xor_si128(zc, _mm_set1_epi32((int)negc));
++    __m128i r = _mm_castps_si128(_mm_fmadd_ps(_mm_castsi128_ps(x),
++                                              _mm_castsi128_ps(y),
++                                              _mm_castsi128_ps(z)));
++    __m128i ar = _mm_and_si128(r, absmask);
++    __m128i good = _mm_cmpgt_epi32(_mm_set1_epi32(0x7F7FFFFF), ar);
++    const unsigned int gm = (unsigned int)_mm_movemask_ps(_mm_castsi128_ps(good));
++    if (__builtin_expect(gm != 0xFu, 0)) {
++        uint32_t o[4], xv[4], yv[4], zv[4];
++        _mm_storeu_si128((__m128i*)o, r);
++        _mm_storeu_si128((__m128i*)xv, xa);
++        _mm_storeu_si128((__m128i*)yv, y);
++        _mm_storeu_si128((__m128i*)zv, zc);
++        for (int i = 0; i < 4; i++)
++            if (!((gm >> i) & 1u))
++                o[i] = spu__fma_lane(xv[i], yv[i], zv[i], negp, negc);
++        r = _mm_loadu_si128((const __m128i*)o);
++        ar = _mm_and_si128(r, absmask);
++    }
++    __m128i zm = _mm_cmpeq_epi32(ar, zero);
++    r = _mm_andnot_si128(_mm_and_si128(zm, signmask), r);
++    return r;
++}
++
++SPU_PM_FMA_TARGET static void spu_pm_88d8_fma(spu_context* ctx)
++{
++    spu_pm_native_fn helper = spu_pm_lookup_lifted(ctx, 0x4EA0);
++    if (!helper) { spu_pm_native_88d8_fallback(ctx); return; }
++    const unsigned int old_mxcsr = _mm_getcsr();
++    _mm_setcsr((old_mxcsr & ~0xE040u) | 0xE040u);
++    SPU_PM_CSR_BARRIER();
++    const __m128i rot4 = spu__x86_rot_idx(4);
++    const __m128i rot8 = spu__x86_rot_idx(8);
++    const __m128i rot12 = spu__x86_rot_idx(12);
++    const pm_shuf s80 = pm_shuf_make(_mm_loadu_si128((const __m128i*)&ctx->gpr[80]));
++    const uint8_t* ls = ctx->ls;
++    __m128i r2;
++    __m128i r3;
++    __m128i r4;
++    __m128i r5;
++    __m128i r6;
++    __m128i r7;
++    __m128i r8;
++    __m128i r9;
++    __m128i r10;
++    __m128i r11;
++    __m128i r12;
++    __m128i r13;
++    __m128i r14;
++    __m128i r15;
++    __m128i r16;
++    __m128i r17;
++    __m128i r18;
++    __m128i r19;
++    __m128i r20;
++    __m128i r21;
++    __m128i r22;
++    __m128i r24;
++    __m128i r25;
++    __m128i r26;
++    __m128i r27;
++    __m128i r28;
++    __m128i r29;
++    __m128i r30;
++    __m128i r31 = _mm_loadu_si128((const __m128i*)&ctx->gpr[31]);
++    __m128i r32 = _mm_loadu_si128((const __m128i*)&ctx->gpr[32]);
++    __m128i r33 = _mm_loadu_si128((const __m128i*)&ctx->gpr[33]);
++    __m128i r34 = _mm_loadu_si128((const __m128i*)&ctx->gpr[34]);
++    __m128i r35 = _mm_loadu_si128((const __m128i*)&ctx->gpr[35]);
++    __m128i r36;
++    __m128i r37;
++    __m128i r38;
++    __m128i r39;
++    __m128i r40;
++    __m128i r41;
++    __m128i r42;
++    __m128i r43;
++    __m128i r44;
++    __m128i r45;
++    __m128i r46;
++    __m128i r47;
++    __m128i r48;
++    __m128i r49;
++    __m128i r50;
++    __m128i r51;
++    __m128i r52;
++    __m128i r53;
++    __m128i r54;
++    __m128i r55;
++    __m128i r56;
++    __m128i r57;
++    __m128i r58;
++    __m128i r59;
++    __m128i r60;
++    __m128i r61;
++    __m128i r62;
++    __m128i r63;
++    __m128i r64;
++    __m128i r65;
++    __m128i r66;
++    __m128i r67;
++    __m128i r68;
++    __m128i r69;
++    __m128i r70;
++    __m128i r71;
++    __m128i r72;
++    __m128i r73;
++    __m128i r74;
++    __m128i r76;
++    __m128i r77;
++    __m128i r78;
++    __m128i r79;
++    __m128i r81 = _mm_loadu_si128((const __m128i*)&ctx->gpr[81]);
++    __m128i r82 = _mm_loadu_si128((const __m128i*)&ctx->gpr[82]);
++    __m128i r83 = _mm_loadu_si128((const __m128i*)&ctx->gpr[83]);
++    __m128i r84 = _mm_loadu_si128((const __m128i*)&ctx->gpr[84]);
++    __m128i r85 = _mm_loadu_si128((const __m128i*)&ctx->gpr[85]);
++    __m128i r86;
++    __m128i r87 = _mm_loadu_si128((const __m128i*)&ctx->gpr[87]);
++    __m128i r88 = _mm_loadu_si128((const __m128i*)&ctx->gpr[88]);
++    __m128i r89 = _mm_loadu_si128((const __m128i*)&ctx->gpr[89]);
++    __m128i r90 = _mm_loadu_si128((const __m128i*)&ctx->gpr[90]);
++    __m128i r91 = _mm_loadu_si128((const __m128i*)&ctx->gpr[91]);
++    __m128i r92 = _mm_loadu_si128((const __m128i*)&ctx->gpr[92]);
++    __m128i r93 = _mm_loadu_si128((const __m128i*)&ctx->gpr[93]);
++    for (;;) {
++        r33 = _mm_add_epi32(r33, _mm_set1_epi32(1));
++        r57 = pm_ld_db(ls, (uint32_t)((pm_lane0(r32) + pm_lane0(r82))));
++        r56 = pm_ld_db(ls, (uint32_t)((pm_lane0(r32) + pm_lane0(r83))));
++        r55 = pm_fma_rz(r85, r57, r35, 0x80000000u, 0);
++        r54 = pm_fm_rz(r85, r56);
++        r53 = _mm_cmpeq_epi32(r33, _mm_set1_epi32(33));
++        r32 = _mm_add_epi32(r32, _mm_set1_epi32(16));
++        r19 = pm_fa_rz(r55, r89);
++        r52 = pm_fma_rz(r34, r92, r54, 0, 0x80000000u);
++        r34 = pm_fa_rz(r34, r93);
++        r51 = pm_fcgt(r19, r87);
++        r47 = pm_fa_rz(r52, r90);
++        r49 = pm_selb(r19, r87, r51);
++        r50 = pm_fcgt(r49, r84);
++        r8 = pm_selb(r84, r49, r50);
++        r48 = pm_fcgt(r47, r91);
++        r43 = pm_cflts(r8, 173);
++        r45 = pm_selb(r47, r91, r48);
++        r46 = pm_fcgt(r45, r84);
++        r10 = pm_selb(r84, r45, r46);
++        r44 = _mm_add_epi32(r43, _mm_set1_epi32(1));
++        r11 = pm_cflts(r10, 173);
++        r42 = pm_mpyi(r44, 130);
++        r39 = pm_mpyi(r43, 130);
++        r41 = pm_cuflt(r43, 155);
++        r40 = _mm_add_epi32(r11, _mm_set1_epi32(1));
++        r13 = _mm_add_epi32(r11, r42);
++        r29 = _mm_add_epi32(r40, r42);
++        r78 = pm_fs_rz(r8, r41);
++        r18 = _mm_shuffle_epi8(r13, rot12);
++        r6 = _mm_add_epi32(r40, r39);
++        r38 = _mm_shuffle_epi8(r29, rot12);
++        r30 = pm_cuflt(r11, 155);
++        r15 = _mm_shuffle_epi8(r29, rot4);
++        r59 = _mm_add_epi32(r11, r39);
++        r20 = _mm_shuffle_epi8(r29, rot8);
++        r25 = pm_shufb_self(&s80, r29);
++        r37 = pm_shufb_self(&s80, r38);
++        r52 = pm_fs_rz(r88, r78);
++        r24 = pm_shufb_self(&s80, r15);
++        r72 = r78;
++        r21 = pm_shufb_self(&s80, r20);
++        r36 = _mm_slli_epi32(r25, 4);
++        r74 = _mm_shuffle_epi8(r6, rot12);
++        r26 = _mm_slli_epi32(r37, 4);
++        r14 = _mm_shuffle_epi8(r13, rot4);
++        r12 = _mm_slli_epi32(r24, 4);
++        r22 = _mm_shuffle_epi8(r13, rot8);
++        r27 = _mm_slli_epi32(r21, 4);
++        r3 = _mm_shuffle_epi8(r6, rot4);
++        r30 = pm_fs_rz(r10, r30);
++        r77 = _mm_shuffle_epi8(r6, rot8);
++        r62 = _mm_shuffle_epi8(r78, rot12);
++        r66 = _mm_shuffle_epi8(r78, rot4);
++        r63 = _mm_shuffle_epi8(r78, rot8);
++        r28 = pm_shufb_self(&s80, r13);
++        r2 = pm_shufb_self(&s80, r14);
++        r78 = pm_fs_rz(r88, r30);
++        r5 = pm_shufb_self(&s80, r22);
++        r17 = pm_shufb_self(&s80, r18);
++        r4 = _mm_slli_epi32(r28, 4);
++        r86 = pm_shufb_self(&s80, r6);
++        r16 = _mm_slli_epi32(r2, 4);
++        r79 = pm_shufb_self(&s80, r3);
++        r9 = _mm_slli_epi32(r5, 4);
++        r76 = pm_shufb_self(&s80, r77);
++        r7 = _mm_slli_epi32(r17, 4);
++        r73 = pm_shufb_self(&s80, r74);
++        r71 = _mm_slli_epi32(r86, 4);
++        r67 = pm_ld_db(ls, (uint32_t)((pm_lane0(r36) + pm_lane0(r81))));
++        r70 = _mm_slli_epi32(r79, 4);
++        r58 = pm_ld_db(ls, (uint32_t)((pm_lane0(r26) + pm_lane0(r81))));
++        r69 = _mm_slli_epi32(r76, 4);
++        r61 = pm_ld_db(ls, (uint32_t)((pm_lane0(r12) + pm_lane0(r81))));
++        r68 = _mm_slli_epi32(r73, 4);
++        r60 = pm_ld_db(ls, (uint32_t)((pm_lane0(r27) + pm_lane0(r81))));
++        r44 = _mm_shuffle_epi8(r59, rot12);
++        r48 = _mm_shuffle_epi8(r59, rot4);
++        r46 = _mm_shuffle_epi8(r59, rot8);
++        r64 = pm_shufb_self(&s80, r72);
++        r56 = pm_shufb_self(&s80, r66);
++        r54 = pm_shufb_self(&s80, r63);
++        r19 = pm_shufb_self(&s80, r62);
++        r25 = pm_fm_rz(r64, r67);
++        r49 = pm_shufb_self(&s80, r59);
++        r26 = pm_fm_rz(r56, r61);
++        r36 = _mm_shuffle_epi8(r52, rot12);
++        r27 = pm_fm_rz(r54, r60);
++        r37 = _mm_shuffle_epi8(r52, rot4);
++        r28 = pm_fm_rz(r19, r58);
++        r15 = _mm_shuffle_epi8(r52, rot8);
++        r41 = _mm_slli_epi32(r49, 4);
++        r47 = pm_shufb_self(&s80, r48);
++        r45 = pm_shufb_self(&s80, r46);
++        r43 = pm_shufb_self(&s80, r44);
++        r65 = pm_ld_db(ls, (uint32_t)((pm_lane0(r4) + pm_lane0(r81))));
++        r40 = _mm_slli_epi32(r47, 4);
++        r57 = pm_ld_db(ls, (uint32_t)((pm_lane0(r16) + pm_lane0(r81))));
++        r39 = _mm_slli_epi32(r45, 4);
++        r55 = pm_ld_db(ls, (uint32_t)((pm_lane0(r9) + pm_lane0(r81))));
++        r29 = _mm_slli_epi32(r43, 4);
++        r51 = pm_ld_db(ls, (uint32_t)((pm_lane0(r7) + pm_lane0(r81))));
++        r38 = pm_ld_db(ls, (uint32_t)((pm_lane0(r71) + pm_lane0(r81))));
++        r12 = pm_ld_db(ls, (uint32_t)((pm_lane0(r70) + pm_lane0(r81))));
++        r20 = pm_fm_rz(r64, r65);
++        r13 = pm_ld_db(ls, (uint32_t)((pm_lane0(r69) + pm_lane0(r81))));
++        r18 = pm_fm_rz(r56, r57);
++        r14 = pm_ld_db(ls, (uint32_t)((pm_lane0(r68) + pm_lane0(r81))));
++        r8 = pm_fm_rz(r54, r55);
++        r21 = pm_shufb_self(&s80, r52);
++        r16 = pm_fm_rz(r19, r51);
++        r6 = pm_shufb_self(&s80, r37);
++        r11 = pm_shufb_self(&s80, r15);
++        r7 = pm_shufb_self(&s80, r36);
++        r9 = pm_fma_rz(r21, r38, r25, 0, 0);
++        r5 = _mm_shuffle_epi8(r30, rot12);
++        r3 = pm_fma_rz(r6, r12, r26, 0, 0);
++        r4 = _mm_shuffle_epi8(r30, rot4);
++        r77 = pm_fma_rz(r11, r13, r27, 0, 0);
++        r10 = _mm_shuffle_epi8(r30, rot8);
++        r74 = pm_fma_rz(r7, r14, r28, 0, 0);
++        r24 = pm_ld_db(ls, (uint32_t)((pm_lane0(r41) + pm_lane0(r81))));
++        r22 = pm_ld_db(ls, (uint32_t)((pm_lane0(r40) + pm_lane0(r81))));
++        r17 = pm_ld_db(ls, (uint32_t)((pm_lane0(r39) + pm_lane0(r81))));
++        r2 = pm_ld_db(ls, (uint32_t)((pm_lane0(r29) + pm_lane0(r81))));
++        r86 = pm_shufb_self(&s80, r30);
++        r73 = pm_shufb_self(&s80, r5);
++        r79 = pm_shufb_self(&s80, r4);
++        r69 = pm_fma_rz(r21, r24, r20, 0, 0);
++        r76 = pm_shufb_self(&s80, r10);
++        r66 = pm_fma_rz(r6, r22, r18, 0, 0);
++        r72 = _mm_shuffle_epi8(r78, rot12);
++        r63 = pm_fma_rz(r11, r17, r8, 0, 0);
++        r71 = _mm_shuffle_epi8(r78, rot4);
++        r60 = pm_fma_rz(r7, r2, r16, 0, 0);
++        r70 = _mm_shuffle_epi8(r78, rot8);
++        r68 = pm_fm_rz(r86, r9);
++        r67 = pm_shufb_self(&s80, r78);
++        r65 = pm_fm_rz(r79, r3);
++        r58 = pm_shufb_self(&s80, r72);
++        r62 = pm_fm_rz(r76, r77);
++        r64 = pm_shufb_self(&s80, r71);
++        r59 = pm_fm_rz(r73, r74);
++        r61 = pm_shufb_self(&s80, r70);
++        r57 = pm_fma_rz(r67, r69, r68, 0, 0);
++        r56 = pm_fma_rz(r64, r66, r65, 0, 0);
++        r55 = pm_fma_rz(r61, r63, r62, 0, 0);
++        r54 = pm_fma_rz(r58, r60, r59, 0, 0);
++        pm_st_sse(ctx, (pm_lane0(r31) + 0x10), r57);
++        pm_st_sse(ctx, (pm_lane0(r31) + 0x20), r56);
++        pm_st_sse(ctx, (pm_lane0(r31) + 0x30), r55);
++        pm_st_sse(ctx, (pm_lane0(r31) + 0x40), r54);
++        r31 = _mm_add_epi32(r31, _mm_set1_epi32(64));
++        if (pm_lane0(r53) != 0) {
++            pm_streg(ctx, 2, r2);
++            pm_streg(ctx, 3, r3);
++            pm_streg(ctx, 4, r4);
++            pm_streg(ctx, 5, r5);
++            pm_streg(ctx, 6, r6);
++            pm_streg(ctx, 7, r7);
++            pm_streg(ctx, 8, r8);
++            pm_streg(ctx, 9, r9);
++            pm_streg(ctx, 10, r10);
++            pm_streg(ctx, 11, r11);
++            pm_streg(ctx, 12, r12);
++            pm_streg(ctx, 13, r13);
++            pm_streg(ctx, 14, r14);
++            pm_streg(ctx, 15, r15);
++            pm_streg(ctx, 16, r16);
++            pm_streg(ctx, 17, r17);
++            pm_streg(ctx, 18, r18);
++            pm_streg(ctx, 19, r19);
++            pm_streg(ctx, 20, r20);
++            pm_streg(ctx, 21, r21);
++            pm_streg(ctx, 22, r22);
++            pm_streg(ctx, 24, r24);
++            pm_streg(ctx, 25, r25);
++            pm_streg(ctx, 26, r26);
++            pm_streg(ctx, 27, r27);
++            pm_streg(ctx, 28, r28);
++            pm_streg(ctx, 29, r29);
++            pm_streg(ctx, 30, r30);
++            pm_streg(ctx, 31, r31);
++            pm_streg(ctx, 32, r32);
++            pm_streg(ctx, 33, r33);
++            pm_streg(ctx, 34, r34);
++            pm_streg(ctx, 36, r36);
++            pm_streg(ctx, 37, r37);
++            pm_streg(ctx, 38, r38);
++            pm_streg(ctx, 39, r39);
++            pm_streg(ctx, 40, r40);
++            pm_streg(ctx, 41, r41);
++            pm_streg(ctx, 42, r42);
++            pm_streg(ctx, 43, r43);
++            pm_streg(ctx, 44, r44);
++            pm_streg(ctx, 45, r45);
++            pm_streg(ctx, 46, r46);
++            pm_streg(ctx, 47, r47);
++            pm_streg(ctx, 48, r48);
++            pm_streg(ctx, 49, r49);
++            pm_streg(ctx, 50, r50);
++            pm_streg(ctx, 51, r51);
++            pm_streg(ctx, 52, r52);
++            pm_streg(ctx, 53, r53);
++            pm_streg(ctx, 54, r54);
++            pm_streg(ctx, 55, r55);
++            pm_streg(ctx, 56, r56);
++            pm_streg(ctx, 57, r57);
++            pm_streg(ctx, 58, r58);
++            pm_streg(ctx, 59, r59);
++            pm_streg(ctx, 60, r60);
++            pm_streg(ctx, 61, r61);
++            pm_streg(ctx, 62, r62);
++            pm_streg(ctx, 63, r63);
++            pm_streg(ctx, 64, r64);
++            pm_streg(ctx, 65, r65);
++            pm_streg(ctx, 66, r66);
++            pm_streg(ctx, 67, r67);
++            pm_streg(ctx, 68, r68);
++            pm_streg(ctx, 69, r69);
++            pm_streg(ctx, 70, r70);
++            pm_streg(ctx, 71, r71);
++            pm_streg(ctx, 72, r72);
++            pm_streg(ctx, 73, r73);
++            pm_streg(ctx, 74, r74);
++            pm_streg(ctx, 76, r76);
++            pm_streg(ctx, 77, r77);
++            pm_streg(ctx, 78, r78);
++            pm_streg(ctx, 79, r79);
++            pm_streg(ctx, 86, r86);
++            break;
++        }
++    }
++    SPU_PM_CSR_BARRIER();
++    _mm_setcsr(old_mxcsr);
++    ctx->gpr[5] = spu_ori(ctx->gpr[94], 0);
++    ctx->gpr[3] = spu_shlqbyi(ctx->gpr[97], 0);
++    ctx->gpr[4] = spu_ori(ctx->gpr[101], 0);
++    ctx->gpr[95] = spu_ai(ctx->gpr[95], 1);
++    ctx->gpr[0] = spu_link(0x8B70);
++    { int32_t _si = (int32_t)ctx->image_id; ctx->host_depth++;
++      helper(ctx); spu_drain_call(ctx, 0x8B70); ctx->host_depth--;
++      spu_img_restore(ctx, _si); }
++    ctx->gpr[86] = spu_fa(ctx->gpr[96], ctx->gpr[88]);
++    ctx->gpr[94] = spu_a(ctx->gpr[94], ctx->gpr[107]);
++    ctx->gpr[31] = spu_ls_read128(ctx, ctx->gpr[1]._u32[0] + 0x520);
++    ctx->gpr[96] = spu_cgt(ctx->gpr[31], ctx->gpr[95]);
++    if (ctx->gpr[96]._u32[0] == 0) { spu_pm_tail(ctx, 0x8B98); return; }
++    ctx->gpr[83] = spu_a(ctx->gpr[83], ctx->gpr[102]);
++    ctx->gpr[96] = spu_shlqbyi(ctx->gpr[86], 0);
++    ctx->gpr[82] = spu_a(ctx->gpr[82], ctx->gpr[102]);
++    spu_pm_tail(ctx, 0x88C0);
++}
++
 +#endif
 +/* Public kernel entry: SSE4.1 fast path when available, plain-C fallback
 + * otherwise (and the fallback is used whenever the alias guard rejects the
@@ -1194,12 +1815,42 @@ index 0000000..da2536f
 +    spu_pm_native_a9e0_fallback(ctx);
 +#endif
 +}
++
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(SPU_PM_HAS_SSE41)
++static int spu_pm_have_fma3(void)
++{
++    static int cached = -1;
++    if (cached >= 0) return cached;
++#if defined(_MSC_VER)
++    int r[4];
++    __cpuidex(r, 1, 0);
++    int ok = (r[2] & (1 << 12)) && (r[2] & (1 << 27)) && (r[2] & (1 << 28));
++    if (ok) {
++        unsigned long long xcr0 = _xgetbv(0);
++        ok = ((xcr0 & 6) == 6);
++    }
++#else
++    __builtin_cpu_init();
++    int ok = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
++#endif
++    cached = ok ? 1 : 0;
++    return cached;
++}
++#endif
++
++void spu_pm_native_88d8(spu_context* ctx)
++{
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(SPU_PM_HAS_SSE41)
++    if (spu_pm_have_fma3()) { spu_pm_88d8_fma(ctx); return; }
++#endif
++    spu_pm_native_88d8_fallback(ctx);
++}
 diff --git a/runtime/spu/spu_pm_native.h b/runtime/spu/spu_pm_native.h
 new file mode 100644
-index 0000000..df84124
+index 0000000..c172fe2
 --- /dev/null
 +++ b/runtime/spu/spu_pm_native.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,57 @@
 +/* ps3recomp-lbp-pmnative (patch 51): opt-in hand-written native SPU
 + * replacements for hot lifted job-module functions.
 + *
@@ -1240,6 +1891,9 @@ index 0000000..df84124
 +void spu_pm_native_a9e0(spu_context* ctx);
 +void spu_pm_native_a9e0_fallback(spu_context* ctx);
 +void spu_pm_native_a9e0_verify(spu_context* ctx);
++void spu_pm_native_88d8(spu_context* ctx);
++void spu_pm_native_88d8_fallback(spu_context* ctx);
++void spu_pm_native_88d8_verify(spu_context* ctx);
 +
 +/* Test seams (also used to register the built-in override). */
 +int spu_pm_native_add_entry(int image_id, uint32_t entry, const uint8_t sig[16],
@@ -1288,10 +1942,10 @@ index c3e58f6..02ed9fc 100644
      p[0] = value >> 24; p[1] = value >> 16; p[2] = value >> 8; p[3] = value;
 diff --git a/runtime/spu/tests/test_spu_pm_native.c b/runtime/spu/tests/test_spu_pm_native.c
 new file mode 100644
-index 0000000..5ce6a6f
+index 0000000..df37ecd
 --- /dev/null
 +++ b/runtime/spu/tests/test_spu_pm_native.c
-@@ -0,0 +1,563 @@
+@@ -0,0 +1,679 @@
 +/* Host test for ps3recomp-lbp-pmnative (patch 51). No game data or lifted
 + * game code is embedded; the real lifted-function differential lives in
 + * tools/test_spu_pm_native.py and runs only when a lifted jobmod tree is
@@ -1337,7 +1991,7 @@ index 0000000..5ce6a6f
 +spu_pm_native_fn spu_lookup(uint32_t addr, int image_id)
 +{
 +    (void)image_id;
-+    if (addr == 0x4528 && g_a9e0_helper_on) return test_a9e0_helper;
++    if ((addr == 0x4528 || addr == 0x4EA0) && g_a9e0_helper_on) return test_a9e0_helper;
 +    return NULL;
 +}
 +void spu_drain_call(spu_context* ctx, uint32_t return_pc)
@@ -1653,6 +2307,121 @@ index 0000000..5ce6a6f
 +    return bad;
 +}
 +
++static void rand_state_88d8(spu_context* c, int mode, int max_iters)
++{
++    for (int i = 0; i < 128; i++) for (int k = 0; k < 4; k++) c->gpr[i]._u32[k] = r32();
++    int n = 1 + (int)(r32() % (uint32_t)max_iters);
++    if (max_iters > 3) n = 1 + (int)(r32() % 3u);
++    if ((r32() & 7) == 0) n = 1;
++    c->gpr[33]._u32[0] = (uint32_t)(33 - n);
++    if (mode == 6 || mode == 7) {
++        c->gpr[33]._u32[1] = 33; c->gpr[33]._u32[2] = 0; c->gpr[33]._u32[3] = (uint32_t)(33 - n);
++    }
++    uint32_t base = 0x200u + (r32() & 0x1F0u);
++    c->gpr[32]._u32[0] = base;
++    c->gpr[31]._u32[0] = 0x1000u + (r32() & 0x1F0u);
++    c->gpr[82]._u32[0] = 0x10u + (r32() & 0x1F0u);
++    c->gpr[83]._u32[0] = 0x40u + (r32() & 0x1F0u);
++    /* keep every touched address inside the low 0x2000 window */
++    if (c->gpr[32]._u32[0] + c->gpr[82]._u32[0] + 0x40u + 16u * (uint32_t)n > 0x1F00u)
++        c->gpr[82]._u32[0] &= 0x7Fu;
++    if (c->gpr[32]._u32[0] + c->gpr[83]._u32[0] + 0x40u + 16u * (uint32_t)n > 0x1F00u)
++        c->gpr[83]._u32[0] &= 0x7Fu;
++    if (c->gpr[31]._u32[0] + 0x40u + 64u * (uint32_t)n > 0x1F00u)
++        c->gpr[31]._u32[0] = 0x1000u;
++    c->gpr[1]._u32[0] = 0x1A00u;
++    if (mode == 2 || mode == 5 || mode == 7) {
++        c->gpr[80]._u64[0] = ((uint64_t)r32()<<32)|r32(); c->gpr[80]._u64[1] = ((uint64_t)r32()<<32)|r32();
++    } else if (mode == 4) {
++        for (int i = 0; i < 16; i++)
++            c->gpr[80]._u8[i] = (uint8_t)(((r32() & 3) == 0) ? (0x80 | r32()) : (r32() & 0x1F));
++    } else {
++        get_shuf_word(&c->gpr[80], r32());
++    }
++    /* FP operand registers: mix normal floats and specials */
++    int fm = (mode == 1 || mode == 2 || mode == 3) ? mode : 0;
++    for (int k = 0; k < 4; k++) {
++        c->gpr[81]._u32[k] = mk_val(fm);
++        c->gpr[84]._u32[k] = mk_val(fm);
++        c->gpr[85]._u32[k] = mk_val(fm);
++        c->gpr[87]._u32[k] = mk_val(fm);
++        c->gpr[88]._u32[k] = mk_val(fm);
++        c->gpr[89]._u32[k] = mk_val(fm);
++        c->gpr[90]._u32[k] = mk_val(fm);
++        c->gpr[91]._u32[k] = mk_val(fm);
++        c->gpr[92]._u32[k] = mk_val(fm);
++        c->gpr[93]._u32[k] = mk_val(fm);
++        c->gpr[35]._u32[k] = mk_val(fm);
++        c->gpr[34]._u32[k] = mk_val(fm);
++    }
++    c->pc = 0x88D8; c->status = SPU_STATUS_RUNNING; c->stop_code = 0;
++    c->host_depth = 0;
++    c->resident_ovl = 229;
++}
++
++static int run_88d8_diff(unsigned long iters, int max_iters)
++{
++    gen_templates();
++    spu_context* L = malloc(sizeof(spu_context));
++    spu_context* N = malloc(sizeof(spu_context));
++    memset(L, 0, sizeof *L); memset(N, 0, sizeof *N);
++    L->ls = L->ls_store; N->ls = N->ls_store;
++    memset(L->ls, 0x5A, SPU_LS_SIZE); memset(N->ls, 0x5A, SPU_LS_SIZE);
++    g_a9e0_helper_on = 1;
++    int bad = 0;
++    for (unsigned long it = 0; it < iters && !bad; it++) {
++        int mode = (int)(it % N_MODE);
++        int tpl = (int)(r32() % N_TPL);
++        const uint8_t* p = g_tpl + ((size_t)mode * N_TPL + tpl) * (WIN_LO + WIN_HI);
++        memcpy(L->ls, p, WIN_LO); memcpy(N->ls, p, WIN_LO);
++        memcpy(L->ls + SPU_LS_SIZE - WIN_HI, p + WIN_LO, WIN_HI);
++        memcpy(N->ls + SPU_LS_SIZE - WIN_HI, p + WIN_LO, WIN_HI);
++        memset(L->ls + 0x180, 0, 16); memset(N->ls + 0x180, 0, 16);
++        memset(L->ls + 0x1F20, 0, 16); memset(N->ls + 0x1F20, 0, 16);
++        g_rs = 0x88D8ULL + ((uint64_t)it * 0x9e3779b97f4a7c15ULL);
++        rand_state_88d8(L, mode, max_iters);
++        memcpy(N->gpr, L->gpr, sizeof L->gpr);
++        L->pc = N->pc = 0x88D8;
++        L->status = N->status = SPU_STATUS_RUNNING;
++        L->stop_code = N->stop_code = 0;
++        L->resident_ovl = N->resident_ovl = 229;
++        L->host_depth = N->host_depth = 0;
++        g_spu_trampoline_fn = 0;
++        spu_pm_native_88d8_fallback(L);
++        void* lt = (void*)g_spu_trampoline_fn;
++        g_spu_trampoline_fn = 0;
++        unsigned oldcsr = 0, newcsr = 0;
++        const int use_fb = (it % 7) == 6;
++        if (!use_fb) {
++#ifdef __SSE4_1__
++            oldcsr = _mm_getcsr();
++#endif
++            spu_pm_native_88d8(N);
++#ifdef __SSE4_1__
++            newcsr = _mm_getcsr();
++#endif
++        } else {
++            spu_pm_native_88d8_fallback(N);
++        }
++        void* nt = (void*)g_spu_trampoline_fn;
++        int e = 0;
++        if (memcmp(L->gpr, N->gpr, sizeof L->gpr) != 0) e |= 1;
++        if (L->pc != N->pc) e |= 2;
++        if (memcmp(L->ls, N->ls, WIN_LO) != 0) e |= 4;
++        if (memcmp(L->ls + SPU_LS_SIZE - WIN_HI, N->ls + SPU_LS_SIZE - WIN_HI, WIN_HI) != 0) e |= 8;
++        if (!use_fb && oldcsr != newcsr) e |= 16;
++        if ((lt != 0) != (nt != 0)) e |= 32;
++        if (e) {
++            fprintf(stderr, "88d8 diff FAIL it=%lu mode=%d e=0x%X\n", it, mode, e);
++            bad = 1;
++        }
++    }
++    g_a9e0_helper_on = 0;
++    free(L); free(N); free(g_tpl); g_tpl = NULL;
++    if (!bad) printf("88d8-diff: OK %lu states\n", iters);
++    return bad;
++}
++
 +/* ------------------------------------------------------------------ */
 +/* synthetic override + verify tests                                  */
 +/* ------------------------------------------------------------------ */
@@ -1848,12 +2617,344 @@ index 0000000..5ce6a6f
 +    int max_iters = argc > 3 ? atoi(argv[3]) : 12;
 +    if (strcmp(mode, "kernel") == 0) return run_kernel_diff(iters, max_iters);
 +    if (strcmp(mode, "a9e0") == 0) return run_a9e0_diff(iters, max_iters);
++    if (strcmp(mode, "88d8") == 0) return run_88d8_diff(iters, max_iters);
 +    if (strcmp(mode, "hash") == 0) return run_hash_check();
 +    if (strcmp(mode, "off") == 0) return run_off();
 +    if (strcmp(mode, "on") == 0) return run_on();
 +    if (strcmp(mode, "verify") == 0) return run_verify(argc > 2 ? atoi(argv[2]) : 2);
 +    fprintf(stderr, "unknown mode %s\n", mode);
 +    return 2;
++}
+diff --git a/runtime/spu/tests/test_spu_pm_native_88d8_lifted.c b/runtime/spu/tests/test_spu_pm_native_88d8_lifted.c
+new file mode 100644
+index 0000000..73001a8
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_pm_native_88d8_lifted.c
+@@ -0,0 +1,325 @@
++/* Host differential/benchmark for the real lifted 88D8 vs native kernel.
++ * No game code is embedded; tools/test_spu_pm_native.py extracts the lifted
++ * function into generated_funcs_88d8.inc at runtime. */
++#include "spu_context.h"
++#include "spu_pm_native.h"
++#include "spu_helpers.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <time.h>
++
++void jobmod_a091e6316980_eC798_spu_func_000088D8(spu_context* ctx);
++void jobmod_a091e6316980_eC798_spu_func_00008B98(spu_context* ctx);
++void jobmod_a091e6316980_eC798_spu_func_000088C0(spu_context* ctx);
++void jobmod_a091e6316980_eC798_spu_func_00004EA0(spu_context* ctx);
++
++unsigned long long g_spu_fmod_ls_range = 0;
++SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = 0;
++void spu_fmod_note_ls_write(const spu_context* ctx, uint32_t lsa, uint32_t size)
++{ (void)ctx; (void)lsa; (void)size; }
++int spu_fmod_shadow_ctx(const spu_context* ctx) { (void)ctx; return 0; }
++void spu_indirect_branch(spu_context* ctx) { (void)ctx; }
++unsigned long g_88d8_helper_calls;
++void spu_drain_call(spu_context* ctx, uint32_t return_pc) { (void)ctx; (void)return_pc; }
++void spu_img_restore(spu_context* ctx, int32_t saved_img) { (void)ctx; (void)saved_img; }
++spu_pm_native_fn spu_lookup(uint32_t addr, int image_id);
++
++#ifdef LIFTED_FUNCS_INC
++#include LIFTED_FUNCS_INC
++#endif
++
++void jobmod_a091e6316980_eC798_spu_func_00008B98(spu_context* ctx) { (void)ctx; }
++void jobmod_a091e6316980_eC798_spu_func_000088C0(spu_context* ctx) { (void)ctx; }
++void jobmod_a091e6316980_eC798_spu_func_00004EA0(spu_context* ctx)
++{
++    g_88d8_helper_calls++;
++    ctx->gpr[7] = spu_a(ctx->gpr[3], ctx->gpr[4]);
++    spu_ls_write128(ctx, 0x180, ctx->gpr[3]);
++}
++spu_pm_native_fn spu_lookup(uint32_t addr, int image_id)
++{
++    (void)image_id;
++    if (addr == 0x4EA0) return jobmod_a091e6316980_eC798_spu_func_00004EA0;
++    return NULL;
++}
++
++#define WIN_LO 0x2000u
++#define WIN_HI 0x200u
++#define N_MODE 8
++#define N_TPL 16
++static uint8_t* g_tpl;
++static uint64_t g_rs;
++static uint32_t r32(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return (uint32_t)(g_rs >> 16); }
++
++static uint32_t mk_val(int mode)
++{
++    uint32_t r = r32();
++    if (mode == 1) return r;
++    if (mode == 3) { /* cancellation pairs */
++        uint32_t s = r & 0x80000000u;
++        uint32_t e = (118u + ((r >> 1) % 20u)) << 23;
++        return s | e | (r32() & 0x7FFFFFu);
++    }
++    if (mode == 2) { /* zeros / denormals / extended exp255 / FLT_MAX */
++        uint32_t k = r & 7u;
++        if (k == 0) return r & 0x80000000u;
++        if (k == 1) return r & 0x807FFFFFu;
++        if (k == 2) return (r & 0x807FFFFFu) | 0x7F800000u;
++        if (k == 3) return (r & 0x80000000u) | 0x7F7FFFFFu;
++    }
++    if ((r & 0x1F) == 0) return 0;
++    return (r & 0x80000000u) | ((118u + ((r >> 1) % 20u)) << 23) | (r32() & 0x7FFFFFu);
++}
++
++static void gen_templates(void)
++{
++    g_tpl = malloc((size_t)N_MODE * N_TPL * (WIN_LO + WIN_HI));
++    for (int m = 0; m < N_MODE; m++)
++        for (int t = 0; t < N_TPL; t++) {
++            uint8_t* p = g_tpl + ((size_t)m * N_TPL + t) * (WIN_LO + WIN_HI);
++            int mode = (m < 4) ? m : 0;
++            for (unsigned i = 0; i < WIN_LO + WIN_HI; i += 4) {
++                uint32_t w = mk_val(mode);
++                uint32_t be = __builtin_bswap32(w);
++                memcpy(p + i, &be, 4);
++                if (mode == 3 && (i & 4)) memcpy(p + i, p + i - 4, 4);
++            }
++        }
++}
++
++static void get_shuf_word(u128* dst, uint32_t r)
++{
++    static const uint8_t pat[4][4] = {{0,1,4,5},{2,3,6,7},{4,0,5,1},{1,6,3,4}};
++    const uint8_t* p = pat[r & 3];
++    uint8_t spu[16];
++    for (int w = 0; w < 4; w++) { int sw = p[w] & 7; for (int b = 0; b < 4; b++) spu[w*4+b] = (uint8_t)(sw*4+b); }
++    for (int i = 0; i < 16; i++) dst->_u8[i ^ 3] = spu[i];
++}
++
++static void rand_state(spu_context* c, int mode, int max_iters)
++{
++    for (int i = 0; i < 128; i++) for (int k = 0; k < 4; k++) c->gpr[i]._u32[k] = r32();
++    int n = 1 + (int)(r32() % (uint32_t)max_iters);
++    if ((r32() & 7) == 0) n = (int)(r32() % 3u) + 1;
++    c->gpr[19]._u32[0] = (uint32_t)(33 - 5 * n);
++    if (mode == 6 || mode == 7) {
++        c->gpr[19]._u32[1] = 33; c->gpr[19]._u32[2] = 0;
++        c->gpr[19]._u32[3] = (uint32_t)(33 - 5 * n);
++    }
++    if (mode == 2 || mode == 5 || mode == 7) {
++        c->gpr[82]._u64[0] = ((uint64_t)r32()<<32)|r32(); c->gpr[82]._u64[1] = ((uint64_t)r32()<<32)|r32();
++        c->gpr[83]._u64[0] = ((uint64_t)r32()<<32)|r32(); c->gpr[83]._u64[1] = ((uint64_t)r32()<<32)|r32();
++    } else if (mode == 4) {
++        for (int i = 0; i < 16; i++) {
++            if ((r32() & 3) == 0) {
++                c->gpr[82]._u8[i] = (uint8_t)(0x80 | r32());
++                c->gpr[83]._u8[i] = (uint8_t)(0xC0 | r32());
++            } else {
++                c->gpr[82]._u8[i] = (uint8_t)(r32() & 0x1F);
++                c->gpr[83]._u8[i] = (uint8_t)(r32() & 0x1F);
++            }
++        }
++    } else {
++        get_shuf_word(&c->gpr[82], r32());
++        get_shuf_word(&c->gpr[83], r32());
++    }
++    int layout = (int)(r32() % 10);
++    if (layout < 7) {
++        uint32_t bA = 0x400u + (r32() & 0x3F0u) + (r32() & 0xFu);
++        uint32_t bB = 0x1000u + (r32() & 0x3F0u) + (r32() & 0xFu);
++        c->gpr[16]._u32[0] = bA;
++        c->gpr[18]._u32[0] = bB;
++        c->gpr[80]._u32[0] = 0x80u + (r32() & 0xF0u);
++        c->gpr[81]._u32[0] = 0x800u + (r32() & 0x100u);
++        c->gpr[17]._u32[0] = 0x900u + (r32() & 0x100u);
++        c->gpr[1]._u32[0] = 0x1B00u + (r32() & 0xFu);
++    } else if (layout < 9) {
++        uint32_t bA = 0x400u + (r32() & 0x3F0u);
++        uint32_t bB = bA + (r32() & 0x70u) - 0x40u;
++        c->gpr[16]._u32[0] = bA;
++        c->gpr[18]._u32[0] = bB;
++        c->gpr[80]._u32[0] = (r32() & 0x180u);
++        c->gpr[81]._u32[0] = (r32() & 0x100u) - 0x80u;
++        c->gpr[17]._u32[0] = 0x100u + (r32() & 0x100u);
++        c->gpr[1]._u32[0] = 0x1B00u;
++    } else {
++        c->gpr[16]._u32[0] = 0x3FFF0u - (r32() & 0x70u);
++        c->gpr[18]._u32[0] = 0x3FF80u - (r32() & 0x70u);
++        c->gpr[80]._u32[0] = 0x100u + (r32() & 0x100u);
++        c->gpr[81]._u32[0] = 0x40u + (r32() & 0x80u);
++        c->gpr[17]._u32[0] = 0x80u + (r32() & 0x80u);
++        c->gpr[1]._u32[0] = 0x1B00u;
++    }
++    c->pc = 0x6940; c->status = SPU_STATUS_RUNNING; c->stop_code = 0;
++    c->host_depth = 0;
++    c->gpr[86]._u32[0] = r32() & 7u;
++    c->gpr[88]._u64[0] = ((uint64_t)r32()<<32)|r32();
++    c->gpr[88]._u64[1] = ((uint64_t)r32()<<32)|r32();
++}
++
++static void rand_state_88d8(spu_context* c, int mode, int max_iters)
++{
++    for (int i = 0; i < 128; i++) for (int k = 0; k < 4; k++) c->gpr[i]._u32[k] = r32();
++    int n = 1 + (int)(r32() % (uint32_t)max_iters);
++    if (max_iters > 3) n = 1 + (int)(r32() % 3u);
++    if ((r32() & 7) == 0) n = 1;
++    c->gpr[33]._u32[0] = (uint32_t)(33 - n);
++    if (mode == 6 || mode == 7) {
++        c->gpr[33]._u32[1] = 33; c->gpr[33]._u32[2] = 0; c->gpr[33]._u32[3] = (uint32_t)(33 - n);
++    }
++    uint32_t base = 0x200u + (r32() & 0x1F0u);
++    c->gpr[32]._u32[0] = base;
++    c->gpr[31]._u32[0] = 0x1000u + (r32() & 0x1F0u);
++    c->gpr[82]._u32[0] = 0x10u + (r32() & 0x1F0u);
++    c->gpr[83]._u32[0] = 0x40u + (r32() & 0x1F0u);
++    /* keep every touched address inside the low 0x2000 window */
++    if (c->gpr[32]._u32[0] + c->gpr[82]._u32[0] + 0x40u + 16u * (uint32_t)n > 0x1F00u)
++        c->gpr[82]._u32[0] &= 0x7Fu;
++    if (c->gpr[32]._u32[0] + c->gpr[83]._u32[0] + 0x40u + 16u * (uint32_t)n > 0x1F00u)
++        c->gpr[83]._u32[0] &= 0x7Fu;
++    if (c->gpr[31]._u32[0] + 0x40u + 64u * (uint32_t)n > 0x1F00u)
++        c->gpr[31]._u32[0] = 0x1000u;
++    c->gpr[1]._u32[0] = 0x1A00u;
++    if (mode == 2 || mode == 5 || mode == 7) {
++        c->gpr[80]._u64[0] = ((uint64_t)r32()<<32)|r32(); c->gpr[80]._u64[1] = ((uint64_t)r32()<<32)|r32();
++    } else if (mode == 4) {
++        for (int i = 0; i < 16; i++)
++            c->gpr[80]._u8[i] = (uint8_t)(((r32() & 3) == 0) ? (0x80 | r32()) : (r32() & 0x1F));
++    } else {
++        get_shuf_word(&c->gpr[80], r32());
++    }
++    /* FP operand registers: mix normal floats and specials */
++    int fm = (mode == 1 || mode == 2 || mode == 3) ? mode : 0;
++    for (int k = 0; k < 4; k++) {
++        c->gpr[81]._u32[k] = mk_val(fm);
++        c->gpr[84]._u32[k] = mk_val(fm);
++        c->gpr[85]._u32[k] = mk_val(fm);
++        c->gpr[87]._u32[k] = mk_val(fm);
++        c->gpr[88]._u32[k] = mk_val(fm);
++        c->gpr[89]._u32[k] = mk_val(fm);
++        c->gpr[90]._u32[k] = mk_val(fm);
++        c->gpr[91]._u32[k] = mk_val(fm);
++        c->gpr[92]._u32[k] = mk_val(fm);
++        c->gpr[93]._u32[k] = mk_val(fm);
++        c->gpr[35]._u32[k] = mk_val(fm);
++        c->gpr[34]._u32[k] = mk_val(fm);
++    }
++    c->pc = 0x88D8; c->status = SPU_STATUS_RUNNING; c->stop_code = 0;
++    c->host_depth = 0;
++    c->resident_ovl = 229;
++}
++
++
++static double now_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC_RAW, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
++static void bench_reset(spu_context* ctx)
++{
++    memset(ctx->gpr, 0, sizeof ctx->gpr);
++    uint64_t st = 0xdeadbeef12345678ULL;
++    for (int i = 0; i < 128; i++) for (int k = 0; k < 4; k++) {
++        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
++        uint32_t r = (uint32_t)(st >> 16);
++        uint32_t sgn = r & 0x80000000u;
++        uint32_t e = (120u + (r % 15u)) << 23;
++        uint32_t m = (uint32_t)(st >> 24) & 0x7fffffu;
++        ctx->gpr[i]._u32[k] = sgn | e | m;
++    }
++    ctx->gpr[1]._u32[0] = 0x8000;
++    ctx->gpr[32]._u32[0] = 0x10000;
++    ctx->gpr[31]._u32[0] = 0x18000;
++    ctx->gpr[82]._u32[0] = 0;
++    ctx->gpr[83]._u32[0] = 0x20;
++    ctx->gpr[81]._u32[0] = 0;
++    static int inited; static u128 c80;
++    if (!inited) { inited = 1; get_shuf_word(&c80, 0); }
++    ctx->gpr[80] = c80;
++    ctx->gpr[33]._u32[0] = 0;
++    ctx->gpr[95]._u32[0] = 0;
++    ctx->gpr[102]._u32[0] = 0;
++    ctx->gpr[96] = ctx->gpr[88];
++    ctx->resident_ovl = 229; ctx->host_depth = 0; ctx->pc = 0x88D8;
++    memset(ctx->ls + 0x8000, 0, 0x800);
++}
++static double bench_one(spu_context* ctx, void (*fn)(spu_context*), int reps, double* reset_ns)
++{
++    double best = 1e9, best_r = 1e9;
++    for (int run = 0; run < 3; run++) {
++        bench_reset(ctx);
++        double t0 = now_s();
++        for (int i = 0; i < reps; i++) { fn(ctx); g_spu_trampoline_fn = 0; bench_reset(ctx); }
++        double t1 = now_s();
++        if (t1 - t0 < best) best = t1 - t0;
++        t0 = now_s();
++        for (int i = 0; i < reps; i++) bench_reset(ctx);
++        t1 = now_s();
++        if (t1 - t0 < best_r) best_r = t1 - t0;
++    }
++    *reset_ns = best_r / reps * 1e9;
++    return (best - best_r) / reps * 1e9;
++}
++
++int main(int argc, char** argv)
++{
++    unsigned long iters = argc > 1 ? strtoul(argv[1], 0, 10) : 50000UL;
++    int max_iters = argc > 2 ? atoi(argv[2]) : 3;
++    int bench_reps = argc > 3 ? atoi(argv[3]) : 2000;
++    gen_templates();
++    spu_context* L = malloc(sizeof(spu_context));
++    spu_context* N = malloc(sizeof(spu_context));
++    memset(L, 0, sizeof *L); memset(N, 0, sizeof *N);
++    L->ls = L->ls_store; N->ls = N->ls_store;
++    memset(L->ls, 0x5A, SPU_LS_SIZE); memset(N->ls, 0x5A, SPU_LS_SIZE);
++    unsigned long fails = 0;
++    for (unsigned long it = 0; it < iters && !fails; it++) {
++        int mode = (int)(it % N_MODE);
++        int tpl = (int)(r32() % N_TPL);
++        const uint8_t* p = g_tpl + ((size_t)mode * N_TPL + tpl) * (WIN_LO + WIN_HI);
++        memcpy(L->ls, p, WIN_LO); memcpy(N->ls, p, WIN_LO);
++        memcpy(L->ls + SPU_LS_SIZE - WIN_HI, p + WIN_LO, WIN_HI);
++        memcpy(N->ls + SPU_LS_SIZE - WIN_HI, p + WIN_LO, WIN_HI);
++        memset(L->ls + 0x180, 0, 16); memset(N->ls + 0x180, 0, 16);
++        memset(L->ls + 0x1F20, 0, 16); memset(N->ls + 0x1F20, 0, 16);
++        g_rs = 0x88D8ULL + ((uint64_t)it * 0x9e3779b97f4a7c15ULL);
++        rand_state_88d8(L, mode, max_iters);
++        memcpy(N->gpr, L->gpr, sizeof L->gpr);
++        L->pc = N->pc = 0x88D8;
++        L->status = N->status = SPU_STATUS_RUNNING;
++        L->stop_code = N->stop_code = 0;
++        L->resident_ovl = N->resident_ovl = 229;
++        L->host_depth = N->host_depth = 0;
++        g_spu_trampoline_fn = 0;
++        jobmod_a091e6316980_eC798_spu_func_000088D8(L);
++        void* lt = (void*)g_spu_trampoline_fn;
++        g_spu_trampoline_fn = 0;
++        spu_pm_native_88d8(N);
++        void* nt = (void*)g_spu_trampoline_fn;
++        int bad = 0;
++        if (memcmp(L->gpr, N->gpr, sizeof L->gpr) != 0) bad |= 1;
++        if (L->pc != N->pc) bad |= 2;
++        if (memcmp(L->ls, N->ls, WIN_LO) != 0) bad |= 4;
++        if (memcmp(L->ls + SPU_LS_SIZE - WIN_HI, N->ls + SPU_LS_SIZE - WIN_HI, WIN_HI) != 0) bad |= 8;
++        if ((lt != 0) != (nt != 0)) bad |= 32;
++        if (bad) {
++            if (fails < 5)
++                fprintf(stderr, "88d8 lifted diff FAIL it=%lu mode=%d bad=0x%X\n", it, mode, bad);
++            fails++;
++        }
++    }
++    printf("88d8-lifted-diff iters=%lu fails=%lu\n", iters, fails);
++    if (!fails && bench_reps > 0) {
++        memset(L->ls, 0, SPU_LS_SIZE);
++        for (uint32_t i = 0; i < SPU_LS_SIZE; i += 4) {
++            uint32_t r = 0x3e000000u + ((i * 2654435761u) & 0x00FFFFFFu);
++            uint32_t be = __builtin_bswap32(r);
++            memcpy(L->ls + i, &be, 4);
++        }
++        double r1, r2;
++        double native_ns = bench_one(L, spu_pm_native_88d8, bench_reps, &r1);
++        double lifted_ns = bench_one(L, jobmod_a091e6316980_eC798_spu_func_000088D8, bench_reps, &r2);
++        printf("bench lifted_ns=%.1f native_ns=%.1f speedup=%.2f reset_ns=%.1f\n",
++               lifted_ns, native_ns, lifted_ns / native_ns, r1);
++    }
++    free(L); free(N); free(g_tpl);
++    return fails ? 1 : 0;
 +}
 diff --git a/runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c b/runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c
 new file mode 100644
@@ -2612,10 +3713,10 @@ index d9c00e4..efaa118 100644
  env = {k: v for k, v in os.environ.items()
 diff --git a/tools/test_spu_pm_native.py b/tools/test_spu_pm_native.py
 new file mode 100644
-index 0000000..4adde83
+index 0000000..ab07db3
 --- /dev/null
 +++ b/tools/test_spu_pm_native.py
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,328 @@
 +#!/usr/bin/env python3
 +"""Host tests for ps3recomp-lbp-pmnative (patch 51).
 +
@@ -2792,6 +3893,11 @@ index 0000000..4adde83
 +            total_checks += 1
 +            fails += 0 if expect_ok(f'{label} a9e0-diff', p,
 +                                    want='a9e0-diff: OK') else 1
++            p = run([str(binp), '88d8', str(max(2000, iters // 10)), '3'],
++                    env=clean_env())
++            total_checks += 1
++            fails += 0 if expect_ok(f'{label} 88d8-diff', p,
++                                    want='88d8-diff: OK') else 1
 +            p = run([str(binp), 'hash'], env=clean_env())
 +            total_checks += 1
 +            fails += 0 if expect_ok(f'{label} hash', p, want='hash: OK') else 1
@@ -2857,7 +3963,7 @@ index 0000000..4adde83
 +                blob = binp.read_bytes()
 +                sig = bytes(int(x, 16) for x in re.findall(r'0x[0-9A-Fa-f]+', m_sig.group(1)))
 +                all_ok = len(sig) == 16 and blob[:16] == sig
-+                for macro, name in (('A091_6940', '6940'), ('A091_A9E0', 'a9e0')):
++                for macro, name in (('A091_6940', '6940'), ('A091_A9E0', 'a9e0'), ('A091_88D8', '88d8')):
 +                    ma = re.search(r'SPU_PM_' + macro + r'_CODE_ADDR\s+0x([0-9A-Fa-f]+)u', mod_src)
 +                    ml = re.search(r'SPU_PM_' + macro + r'_CODE_LEN\s+0x([0-9A-Fa-f]+)u', mod_src)
 +                    mh = re.search(r'SPU_PM_' + macro + r'_CODE_HASH\s+0x([0-9A-Fa-f]+)ull', mod_src)
@@ -2888,6 +3994,11 @@ index 0000000..4adde83
 +                 os.environ.get('LBP_JOBMOD_A9E0_ITERS',
 +                               os.environ.get('LBP_JOBMOD_LIFTED_ITERS', '300000')),
 +                 os.environ.get('LBP_JOBMOD_BENCH_REPS', '5000')),
++                ('88d8', 'jobmod_a091e6316980_eC798_spu_func_000088D8',
++                 'test_spu_pm_native_88d8_lifted.c', 'generated_funcs_88d8.inc',
++                 os.environ.get('LBP_JOBMOD_88D8_ITERS',
++                               os.environ.get('LBP_JOBMOD_LIFTED_ITERS', '50000')),
++                 os.environ.get('LBP_JOBMOD_BENCH_REPS', '5000')),
 +            ]
 +            for tag, fname, harness, incname, lit_iters, reps in lifted_jobs:
 +                try:
@@ -2913,7 +4024,9 @@ index 0000000..4adde83
 +                    print(p.stderr)
 +                    fails += 1
 +                    continue
-+                extra = [lit_iters, '12', reps] if tag == '6940' else [lit_iters, '5', reps]
++                extra = ([lit_iters, '12', reps] if tag == '6940' else
++                         [lit_iters, '5', reps] if tag == 'a9e0' else
++                         [lit_iters, '3', reps])
 +                p = run([str(binp)] + extra, env=clean_env())
 +                total_checks += 1
 +                ok = expect_ok(f'real lifted {tag} differential x{lit_iters}', p,

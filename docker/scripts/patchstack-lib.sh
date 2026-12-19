@@ -132,6 +132,7 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_spu_pm_native.c \
            runtime/spu/tests/test_spu_pm_native_lifted.c \
            runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c \
+           runtime/spu/tests/test_spu_pm_native_88d8_lifted.c \
            tools/test_spu_pm_native.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
@@ -283,6 +284,7 @@ patchstack_verify_sentinels() {
              "spu_pm_native_filter:runtime/spu/spu_interp.c" \
              "spu_pm_native_6940:runtime/spu/spu_pm_native.c" \
              "spu_pm_native_a9e0:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_88d8:runtime/spu/spu_pm_native.c" \
              "spu_fmod_ls_dirty(ctx, 0, SPU_LS_SIZE):runtime/spu/spu_pm_native.c" \
              "bad_reuse=%llu:libs/video/rsx_vulkan_backend.c" \
              "[RSX vulkan][SNAP]:libs/video/rsx_vulkan_backend.c" \
