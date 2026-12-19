@@ -98,8 +98,10 @@ FIRST RUN
    that its SHA-256 matches EBOOT.elf.sha256 (the launcher checks this with
    certutil and refuses to start on a mismatch, because the lifted code only
    matches that exact binary).
-2. Double-click LittleBigRecomp.bat. Do not run the exe directly without the
-   launcher: it sets the required environment variables below.
+2. Double-click LittleBigRecomp.bat first for a baseline sanity run, then use
+   LittleBigRecomp-FAST.bat (recommended; see "WHICH LAUNCHER TO USE"
+   below) for normal play with the fast-path opt-ins. Do not run the exe
+   directly without a launcher: it sets the required environment variables.
 3. The launcher creates hdd\ and the junction hdd\PS3_GAME -> ..\PS3_GAME (no
    administrator rights required), then starts:
        LittleBigRecomp.exe PS3_GAME\USRDIR\EBOOT.elf
@@ -147,10 +149,11 @@ Both wrappers only set variables that are not already defined ("if not
 defined"), so `set PS3_...=0` (or a different value) before launching, or
 editing the wrapper's own line, overrides it. They call LittleBigRecomp.bat in
 the same folder and return its exit code, so the logs, log naming and
-stats-only reporting behave exactly the same. In the default quiet mode the
-"[launcher] knobs: ..." line is written as the first line of
-logs\errors-<HHMMSScc>-<random>.log, so a log always records which launcher
-produced it.
+stats-only reporting behave exactly the same (a log holding only the
+[launcher] line is deleted and reported as no diagnostics, exactly like an
+empty baseline log). In the default quiet mode the "[launcher] knobs: ..."
+line is written as the first line of logs\errors-<HHMMSScc>-<random>.log,
+so a log always records which launcher produced it.
 
 LOGS AND LBP_LOG
 ----------------

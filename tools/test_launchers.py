@@ -7,7 +7,9 @@ Guards (no Windows/cmd needed; pure text checks):
     setlocal, call "%~dp0LittleBigRecomp.bat" %* and propagate its exit code
   - every PS3_*/PS3RECOMP_* knob a wrapper sets is guarded with
     "if not defined NAME set ..." (so a pre-set value wins) and its name is a
-    known knob in docs/PATCH_STACK.md (or the bat/patches corpus) - typo guard
+    known knob in docs/PATCH_STACK.md / baseline bat / docker/patches (the
+    wrappers themselves are NOT in the corpus) - typo guard, with a mutation
+    check that a typo'd knob name is flagged
   - the baseline LittleBigRecomp.bat never unconditionally overrides a wrapper
     knob (only commented lines or "if not defined" lines)
   - the wrapper knob list reaches the quiet-mode log as the first line
@@ -90,27 +92,50 @@ def active_lines(data):
     return out
 
 
-def parse_wrapper(path, data):
-    """Return {knob: value} from guarded sets; report unguarded knob sets."""
-    rel = path.relative_to(ROOT)
+def extract_wrapper_knobs(data):
+    """Return ({knob: value}, [bad assignment lines]) from active batch lines.
+
+    Pure helper (no global check() side effects) so the same parser can be used
+    for the mutation check on a temporary copy.
+    """
     knobs = {}
+    bad = []
     for line in active_lines(data):
         m = GUARDED_SET_RE.match(line)
         if m:
             knob, val = m.group(1), m.group(2)
-            check(knob not in knobs, "%s sets %s once" % (rel, knob))
+            if knob in knobs:
+                bad.append("duplicate set of %s: %r" % (knob, line))
             knobs[knob] = val
             continue
         # Any other active assignment to a PS3*/PS3RECOMP* variable must not
         # exist (it would overwrite a user value or bypass the guard).
         m2 = re.match(r'^set\s+"?((?:PS3RECOMP|PS3)_[A-Z0-9_]+)=', line)
         if m2:
-            check(False, "%s has unguarded set of %s: %r" % (rel, m2.group(1), line))
+            bad.append("unguarded set of %s: %r" % (m2.group(1), line))
+            continue
         # And an "if ... set PS3..." form other than "if not defined" is bad.
-        if re.search(r"\bset\s+\"?(?:PS3RECOMP|PS3)_[A-Z0-9_]+=", line) and not m:
+        if re.search(r"\bset\s+\"?(?:PS3RECOMP|PS3)_[A-Z0-9_]+=", line):
             if not line.startswith("if not defined "):
-                check(False, "%s has unexpected knob assignment: %r" % (rel, line))
+                bad.append("unexpected knob assignment: %r" % line)
+    return knobs, bad
+
+
+def parse_wrapper(path, data):
+    """Return {knob: value} from guarded sets; report unguarded knob sets."""
+    rel = path.relative_to(ROOT)
+    knobs, bad = extract_wrapper_knobs(data)
+    for b in bad:
+        check(False, "%s: %s" % (rel, b))
+    for knob in knobs:
+        check(sum(1 for line in active_lines(data)
+                  if GUARDED_SET_RE.match(line) and GUARDED_SET_RE.match(line).group(1) == knob) == 1,
+              "%s sets %s once" % (rel, knob))
     return knobs
+
+
+def knob_in_corpus(knob, corpus):
+    return re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(knob), corpus) is not None
 
 
 def main():
@@ -139,6 +164,8 @@ def main():
               "%s exports LBP_LAUNCHER_KNOBS" % rel)
         check(any(l.startswith("echo [launcher] knobs:") for l in lines),
               "%s prints the [launcher] knobs banner" % rel)
+        check('echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"' in lines,
+              "%s quotes the knob list echo (cmd metachar safe)" % rel)
         # setlocal must precede the call and all knob sets (no leak into caller).
         if any(l.startswith("setlocal") for l in lines) and call_line in lines:
             check(lines.index(next(l for l in lines if l.startswith("setlocal")))
@@ -162,8 +189,13 @@ def main():
                   "%s knob list includes %s" % (rel, knob))
 
     # ---- typo guard: knob names must be known ------------------------------
+    # Known-knob corpus: docs/PATCH_STACK.md, the baseline launcher and the
+    # patch files (plus ps3recomp sources if checked out). The two wrapper
+    # files under test are deliberately NOT in the corpus, otherwise any typo
+    # in a wrapper knob name would "find itself" and the typo guard would be
+    # vacuous.
     corpus_parts = []
-    for p in [ROOT / "docs" / "PATCH_STACK.md", MAIN_BAT, FAST_BAT, EXP_BAT]:
+    for p in [ROOT / "docs" / "PATCH_STACK.md", MAIN_BAT]:
         if p.is_file():
             corpus_parts.append(p.read_text(encoding="utf-8", errors="replace"))
     for p in sorted((ROOT / "docker" / "patches").glob("*.patch")):
@@ -183,9 +215,24 @@ def main():
     check(len(all_knobs) == len(fast_knobs) + len(EXP_EXTRA),
           "wrapper knob names are unique across both wrappers")
     for knob in all_knobs:
-        found = re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(knob), corpus)
-        check(found is not None,
-              "knob %s is a known knob in docs/PATCH_STACK.md / bat / patches" % knob)
+        check(knob_in_corpus(knob, corpus),
+              "knob %s is a known knob in docs/PATCH_STACK.md / baseline bat / patches" % knob)
+
+    # ---- typo-guard mutation check -----------------------------------------
+    # A temp copy of the FAST wrapper with a one-letter knob typo must be
+    # parsed as an unknown knob (so the guard above cannot silently rot).
+    import tempfile
+    mutated = fast_b.replace(b"PS3RECOMP_VK_BATCH_FAST", b"PS3RECOMP_VK_BATCH_FASTS")
+    check(mutated != fast_b, "mutation check changed the knob name")
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td) / "LittleBigRecomp-FAST-mutant.bat"
+        tp.write_bytes(mutated)
+        mutant_bytes = tp.read_bytes()
+    m_knobs, m_bad = extract_wrapper_knobs(mutant_bytes)
+    unknown = [k for k in m_knobs if not knob_in_corpus(k, corpus)]
+    check(not m_bad, "mutant wrapper has no unguarded-set noise")
+    check("PS3RECOMP_VK_BATCH_FASTS" in m_knobs and unknown == ["PS3RECOMP_VK_BATCH_FASTS"],
+          "typo'd knob PS3RECOMP_VK_BATCH_FASTS is flagged as unknown (mutation check)")
 
     # ---- baseline launcher must not override wrapper knobs -----------------
     main_text = main_b.decode("ascii", errors="replace")
@@ -204,20 +251,30 @@ def main():
     # ---- log wiring --------------------------------------------------------
     check("if not defined LBP_LAUNCHER_KNOBS goto :quiet_no_knobs" in main_text,
           "LittleBigRecomp.bat has the LBP_LAUNCHER_KNOBS quiet-log branch")
-    check('> "%ERRLOG%" echo [launcher] knobs: %LBP_LAUNCHER_KNOBS%' in main_text,
-          "LittleBigRecomp.bat writes the [launcher] knobs line to ERRLOG first")
+    check('> "%ERRLOG%" echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"' in main_text,
+          "LittleBigRecomp.bat writes the quoted [launcher] knobs line to ERRLOG first")
     quiet_exe = [l for l in main_text.split("\r\n")
                  if l.startswith('"%ROOT%LittleBigRecomp.exe"') and "NUL" in l]
     check(len(quiet_exe) == 1 and '2>> "%ERRLOG%"' in quiet_exe[0],
           "quiet-mode exe appends (2>>) after the [launcher] header")
     findstr = [l for l in main_text.split("\r\n") if "findstr /v" in l and "[launcher]" in l]
-    check(len(findstr) == 1,
-          "stats-only findstr filter excludes [launcher] lines")
+    check(len(findstr) == 2,
+          "stats-only filter and wrapper-only classifier both use [launcher] findstr")
+    check(any('findstr /v /c:"[launcher]" "%ERRLOG%"' in l for l in findstr),
+          "wrapper-only log classifier (no [launcher]-only content) present")
+    no_diag = main_text.split("if not exist \"%ERRLOG%\" goto :quiet_after_nodiag", 1)
+    no_diag_body = no_diag[1].split("\r\n:quiet_after_nodiag", 1)[0] if len(no_diag) == 2 else ""
+    check(len(no_diag) == 2 and "del \"%ERRLOG%\" >nul 2>&1" in no_diag_body,
+          "wrapper-only log ([launcher] line only) is deleted like an empty baseline log")
 
     # ---- README section ----------------------------------------------------
     readme_text = readme_b.decode("ascii", errors="replace")
     check("WHICH LAUNCHER TO USE" in readme_text,
           "README-WIN.txt has the WHICH LAUNCHER TO USE section")
+    first_run = readme_text.split("FIRST RUN", 1)[1].split("WHICH LAUNCHER TO USE", 1)[0] \
+        if "FIRST RUN" in readme_text and "WHICH LAUNCHER TO USE" in readme_text else ""
+    check("LittleBigRecomp-FAST.bat" in first_run,
+          "README-WIN.txt FIRST RUN recommends LittleBigRecomp-FAST.bat after the baseline run")
     for name in ("LittleBigRecomp-FAST.bat", "LittleBigRecomp-EXPERIMENTAL.bat",
                  "LittleBigRecomp.bat"):
         check(name in readme_text, "README-WIN.txt mentions %s" % name)

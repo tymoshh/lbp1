@@ -41,7 +41,7 @@ rem as the first line of logs\errors-*.log in the default quiet mode.
 set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES%"
 
 echo [launcher] LittleBigRecomp-EXPERIMENTAL (testers): FAST opt-ins + not-yet-validated knobs + extra monitoring
-echo [launcher] knobs: %LBP_LAUNCHER_KNOBS%
+echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
 echo.
 
 call "%~dp0LittleBigRecomp.bat" %*

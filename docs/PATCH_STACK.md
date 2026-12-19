@@ -2824,9 +2824,12 @@ so log naming, `logs\`, title, `%~dp0` handling and the stats-only reporting
 are unchanged. The baseline `.bat` sets its knobs with `if not defined` (or
 leaves them commented), so wrapper values reach the exe; when the wrapper's
 `LBP_LAUNCHER_KNOBS` is set, `LittleBigRecomp.bat` writes
-`[launcher] knobs: ...` as the first line of the quiet-mode
-`logs\errors-*.log` (the exe appends with `2>>`) and the stats-only
-`findstr /v` filter excludes `[launcher]` lines.
+`[launcher] knobs: "..."` (quoted echo, safe with cmd metacharacters in
+pre-set values) as the first line of the quiet-mode `logs\errors-*.log`
+(the exe appends with `2>>`) and the stats-only `findstr /v` filter excludes
+`[launcher]` lines; a wrapper log holding only the `[launcher]` line is
+deleted and reported as "No stderr diagnostics were saved", exactly like an
+empty baseline log.
 
 - `LittleBigRecomp-FAST.bat` (recommended): verified-safe-by-design opt-ins
   `PS3_FMOD_LIFT=1`, `PS3_FMOD_LIFT_VERIFY=64`, `PS3_FMOD_LIFT_DUMP=16`
@@ -2845,8 +2848,10 @@ and asserts CRLF-only text files; `docker/scripts/pkg.sh` lists both in its
 package verification and CRLF loop. `tools/test_launchers.py` (run by
 `make ci-tests` from the repo root) guards CRLF-only, `setlocal`, the `call`
 and exit-code propagation, guarded knob sets, knob names against this document
-/ the bat / patch corpus (typo guard), that the baseline `.bat` does not
-override wrapper knobs, and the `[launcher]` log wiring. `README-WIN.txt`
+/ baseline `.bat` / `docker/patches/*.patch` corpus (typo guard, excluding the
+wrappers themselves plus a mutation check on a temp copy with a typo'd knob
+name), that the baseline `.bat` does not override wrapper knobs, and the
+`[launcher]` log wiring (including wrapper-only log classification). `README-WIN.txt`
 "WHICH LAUNCHER TO USE" documents the three launchers. (Note: patch 46
 `snaprel` was not present on main when these wrappers were created; if a
 future `PS3RECOMP_VK_SNAP_DEFER` knob ships default-OFF, add it to

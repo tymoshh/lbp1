@@ -414,7 +414,7 @@ effective knob list. Write it as the first stderr line of this run's
 errors-*.log so every log says which launcher pushed it; the exe below
 appends (2>>) to the fresh file.
 if not defined LBP_LAUNCHER_KNOBS goto :quiet_no_knobs
-> "%ERRLOG%" echo [launcher] knobs: %LBP_LAUNCHER_KNOBS%
+> "%ERRLOG%" echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
 :quiet_no_knobs
 
 echo [info] Logging is OFF (LBP_LOG=0). Edit LBP_LOG=0 to LBP_LOG=1 near the top of this .bat for full logging.
@@ -426,6 +426,16 @@ echo.
 "%ROOT%LittleBigRecomp.exe" "%ROOT%PS3_GAME\USRDIR\EBOOT.elf" > NUL 2>> "%ERRLOG%"
 set "RC=%ERRORLEVEL%"
 if exist "%ERRLOG%" for %%F in ("%ERRLOG%") do if "%%~zF"=="0" del "%ERRLOG%" >nul 2>&1
+
+rem Wrapper runs: a log holding only the [launcher] header (the exe wrote
+rem nothing to stderr) is treated exactly like the empty log of a plain
+run: delete it and report no diagnostics saved. A [launcher] line plus
+STATS lines stays and is classified stats-only below.
+if not exist "%ERRLOG%" goto :quiet_after_nodiag
+findstr /v /c:"[launcher]" "%ERRLOG%" >nul 2>&1
+if not errorlevel 1 goto :quiet_after_nodiag
+del "%ERRLOG%" >nul 2>&1
+:quiet_after_nodiag
 
 rem With PS3RECOMP_VK_STATS=1 (default) stderr holds per-second
 rem "[RSX vulkan][STATS]" lines. If the log contains ONLY those lines,
