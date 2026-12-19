@@ -344,15 +344,22 @@ variants, lavapipe OFF goldens),
 `FAIL_REGULAR_EXPRESSION` guards on `bad_open`/`bad_cache`/`MISMATCH`.
 NVIDIA/RTX speedup is not measured by these tests.
 
-## Snapshot release/recycle stats (`PS3RECOMP_VK_SNAP_DEFER`, patch 46)
+## Snapshot release/recycle stats (`PS3RECOMP_VK_SNAP_DEFER`, patch 46; pool sizing/bounded copies/reuse, patch 49)
 
 `PS3RECOMP_VK_SNAP_DEFER` (default ON; `=0` restores the old synchronous
 `vk_bat_quiesce` + destroy per released snapshot) defers colour-feedback
 snapshot image destruction until the submission that last used the image has
-completed, and recycles completed images through a bounded pool
-(`PS3RECOMP_VK_SNAP_POOL`, default 4; `PS3RECOMP_VK_SNAP_RETIRE`, default 16
-pending retires before a bounded back-pressure submit+wait;
-`PS3RECOMP_VK_SNAP_POOL_MB`, default 96 MB hard byte cap across pool+retire).
+completed, and recycles completed images through a bounded pool.
+Since patch 49 `PS3RECOMP_VK_SNAP_POOL` / `PS3RECOMP_VK_SNAP_RETIRE` default
+to **adaptive** (unset = grow on demand up to the byte cap; explicit values
+keep the fixed counts) and `PS3RECOMP_VK_SNAP_POOL_MB` defaults to 256 MB
+capped at ~1/16 of device-local VRAM; `PS3RECOMP_VK_SNAP_IDLE_FRAMES`
+(default 30) evicts the free list after idle presented frames.
+`PS3RECOMP_SNAP_REUSE` (engine, default ON) reuses the previous snapshot of a
+target when its write serial is unchanged (all colour writers bump it), and
+`PS3RECOMP_SNAP_PARTIAL` (engine, default ON) copies only a statically proven
+sampled rectangle (full-copy fallback for any non-provable shader/VP/wrap
+case).
 Pool entries are keyed by format, extent, usage and render-pass/framebuffer;
 entries for a released render target (resize/HDR switch) are evicted, and
 stale entries are preferred victims when the pool is full.
@@ -381,6 +388,17 @@ With `PS3RECOMP_VK_STATS=1`:
   snapshot destinations, and allows one over-cap in-flight release held until
   its wait (so `peakmb <= poolmbcap + one image`; a 1080p RGBA16F image is
   16.6 MB, so default POOL=4 can hold 66 MB of the 96 MB cap).
+- Patch 49 appends to `[RSX vulkan][STATS]`:
+  `snpart= snfullp= snrcand= snrhit= sncopykb= snus=` (partial/full colour
+  copies, snapshot reuse candidates/ hits, bytes actually copied vs the
+  counterfactual full copies, mean CPU us per colour snapshot request) and to
+  `[RSX vulkan][SNAP]`: `shrunk= sn_reuse_candidates= sn_reuse_hits=
+  sn_partial= sn_full= sncopykb= snfullkb= cpu_us= poolmode= retiremode=
+  idlemax= vramcapmb= viewhits=`. A healthy adaptive run after the first
+  frame shows `new` ~ working-set size, `forced_wait=0`, `recycled` high,
+  `viewhits` ~ `recycled`, `poolmode=retiremode=1`; a real ultra-phase log
+  should be read with `snrcand`/`snrhit` to see how many snapshots reuse
+  avoids when its writers are unchanged.
 - A healthy deferred run shows `recycled > 0`, `deferred ==` snapshot releases,
   `forced_wait` small/bounded (count/byte caps), `evicted > 0` after a target
   resize, `VK_FL_DESTROY` (`fl=` sixth field, `d`) far below the old path,

@@ -122,6 +122,7 @@ patchstack_verify_sentinels() {
            libs/video/tests/test_vk_batch_stream.c \
            libs/video/tests/test_vk_batch_stress.c \
            libs/video/tests/test_vk_snap_stream.c \
+           libs/video/tests/test_vk_snap_workload.c \
            runtime/diag/frametime.c \
            runtime/diag/frametime.h \
            tools/test_frametime.py \
@@ -309,7 +310,23 @@ patchstack_verify_sentinels() {
              "PS3_USLEEP_PRECISE:runtime/syscalls/sys_timer.c" \
              "sleep_precise_timer:runtime/syscalls/sys_timer.c" \
              "sleep_precise_posix:runtime/syscalls/sys_timer.c" \
-             "o1000p99:runtime/syscalls/sys_timer.c"; do
+             "o1000p99:runtime/syscalls/sys_timer.c" \
+             "PS3RECOMP_SNAP_REUSE:libs/video/rsx_draw_engine.c" \
+             "PS3RECOMP_SNAP_PARTIAL:libs/video/rsx_draw_engine.c" \
+             "eng_surface_wrote:libs/video/rsx_draw_engine.c" \
+             "eng_snapshot_cert_rect:libs/video/rsx_draw_engine.c" \
+             "rsx_draw_engine_snap_totals:libs/video/rsx_draw_engine.c" \
+             "color_snapshot_rect:libs/video/rsx_draw_engine.h" \
+             "test_vk_snap_workload:CMakeLists.txt" \
+             "vk_snap_workload:CMakeLists.txt" \
+             "PS3RECOMP_VK_SNAP_IDLE_FRAMES:libs/video/rsx_vulkan_backend.c" \
+             "vk_eng_color_snapshot_rect:libs/video/rsx_vulkan_backend.c" \
+             "vk_barrier_image_pair:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_idle_tick:libs/video/rsx_vulkan_backend.c" \
+             "sn_reuse_candidates=%llu:libs/video/rsx_vulkan_backend.c" \
+             "snpart=%llu:libs/video/rsx_vulkan_backend.c" \
+             "poolmode=%d:libs/video/rsx_vulkan_backend.c" \
+             "sn_partial:libs/video/rsx_vulkan_backend.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
