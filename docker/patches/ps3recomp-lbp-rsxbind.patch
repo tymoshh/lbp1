@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 5db0fa8..8e460a6 100644
+index 5db0fa8..c28f6e3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -602,7 +602,15 @@ if(PS3RECOMP_BUILD_TESTS)
+@@ -602,7 +602,24 @@ if(PS3RECOMP_BUILD_TESTS)
              libs/video/tests/test_vk_snap_stream.c
              runtime/host/host_stubs.c
          )
@@ -15,22 +15,32 @@ index 5db0fa8..8e460a6 100644
 +            libs/video/tests/test_vk_rsxbind.c
 +            runtime/host/host_stubs.c
 +        )
-+        foreach(_t test_vk_batch_stream test_vk_batch_stress test_vk_snap_stream test_vk_rsxbind)
++        # ps3recomp-lbp-rsxbind (patch 50) review A1 reproducer: cleared-only
++        # DEPTH24_D8/R32F must not take the GPU snapshot (used clip vs full
++        # resolve; Z16 packing); ext ON and OFF must render identical pixels,
++        # and SNAPSHOT_VERIFY=guest compares the R32F snapshot against the
++        # guest-memory decode oracle.
++        add_executable(test_vk_depth_edge
++            libs/video/tests/test_vk_depth_edge.c
++            runtime/host/host_stubs.c
++        )
++        foreach(_t test_vk_batch_stream test_vk_batch_stress test_vk_snap_stream test_vk_rsxbind test_vk_depth_edge)
              target_link_libraries(${_t} PRIVATE ps3recomp_runtime)
              if(NOT WIN32)
                  target_link_libraries(${_t} PRIVATE m)
-@@ -617,7 +625,8 @@ if(PS3RECOMP_BUILD_TESTS)
+@@ -617,7 +634,9 @@ if(PS3RECOMP_BUILD_TESTS)
          add_test(NAME vk_batch_stream COMMAND test_vk_batch_stream)
          add_test(NAME vk_batch_stress COMMAND test_vk_batch_stress)
          add_test(NAME vk_snap_stream COMMAND test_vk_snap_stream)
 -        set_tests_properties(vk_batch_stream vk_batch_stress vk_snap_stream PROPERTIES
 +        add_test(NAME vk_rsxbind COMMAND test_vk_rsxbind)
-+        set_tests_properties(vk_batch_stream vk_batch_stress vk_snap_stream vk_rsxbind PROPERTIES
++        add_test(NAME vk_depth_edge COMMAND test_vk_depth_edge)
++        set_tests_properties(vk_batch_stream vk_batch_stress vk_snap_stream vk_rsxbind vk_depth_edge PROPERTIES
              SKIP_RETURN_CODE 77 TIMEOUT 300)
      endif()
      # Windows Vulkan backend smoke: drives the same cellGcm -> RSX -> backend
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index c110a76..f1e21d7 100644
+index c110a76..d428f8c 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -43,6 +43,79 @@ static int eng_perf_on(void)
@@ -224,7 +234,31 @@ index c110a76..f1e21d7 100644
      if (slot == g.n_surfaces) g.n_surfaces++;
      { static u32 logs = 0; if (logs++ < 16)
          fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u fmt %d%s\n",
-@@ -830,6 +979,7 @@ static void eng_guest_wrote_impl(u32 location, u32 offset, u32 pitch, u32 w, u32
+@@ -671,7 +820,10 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+     const u32 first = eng_surface_get(sf.color_location[sel], sf.color_offset[sel],
+                                       sf.clip_w, sf.clip_h, fmt);
+     if (first == ENG_INVALID) return 0;
+-    g.surfaces[first].pitch = sf.color_pitch[sel];
++    if (g.surfaces[first].pitch != sf.color_pitch[sel]) {
++        g.surfaces[first].pitch = sf.color_pitch[sel];
++        g.surf_gen++;
++    }
+     slots[0] = first;
+     u32 n = 1;
+ 
+@@ -685,7 +837,10 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+                                          sf.color_offset[i + 1],
+                                          sf.clip_w, sf.clip_h, fmt);
+         if (slot == ENG_INVALID) break;
+-        g.surfaces[slot].pitch = sf.color_pitch[i + 1];
++        if (g.surfaces[slot].pitch != sf.color_pitch[i + 1]) {
++            g.surfaces[slot].pitch = sf.color_pitch[i + 1];
++            g.surf_gen++;
++        }
+         /* A set naming one buffer twice would attach the same target twice,
+          * which no host API allows. */
+         int seen = 0;
+@@ -830,6 +985,7 @@ static void eng_guest_wrote_impl(u32 location, u32 offset, u32 pitch, u32 w, u32
                          " %u non-zero pixels\n", location, offset, w, h, s->offset, x, y,
                  eng_nonzero_pixels(rows, w * h));
      g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
@@ -232,7 +266,7 @@ index c110a76..f1e21d7 100644
  }
  
  void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
-@@ -894,11 +1044,14 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+@@ -894,11 +1050,14 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
      z->snapshot = 0;
      z->argb_snap = 0;
      z->argb_serial = 0;
@@ -247,7 +281,7 @@ index c110a76..f1e21d7 100644
      if (slot == g.n_zdepths) g.n_zdepths++;
      return slot;
  }
-@@ -906,12 +1059,17 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+@@ -906,12 +1065,17 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
  /* A depth target read back as a texture, but only once the pass has executed
   * a depth-WRITING draw: a write-enable bit alone does not prove the pass
   * produced a usable depth map, and a clear-only zeta falls through to guest
@@ -268,7 +302,7 @@ index c110a76..f1e21d7 100644
      if (z->snapshot_valid && z->snapshot) return z->snapshot;
      if (!g.be->depth_snapshot) return 0;
      if (eng_perf_on()) s_eperf.snapshots++;
-@@ -921,9 +1079,15 @@ static u32 eng_zdepth_snapshot(u32 slot)
+@@ -921,9 +1085,15 @@ static u32 eng_zdepth_snapshot(u32 slot)
          g.be->texture_release(g.be->user, z->snapshot);
      z->snapshot = tex;
      z->snapshot_valid = 1;
@@ -284,7 +318,7 @@ index c110a76..f1e21d7 100644
  /* ---- textures ------------------------------------------------------------ */
  
  static rsx_be_format eng_texfmt(rsx_texfmt f)
-@@ -1078,6 +1242,39 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+@@ -1078,6 +1248,39 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
      return handle;
  }
  
@@ -324,7 +358,7 @@ index c110a76..f1e21d7 100644
  /* The cache slot for a texture unit's bytes, keyed on where they are and what
   * the registers say they are. An already-cached entry is re-hashed at most
   * once per presented frame and re-decoded when the guest changed it, which is
-@@ -1092,11 +1289,15 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+@@ -1092,11 +1295,15 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
      if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
      const u32 span = eng_texture_span(fmt, w, h, levels, pitch, cube);
      if (!span) return 0;
@@ -342,7 +376,7 @@ index c110a76..f1e21d7 100644
          if (e->location != location || e->offset != offset ||
              e->format != fmt || e->width != w || e->height != h ||
              e->pitch != pitch || e->remap != remap ||
-@@ -1123,6 +1324,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+@@ -1123,6 +1330,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
  
      u32 index;
      u32 evicted = 0;
@@ -350,7 +384,7 @@ index c110a76..f1e21d7 100644
      if (g.n_textures < ENG_MAX_TEXTURES) {
          index = g.n_textures++;
      } else {
-@@ -1131,6 +1333,8 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+@@ -1131,6 +1339,8 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
              if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
                  index = i;
          evicted = g.textures[index].handle;
@@ -359,7 +393,7 @@ index c110a76..f1e21d7 100644
      }
  
      eng_texture e;
-@@ -1145,7 +1349,14 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+@@ -1145,7 +1355,14 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
      e.handle = eng_texture_upload(location, offset, fmt, w, h, levels, pitch,
                                    cube, remap);
      if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
@@ -375,7 +409,7 @@ index c110a76..f1e21d7 100644
      return e.handle;
  }
  
-@@ -1305,18 +1516,31 @@ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
+@@ -1305,18 +1522,31 @@ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
      z->depth_serial = ++g.write_serial;
      z->guest_dirty = 1;
      z->snapshot_valid = 0;      /* refresh the next sample of this version */
@@ -409,7 +443,7 @@ index c110a76..f1e21d7 100644
      }
  }
  
-@@ -1516,6 +1740,44 @@ static u32 eng_sampled_units(const char* ps)
+@@ -1516,6 +1746,44 @@ static u32 eng_sampled_units(const char* ps)
      return mask;
  }
  
@@ -454,7 +488,7 @@ index c110a76..f1e21d7 100644
  /* The pipeline for this draw, built once per distinct key. A negative result
   * is cached too (handle 0), so a program pair that will not translate is not
   * retried on every draw of every frame. `out_tex_used` gets the units the
-@@ -1525,6 +1787,136 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+@@ -1525,6 +1793,136 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                              const rsx_be_render_state* rs,
                              rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
                              u32* out_tex_used, u32* out_wpos_flags)
@@ -591,7 +625,7 @@ index c110a76..f1e21d7 100644
  {
      *out_fixed = 1;
      *out_tex_used = 0;
-@@ -1618,13 +2010,15 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+@@ -1618,13 +2016,15 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
      key = eng_fnv1a(&rt_count, sizeof rt_count, key);
      key = rsx_draw_engine_hash_render_state(rs, key);
  
@@ -613,7 +647,7 @@ index c110a76..f1e21d7 100644
      if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
  
      u32 handle = 0;
-@@ -1766,6 +2160,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+@@ -1766,6 +2166,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
      g.pipelines[g.n_pipelines].wpos_flags = (u8)wpos_flags;
      g.pipelines[g.n_pipelines].tex_used =
          (u16)(fixed ? 0xFFFFu : eng_sampled_units(s_ps_hlsl));
@@ -621,7 +655,7 @@ index c110a76..f1e21d7 100644
      *out_tex_used = g.pipelines[g.n_pipelines].tex_used;
      *out_wpos_flags = wpos_flags;
      g.n_pipelines++;
-@@ -2044,6 +2439,91 @@ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
+@@ -2044,6 +2445,108 @@ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
      return ENG_INVALID;
  }
  
@@ -691,6 +725,23 @@ index c110a76..f1e21d7 100644
 +    return 1;
 +}
 +
++/* Tell the backend what the legacy guest pack/decode would do for this depth
++ * sample (verify-mode oracle only; no effect on the GPU path). */
++static void eng_depth_hint(const eng_zdepth* zz, const rsx_dsp_texture* t)
++{
++    if (!g.be->depth_sample_hint) return;
++    rsx_depth_sample_hint h;
++    h.used_w = zz->used_w;
++    h.used_h = zz->used_h;
++    h.zeta_pitch = zz->pitch;
++    h.zfmt = zz->zfmt;
++    h.tex_w = t->width;
++    h.tex_h = t->height;
++    h.tex_pitch = t->pitch;
++    h.tex_format = t->format;
++    g.be->depth_sample_hint(g.be->user, &h);
++}
++
 +static int eng_bind_unit_equal(const eng_bind_memo_unit* a,
 +                               const eng_bind_memo_unit* b)
 +{
@@ -713,7 +764,7 @@ index c110a76..f1e21d7 100644
  static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                u32 current_zslot, u32 tex_used,
                                u32 textures[RSX_BE_MAX_TEXTURES],
-@@ -2051,6 +2531,33 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -2051,6 +2554,33 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
  {
      u32 mask = 0;
      u32 feedback[RSX_BE_MAX_COLOR_TARGETS] = {0};
@@ -747,7 +798,7 @@ index c110a76..f1e21d7 100644
      for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
          rsx_dsp_texture t;
          rsx_dsp_get_texture(&g.rsx, u, &t);
-@@ -2060,6 +2567,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -2060,6 +2590,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          if (!t.enabled || !((tex_used >> u) & 1u)) continue;
          mask |= 1u << u;
          eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
@@ -755,7 +806,7 @@ index c110a76..f1e21d7 100644
  
          int sampled = -1, own = 0, surface_at = -1;
          for (u32 i = 0; i < g.n_surfaces; i++) {
-@@ -2087,48 +2595,145 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -2087,48 +2618,155 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              break;
          }
          if (zsrc >= 0) {
@@ -786,7 +837,16 @@ index c110a76..f1e21d7 100644
 +                if (current_zslot == (u32)zsrc) {
 +                    zrej = 7;               /* current zeta: CPU reference */
 +                } else {
-+                    const u32 snap = eng_zdepth_snapshot_ex((u32)zsrc, ext);
++                    /* ps3recomp-lbp-rsxbind (patch 50) review A1: the R32F
++                     * path is NOT extended to cleared-only (or any other
++                     * case): the resolve always snapshots the whole host
++                     * depth target while the legacy guest pack covers only
++                     * the used clip (and Z16 packs 2 B/px while DEPTH24_D8
++                     * decodes 4 B/px), so a cleared-only snapshot has no
++                     * proven guest-reference equivalence. allow_cleared=0
++                     * keeps ext ON == ext OFF for DEPTH24_D8. */
++                    eng_depth_hint(zz, &t);
++                    const u32 snap = eng_zdepth_snapshot_ex((u32)zsrc, 0);
                      if (snap) {
 -                        if (zz->argb_snap && zz->argb_snap != snap)
 -                            g.be->texture_release(g.be->user, zz->argb_snap);
@@ -799,7 +859,7 @@ index c110a76..f1e21d7 100644
 +                        continue;
                      }
 +                    if (!zz->handle) zrej = 10;
-+                    else if (!(zz->had_write || (ext && zz->cleared))) zrej = 4;
++                    else if (!zz->had_write) zrej = 4;
 +                    else if (!g.be->depth_snapshot) zrej = 8;
 +                    else zrej = 9;
                  }
@@ -856,6 +916,7 @@ index c110a76..f1e21d7 100644
 +                    const u32 sw = t.width, sh = t.height;
 +                    if (!zz->argb_snap || zz->argb_serial != zz->depth_serial ||
 +                        zz->argb_w != sw || zz->argb_h != sh) {
++                        eng_depth_hint(zz, &t);
 +                        const u32 snap = g.be->depth_argb_snapshot(g.be->user,
 +                                                    zz->handle, sw, sh);
 +                        if (snap) {
@@ -926,7 +987,7 @@ index c110a76..f1e21d7 100644
              eng_surface* s = &g.surfaces[surface_at];
              rsx_dsp_surface sf;
              rsx_dsp_get_surface(&g.rsx, &sf);
-@@ -2145,6 +2750,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -2145,6 +2783,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                  if (s->feedback && s->feedback != copy)
                      g.be->texture_release(g.be->user, s->feedback);
                  s->feedback = feedback[k] = copy;
@@ -934,7 +995,7 @@ index c110a76..f1e21d7 100644
              }
              if (g.be->surface_view) {
                  textures[u] = g.be->surface_view(g.be->user, feedback[k],
-@@ -2164,6 +2770,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -2164,6 +2803,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              textures[u] = eng_texture_slot(t.location, t.offset, t.format,
                                             t.width, t.height, t.mipmaps, t.pitch,
                                             (int)t.cubemap, t.remap & 0xFFFFu);
@@ -944,7 +1005,7 @@ index c110a76..f1e21d7 100644
              continue;
          }
          if (sampled >= 0) {
-@@ -2172,6 +2781,8 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -2172,14 +2814,22 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                       t.remap & 0xFFFFu, t.format)
                  : 0;
              textures[u] = view ? view : g.surfaces[sampled].handle;
@@ -953,9 +1014,10 @@ index c110a76..f1e21d7 100644
              continue;
          }
          if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
-@@ -2179,7 +2790,12 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             for (u32 i = 0; i < g.n_zdepths; i++)
                  if (g.zdepths[i].location == t.location &&
                      g.zdepths[i].offset == t.offset && current_zslot != i) {
++                    eng_depth_hint(&g.zdepths[i], &t);
                      const u32 snap = eng_zdepth_snapshot(i);
 -                    if (snap) textures[u] = snap;
 +                    if (snap) {
@@ -967,7 +1029,7 @@ index c110a76..f1e21d7 100644
                      break;
                  }
              if (textures[u]) continue;
-@@ -2187,6 +2803,59 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -2187,6 +2837,59 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          textures[u] = eng_texture_slot(t.location, t.offset, t.format,
                                         t.width, t.height, t.mipmaps, t.pitch,
                                         (int)t.cubemap, t.remap & 0xFFFFu);
@@ -1027,7 +1089,7 @@ index c110a76..f1e21d7 100644
      }
      return mask;
  }
-@@ -2722,6 +3391,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -2722,6 +3425,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                                    1.0f, 0);
          g.zdepths[zslot].cleared = 1;
          g.zdepths[zslot].had_write = 0;
@@ -1035,7 +1097,7 @@ index c110a76..f1e21d7 100644
      }
  
      u32 handles[RSX_BE_MAX_COLOR_TARGETS];
-@@ -2864,6 +3534,8 @@ static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
+@@ -2864,6 +3568,8 @@ static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
              g.zdepths[zslot].had_write = 0;
              g.zdepths[zslot].snapshot_valid = 0;
              eng_zdepth_wrote(zslot, &sf);
@@ -1044,7 +1106,7 @@ index c110a76..f1e21d7 100644
          }
      }
  }
-@@ -2977,6 +3649,21 @@ int rsx_draw_engine_init(u32 width, u32 height)
+@@ -2977,6 +3683,21 @@ int rsx_draw_engine_init(u32 width, u32 height)
      sink.immediate_vertex = sink_immediate_vertex;
      sink.flip             = sink_flip;
      rsx_dispatch_init(&g.rsx, &sink);
@@ -1067,10 +1129,38 @@ index c110a76..f1e21d7 100644
      /* Display buffers the title registered before the backend came up. */
      cellGcm_replay_display_buffers_to_engine();
 diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
-index 32f7825..9bcdd94 100644
+index 32f7825..49a4167 100644
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
-@@ -341,6 +341,27 @@ typedef struct rsx_engine_perf {
+@@ -106,6 +106,14 @@ typedef struct rsx_be_render_state {
+  * where the boundary is rather than assuming a number. */
+ #define RSX_DRAW_ENGINE_TEXTURE_CACHE 1024
+ 
++/* Legacy guest pack/decode geometry for a depth sample (patch 50 verify). */
++typedef struct rsx_depth_sample_hint {
++    u32 used_w, used_h;     /* the clip the last depth write/clear used      */
++    u32 zeta_pitch, zfmt;   /* guest zeta row pitch and SURFACE_FORMAT field */
++    u32 tex_w, tex_h;       /* sampled texture rect and control3 pitch       */
++    u32 tex_pitch, tex_format;
++} rsx_depth_sample_hint;
++
+ /* ---- the backend interface ---------------------------------------------- */
+ 
+ #define RSX_BE_HAS_COLOR_SNAPSHOT 1
+@@ -161,6 +169,12 @@ typedef struct rsx_draw_backend {
+      * reconstructs position from its depth buffer skip the GPU->guest round
+      * trip. 0 when unsupported. */
+     u32  (*depth_argb_snapshot)(void* user, u32 depth, u32 w, u32 h);
++    /* Optional (ps3recomp-lbp-rsxbind, patch 50): describes the legacy guest
++     * packing/decoding the CPU fallback would perform for the depth sample
++     * about to take a GPU snapshot. Diagnostic only: the backend's
++     * PS3RECOMP_VK_SNAPSHOT_VERIFY=guest mode decodes this oracle and compares
++     * it with the snapshot content. */
++    void (*depth_sample_hint)(void* user, const rsx_depth_sample_hint* hint);
+ 
+     /* Pipelines, from the decompilers' HLSL plus the state that selects a
+      * variant. This is the one call that hides D3DCompile against glslang
+@@ -341,6 +355,27 @@ typedef struct rsx_engine_perf {
      u64 snapshots, color_snapshots;
      u64 verts_fetched, vertex_bytes, index_bytes;
      u64 present_calls;
@@ -1099,7 +1189,7 @@ index 32f7825..9bcdd94 100644
  
  /* Snapshot the counters accumulated since the last call and reset them. */
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index a60c513..f031c2b 100644
+index a60c513..926e764 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -547,7 +547,11 @@ static void vk_stats_maybe_print(double now)
@@ -1159,7 +1249,69 @@ index a60c513..f031c2b 100644
      return 0;
  }
  
-@@ -4382,6 +4414,13 @@ static void vk_snap_record_pending(void)
+@@ -3364,8 +3396,11 @@ static struct {
+     vk_snap_pending  pend[VK_SNAP_PENDING_MAX];
+     u32              npend;
+     int              verify_env;
+-    int              verify_reported[3];
+-    u64              verify_ok[3], verify_bad[3];
++    int              verify_guest;   /* =guest: compare vs guest decode */
++    int              verify_reported[5];
++    u64              verify_ok[5], verify_bad[5];
++    rsx_depth_sample_hint hint;      /* legacy pack/decode geometry (guest verify) */
++    int              hint_valid;
+ } s_snap;
+ 
+ /* Defined with the E2 pipeline state further down. */
+@@ -3962,11 +3997,24 @@ static int vk_snap_verify_on(void)
+ {
+     if (s_snap.verify_env < 0) {
+         const char* e = getenv("PS3RECOMP_VK_SNAPSHOT_VERIFY");
++        /* =1: existing checks. =guest (or =2): also compare each depth
++         * snapshot against the legacy guest-memory decode (pack_depth24 +
++         * A8R8G8B8 / DEPTH24_D8 texture decode). depth_argb already compares
++         * against the A8R8G8B8 guest decode; guest adds the DEPTH24_D8
++         * (normalised 24-bit depth) oracle for R32F. */
+         s_snap.verify_env = (e && e[0] && e[0] != '0') ? 1 : 0;
++        s_snap.verify_guest = (e && (strcmp(e, "guest") == 0 ||
++                                     strcmp(e, "2") == 0)) ? 1 : 0;
+     }
+     return s_snap.verify_env;
+ }
+ 
++static int vk_snap_guest_verify_on(void)
++{
++    (void)vk_snap_verify_on();
++    return s_snap.verify_guest;
++}
++
+ static int vk_snap_make_render_pass(VkFormat fmt, VkRenderPass* out)
+ {
+     VkAttachmentDescription att = {
+@@ -4065,8 +4113,9 @@ static void vk_snap_shutdown(void)
+                      (double)s_snapp.pool_byte_cap / (1024.0 * 1024.0));
+     }
+     if (s_snap.verify_env > 0) {
+-        static const char* names[3] = { "depth_argb", "depth_r32f", "color_copy" };
+-        for (int i = 0; i < 3; i++)
++        static const char* names[5] = { "depth_argb", "depth_r32f", "color_copy",
++                                        "depth_argb_guest", "depth_r32f_guest" };
++        for (int i = 0; i < 5; i++)
+             if (s_snap.verify_ok[i] || s_snap.verify_bad[i])
+                 ps3_log_errf("[RSX vulkan] snapshot verify: %s ok=%llu mismatched=%llu\n",
+                              names[i], (unsigned long long)s_snap.verify_ok[i],
+@@ -4090,8 +4139,10 @@ static void vk_snap_shutdown(void)
+         if (s_snap.rp_r32f) pvkDestroyRenderPass(s_vk.device, s_snap.rp_r32f, NULL);
+     }
+     const int verify_env = s_snap.verify_env;
++    const int verify_guest = s_snap.verify_guest;
+     memset(&s_snap, 0, sizeof s_snap);
+     s_snap.verify_env = verify_env;
++    s_snap.verify_guest = verify_guest;
+     /* Re-probe the snapshot knobs on a later backend init; lists are empty
+      * (drained by vk_snap_pool_shutdown in the engine shutdown). */
+     if (s_snapp.nfree || s_snapp.nret)
+@@ -4382,6 +4433,13 @@ static void vk_snap_record_pending(void)
          pvkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
          pvkCmdEndRenderPass(s_vk.cmd);
          vk_barrier_image(p->dst_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
@@ -1173,7 +1325,154 @@ index a60c513..f031c2b 100644
      }
  }
  
-@@ -5027,7 +5066,10 @@ static u32 vk_eng_depth_snapshot_impl(void* user, u32 depth, u32 w, u32 h)
+@@ -4440,6 +4498,92 @@ static int vk_snap_read_image(VkImage img, u32 bpp, u32 w, u32 h, void* out)
+ static int vk_eng_depth_readback_impl(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
+                                       float* out, u32 out_pitch);
+ 
++/* Legacy guest-memory decode oracle (PS3RECOMP_VK_SNAPSHOT_VERIFY=guest).
++ * Reproduces what the pre-snapshot CPU path does for this sample:
++ *   - pack the depth target's used clip (used_w x used_h, min'd with the
++ *     snapshot extent) at the zeta pitch with the guest zeta format
++ *     (Z16: 2 B big-endian; otherwise Z24S8 via rsx_draw_engine_pack_depth24),
++ *   - decode a tex_w x tex_h texture of the sampled format from that buffer
++ *     with the same row stride rsx_texture_layout_pitched computes:
++ *       base 0x85 (A8R8G8B8): host R,G,B,A = kb[1],kb[2],kb[3],kb[0]
++ *       base 0x90 (DEPTH24_D8): float(be32(kb)>>8) / 16777215.0f
++ * and compare it bit for bit with the GPU snapshot (same w x h only).
++ * Returns 1 when compared (counted), 0 when skipped (geometry unavailable or
++ * not a 1:1 extent); *bad / first mismatch coordinates are written out. */
++static int vk_snap_guest_oracle(int kind, const u8* gpu_argb, const float* gpu_f,
++                                const float* z, u32 w, u32 h,
++                                int* out_bad, u32* out_x, u32* out_y)
++{
++    *out_bad = 0;
++    if (!s_snap.hint_valid) return 0;
++    const rsx_depth_sample_hint* hi = &s_snap.hint;
++    const u32 base = hi->tex_format & 0x9Fu;
++    if (base != (kind == 0 ? 0x85u : 0x90u)) return 0;
++    if (!hi->tex_w || !hi->tex_h || hi->tex_w != w || hi->tex_h != h) return 0;
++    if (hi->tex_w > 8192u || hi->tex_h > 8192u) return 0;
++    const u32 bpp = (hi->zfmt == 1u) ? 2u : 4u;
++    u32 pw = hi->used_w < w ? hi->used_w : w;
++    u32 ph = hi->used_h < h ? hi->used_h : h;
++    if (!pw || !ph || hi->zeta_pitch < pw * bpp) return 0;
++    const u32 ln = (hi->tex_format & 0x20u) != 0;
++    const u32 tex_row = (ln && hi->tex_pitch > hi->tex_w * 4u)
++                      ? hi->tex_pitch : hi->tex_w * 4u;
++    const size_t packed = (size_t)ph * hi->zeta_pitch;
++    const size_t decoded = (size_t)hi->tex_h * tex_row + (size_t)hi->tex_w * 4u;
++    const size_t gsize = packed > decoded ? packed : decoded;
++    if (!gsize || gsize > (64u << 20)) return 0;
++    u8* gb = (u8*)calloc(1, gsize);
++    if (!gb) return 0;
++    for (u32 r = 0; r < ph; r++) {
++        u8* dst = gb + (size_t)r * hi->zeta_pitch;
++        const float* src = z + (size_t)r * w;
++        for (u32 c = 0; c < pw; c++) {
++            float d = src[c];
++            if (!(d > 0.0f)) d = 0.0f;
++            if (d > 1.0f) d = 1.0f;
++            if (bpp == 2u) {
++                const u32 v = (u32)(d * 65535.0f + 0.5f);
++                dst[0] = (u8)(v >> 8); dst[1] = (u8)v;
++            } else {
++                rsx_draw_engine_pack_depth24(d, dst);
++            }
++            dst += bpp;
++        }
++    }
++    int bad = 0;
++    u32 bx = 0, by = 0;
++    for (u32 y = 0; y < hi->tex_h && !bad; y++) {
++        const u8* row = gb + (size_t)y * tex_row;
++        for (u32 x = 0; x < hi->tex_w; x++) {
++            const u8* kb = row + (size_t)x * 4u;
++            const size_t i = (size_t)y * w + x;
++            if (kind == 0) {
++                const u8 e[4] = { kb[1], kb[2], kb[3], kb[0] };
++                if (memcmp(gpu_argb + i * 4u, e, 4)) {
++                    bad = 1; bx = x; by = y; break;
++                }
++            } else {
++                const u32 be = ((u32)kb[0] << 24) | ((u32)kb[1] << 16) |
++                               ((u32)kb[2] << 8) | kb[3];
++                const float exp = (float)(be >> 8) / 16777215.0f;
++                if (memcmp(&gpu_f[i], &exp, 4)) {
++                    bad = 1; bx = x; by = y; break;
++                }
++            }
++        }
++    }
++    free(gb);
++    *out_bad = bad; *out_x = bx; *out_y = by;
++    return 1;
++}
++
++static void vk_eng_depth_sample_hint(void* user, const rsx_depth_sample_hint* hint)
++{
++    (void)user;
++    if (hint) { s_snap.hint = *hint; s_snap.hint_valid = 1; }
++    else { memset(&s_snap.hint, 0, sizeof s_snap.hint); s_snap.hint_valid = 0; }
++}
++
+ static void vk_snap_verify_depth_common(int kind, u32 depth, u32 dst, u32 w, u32 h)
+ {
+     vk_eng_obj* o = vk_eng_get(dst, VK_ENG_TEXTURE);
+@@ -4483,6 +4627,26 @@ static void vk_snap_verify_depth_common(int kind, u32 depth, u32 dst, u32 w, u32
+                              (unsigned long long)s_snap.verify_ok[0],
+                              (unsigned long long)s_snap.verify_bad[0]);
+         }
++        if (vk_snap_guest_verify_on()) {
++            int obad = 0; u32 ox = 0, oy = 0;
++            if (vk_snap_guest_oracle(0, gpu, NULL, z, w, h, &obad, &ox, &oy)) {
++                if (obad) {
++                    s_snap.verify_bad[3]++;
++                    if (!s_snap.verify_reported[3]) {
++                        s_snap.verify_reported[3] = 1;
++                        ps3_log_errf("[RSX vulkan] snapshot verify: depth_argb_guest "
++                                     "mismatch at (%u,%u)\n", ox, oy);
++                    }
++                } else {
++                    s_snap.verify_ok[3]++;
++                    if (s_snap.verify_ok[3] == 1 || (s_snap.verify_ok[3] % 1000) == 0)
++                        ps3_log_errf("[RSX vulkan] snapshot verify: depth_argb_guest "
++                                     "ok=%llu mismatched=%llu\n",
++                                     (unsigned long long)s_snap.verify_ok[3],
++                                     (unsigned long long)s_snap.verify_bad[3]);
++                }
++            }
++        }
+         free(gpu); free(z);
+     } else {
+         float* gpu = (float*)malloc((size_t)w * h * sizeof(float));
+@@ -4516,6 +4680,26 @@ static void vk_snap_verify_depth_common(int kind, u32 depth, u32 dst, u32 w, u32
+                              (unsigned long long)s_snap.verify_ok[1],
+                              (unsigned long long)s_snap.verify_bad[1]);
+         }
++        if (vk_snap_guest_verify_on()) {
++            int obad = 0; u32 ox = 0, oy = 0;
++            if (vk_snap_guest_oracle(1, NULL, gpu, z, w, h, &obad, &ox, &oy)) {
++                if (obad) {
++                    s_snap.verify_bad[4]++;
++                    if (!s_snap.verify_reported[4]) {
++                        s_snap.verify_reported[4] = 1;
++                        ps3_log_errf("[RSX vulkan] snapshot verify: depth_r32f_guest "
++                                     "mismatch at (%u,%u)\n", ox, oy);
++                    }
++                } else {
++                    s_snap.verify_ok[4]++;
++                    if (s_snap.verify_ok[4] == 1 || (s_snap.verify_ok[4] % 1000) == 0)
++                        ps3_log_errf("[RSX vulkan] snapshot verify: depth_r32f_guest "
++                                     "ok=%llu mismatched=%llu\n",
++                                     (unsigned long long)s_snap.verify_ok[4],
++                                     (unsigned long long)s_snap.verify_bad[4]);
++                }
++            }
++        }
+         free(gpu); free(z);
+     }
+ }
+@@ -5027,7 +5211,10 @@ static u32 vk_eng_depth_snapshot_impl(void* user, u32 depth, u32 w, u32 h)
      vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
      int fresh = 0;
      if (!t || t->w != w || t->h != h || t->fmt != VK_FORMAT_R32_SFLOAT) {
@@ -1185,7 +1484,7 @@ index a60c513..f031c2b 100644
          z = vk_eng_get(depth, VK_ENG_DEPTH);
          if (!z) return 0;
          z->surface = 0;
-@@ -5077,7 +5119,9 @@ static u32 vk_eng_depth_argb_snapshot(void* user, u32 depth, u32 w, u32 h)
+@@ -5077,7 +5264,9 @@ static u32 vk_eng_depth_argb_snapshot(void* user, u32 depth, u32 w, u32 h)
      vk_eng_obj* t = vk_eng_get(snap, VK_ENG_TEXTURE);
      int fresh = 0;
      if (!t || t->w != w || t->h != h || t->fmt != VK_FORMAT_R8G8B8A8_UNORM) {
@@ -1196,12 +1495,28 @@ index a60c513..f031c2b 100644
          z = vk_eng_get(depth, VK_ENG_DEPTH);
          if (!z) return 0;
          z->argb_snap = 0;
+@@ -6652,6 +6841,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .depth_target_release = vk_eng_release,
+     .depth_snapshot       = vk_eng_depth_snapshot,
+     .depth_argb_snapshot  = vk_eng_depth_argb_snapshot,
++    .depth_sample_hint    = vk_eng_depth_sample_hint,
+     .color_snapshot       = vk_eng_color_snapshot,
+     .pipeline_create      = vk_eng_pipeline_create,
+     .pipeline_release     = vk_eng_pipeline_release,
+@@ -6852,6 +7042,7 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+     }
+     memset(&s_vk, 0, sizeof s_vk);
+     s_snap.verify_env = -1;
++    s_snap.verify_guest = 0;
+     memset(&s_snapp, 0, sizeof s_snapp);
+     s_snapp.defer_env = -1;
+     (void)rsx_shader_cache_init();
 diff --git a/libs/video/tests/test_rsx_engine_opt.c b/libs/video/tests/test_rsx_engine_opt.c
 new file mode 100644
-index 0000000..9a3a8db
+index 0000000..425d793
 --- /dev/null
 +++ b/libs/video/tests/test_rsx_engine_opt.c
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,601 @@
 +/*
 + * ps3recomp - rsxbind (patch 50) engine tests: GPU depth-sampling decisions
 + * (PS3RECOMP_RSX_DEPTH_GPU) and bind/pipeline memoisation (PS3RECOMP_RSX_MEMO
@@ -1472,6 +1787,57 @@ index 0000000..9a3a8db
 +    engine_down();
 +}
 +
++/* Review A1: cleared-only DEPTH24_D8/R32F must NOT take the GPU snapshot in
++ * either mode (the resolve is the whole host target while the guest pack
++ * covers only the used clip, and Z16 packs 2 B/px vs the 4 B/px decode). */
++static void test_depth_r32f_cleared_reject(void)
++{
++    printf("-- depth_r32f: cleared-only (A1) rejected\n");
++    o_depth_up(0x148u);
++    m(M_SURFACE_CLIP_H, 128u << 16);
++    m(M_SURFACE_CLIP_V, 64u << 16);
++    m(M_ZSTENCIL_CLEAR, 0x80000000u);          /* depth 0.5 */
++    m(M_CLEAR_BUFFERS, 0x01u);                 /* cleared-only at Z_OFF */
++    m(M_ZETA_OFFSET, Z2_OFF);                  /* not current when sampled */
++    m(M_DEPTH_TEST, 0u); m(M_DEPTH_WRITE, 0u);
++    o_bind_unit(0, Z_OFF, ZW, ZH, 0x90u | 0x20u, 0xAAE4u, ZW * 4u);
++    rsx_engine_perf p;
++    rsx_draw_engine_perf_take(&p);
++    draw_triangle();
++    rsx_draw_engine_perf_take(&p);
++    OT(r32_calls == 0, "cleared-only zeta never uses the r32f snapshot (calls=%d)",
++       r32_calls);
++    OT(stub.n_depth_readback == 1, "cleared-only zeta uses CPU readback (%d)",
++       stub.n_depth_readback);
++    OT(p.depth_rej_unwritten == 1 && p.depth_r32f_taken == 0,
++       "counters rejunw=%llu dr32=%llu",
++       (unsigned long long)p.depth_rej_unwritten,
++       (unsigned long long)p.depth_r32f_taken);
++    OT(stub.bound_tex[0] != r32_handle || r32_handle == 0,
++       "bound texture is not an r32f snapshot");
++    engine_down();
++
++    /* Same for cleared-only Z16 sampled as DEPTH24_D8. */
++    o_depth_up(0x128u);
++    m(M_SURFACE_CLIP_H, 128u << 16);
++    m(M_SURFACE_CLIP_V, 64u << 16);
++    m(M_ZSTENCIL_CLEAR, 0x8000u);
++    m(M_CLEAR_BUFFERS, 0x01u);
++    m(M_ZETA_OFFSET, Z2_OFF);
++    m(M_DEPTH_TEST, 0u); m(M_DEPTH_WRITE, 0u);
++    o_bind_unit(0, Z_OFF, ZW, ZH, 0x90u | 0x20u, 0xAAE4u, ZW * 4u);
++    rsx_draw_engine_perf_take(&p);
++    draw_triangle();
++    rsx_draw_engine_perf_take(&p);
++    OT(r32_calls == 0, "cleared-only Z16 never uses r32f (%d)", r32_calls);
++    OT(stub.n_depth_readback == 1, "cleared-only Z16 CPU readback (%d)",
++       stub.n_depth_readback);
++    OT(p.depth_rej_unwritten == 1,
++       "cleared-only Z16 rej_unwritten=%llu",
++       (unsigned long long)p.depth_rej_unwritten);
++    engine_down();
++}
++
 +static void test_depth_argb_extent_cache(void)
 +{
 +    printf("-- depth_argb: snapshot extent cache key\n");
@@ -1734,6 +2100,7 @@ index 0000000..9a3a8db
 +    test_depth_argb_crop_and_pitch();
 +    test_depth_argb_z16();
 +    test_depth_r32f_current_zslot();
++    test_depth_r32f_cleared_reject();
 +    test_depth_argb_extent_cache();
 +    test_memo_bind_depth_generation();
 +    test_memo_bind_register_change();
@@ -1751,12 +2118,601 @@ index 0000000..9a3a8db
 +    printf("rsxbind engine checks=%u failures=%u\n", o_checks, o_failures);
 +    return o_failures ? 1 : 0;
 +}
+diff --git a/libs/video/tests/test_vk_depth_edge.c b/libs/video/tests/test_vk_depth_edge.c
+new file mode 100644
+index 0000000..530f532
+--- /dev/null
++++ b/libs/video/tests/test_vk_depth_edge.c
+@@ -0,0 +1,583 @@
++/*
++ * ps3recomp - review A1 reproducer for rsxbind (patch 50): cleared-only
++ * DEPTH24_D8/R32F snapshots must NOT be taken by the GPU extension.
++ *
++ * A 320x180 canvas holds four zetas, each sampled full-size:
++ *   band 0: Z24S8 zeta cleared-only with a 64x64 clip (used_w/h = 64), sampled
++ *           as DEPTH24_D8. The legacy CPU path packs 64x64 at zeta pitch;
++ *           the whole-target R32F snapshot is NOT equivalent -> GPU must not
++ *           be used (ext ON must match ext OFF: both CPU).
++ *   band 1: same with Z16 (2 B/px pack vs DEPTH24_D8 4 B/px decode).
++ *   band 2: Z24S8 cleared-only with FULL clip sampled as A8R8G8B8: the ARGB
++ *           extension (ext ON) and the CPU path (ext OFF) must match.
++ *   band 3: written depth ramp sampled as DEPTH24_D8 (legacy GPU R32F path),
++ *           also exercising the =guest verify mode (which compares R32F to
++ *           the 24-bit-normalised guest decode; the D32F raw-float gap is a
++ *           pre-existing known difference, reported but not required to be
++ *           zero on D32F hosts).
++ *
++ * Children: ext ON, ext ON + PS3RECOMP_VK_SNAPSHOT_VERIFY=guest, ext OFF,
++ * ext OFF + guest verify. All must render identical display pixels (before
++ * the A1 fix ext ON took bands 0/1 on the GPU and differs from ext OFF).
++ */
++#if defined(__linux__) && !defined(_GNU_SOURCE)
++#  define _GNU_SOURCE
++#endif
++#include "cellGcmSys.h"
++#include "rsx_commands.h"
++#include "rsx_draw_engine.h"
++#include "rsx_vulkan_backend.h"
++#include "rsx_test_programs.h"
++#include "rsx_texture_layout.h"
++#include "../../../runtime/memory/vm.h"
++
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#define W 320u
++#define H 180u
++#define BAND_H 45u
++
++#define VM_SIZE     (VM_HLE_INJECT_BASE + 0x10000u)
++#define IO_ADDR     0x00100000u
++#define IO_SIZE     0x00200000u
++#define CMD_SIZE    0x00010000u
++#define CTRL_ADDR   (VM_HLE_INJECT_BASE + 0x2000u)
++#define HEAP_BASE   0x00400000u
++
++#define VQD_OFF     0x20400u
++#define TVTX_OFF    0x20800u
++#define FP_MOV_OFF  0x30000u
++#define FP_TEX_OFF  0x31000u
++#define ZETA_OFF    0x60000u
++#define Z2_OFF      0x64000u
++#define Z3_OFF      0x68000u
++#define Z4_OFF      0x6C000u
++#define DZETA_OFF   0x70000u
++
++uint8_t* vm_base = NULL;
++extern uint32_t ppu_vm_size;
++extern void cellGcm_rsx_process_fifo(void);
++
++static uint32_t g_heap = HEAP_BASE;
++static uint32_t g_fifo_len = 0;
++static unsigned g_draws = 0;
++
++static void guest_w32(uint32_t addr, uint32_t v)
++{
++    uint8_t* p = vm_base + addr;
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
++    p[2] = (uint8_t)(v >>  8); p[3] = (uint8_t)v;
++}
++static void guest_f32(uint32_t addr, float f)
++{
++    uint32_t w; memcpy(&w, &f, 4); guest_w32(addr, w);
++}
++static uint32_t host_alloc(uint32_t size, uint32_t align)
++{
++    if (align == 0) align = 4;
++    g_heap = (g_heap + align - 1u) & ~(align - 1u);
++    uint32_t r = g_heap; g_heap += size; return r;
++}
++static void host_w32(uint32_t addr, uint32_t v) { guest_w32(addr, v); }
++
++static void emit(uint32_t method, uint32_t data)
++{
++    guest_w32(IO_ADDR + g_fifo_len, (1u << 18) | (((method >> 2) & 0x7FFu) << 2));
++    g_fifo_len += 4;
++    guest_w32(IO_ADDR + g_fifo_len, data);
++    g_fifo_len += 4;
++}
++static void fifo_advance(void)
++{
++    guest_w32(CTRL_ADDR + 0, g_fifo_len);
++    cellGcm_rsx_process_fifo();
++}
++
++#define VFMT(size, stride) (2u | ((u32)(size) << 4) | ((u32)(stride) << 8))
++#define VTX_MAIN(off) (0x80000000u | (u32)(off))
++
++static void put_tex_quad(uint32_t off, uint32_t stride)
++{
++    static const float xy[6][2] = {
++        { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 }
++    };
++    for (int i = 0; i < 6; i++) {
++        uint32_t p = IO_ADDR + off + (uint32_t)i * stride;
++        guest_f32(p + 0, xy[i][0]); guest_f32(p + 4, xy[i][1]);
++        guest_f32(p + 8, 0.5f);     guest_f32(p + 12, 1.0f);
++        guest_f32(p + 16, 1.0f);    guest_f32(p + 20, 1.0f);
++        guest_f32(p + 24, 1.0f);    guest_f32(p + 28, 1.0f);
++        guest_f32(p + 32, (xy[i][0] + 1.0f) * 0.5f);
++        guest_f32(p + 36, (xy[i][1] + 1.0f) * 0.5f);
++        guest_f32(p + 40, 0.0f); guest_f32(p + 44, 0.0f);
++    }
++}
++static void put_depth_quad(uint32_t off, uint32_t stride)
++{
++    static const float xy[6][2] = {
++        { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 }
++    };
++    for (int i = 0; i < 6; i++) {
++        const float x = xy[i][0], y = xy[i][1];
++        const float z = 0.15f + 0.25f * (x + 1.0f) + 0.15f * (y + 1.0f);
++        uint32_t p = IO_ADDR + off + (uint32_t)i * stride;
++        guest_f32(p + 0, x); guest_f32(p + 4, y);
++        guest_f32(p + 8, z); guest_f32(p + 12, 1.0f);
++        guest_f32(p + 16, 1.0f); guest_f32(p + 20, 1.0f);
++        guest_f32(p + 24, 1.0f); guest_f32(p + 28, 1.0f);
++    }
++}
++
++static int g_prog = -1;
++static void select_program(int kind)
++{
++    if (g_prog == kind) return;
++    g_prog = kind;
++    u8 vp[48];
++    if (kind == 1) {
++        rsx_test_vp_mov_out(vp +  0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++        rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 0);
++        rsx_test_vp_mov_out(vp + 32, 8, RSX_TEST_VP_SWZ_IDENT, 7, 1);
++        emit(NV4097_SET_TRANSFORM_PROGRAM_LOAD, 0u);
++        for (u32 k = 0; k < sizeof vp / 4u; k++)
++            emit(NV4097_SET_TRANSFORM_PROGRAM + k * 4u,
++                 (u32)vp[k * 4] | ((u32)vp[k * 4 + 1] << 8) |
++                 ((u32)vp[k * 4 + 2] << 16) | ((u32)vp[k * 4 + 3] << 24));
++        emit(NV4097_SET_TRANSFORM_PROGRAM_START, 0u);
++        emit(NV4097_SET_SHADER_PROGRAM, FP_TEX_OFF | 2u);
++    } else {
++        rsx_test_vp_mov_out(vp +  0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++        rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 1);
++        emit(NV4097_SET_TRANSFORM_PROGRAM_LOAD, 0u);
++        for (u32 k = 0; k < 32u / 4u; k++)
++            emit(NV4097_SET_TRANSFORM_PROGRAM + k * 4u,
++                 (u32)vp[k * 4] | ((u32)vp[k * 4 + 1] << 8) |
++                 ((u32)vp[k * 4 + 2] << 16) | ((u32)vp[k * 4 + 3] << 24));
++        emit(NV4097_SET_TRANSFORM_PROGRAM_START, 0u);
++        emit(NV4097_SET_SHADER_PROGRAM, FP_MOV_OFF | 2u);
++    }
++    emit(NV4097_SET_SHADER_CONTROL, CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS);
++}
++
++static void emit_tex_unit_p(uint32_t off, uint32_t w, uint32_t h, uint32_t fmt_byte,
++                            uint32_t pitch_bytes)
++{
++    emit(NV4097_SET_TEXTURE_OFFSET     + 0, off);
++    emit(NV4097_SET_TEXTURE_FORMAT     + 0, 2u | (2u << 4) | (fmt_byte << 8) | (1u << 16));
++    emit(NV4097_SET_TEXTURE_CONTROL0   + 0, 0x80000000u);
++    emit(NV4097_SET_TEXTURE_CONTROL1   + 0, 0xAAE4u);
++    emit(NV4097_SET_TEXTURE_CONTROL3   + 0, pitch_bytes);
++    emit(NV4097_SET_TEXTURE_IMAGE_RECT + 0, (w << 16) | h);
++}
++static void emit_scissor(uint32_t y, uint32_t h)
++{
++    emit(NV4097_SET_SCISSOR_HORIZONTAL, 0u | (W << 16));
++    emit(NV4097_SET_SCISSOR_VERTICAL,   y | (h << 16));
++}
++static void emit_clip(uint32_t w, uint32_t h)
++{
++    emit(NV4097_SET_SURFACE_CLIP_HORIZONTAL, w << 16);
++    emit(NV4097_SET_SURFACE_CLIP_VERTICAL,   h << 16);
++}
++static void emit_depth(int on)
++{
++    emit(NV4097_SET_DEPTH_TEST_ENABLE, on ? 1u : 0u);
++    if (on) {
++        emit(NV4097_SET_DEPTH_FUNC, 0x0201u);
++        emit(NV4097_SET_DEPTH_MASK, 1u);
++    } else {
++        emit(NV4097_SET_DEPTH_MASK, 0u);
++    }
++}
++static void emit_attrs_tex(uint32_t vtx_off, uint32_t stride)
++{
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 0 * 4, VTX_MAIN(vtx_off + 0));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 0 * 4, VFMT(4, stride));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 3 * 4, VTX_MAIN(vtx_off + 16));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 3 * 4, VFMT(4, stride));
++    if (stride == 48) {
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8 * 4, VTX_MAIN(vtx_off + 32));
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 8 * 4, VFMT(4, stride));
++    }
++}
++static void emit_draw(void)
++{
++    emit(NV4097_SET_BEGIN_END, 5u);
++    emit(NV4097_DRAW_ARRAYS, 0u | ((6u - 1u) << 24));
++    emit(NV4097_SET_BEGIN_END, 0u);
++    g_draws++;
++}
++static void emit_zeta(uint32_t off)
++{
++    emit(NV4097_SET_CONTEXT_DMA_ZETA, CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++    emit(NV4097_SET_SURFACE_ZETA_OFFSET, off);
++    emit(NV4097_SET_SURFACE_PITCH_Z, W * 4u);
++}
++static void emit_clear_depth(uint32_t zclear)
++{
++    emit(NV4097_SET_ZSTENCIL_CLEAR_VALUE, zclear);
++    emit(NV4097_CLEAR_SURFACE, 0x3u);
++}
++
++static int run_stream(const char* ppm_path)
++{
++    vm_base = (uint8_t*)calloc(1, VM_SIZE);
++    if (!vm_base) { fprintf(stderr, "depth_edge: VM alloc failed\n"); return 1; }
++    ppu_vm_size = VM_SIZE;
++
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 0);
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 0);
++    setenv("PS3RECOMP_VK_PRESENT_READBACK", "1", 0);
++    setenv("PS3RECOMP_VK_WINDOW", "0", 0);
++    setenv("PS3RECOMP_VK_SHADER_CACHE", "0", 0);
++    if (ppm_path && *ppm_path) setenv("PS3RECOMP_VK_DUMP", ppm_path, 1);
++
++    if (!rsx_vulkan_backend_guest_programs()) {
++        printf("SKIP: guest shaders unavailable (glslang not built)\n");
++        free(vm_base);
++        return 77;
++    }
++    if (rsx_vulkan_backend_init(W, H, "vk_depth_edge") != 0) {
++        printf("SKIP: Vulkan backend init failed (no Vulkan device?)\n");
++        free(vm_base);
++        return 77;
++    }
++
++    u32 ctx_out = host_alloc(4, 4);
++    cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
++    cellGcmSetDisplayBuffer(0, 0, W * 4u, W, H);
++    guest_w32(CTRL_ADDR + 4, 0);
++
++    put_depth_quad(VQD_OFF, 32u);
++    put_tex_quad(TVTX_OFF, 48u);
++    rsx_test_fp_tex_r0_tc0(vm_base + IO_ADDR + FP_TEX_OFF, 0);
++    rsx_test_fp_mov_r0_col0(vm_base + IO_ADDR + FP_MOV_OFF, RSX_TEST_FP_SWZ_IDENT);
++
++    /* Display target. */
++    emit(NV4097_SET_CONTEXT_DMA_COLOR_A, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
++    emit(NV4097_SET_SURFACE_COLOR_AOFFSET, 0u);
++    emit(NV4097_SET_SURFACE_PITCH_A, W * 4u);
++    emit(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_0);
++    emit_clip(W, H);
++    emit(NV4097_SET_SURFACE_FORMAT, 0x148u);
++    emit(NV4097_SET_BLEND_ENABLE, 0u);
++    emit(NV4097_SET_SCISSOR_HORIZONTAL, 0u | (W << 16));
++    emit(NV4097_SET_SCISSOR_VERTICAL,   0u | (H << 16));
++
++    /* band 0 source: Z24S8 zeta cleared-only with 64x64 clip. */
++    emit_clip(64u, 64u);
++    emit_zeta(ZETA_OFF);
++    emit(NV4097_SET_SURFACE_FORMAT, 0x148u);
++    emit_clear_depth(0x80000000u);              /* depth 0.5 */
++
++    /* band 1 source: Z16 zeta cleared-only with 64x64 clip. */
++    emit_clip(64u, 64u);
++    emit(NV4097_SET_SURFACE_FORMAT, 0x128u);    /* color 8, depth 1 (Z16), raster 1 */
++    emit_zeta(Z2_OFF);
++    emit_clear_depth(0x8000u);                  /* 0.5 in Z16 */
++
++    /* band 2 source: Z24S8 cleared-only with full clip (ARGB extension). */
++    emit(NV4097_SET_SURFACE_FORMAT, 0x148u);
++    emit_clip(W, H);
++    emit_zeta(Z3_OFF);
++    emit_clear_depth(0x80000000u);
++
++    /* band 3 source: full-clip written depth ramp (legacy R32F path). */
++    emit_zeta(Z4_OFF);
++    emit_clear_depth(0xFFFFFF00u);
++    select_program(0);
++    emit_attrs_tex(VQD_OFF, 32u);
++    emit_depth(1);
++    emit_draw();
++    emit_depth(0);
++
++    /* Sample with a different current zeta; clear the display colour. */
++    emit_zeta(DZETA_OFF);
++    emit(NV4097_SET_SURFACE_FORMAT, 0x148u);
++    emit_clip(W, H);
++    emit(NV4097_SET_COLOR_CLEAR_VALUE, 0xFF000000u);
++    emit(NV4097_CLEAR_SURFACE, 0xF0u);
++    select_program(1);
++    emit_attrs_tex(TVTX_OFF, 48u);
++
++    emit_scissor(0u * BAND_H, BAND_H);
++    emit_tex_unit_p(ZETA_OFF, W, H, 0x90u | 0x20u, W * 4u);
++    emit_draw();
++    emit_scissor(1u * BAND_H, BAND_H);
++    emit_tex_unit_p(Z2_OFF, W, H, 0x90u | 0x20u, W * 4u);
++    emit_draw();
++    emit_scissor(2u * BAND_H, BAND_H);
++    emit_tex_unit_p(Z3_OFF, W, H, 0x85u | 0x20u, W * 4u);
++    emit_draw();
++    emit_scissor(3u * BAND_H, BAND_H);
++    emit_tex_unit_p(Z4_OFF, W, H, 0x90u | 0x20u, W * 4u);
++    emit_draw();
++
++    fifo_advance();
++    if (g_fifo_len > 0x18000u) {
++        fprintf(stderr, "depth_edge: FIFO too long (%u)\n", g_fifo_len);
++        rsx_vulkan_backend_shutdown(); free(vm_base); return 1;
++    }
++    rsx_draw_engine_present_buffer(0);
++
++    uint64_t display_hash = 0;
++    if (ppm_path && *ppm_path) {
++        FILE* f = fopen(ppm_path, "rb");
++        if (f) {
++            char hdr[64];
++            if (fgets(hdr, sizeof hdr, f) && hdr[0] == 'P' &&
++                fgets(hdr, sizeof hdr, f) && fgets(hdr, sizeof hdr, f)) {
++                uint64_t h = 1469598103934665603ull;
++                int c;
++                while ((c = fgetc(f)) != EOF) { h ^= (uint8_t)c; h *= 1099511628211ull; }
++                display_hash = h;
++            }
++            fclose(f);
++        }
++    }
++    rsx_engine_perf ep;
++    rsx_draw_engine_perf_take(&ep);
++    printf("STREAM draws=%u issued=%llu display=%016llx center=%08x "
++           "dargb=%llu dr32=%llu dguest=%llu rejfmt=%llu rejzfmt=%llu "
++           "rejsize=%llu rejunw=%llu rejcur=%llu rejbe0=%llu\n",
++           g_draws, (unsigned long long)ep.draws_issued,
++           (unsigned long long)display_hash,
++           rsx_vulkan_backend_readback_center(),
++           (unsigned long long)ep.depth_argb_taken,
++           (unsigned long long)ep.depth_r32f_taken,
++           (unsigned long long)ep.depth_guest_readback,
++           (unsigned long long)ep.depth_rej_format,
++           (unsigned long long)ep.depth_rej_zfmt,
++           (unsigned long long)ep.depth_rej_size,
++           (unsigned long long)ep.depth_rej_unwritten,
++           (unsigned long long)ep.depth_rej_current,
++           (unsigned long long)ep.depth_rej_be_return);
++
++    rsx_vulkan_backend_shutdown();
++    free(vm_base);
++    return 0;
++}
++
++typedef struct {
++    uint64_t display;
++    uint32_t center;
++    unsigned long long dargb, dr32, dguest, rejsize, rejunw, rejcur;
++    int argb_ok, argb_bad, r32_ok, r32_bad, argbg_ok, argbg_bad, r32g_ok, r32g_bad;
++    int depth_fmt;
++    int argb_mismatch_line;
++} run_result;
++
++static unsigned long long field_u64(const char* text, const char* key)
++{
++    const char* p = strstr(text, key);
++    return p ? strtoull(p + strlen(key), NULL, 10) : 0;
++}
++static char* read_file_all(const char* path)
++{
++    FILE* f = fopen(path, "rb");
++    if (!f) return NULL;
++    fseek(f, 0, SEEK_END);
++    long n = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    if (n < 0) { fclose(f); return NULL; }
++    char* b = (char*)malloc((size_t)n + 1);
++    if (!b) { fclose(f); return NULL; }
++    size_t r = fread(b, 1, (size_t)n, f);
++    b[r] = 0;
++    fclose(f);
++    return b;
++}
++static void parse_summary(const char* err, const char* name, int* ok, int* bad)
++{
++    char key[128];
++    snprintf(key, sizeof key, "snapshot verify: %s ok=", name);
++    const char* l = strstr(err, key);
++    if (!l) return;
++    *ok = atoi(l + strlen(key));
++    const char* b = strstr(l, "mismatched=");
++    if (b) *bad = atoi(b + strlen("mismatched="));
++}
++
++typedef struct { const char* tag; const char* depth_gpu; int guest_verify; } child_cfg;
++
++static int run_child(const char* self, const child_cfg* cfg, run_result* res)
++{
++    char out_path[256], err_path[256], ppm_path[256];
++    snprintf(out_path, sizeof out_path, "/tmp/vk_depth_edge_%ld_%s.out", (long)getpid(), cfg->tag);
++    snprintf(err_path, sizeof err_path, "/tmp/vk_depth_edge_%ld_%s.err", (long)getpid(), cfg->tag);
++    snprintf(ppm_path, sizeof ppm_path, "/tmp/vk_depth_edge_%ld_%s.ppm", (long)getpid(), cfg->tag);
++    unlink(out_path); unlink(err_path); unlink(ppm_path);
++    pid_t pid = fork();
++    if (pid < 0) return -1;
++    if (pid == 0) {
++        int fo = open(out_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
++        int fe = open(err_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
++        if (fo < 0 || fe < 0) _exit(2);
++        dup2(fo, STDOUT_FILENO);
++        dup2(fe, STDERR_FILENO);
++        close(fo); close(fe);
++        setenv("PS3RECOMP_VK_STATS", "1", 1);
++        setenv("PS3RECOMP_VK_BATCH", "1", 1);
++        unsetenv("PS3RECOMP_VK_BATCH_FAST");
++        if (cfg->depth_gpu) setenv("PS3RECOMP_RSX_DEPTH_GPU", cfg->depth_gpu, 1);
++        else unsetenv("PS3RECOMP_RSX_DEPTH_GPU");
++        if (cfg->guest_verify) setenv("PS3RECOMP_VK_SNAPSHOT_VERIFY", "guest", 1);
++        else unsetenv("PS3RECOMP_VK_SNAPSHOT_VERIFY");
++        char* const av[] = { (char*)self, "--run", (char*)ppm_path, NULL };
++        execv(self, av);
++        _exit(127);
++    }
++    int st = 0;
++    waitpid(pid, &st, 0);
++    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) return 77;
++    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
++        char* e = read_file_all(err_path);
++        fprintf(stderr, "depth_edge(%s): child failed (status %d)\n%s\n",
++                cfg->tag, st, e ? e : "");
++        free(e);
++        return 1;
++    }
++    char* out = read_file_all(out_path);
++    char* err = read_file_all(err_path);
++    memset(res, 0, sizeof *res);
++    if (out) {
++        const char* p = strstr(out, "STREAM ");
++        if (p) {
++            const char* q = strstr(p, "display=");
++            if (q) res->display = strtoull(q + 8, NULL, 16);
++            q = strstr(p, "center=");
++            if (q) res->center = (uint32_t)strtoul(q + 7, NULL, 16);
++            res->dargb = field_u64(p, "dargb=");
++            res->dr32 = field_u64(p, "dr32=");
++            res->dguest = field_u64(p, "dguest=");
++            res->rejsize = field_u64(p, "rejsize=");
++            res->rejunw = field_u64(p, "rejunw=");
++            res->rejcur = field_u64(p, "rejcur=");
++        }
++    }
++    if (err) {
++        const char* df = strstr(err, "depth format ");
++        if (df) res->depth_fmt = atoi(df + strlen("depth format "));
++        parse_summary(err, "depth_argb", &res->argb_ok, &res->argb_bad);
++        parse_summary(err, "depth_argb_guest", &res->argbg_ok, &res->argbg_bad);
++        parse_summary(err, "depth_r32f_guest", &res->r32g_ok, &res->r32g_bad);
++        /* exact name "depth_r32f ok=" must not match the _guest key */
++        const char* r = strstr(err, "snapshot verify: depth_r32f ok=");
++        if (r) {
++            res->r32_ok = atoi(r + strlen("snapshot verify: depth_r32f ok="));
++            const char* b = strstr(r, "mismatched=");
++            if (b) res->r32_bad = atoi(b + strlen("mismatched="));
++        }
++        if (strstr(err, "snapshot verify: depth_argb mismatch at") ||
++            strstr(err, "snapshot verify: depth_argb_guest mismatch at"))
++            res->argb_mismatch_line = 1;
++    }
++    free(out); free(err);
++    unlink(out_path); unlink(err_path); unlink(ppm_path);
++    return 0;
++}
++
++int main(int argc, char** argv)
++{
++    if (argc >= 3 && strcmp(argv[1], "--run") == 0)
++        return run_stream(argv[2]);
++
++    const child_cfg cfgs[] = {
++        { "on",    NULL, 0 },
++        { "on_gv", NULL, 1 },
++        { "off",   "0",  0 },
++        { "off_gv", "0", 1 },
++    };
++    const int ncfg = (int)(sizeof cfgs / sizeof cfgs[0]);
++    run_result res[4];
++    int skipped = 0;
++    for (int i = 0; i < ncfg; i++) {
++        int rc = run_child(argv[0], &cfgs[i], &res[i]);
++        if (rc == 77) { skipped = 1; break; }
++        if (rc != 0) return 1;
++    }
++    if (skipped) {
++        printf("SKIP: Vulkan fixture unavailable\n");
++        return 77;
++    }
++    int bad = 0;
++#define CHECK(c, ...) do { if (!(c)) { bad++; fprintf(stderr, "FAIL %s: ", cfgs[i].tag); \
++    fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
++    for (int i = 0; i < ncfg; i++) {
++        CHECK(res[i].display == res[0].display && res[i].display != 0,
++              "display hash %016llx != on %016llx",
++              (unsigned long long)res[i].display, (unsigned long long)res[0].display);
++        CHECK(res[i].center == res[0].center, "centre %08x != on %08x",
++              res[i].center, res[0].center);
++        /* Bands 0 and 1 (cleared-only R32F) must never take the GPU snapshot;
++         * only band 3 (written zeta) does. */
++        CHECK(res[i].dr32 == 1, "dr32=%llu (want 1: only the written band)",
++              res[i].dr32);
++        CHECK(res[i].rejcur == 0, "rejcur=%llu (want 0)", res[i].rejcur);
++        if (!cfgs[i].depth_gpu) {           /* extension ON */
++            CHECK(res[i].dargb == 1, "ON dargb=%llu (want 1: band 2 ARGB)",
++                  res[i].dargb);
++            CHECK(res[i].dguest == 2, "ON dguest=%llu (want 2: bands 0,1)",
++                  res[i].dguest);
++            CHECK(res[i].rejunw == 2, "ON rejunw=%llu (want 2: cleared R32F)",
++                  res[i].rejunw);
++        } else {                            /* legacy rules */
++            CHECK(res[i].dargb == 0, "OFF dargb=%llu (want 0)", res[i].dargb);
++            CHECK(res[i].dguest == 3, "OFF dguest=%llu (want 3)",
++                  res[i].dguest);
++            CHECK(res[i].rejunw == 3, "OFF rejunw=%llu (want 3)", res[i].rejunw);
++        }
++        CHECK(res[i].rejsize == 0, "rejsize=%llu", res[i].rejsize);
++        if (cfgs[i].guest_verify) {
++            if (!cfgs[i].depth_gpu)
++                CHECK(res[i].argb_ok > 0 && res[i].argb_bad == 0 &&
++                      res[i].argbg_ok > 0 && res[i].argbg_bad == 0 &&
++                      !res[i].argb_mismatch_line,
++                      "depth_argb/guest decode ok=%d/%d mismatched=%d/%d",
++                      res[i].argb_ok, res[i].argbg_ok, res[i].argb_bad,
++                      res[i].argbg_bad);
++            else
++                CHECK(res[i].argb_ok == 0 && res[i].argb_bad == 0 &&
++                      res[i].argbg_ok == 0 && res[i].argbg_bad == 0 &&
++                      !res[i].argb_mismatch_line,
++                      "legacy: no ARGB snapshot (ok=%d/%d mismatched=%d/%d)",
++                      res[i].argb_ok, res[i].argbg_ok, res[i].argb_bad,
++                      res[i].argbg_bad);
++            CHECK(res[i].r32_ok > 0 && res[i].r32_bad == 0,
++                  "depth_r32f raw verify ok=%d mismatched=%d",
++                  res[i].r32_ok, res[i].r32_bad);
++            CHECK(res[i].r32g_ok + res[i].r32g_bad > 0,
++                  "depth_r32f_guest verify ran (ok=%d mismatched=%d)",
++                  res[i].r32g_ok, res[i].r32g_bad);
++            /* Raw D24/X8D24 devices quantise inside the shader -> guest
++             * exact; non-raw D32F/D16 hosts keep the known pre-existing
++             * raw-float-vs-quantised A2 gap (reported, not asserted zero). */
++            const int raw_fmt = (res[i].depth_fmt == 129 || res[i].depth_fmt == 125);
++            if (raw_fmt)
++                CHECK(res[i].r32g_bad == 0,
++                      "depth_r32f_guest on raw format %d: mismatched=%d",
++                      res[i].depth_fmt, res[i].r32g_bad);
++        }
++    }
++#undef CHECK
++    printf("vk_depth_edge display=%016llx centre=%08x fmt=%d "
++           "ag_ok=%d ag_bad=%d gv_ok=%d gv_bad=%d %s\n",
++           (unsigned long long)res[0].display, res[0].center, res[0].depth_fmt,
++           res[1].argbg_ok, res[1].argbg_bad,
++           res[1].r32g_ok, res[1].r32g_bad, bad ? "FAIL" : "PASS");
++    if (bad)
++        for (int i = 0; i < ncfg; i++)
++            fprintf(stderr, "  %s: dargb=%llu dr32=%llu dguest=%llu rejunw=%llu "
++                    "rejsize=%llu display=%016llx\n", cfgs[i].tag,
++                    res[i].dargb, res[i].dr32, res[i].dguest, res[i].rejunw,
++                    res[i].rejsize, (unsigned long long)res[i].display);
++    return bad ? 1 : 0;
++}
 diff --git a/libs/video/tests/test_vk_rsxbind.c b/libs/video/tests/test_vk_rsxbind.c
 new file mode 100644
-index 0000000..15a401d
+index 0000000..1f17679
 --- /dev/null
 +++ b/libs/video/tests/test_vk_rsxbind.c
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,638 @@
 +/*
 + * ps3recomp - rsxbind (patch 50) lavapipe equivalence test (Vulkan ctest)
 + *
@@ -2061,11 +3017,15 @@ index 0000000..15a401d
 +    emit(NV4097_SET_COLOR_CLEAR_VALUE, 0xFF000000u);
 +    emit(NV4097_CLEAR_SURFACE, 0xF0u);
 +
-+    /* Band 0: ARGB full-size snapshot of the written zeta. */
++    /* Band 0: ARGB full-size snapshot of the written zeta, drawn three times
++     * with identical state: draw 1 creates the snapshot (zd_gen bump, no
++     * memo), draw 2 stores the bind memo, draw 3 hits the memo replay path. */
 +    emit_zeta(DZETA_OFF);
 +    emit_scissor(0u * BAND_H, BAND_H);
 +    emit_tex_unit_p(ZETA_OFF, W, H, 0x85u | 0x20u, W * 4u);
 +    emit_attrs_tex(TVTX_OFF, 48u);
++    emit_draw();
++    emit_draw();
 +    emit_draw();
 +
 +    /* Band 1: half-size crop with the zeta row pitch (GPU crop / CPU). */
@@ -2163,6 +3123,8 @@ index 0000000..15a401d
 +    unsigned long long rejcube, rejrgba, rejcur, rejbe, rejbe0, rejoth;
 +    unsigned long long mhit, mmiss, phit, pmiss, merr;
 +    int verify_argb_ok, verify_argb_bad, verify_r32_ok, verify_r32_bad;
++    unsigned long long snap_bad_double, snap_bad_reuse, snap_bad_key;
++    unsigned long long snap_live, snap_pool, snap_retire;
 +    int memo_fail;
 +    char stream[512];
 +} run_result;
@@ -2291,6 +3253,15 @@ index 0000000..15a401d
 +            strstr(err, "snapshot verify: depth_argb mismatch at") ||
 +            strstr(err, "snapshot verify: depth_r32f mismatch at"))
 +            res->memo_fail = 1;
++        const char* sl = strstr(err, "[RSX vulkan][SNAP] ");
++        if (sl) {
++            res->snap_bad_double = field_u64(sl, "bad_double=");
++            res->snap_bad_reuse = field_u64(sl, "bad_reuse=");
++            res->snap_bad_key = field_u64(sl, "bad_key=");
++            res->snap_live = field_u64(sl, "live=");
++            res->snap_pool = field_u64(sl, "pool=");
++            res->snap_retire = field_u64(sl, "retire=");
++        }
 +    }
 +    free(out); free(err);
 +    unlink(out_path); unlink(err_path); unlink(ppm_path);
@@ -2331,6 +3302,13 @@ index 0000000..15a401d
 +        CHECK(res[i].center == res[0].center,
 +              "center %08x != on %08x", res[i].center, res[0].center);
 +        CHECK(res[i].merr == 0, "memo_verify_bad=%llu", res[i].merr);
++        CHECK(res[i].snap_bad_double == 0 && res[i].snap_bad_reuse == 0 &&
++              res[i].snap_bad_key == 0 && res[i].snap_live == 0 &&
++              res[i].snap_pool == 0 && res[i].snap_retire == 0,
++              "snapshot invariants bad_double=%llu bad_reuse=%llu bad_key=%llu "
++              "live=%llu pool=%llu retire=%llu",
++              res[i].snap_bad_double, res[i].snap_bad_reuse, res[i].snap_bad_key,
++              res[i].snap_live, res[i].snap_pool, res[i].snap_retire);
 +        if (cfgs[i].verify) {
 +            CHECK(res[i].verify_argb_ok > 0 && res[i].verify_argb_bad == 0,
 +                  "depth_argb verify ok=%d bad=%d",
@@ -2341,19 +3319,25 @@ index 0000000..15a401d
 +            CHECK(!res[i].memo_fail, "mismatch/verify error in log");
 +        }
 +        if (!cfgs[i].depth_gpu) {         /* extension ON */
-+            CHECK(res[i].dargb >= 3, "dargb=%llu (want >=3)", res[i].dargb);
-+            CHECK(res[i].dr32 >= 1, "dr32=%llu (want >=1)", res[i].dr32);
-+            CHECK(res[i].rejsize >= 1, "rejsize=%llu (want >=1)", res[i].rejsize);
++            CHECK(res[i].dargb == 5, "dargb=%llu (want 5: full x3+crop+clear)",
++                  res[i].dargb);
++            CHECK(res[i].dguest == 2, "dguest=%llu (want 2: stride+current)",
++                  res[i].dguest);
++            CHECK(res[i].dr32 == 1, "dr32=%llu (want 1)", res[i].dr32);
++            CHECK(res[i].rejsize == 1, "rejsize=%llu (want 1)", res[i].rejsize);
 +            CHECK(res[i].rejunw == 0, "rejunw=%llu (want 0)", res[i].rejunw);
-+            CHECK(res[i].rejcur >= 1, "rejcur=%llu (want >=1)", res[i].rejcur);
++            CHECK(res[i].rejcur == 1, "rejcur=%llu (want 1)", res[i].rejcur);
 +        } else {                          /* legacy rules */
-+            CHECK(res[i].dargb == 1, "dargb=%llu (want 1)", res[i].dargb);
-+            CHECK(res[i].dr32 >= 1, "dr32=%llu (want >=1)", res[i].dr32);
-+            CHECK(res[i].rejsize >= 2, "rejsize=%llu (want >=2)", res[i].rejsize);
-+            CHECK(res[i].rejunw >= 1, "rejunw=%llu (want >=1)", res[i].rejunw);
-+            CHECK(res[i].rejcur >= 1, "rejcur=%llu (want >=1)", res[i].rejcur);
-+            CHECK(res[i].dguest >= 4, "dguest=%llu (want >=4)", res[i].dguest);
++            CHECK(res[i].dargb == 3, "dargb=%llu (want 3: full x3)",
++                  res[i].dargb);
++            CHECK(res[i].dr32 == 1, "dr32=%llu (want 1)", res[i].dr32);
++            CHECK(res[i].rejsize == 2, "rejsize=%llu (want 2)", res[i].rejsize);
++            CHECK(res[i].rejunw == 1, "rejunw=%llu (want 1)", res[i].rejunw);
++            CHECK(res[i].rejcur == 1, "rejcur=%llu (want 1)", res[i].rejcur);
++            CHECK(res[i].dguest == 4, "dguest=%llu (want 4)", res[i].dguest);
 +        }
++        if (!cfgs[i].verify)
++            CHECK(res[i].mhit >= 1, "bind memo hits=%llu (want >=1)", res[i].mhit);
 +        if (!cfgs[i].verify)
 +            CHECK(res[i].phit >= 1, "pipeline memo hits=%llu (want >=1)",
 +                  res[i].phit);
