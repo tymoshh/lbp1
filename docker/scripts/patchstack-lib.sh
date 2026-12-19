@@ -319,7 +319,7 @@ patchstack_verify_sentinels() {
              "fmod_drop_instance:runtime/spu/spu_fmod_lift.c" \
              "normalize:runtime/spu/spu_fmod_lift.c" \
              "shadow->status = SPU_STATUS_RUNNING:runtime/spu/spu_fmod_lift.c" \
-             "spu_fmod_note_get() (via spu_overlay_note_get:runtime/spu/spu_dma.h"
+             "spu_fmod_note_get() (via spu_overlay_note_get:runtime/spu/spu_dma.h" \
              "PS3RECOMP_SNAP_REUSE:libs/video/rsx_draw_engine.c" \
              "PS3RECOMP_SNAP_PARTIAL:libs/video/rsx_draw_engine.c" \
              "eng_surface_wrote:libs/video/rsx_draw_engine.c" \
