@@ -1,0 +1,435 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index c6c515a..25125d4 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -185,7 +185,7 @@ static SPU_TLS int     s_spu_halt_armed = 0;
+ void spu_restart_dispatch(spu_context* ctx)
+ {
+     g_spu_trampoline_fn = 0;
+-    if (spu_fmod_halt_suppress(ctx)) {
++    if (spu_fmod_halt_suppress(ctx) || spu_pm_native_shadow_suppress(ctx)) {
+         ctx->status = SPU_STATUS_STOPPED_BY_HALT;
+         return;                             /* self-check ref/shadow: no longjmp */
+     }
+@@ -214,7 +214,7 @@ void spu_halt(spu_context* ctx)
+ {
+     /* Self-check reference/shadow context: never longjmp out of verify_entry
+      * (and do not run halt diagnostics twice for the reference execution). */
+-    if (spu_fmod_halt_suppress(ctx)) return;
++    if (spu_fmod_halt_suppress(ctx) || spu_pm_native_shadow_suppress(ctx)) return;
+     /* Register/context dump at halt-asserts: the WWS job's parameter guard
+      * (heqi 0x1650 in job_wws_7BD900) checks (r12 bit0) & (r9 16-aligned) &
+      * (r15 != 0) -- job descriptor/ABI values our execute path must supply.
+@@ -1916,6 +1916,7 @@ void spu_register_stack_reset_entry(uint32_t entry, int image_id)
+ void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*))
+ {
+     if (!ctx->host_depth || !s_spu_halt_armed || ctx->policy_mode) return;
++    if (spu_pm_native_shadow_suppress(ctx)) return;
+     for (unsigned i = 0; i < s_stack_reset_count; ++i)
+         if (ctx->pc == s_stack_reset[i].entry &&
+             fn == spu_lookup(ctx->pc, s_stack_reset[i].image_id)) {
+@@ -2642,7 +2643,8 @@ void spu_indirect_branch(spu_context* ctx)
+     } else {
+         int ti = spu_taskset_resident_image(ctx);
+         if (ti && !ctx->resident_task && ctx->host_depth &&
+-            s_spu_halt_armed && !ctx->policy_mode) {
++            s_spu_halt_armed && !ctx->policy_mode &&
++            !spu_pm_native_shadow_suppress(ctx)) {
+             /* The policy restored a task's guest registers and branches to
+              * its saved PC. Its host frames still belong to the scheduler or
+              * an earlier task invocation; none can satisfy this task's return.
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 0ff1806..b9df4be 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -9,6 +9,7 @@
+ #include "spu_fmod_lift.h"  /* FMOD gate hooks + verify shadow drain */
+ #include "spu_interp.h"  /* spu_lifted_lookup: gated resume lookup (FMOD plugins too) */
+ #include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
++#include "spu_pm_native.h"  /* ps3recomp-lbp-pmnfix: verify shadow suppression */
+ #include "../diag/hostprof.h"  /* PS3_HOSTPROF=1 SPU PC sampling (spumon) */
+ #include <setjmp.h>
+ 
+@@ -288,6 +289,7 @@ void spu_irq_regs_forget(spu_context* ctx)
+ 
+ int spu_irq_regs_maybe_restore(spu_context* ctx)
+ {
++    if (spu_pm_native_shadow_suppress(ctx)) { ctx->irq_saved = 0; return 0; }
+     {
+         if (ctx->irq_saved) {
+             if ((ctx->pc & SPU_LS_MASK) == (ctx->irq_resume_pc & SPU_LS_MASK) &&
+diff --git a/runtime/spu/spu_pm_native.c b/runtime/spu/spu_pm_native.c
+index 6eaef85..69ad62a 100644
+--- a/runtime/spu/spu_pm_native.c
++++ b/runtime/spu/spu_pm_native.c
+@@ -35,6 +35,21 @@
+ 
+ extern void spu_indirect_branch(spu_context* ctx);
+ 
++/* ps3recomp-lbp-pmnfix: per-host-thread verify shadow pointer (see header). */
++#if defined(_MSC_VER)
++#  define SPU_PM_NATIVE_TLS __declspec(thread)
++#else
++#  define SPU_PM_NATIVE_TLS __thread
++#endif
++static SPU_PM_NATIVE_TLS spu_context* s_pm_shadow_ctx;
++void spu_pm_native_shadow_begin(spu_context* ctx) { s_pm_shadow_ctx = ctx; }
++void spu_pm_native_shadow_end(void) { s_pm_shadow_ctx = NULL; }
++int spu_pm_native_shadow_active(void) { return s_pm_shadow_ctx != NULL; }
++int spu_pm_native_shadow_suppress(const spu_context* ctx)
++{
++    return ctx != NULL && ctx == s_pm_shadow_ctx;
++}
++
+ /* Helper functions a kernel calls synchronously (A9E0's brsl 0x4528, 88D8's
+  * brsl 0x4EA0) are resolved keyed by (module signature, address) with the
+  * same LS module-header + code-hash guard as the kernels. Registration binds
+@@ -212,22 +227,49 @@ int spu_pm_native_add_entry(int image_id, uint32_t entry, const uint8_t sig[16],
+     return 1;
+ }
+ 
++/* ps3recomp-lbp-pmnfix: PS3_PM_NATIVE_SKIP=0x6940,0xA9E0,0x88D8 keeps the
++ * named pilot entries disarmed (A/B bisect knob; default empty = all armed). */
++static int spu_pm_skip_entry(uint32_t entry)
++{
++    const char* e = getenv("PS3_PM_NATIVE_SKIP");
++    if (!e || !*e) return 0;
++    const char* p = e;
++    while (*p) {
++        if (*p == ',' || *p == ' ' || *p == '\t') { p++; continue; }
++        char* end = NULL;
++        unsigned long v = strtoul(p, &end, 0);
++        if (end == p) { p++; continue; }
++        if (v == entry) return 1;
++        p = end;
++    }
++    return 0;
++}
++
++#define SPU_PM_ADD_BUILTIN(ent, ca, cl, ch, nat, ver)                          \
++    do {                                                                        \
++        if (spu_pm_skip_entry((ent)))                                           \
++            fprintf(stderr, "[pmnative] skip entry=0x%05X (PS3_PM_NATIVE_SKIP)\n", (unsigned)(ent)); \
++        else                                                                    \
++            spu_pm_native_add_entry(229, (ent), s_a091_sig, (ca), (cl), (ch), (nat), (ver)); \
++    } while (0)
++
+ static void spu_pm_add_builtin(void)
+ {
+     if (s_builtin_done) return;
+     s_builtin_done = 1;
+-    spu_pm_native_add_entry(229, SPU_PM_A091_6940_CODE_ADDR, s_a091_sig,
+-                            SPU_PM_A091_6940_CODE_ADDR, SPU_PM_A091_6940_CODE_LEN,
+-                            SPU_PM_A091_6940_CODE_HASH,
+-                            spu_pm_native_6940, spu_pm_native_6940_verify);
+-    spu_pm_native_add_entry(229, SPU_PM_A091_A9E0_CODE_ADDR, s_a091_sig,
+-                            SPU_PM_A091_A9E0_CODE_ADDR, SPU_PM_A091_A9E0_CODE_LEN,
+-                            SPU_PM_A091_A9E0_CODE_HASH,
+-                            spu_pm_native_a9e0, spu_pm_native_a9e0_verify);
+-    spu_pm_native_add_entry(229, SPU_PM_A091_88D8_CODE_ADDR, s_a091_sig,
+-                            SPU_PM_A091_88D8_CODE_ADDR, SPU_PM_A091_88D8_CODE_LEN,
+-                            SPU_PM_A091_88D8_CODE_HASH,
+-                            spu_pm_native_88d8, spu_pm_native_88d8_verify);    spu_pm_add_helper_desc(229, SPU_PM_A091_4528_CODE_ADDR, s_a091_sig,
++    SPU_PM_ADD_BUILTIN(SPU_PM_A091_6940_CODE_ADDR,
++                       SPU_PM_A091_6940_CODE_ADDR, SPU_PM_A091_6940_CODE_LEN,
++                       SPU_PM_A091_6940_CODE_HASH,
++                       spu_pm_native_6940, spu_pm_native_6940_verify);
++    SPU_PM_ADD_BUILTIN(SPU_PM_A091_A9E0_CODE_ADDR,
++                       SPU_PM_A091_A9E0_CODE_ADDR, SPU_PM_A091_A9E0_CODE_LEN,
++                       SPU_PM_A091_A9E0_CODE_HASH,
++                       spu_pm_native_a9e0, spu_pm_native_a9e0_verify);
++    SPU_PM_ADD_BUILTIN(SPU_PM_A091_88D8_CODE_ADDR,
++                       SPU_PM_A091_88D8_CODE_ADDR, SPU_PM_A091_88D8_CODE_LEN,
++                       SPU_PM_A091_88D8_CODE_HASH,
++                       spu_pm_native_88d8, spu_pm_native_88d8_verify);
++    spu_pm_add_helper_desc(229, SPU_PM_A091_4528_CODE_ADDR, s_a091_sig,
+                            SPU_PM_A091_4528_CODE_LEN, SPU_PM_A091_4528_CODE_HASH, NULL);
+     spu_pm_add_helper_desc(229, SPU_PM_A091_4EA0_CODE_ADDR, s_a091_sig,
+                            SPU_PM_A091_4EA0_CODE_LEN, SPU_PM_A091_4EA0_CODE_HASH, NULL);
+@@ -309,6 +351,10 @@ spu_pm_native_fn spu_pm_native_resolve(spu_context* ctx, spu_pm_native_fn lifted
+     for (int i = 0; i < s_nentries; i++) {
+         spu_pm_entry* e = &s_entries[i];
+         if (e->lifted != lifted) continue;
++        /* A verify shadow is the lifted reference execution: nested calls
++         * inside it must stay lifted (no re-verify / native) so the outer
++         * comparison is self-contained and the shadow TLS marker is stable. */
++        if (spu_pm_native_shadow_suppress(ctx)) return lifted;
+         if (__atomic_load_n(&e->disabled, __ATOMIC_ACQUIRE)) return lifted;
+         if (!spu_pm_sig_ok(ctx, e)) {
+             spu_pm_disable(e, "module header or code hash mismatch");
+@@ -326,17 +372,33 @@ spu_pm_native_fn spu_pm_native_resolve(spu_context* ctx, spu_pm_native_fn lifted
+  * Verification mode (PS3_PM_NATIVE_VERIFY=N): shadow-run the lifted function
+  * and compare the complete architectural result.
+  * ===========================================================================*/
+-static spu_pm_entry* spu_pm_find_verify(spu_pm_native_fn verify_fn)
++static spu_pm_entry* spu_pm_find_verify(spu_pm_native_fn verify_fn,
++                                        const spu_context* ctx)
+ {
+-    for (int i = 0; i < s_nentries; i++)
+-        if (s_entries[i].verify == verify_fn && s_entries[i].lifted)
+-            return &s_entries[i];
+-    return NULL;
++    /* ps3recomp-lbp-pmnfix: the three one-line *_verify wrappers are
++     * identical and lld-link /OPT:ICF folds them to ONE address. Matching by
++     * verify_fn alone therefore returns the first armed entry (0x6940) for
++     * 0xA9E0/0x88D8 calls: their verify_active never runs, and once 0x6940's
++     * budget is spent verify_native executes the 0x6940 native kernel on
++     * 0xA9E0's state (real-game PM state corruption -> interrupt-handler
++     * recursion/stack overflow). The dispatcher sets ctx->pc to the target
++     * entry before calling the filter, so prefer the entry whose address
++     * matches ctx->pc; keep the first pointer match as the synthetic-test
++     * fallback (tests add one entry at a time and do not set pc). */
++    spu_pm_entry* fallback = NULL;
++    const uint32_t pc = ctx ? (ctx->pc & SPU_LS_MASK) : 0u;
++    for (int i = 0; i < s_nentries; i++) {
++        spu_pm_entry* e = &s_entries[i];
++        if (e->verify != verify_fn || !e->lifted) continue;
++        if (ctx && e->entry == pc) return e;
++        if (!fallback) fallback = e;
++    }
++    return fallback;
+ }
+ 
+ static void spu_pm_verify_native(spu_context* ctx, spu_pm_native_fn verify_fn)
+ {
+-    spu_pm_entry* e = spu_pm_find_verify(verify_fn);
++    spu_pm_entry* e = spu_pm_find_verify(verify_fn, ctx);
+     if (!e || !e->native) return; /* unreachable: resolve only returns e->verify */
+     /* B1: a concurrent disable between resolve() and this lookup must not skip
+      * the guest function. Use the same entry decision and serve lifted. */
+@@ -375,11 +437,26 @@ static void spu_pm_verify_native(spu_context* ctx, spu_pm_native_fn verify_fn)
+      * host-frame resume state; helper code contains no MFC/channel ops. */
+     sh->int_enable = 0;
+     sh->event_mask = 0;
++    sh->event_status = 0;
+     sh->irq_frame = NULL;
+     sh->drain_ret_pc = 0;
++    /* ps3recomp-lbp-pmnfix: do not inherit the real run's pending iret / halt
++     * state into the shadow: a shadow iret must not longjmp into a real
++     * irq_frame, and the shadow starts at host depth 0 (its own brsl brackets
++     * re-increment). module_img_a00 must not rewrite the shadow image id. */
++    sh->irq_saved = 0;
++    sh->irq_resume_pc = 0;
++    sh->srr0 = 0;
++    sh->host_depth = 0;
++    sh->module_img_a00 = 0;
+ 
++    if (idx == 0)
++        fprintf(stderr, "[pmnative] verify begin image=%d entry=0x%05X\n",
++                e->image_id, e->entry);
+     g_spu_trampoline_fn = 0;
++    spu_pm_native_shadow_begin(sh);
+     e->lifted(sh);
++    spu_pm_native_shadow_end();
+     spu_pm_native_fn lift_tramp = g_spu_trampoline_fn;
+     g_spu_trampoline_fn = 0;
+     e->native(ctx);
+diff --git a/runtime/spu/spu_pm_native.h b/runtime/spu/spu_pm_native.h
+index 3269d91..f069f06 100644
+--- a/runtime/spu/spu_pm_native.h
++++ b/runtime/spu/spu_pm_native.h
+@@ -29,6 +29,16 @@ void spu_pm_native_init(void);
+ void spu_pm_native_on_register(int image_id, uint32_t addr, spu_pm_native_fn lifted);
+ spu_pm_native_fn spu_pm_native_resolve(spu_context* ctx, spu_pm_native_fn lifted);
+ 
++/* ps3recomp-lbp-pmnfix: the verify shadow context runs lifted code on the
++ * real host thread while the caller's halt longjmp target is armed. Mark the
++ * shadow so spu_halt / spu_restart_dispatch / spu_irq_regs_maybe_restore
++ * suppress non-local exits (a longjmp out of a shadow would unwind the real
++ * SPU run and leave its context mid-flight). */
++void spu_pm_native_shadow_begin(spu_context* ctx);
++void spu_pm_native_shadow_end(void);
++int spu_pm_native_shadow_active(void);
++int spu_pm_native_shadow_suppress(const spu_context* ctx);
++
+ /* Native kernel for jobmod_a091e6316980_eC798 function 0x6940 (image 229,
+  * entry 0x10798). spu_pm_native_6940 selects the SSE4.1 path where available
+  * and the plain-C fallback otherwise. */
+diff --git a/runtime/spu/tests/test_spu_pm_native.c b/runtime/spu/tests/test_spu_pm_native.c
+index 9d9c212..1c3fd33 100644
+--- a/runtime/spu/tests/test_spu_pm_native.c
++++ b/runtime/spu/tests/test_spu_pm_native.c
+@@ -641,6 +641,23 @@ static void syn_lifted(spu_context* ctx)
+     ctx->pc = 0x6600;
+     g_spu_trampoline_fn = syn_lifted;
+ }
++static int s_lifted2_calls, s_native2_calls;
++static void syn_lifted2(spu_context* ctx)
++{
++    s_lifted2_calls++;
++    ctx->gpr[3] = spu_splat_u32(0x22220000u + (uint32_t)s_lifted2_calls);
++    spu_ls_write128(ctx, 0x6100, ctx->gpr[3]);
++    ctx->pc = 0x7700;
++    g_spu_trampoline_fn = syn_lifted2;
++}
++static void syn_native2(spu_context* ctx)
++{
++    s_native2_calls++;
++    ctx->gpr[3] = spu_splat_u32(0x22220000u + (uint32_t)s_lifted2_calls);
++    spu_ls_write128(ctx, 0x6100, ctx->gpr[3]);
++    ctx->pc = 0x7700;
++    g_spu_trampoline_fn = syn_lifted2;
++}
+ static void syn_native(spu_context* ctx)
+ {
+     s_native_calls++;
+@@ -664,13 +681,18 @@ static void syn_setup_ls(spu_context* ctx, int wrong_code)
+     ctx->pc = 0x1234;
+ }
+ 
+-static void syn_add(int image, uint32_t entry, spu_pm_native_fn native, spu_pm_native_fn verify)
++static void syn_add_ex(int image, uint32_t entry, spu_pm_native_fn native,
++                       spu_pm_native_fn verify, spu_pm_native_fn lifted)
+ {
+     uint8_t code[SYN_CODE_LEN];
+     for (uint32_t i = 0; i < SYN_CODE_LEN; i++) code[i] = (uint8_t)(i * 7 + 3);
+     uint64_t h = spu_pm_native_hash_code(code, SYN_CODE_LEN);
+     CHECK(spu_pm_native_add_entry(image, entry, s_sig, SYN_CODE_ADDR, SYN_CODE_LEN, h, native, verify));
+-    spu_pm_native_on_register(image, entry, syn_lifted);
++    spu_pm_native_on_register(image, entry, lifted);
++}
++static void syn_add(int image, uint32_t entry, spu_pm_native_fn native, spu_pm_native_fn verify)
++{
++    syn_add_ex(image, entry, native, verify, syn_lifted);
+ }
+ 
+ static int run_off(void)
+@@ -878,6 +900,43 @@ static int run_verify(int budget)
+         CHECK(spu_pm_native_filter(ctx, syn_lifted) == spu_pm_native_6940_verify);
+     }
+ 
++    /* Multiple armed entries share ONE verify function pointer (real build:
++     * lld-link /OPT:ICF folds the identical *_verify wrappers). The verify
++     * path must pick the entry for the current target pc, not the first armed
++     * entry: before the fix 0xA9E0/0x88D8 resolved to 0x6940's verify slot and
++     * ran 0x6940's native kernel on their state once 0x6940's budget was
++     * spent (real-game crash). */
++    spu_pm_native_test_reset();
++    setenv("PS3_PM_NATIVE_VERIFY", "1", 1);
++    spu_pm_native_init();
++    syn_setup_ls(ctx, 0);
++    s_lifted_calls = s_native_calls = s_lifted2_calls = s_native2_calls = 0;
++    s_native_wrong_gpr = s_native_wrong_ls = 0;
++    syn_add_ex(999, 0x1234, syn_native,  spu_pm_native_6940_verify, syn_lifted);
++    syn_add_ex(998, 0x2000, syn_native2, spu_pm_native_6940_verify, syn_lifted2);
++    {
++        /* entry A: first and only verify call uses entry A */
++        ctx->pc = 0x1234;
++        spu_pm_native_fn fa = spu_pm_native_filter(ctx, syn_lifted);
++        CHECK(fa == spu_pm_native_6940_verify);
++        fa(ctx);
++        CHECK(s_lifted_calls == 1 && s_native_calls == 1);
++        CHECK(s_lifted2_calls == 0 && s_native2_calls == 0);
++        CHECK(ctx->gpr[3]._u32[0] == 0x11110001u && ctx->pc == 0x6600);
++        CHECK(spu_pm_native_filter(ctx, syn_lifted) == syn_native);
++        /* entry B with the SAME verify pointer; ctx->pc identifies entry B */
++        syn_setup_ls(ctx, 0);
++        ctx->pc = 0x2000;
++        spu_pm_native_fn fb = spu_pm_native_filter(ctx, syn_lifted2);
++        CHECK(fb == spu_pm_native_6940_verify);
++        fb(ctx);
++        CHECK(s_lifted2_calls == 1 && s_native2_calls == 1);
++        CHECK(s_lifted_calls == 1 && s_native_calls == 1); /* entry A untouched */
++        CHECK(ctx->gpr[3]._u32[0] == 0x22220001u && ctx->pc == 0x7700);
++        CHECK(spu_ls_read128(ctx, 0x6100)._u32[0] == 0x22220001u);
++        CHECK(spu_pm_native_filter(ctx, syn_lifted2) == syn_native2);
++    }
++
+     free(ctx);
+     if (!fails) printf("verify: OK (budget=%d)\n", budget);
+     return fails != 0;
+diff --git a/runtime/spu/tests/test_spu_spuchan.c b/runtime/spu/tests/test_spu_spuchan.c
+index 8fe8017..cb7d0b4 100644
+--- a/runtime/spu/tests/test_spu_spuchan.c
++++ b/runtime/spu/tests/test_spu_spuchan.c
+@@ -25,6 +25,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <setjmp.h>
+ 
+ /* Guest memory for the channel/DMA cases. */
+ static uint8_t guest_memory[4u << 20];
+@@ -340,6 +341,57 @@ static int run_watch(void)
+     return g_fail ? 1 : 0;
+ }
+ 
++/* ---- 5. pmnative verify shadow: halt/restart must not longjmp ----------- */
++static int g_pmn_shadow_irq_saved = -1;
++static int g_pmn_shadow_calls;
++static void pmn_shadow_lifted(spu_context* ctx)
++{
++    g_pmn_shadow_calls++;
++    g_pmn_shadow_irq_saved = ctx->irq_saved;
++    /* Real lifted A9E0/88D8/6940 helper chains can reach spu_halt /
++     * spu_restart_dispatch on unusual states. On the verify shadow those must
++     * be suppressed, not jump out of the shadow to the caller's
++     * spu_run_with_halt landing pad. */
++    spu_halt(ctx);
++    spu_restart_dispatch(ctx);
++}
++static int run_pmnshadow(void)
++{
++    static spu_context ctx;
++    spu_context_init(&ctx, 0);
++    ctx.image_id = 100;
++    ctx.irq_saved = 1;           /* must be cleared by the shadow setup */
++    ctx.gpr[19]._u32[0] = 33 - 5; /* one 6940 loop iteration for the native */
++    setenv("PS3_PM_NATIVE", "1", 1);
++    setenv("PS3_PM_NATIVE_VERIFY", "1", 1);
++    unsetenv("PS3_PM_NATIVE_SKIP");
++    spu_pm_native_test_reset();
++    spu_pm_native_init();
++    spu_pm_native_test_set_lifted(229, 0x6940, pmn_shadow_lifted);
++    s_spu_halt_armed = 1;
++    int escaped = 0;
++    if (setjmp(s_spu_halt_env) == 0) {
++        spu_pm_native_6940_verify(&ctx);
++    } else {
++        escaped = 1;
++    }
++    s_spu_halt_armed = 0;
++    if (escaped) {
++        printf("FAIL: pmnative verify shadow longjmp escaped\n");
++        return 1;
++    }
++    if (g_pmn_shadow_calls != 1) {
++        printf("FAIL: shadow lifted calls=%d\n", g_pmn_shadow_calls);
++        return 1;
++    }
++    if (g_pmn_shadow_irq_saved != 0) {
++        printf("FAIL: shadow inherited irq_saved=%d\n", g_pmn_shadow_irq_saved);
++        return 1;
++    }
++    printf("pmnshadow OK\n");
++    return 0;
++}
++
+ int main(int argc, char** argv)
+ {
+     const char* mode = argc > 1 ? argv[1] : "seq";
+@@ -347,6 +399,7 @@ int main(int argc, char** argv)
+     if (!strcmp(mode, "poison")) return run_poison();
+     if (!strcmp(mode, "wrch")) return run_wrch();
+     if (!strcmp(mode, "watch")) return run_watch();
++    if (!strcmp(mode, "pmnshadow")) return run_pmnshadow();
+     fprintf(stderr, "unknown mode %s\n", mode);
+     return 2;
+ }
+diff --git a/tools/test_spuchan.py b/tools/test_spuchan.py
+index 69e3a22..521035a 100644
+--- a/tools/test_spuchan.py
++++ b/tools/test_spuchan.py
+@@ -154,6 +154,12 @@ with tempfile.TemporaryDirectory(prefix='spuchan-') as tmp:
+     assert '[spu-watch DMA-GET 0x01000' in r.stderr, r.stderr
+     print('LS watch fast gate (unarmed zero skip + armed log): PASS')
+ 
++    # ---- 4b. pmnative verify shadow: halt/restart must not escape -----------
++    r = run([str(binp)], 'pmnshadow')
++    assert r.returncode == 0 and 'pmnshadow OK' in r.stdout, (
++        r.returncode, r.stdout, r.stderr)
++    print('pmnative verify shadow longjmp suppression: PASS')
++
+     # ---- 5. PS3_GPROF_TOP / HOSTPROF_TOP_MAX --------------------------------
+     hp_src = tmp / 'hp.c'
+     hp_src.write_text(HPROF_HARNESS)
