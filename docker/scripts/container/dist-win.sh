@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -614,7 +614,22 @@ fi
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-snaprelease.patch"
 fi
-# SLOT 52 (all backends, applied after 46): ps3recomp-lbp-vblankbeat --
+# SLOT 47 (all backends, applied last): ps3recomp-lbp-lift86 -- FMOD DSP plugin
+# lift correctness + steady-state performance (patch 34/39 follow-up), runtime
+# only, no lifted-output change. (1) multi-GET plugin load accumulation: a
+# plugin whose executable segment exceeds one MFC DMA (image 69 / spu_0005
+# code_size 0x6430 > 16 KiB) is registered once its GET chunks cover the whole
+# segment and the content signature + full-segment gate hash match; any non-GET
+# LS write or invalid overlapping GET resets the partial tracker. (2) exact-
+# range gate invalidation (no 4 KiB-page false invalidation on plugin data in a
+# shared page) + drop an instance whose gate hash fails instead of keeping it
+# invalidating/rehashing forever (fixes interpreted plugin ~50 ns/step ->
+# ~10 ns/step with PS3_FMOD_LIFT=1). (3) self-check shadow status normalized to
+# SPU_STATUS_RUNNING like the reference interpreter, fixing the owner-log
+# image 86 entry 0x252F8 ls@0x27035 false MISMATCH (trampoline target skipped).
+# Runtime-only: NOT in PATCH_HASH or VK_PATCH_HASH, no relift.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-lift86.patch"
+# SLOT 52 (all backends, applied after 47): ps3recomp-lbp-vblankbeat --
 # PS3_VBLANK_BEAT=1 (runtime default OFF; owner A/B) moves the 60 Hz
 # cellGcmTickVBlank/TickFlip beat generation out of vblank_ticker into a
 # dedicated high-resolution-timer-sleeping vblank/beat thread, so a long FIFO
@@ -627,8 +642,8 @@ fi
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-vblankbeat.patch"
 # SLOT 53 (all backends, applied after 52): ps3recomp-lbp-profhot -- knob-free
 # micro-optimisation in runtime/ppu/ppu_loader.cpp: per-thread last-RA cache
-# in ppu_prof_resolve_host() (called on every lv2 syscall/HLE call: 16-step
-# binary search over the ~1 MB inverse table -> one compare on repeat) and
+# in ppu_prof_resolve_host() (called on every lv2 syscall/HLE call: binary search (<= 18
+# steps over the 4 MiB inverse table) -> one compare on repeat) and
 # skip the timed lv2_syscall path for usleep(0) (syscall 141 r3==0, the guest
 # yield: no two QPC reads, no SCBLOCK/trow accounting; non-zero usleeps and
 # every other syscall unchanged; [USLEEP] b0 counts unaffected). Adds
