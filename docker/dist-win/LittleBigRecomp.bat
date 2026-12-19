@@ -415,9 +415,9 @@ goto :quiet_stamp_retry
 
 rem If started through a wrapper launcher (LittleBigRecomp-FAST.bat or
 rem LittleBigRecomp-EXPERIMENTAL.bat), LBP_LAUNCHER_KNOBS holds the wrapper's
-effective knob list. Write it as the first stderr line of this run's
-errors-*.log so every log says which launcher pushed it; the exe below
-appends (2>>) to the fresh file.
+rem effective knob list. Write it as the first stderr line of this run's
+rem errors-*.log so every log says which launcher pushed it; the exe below
+rem appends (2>>) to the fresh file.
 if not defined LBP_LAUNCHER_KNOBS goto :quiet_no_knobs
 > "%ERRLOG%" echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
 :quiet_no_knobs
@@ -434,8 +434,8 @@ if exist "%ERRLOG%" for %%F in ("%ERRLOG%") do if "%%~zF"=="0" del "%ERRLOG%" >n
 
 rem Wrapper runs: a log holding only the [launcher] header (the exe wrote
 rem nothing to stderr) is treated exactly like the empty log of a plain
-run: delete it and report no diagnostics saved. A [launcher] line plus
-STATS lines stays and is classified stats-only below.
+rem run: delete it and report no diagnostics saved. A [launcher] line plus
+rem STATS lines stays and is classified stats-only below.
 if not exist "%ERRLOG%" goto :quiet_after_nodiag
 findstr /v /c:"[launcher]" "%ERRLOG%" >nul 2>&1
 if not errorlevel 1 goto :quiet_after_nodiag
