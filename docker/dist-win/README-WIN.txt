@@ -136,8 +136,9 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     elision)
   LittleBigRecomp-EXPERIMENTAL.bat  FAST + knobs not yet validated on Windows
                                     hardware (SPURS lane fix, precise sleep,
-                                    GPU time, draw phases, native policy-
-                                    module kernels with self-check), plus
+                                    GPU time, draw phases; native policy-
+                                    module kernels are NOT included for
+                                    now), plus
                                     extra monitoring lines for tester logs:
       PS3_SPURS_WK_ARG9=1           SPURS maxContention fix (more SPU lanes)
       PS3_USLEEP_PRECISE=1          precise timed usleep for sleeps >= 1 ms
@@ -146,16 +147,6 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     (already the baseline default)
       PS3_VK_DRAW_PHASES=1          per-draw phase timing lines ([RSX
                                     vulkan][DRAW]; needs PS3RECOMP_VK_STATS=1)
-      PS3_PM_NATIVE=1               native policy-module kernels (patch
-                                    51): native replacements for the 3
-                                    hottest SPURS policy-module functions
-                                    (0x6940, 0xA9E0, 0x88D8), guarded by a
-                                    per-call LS code hash
-      PS3_PM_NATIVE_VERIFY=64       self-checking native kernels: the
-                                    first 64 calls of each overridden
-                                    function are shadow-compared against
-                                    the lifted code; a mismatch disables
-                                    the native kernel permanently and logs
 
 Both wrappers only set variables that are not already defined ("if not
 defined"), so `set PS3_...=0` (or a different value) before launching, or

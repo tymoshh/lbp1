@@ -35,16 +35,13 @@ if not defined PS3RECOMP_VK_STATS set "PS3RECOMP_VK_STATS=1"
 rem PS3_VK_DRAW_PHASES (patch 43): extra per-draw phase timing lines
 rem ([RSX vulkan][DRAW]) for the owner's logs (requires PS3RECOMP_VK_STATS=1).
 if not defined PS3_VK_DRAW_PHASES set "PS3_VK_DRAW_PHASES=1"
-rem PS3_PM_NATIVE / PS3_PM_NATIVE_VERIFY (patch 51): native kernels for
-rem the 3 hottest policy-module functions (0x6940, 0xA9E0, 0x88D8) with a
-rem per-call LS code hash guard; the verify shadow-checks the first 64
-rem calls against the lifted code and permanently disables on mismatch.
-if not defined PS3_PM_NATIVE set "PS3_PM_NATIVE=1"
-if not defined PS3_PM_NATIVE_VERIFY set "PS3_PM_NATIVE_VERIFY=64"
+rem PS3_PM_NATIVE / PS3_PM_NATIVE_VERIFY (patch 51): disabled until the
+rem early-exit bug under investigation is fixed (patch 51); the native
+rem policy-module kernels are not enabled by this wrapper for now.
 
 rem Effective knob list shown in the banner and written by LittleBigRecomp.bat
 rem as the first line of logs\errors-*.log in the default quiet mode.
-set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY%"
+set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES%"
 
 echo [launcher] LittleBigRecomp-EXPERIMENTAL (testers): FAST opt-ins + not-yet-validated knobs + extra monitoring
 echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
