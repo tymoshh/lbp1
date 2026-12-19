@@ -126,7 +126,8 @@ patchstack_verify_sentinels() {
            runtime/diag/frametime.h \
            tools/test_frametime.py \
            tools/test_usleep_precise.py \
-           tests/test_usleep_precise.c; do
+           tests/test_usleep_precise.c \
+           tools/test_vblank_beat.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -309,7 +310,11 @@ patchstack_verify_sentinels() {
              "PS3_USLEEP_PRECISE:runtime/syscalls/sys_timer.c" \
              "sleep_precise_timer:runtime/syscalls/sys_timer.c" \
              "sleep_precise_posix:runtime/syscalls/sys_timer.c" \
-             "o1000p99:runtime/syscalls/sys_timer.c"; do
+             "o1000p99:runtime/syscalls/sys_timer.c" \
+             "PS3_VBLANK_BEAT:runtime/ppu/tests/boot_main.cpp" \
+             "vblank_beater:runtime/ppu/tests/boot_main.cpp" \
+             "vblank_beat_wait:runtime/ppu/tests/boot_main.cpp" \
+             "CREATE_WAITABLE_TIMER_HIGH_RESOLUTION:runtime/ppu/tests/boot_main.cpp"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
