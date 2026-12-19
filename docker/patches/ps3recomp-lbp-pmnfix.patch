@@ -259,7 +259,7 @@ index 3269d91..c01d8d6 100644
   * entry 0x10798). spu_pm_native_6940 selects the SSE4.1 path where available
   * and the plain-C fallback otherwise. */
 diff --git a/runtime/spu/tests/test_spu_pm_native.c b/runtime/spu/tests/test_spu_pm_native.c
-index 9d9c212..1c3fd33 100644
+index 9d9c212..2f1a883 100644
 --- a/runtime/spu/tests/test_spu_pm_native.c
 +++ b/runtime/spu/tests/test_spu_pm_native.c
 @@ -641,6 +641,23 @@ static void syn_lifted(spu_context* ctx)
@@ -307,7 +307,23 @@ index 9d9c212..1c3fd33 100644
  }
  
  static int run_off(void)
-@@ -878,6 +900,43 @@ static int run_verify(int budget)
+@@ -756,6 +778,15 @@ static int run_on(void)
+     return fails != 0;
+ }
+ 
++static void syn_setenv(const char* k, const char* v)
++{
++#if defined(_WIN32)
++    _putenv_s(k, v);
++#else
++    setenv(k, v, 1);
++#endif
++}
++
+ static int run_verify(int budget)
+ {
+     spu_pm_native_init();
+@@ -878,6 +909,43 @@ static int run_verify(int budget)
          CHECK(spu_pm_native_filter(ctx, syn_lifted) == spu_pm_native_6940_verify);
      }
  
@@ -318,7 +334,7 @@ index 9d9c212..1c3fd33 100644
 +     * ran 0x6940's native kernel on their state once 0x6940's budget was
 +     * spent (real-game crash). */
 +    spu_pm_native_test_reset();
-+    setenv("PS3_PM_NATIVE_VERIFY", "1", 1);
++    syn_setenv("PS3_PM_NATIVE_VERIFY", "1");
 +    spu_pm_native_init();
 +    syn_setup_ls(ctx, 0);
 +    s_lifted_calls = s_native_calls = s_lifted2_calls = s_native2_calls = 0;
@@ -352,7 +368,7 @@ index 9d9c212..1c3fd33 100644
      if (!fails) printf("verify: OK (budget=%d)\n", budget);
      return fails != 0;
 diff --git a/runtime/spu/tests/test_spu_spuchan.c b/runtime/spu/tests/test_spu_spuchan.c
-index 8fe8017..cb7d0b4 100644
+index 8fe8017..82b3374 100644
 --- a/runtime/spu/tests/test_spu_spuchan.c
 +++ b/runtime/spu/tests/test_spu_spuchan.c
 @@ -25,6 +25,7 @@
@@ -363,7 +379,7 @@ index 8fe8017..cb7d0b4 100644
  
  /* Guest memory for the channel/DMA cases. */
  static uint8_t guest_memory[4u << 20];
-@@ -340,6 +341,57 @@ static int run_watch(void)
+@@ -340,6 +341,74 @@ static int run_watch(void)
      return g_fail ? 1 : 0;
  }
  
@@ -381,6 +397,23 @@ index 8fe8017..cb7d0b4 100644
 +    spu_halt(ctx);
 +    spu_restart_dispatch(ctx);
 +}
++static void pmn_setenv(const char* k, const char* v)
++{
++#if defined(_WIN32)
++    _putenv_s(k, v);
++#else
++    setenv(k, v, 1);
++#endif
++}
++static void pmn_unsetenv(const char* k)
++{
++#if defined(_WIN32)
++    _putenv_s(k, "");
++#else
++    unsetenv(k);
++#endif
++}
++
 +static int run_pmnshadow(void)
 +{
 +    static spu_context ctx;
@@ -388,9 +421,9 @@ index 8fe8017..cb7d0b4 100644
 +    ctx.image_id = 100;
 +    ctx.irq_saved = 1;           /* must be cleared by the shadow setup */
 +    ctx.gpr[19]._u32[0] = 33 - 5; /* one 6940 loop iteration for the native */
-+    setenv("PS3_PM_NATIVE", "1", 1);
-+    setenv("PS3_PM_NATIVE_VERIFY", "1", 1);
-+    unsetenv("PS3_PM_NATIVE_SKIP");
++    pmn_setenv("PS3_PM_NATIVE", "1");
++    pmn_setenv("PS3_PM_NATIVE_VERIFY", "1");
++    pmn_unsetenv("PS3_PM_NATIVE_SKIP");
 +    spu_pm_native_test_reset();
 +    spu_pm_native_init();
 +    spu_pm_native_test_set_lifted(229, 0x6940, pmn_shadow_lifted);
@@ -421,7 +454,7 @@ index 8fe8017..cb7d0b4 100644
  int main(int argc, char** argv)
  {
      const char* mode = argc > 1 ? argv[1] : "seq";
-@@ -347,6 +399,7 @@ int main(int argc, char** argv)
+@@ -347,6 +416,7 @@ int main(int argc, char** argv)
      if (!strcmp(mode, "poison")) return run_poison();
      if (!strcmp(mode, "wrch")) return run_wrch();
      if (!strcmp(mode, "watch")) return run_watch();
