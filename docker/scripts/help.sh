@@ -49,7 +49,9 @@ Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
                             free disk, RAM, disc present. Run this first.
   make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=8]
                             Build the Windows Vulkan package into
-                            OUT/pkg (4 files) + OUT/logs in the RAM work
+                            OUT/pkg (6 files: exe, baseline + FAST +
+                            EXPERIMENTAL launchers, README-WIN.txt,
+                            EBOOT.elf.sha256) + OUT/logs in the RAM work
                             tree; prints exe sha256/size, checks CRLF and
                             marker strings. Never touches dist/.
   make wine-test [PKG=<dir>] [MINUTES=5] [ENV='A=1 B=2']
@@ -76,7 +78,8 @@ Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
                             docs/PATCH_STACK.md completeness. No docker.
   make ci-tests             Run the ps3recomp tools/test_*.py + tests/test_*.py
                             suites from the patched tree (built by
-                            `make patch-check`) with CI=1; prints `N pass,
+                            `make patch-check`) plus the repo tools/test_*.py
+                            (e.g. test_launchers.py) with CI=1; prints `N pass,
                             M fail, K skip` (0 tests = FAIL). Also host-only
                             -fsyntax-only check of the
                             patched rsx_vulkan_backend.c + rsx_draw_engine.c

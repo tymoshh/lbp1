@@ -27,9 +27,10 @@ WHAT YOU NEED
 
 FOLDER LAYOUT (drop this package into the game root)
 -----------------------------------------------------
-Put LittleBigRecomp.exe, LittleBigRecomp.bat, README-WIN.txt and
-EBOOT.elf.sha256 directly in the folder that already contains PS3_GAME\,
-PS3_UPDATE\ and PS3_DISC.SFB:
+Put LittleBigRecomp.exe, LittleBigRecomp.bat, the two optional launcher
+wrappers LittleBigRecomp-FAST.bat and LittleBigRecomp-EXPERIMENTAL.bat,
+README-WIN.txt and EBOOT.elf.sha256 directly in the folder that already
+contains PS3_GAME\, PS3_UPDATE\ and PS3_DISC.SFB:
 
   <game root>\
     PS3_DISC.SFB
@@ -44,7 +45,9 @@ PS3_UPDATE\ and PS3_DISC.SFB:
         output\blurayguids.map
         gamedata\...
     LittleBigRecomp.exe        <- this build (game-derived, do not redistribute)
-    LittleBigRecomp.bat        <- launcher (double-click this)
+    LittleBigRecomp.bat        <- launcher (double-click this; baseline defaults)
+    LittleBigRecomp-FAST.bat   <- optional wrapper: baseline + fast-path opt-ins (recommended)
+    LittleBigRecomp-EXPERIMENTAL.bat <- optional wrapper: FAST + test knobs + extra monitoring
     README-WIN.txt
     EBOOT.elf.sha256           <- SHA-256 of the EBOOT.elf this build was lifted from
     hdd\                       <- created by the launcher on first run
@@ -95,8 +98,10 @@ FIRST RUN
    that its SHA-256 matches EBOOT.elf.sha256 (the launcher checks this with
    certutil and refuses to start on a mismatch, because the lifted code only
    matches that exact binary).
-2. Double-click LittleBigRecomp.bat. Do not run the exe directly without the
-   launcher: it sets the required environment variables below.
+2. Double-click LittleBigRecomp.bat first for a baseline sanity run, then use
+   LittleBigRecomp-FAST.bat (recommended; see "WHICH LAUNCHER TO USE"
+   below) for normal play with the fast-path opt-ins. Do not run the exe
+   directly without a launcher: it sets the required environment variables.
 3. The launcher creates hdd\ and the junction hdd\PS3_GAME -> ..\PS3_GAME (no
    administrator rights required), then starts:
        LittleBigRecomp.exe PS3_GAME\USRDIR\EBOOT.elf
@@ -108,6 +113,47 @@ FIRST RUN
    as stats, not as an error. The window closes on a clean exit and pauses on
    a non-zero exit code. See "LOGS AND LBP_LOG" below.
 4. In a level, START on the pad opens the in-level pause menu.
+
+WHICH LAUNCHER TO USE
+---------------------
+Three launchers are shipped; all run the same LittleBigRecomp.exe:
+
+  LittleBigRecomp.bat               baseline: only the defaults described in
+                                    this file.
+  LittleBigRecomp-FAST.bat          recommended: baseline + verified-safe-by-
+                                    design fast-path opt-ins. It prints a short
+                                    "[launcher] knobs: ..." banner first, then
+                                    calls LittleBigRecomp.bat:
+      PS3_FMOD_LIFT=1               opt-in FMOD DSP plugin lift
+      PS3_FMOD_LIFT_VERIFY=64       self-checking verify: the first 64 calls
+                                    of every lifted entry are compared with the
+                                    interpreter; a mismatching plugin is
+                                    disabled permanently and logged
+                                    ([FMODLIFT] MISMATCH), never trusted
+      PS3_FMOD_LIFT_DUMP=16         print first differing bytes on a mismatch
+      PS3RECOMP_VK_BATCH_FAST=1     Vulkan batched-draw fast path (descriptor-
+                                    set cache, persistent render pass, bind
+                                    elision)
+  LittleBigRecomp-EXPERIMENTAL.bat  FAST + knobs not yet validated on Windows
+                                    hardware, plus extra monitoring lines for
+                                    tester logs:
+      PS3_SPURS_WK_ARG9=1           SPURS maxContention fix (more SPU lanes)
+      PS3_USLEEP_PRECISE=1          precise timed usleep for sleeps >= 1 ms
+      PS3_VK_GPU_TIME=1             GPU ms on the [FRAMETIME] lines
+      PS3RECOMP_VK_STATS=1          per-second [RSX vulkan][STATS] lines
+                                    (already the baseline default)
+      PS3_VK_DRAW_PHASES=1          per-draw phase timing lines ([RSX
+                                    vulkan][DRAW]; needs PS3RECOMP_VK_STATS=1)
+
+Both wrappers only set variables that are not already defined ("if not
+defined"), so `set PS3_...=0` (or a different value) before launching, or
+editing the wrapper's own line, overrides it. They call LittleBigRecomp.bat in
+the same folder and return its exit code, so the logs, log naming and
+stats-only reporting behave exactly the same (a log holding only the
+[launcher] line is deleted and reported as no diagnostics, exactly like an
+empty baseline log). In the default quiet mode the "[launcher] knobs: ..."
+line is written as the first line of logs\errors-<HHMMSScc>-<random>.log,
+so a log always records which launcher produced it.
 
 LOGS AND LBP_LOG
 ----------------

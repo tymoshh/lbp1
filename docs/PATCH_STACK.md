@@ -2837,3 +2837,49 @@ run, so no gate decision has ever been made on the bytes the game really loads a
 - **Lift hash / Vulkan-only:** not in `PATCH_HASH`, in `VK_PATCH_HASH`; no lifter/lifted-output/compile-flag change, no relift.
 - **How to disable / roll back:** runtime: set `PS3RECOMP_VK_SNAP_DEFER=0` (old synchronous path byte-for-byte; `PS3RECOMP_SNAP_REUSE` defaults off). Full rollback: remove the `apply_patch` line, preflight entry and `VK_PATCH_HASH` entry from `docker/scripts/container/dist-win.sh`, the sentinels (`PS3RECOMP_VK_SNAP_DEFER`, `PS3RECOMP_VK_SNAP_POOL`, `PS3RECOMP_VK_SNAP_RETIRE`, `vk_snap_retire`, `vk_snap_reap`, `vk_snap_pool_shutdown`, `bad_reuse=%llu`, `[RSX vulkan][SNAP]`, `snnew=%llu`, `PS3RECOMP_SNAP_REUSE`, `feedback_serial`, `eng_snap_reuse_on`, `test_vk_snap_stream`, `vk_snap_stream`) from `docker/scripts/patchstack-lib.sh`, `vk_snap_stream` from `docker/scripts/container/linux-vk-patched.sh`, the patch file, this row/section and the docs/VK_STATS.md note. No relift required.
 - **Evidence level:** see MR.md for the lavapipe ctest run and mutation results; NVIDIA/RTX fps gain is NOT measured here (expected from owner A/B: removes 189-342 submit+wait/s and image churn/s; owner measures with `PS3RECOMP_VK_STATS=1`: `[STATS] sw/wm`, `fl=` destroy count, `snnew/snrec/sndef/snfw`, `[SNAP]` shutdown totals).
+
+## Windows launcher variants (`docker/dist-win/LittleBigRecomp-FAST.bat`, `LittleBigRecomp-EXPERIMENTAL.bat`)
+
+Two wrapper batch files ship in the Windows package next to the baseline
+`LittleBigRecomp.bat` so opt-in fixes can be tested without editing the .bat.
+Every wrapper sets each knob with `if not defined NAME set "NAME=..."` (a value
+set in the environment before launching wins), uses
+`setlocal EnableExtensions DisableDelayedExpansion`, prints a
+`[launcher] knobs: ...` banner, and then runs
+`call "%~dp0LittleBigRecomp.bat" %*` and returns its exit code (`exit /b %RC%`),
+so log naming, `logs\`, title, `%~dp0` handling and the stats-only reporting
+are unchanged. The baseline `.bat` sets its knobs with `if not defined` (or
+leaves them commented), so wrapper values reach the exe; when the wrapper's
+`LBP_LAUNCHER_KNOBS` is set, `LittleBigRecomp.bat` writes
+`[launcher] knobs: "..."` (quoted echo, safe with cmd metacharacters in
+pre-set values) as the first line of the quiet-mode `logs\errors-*.log`
+(the exe appends with `2>>`) and the stats-only `findstr /v` filter excludes
+`[launcher]` lines; a wrapper log holding only the `[launcher]` line is
+deleted and reported as "No stderr diagnostics were saved", exactly like an
+empty baseline log.
+
+- `LittleBigRecomp-FAST.bat` (recommended): verified-safe-by-design opt-ins
+  `PS3_FMOD_LIFT=1`, `PS3_FMOD_LIFT_VERIFY=64`, `PS3_FMOD_LIFT_DUMP=16`
+  (self-checking audio plugin lift from patches 34/39: a mismatching plugin is
+  disabled permanently and logged, never trusted) and
+  `PS3RECOMP_VK_BATCH_FAST=1` (Vulkan batch fast path, patch 44; runtime
+  default OFF).
+- `LittleBigRecomp-EXPERIMENTAL.bat` (testers): the FAST knobs plus
+  not-yet-hardware-validated knobs `PS3_SPURS_WK_ARG9=1` (patch 41 SPURS
+  maxContention), `PS3_USLEEP_PRECISE=1` (patch 45), `PS3_VK_GPU_TIME=1`
+  (patch 43), `PS3RECOMP_VK_STATS=1` (patch 10; already the baseline default)
+  and `PS3_VK_DRAW_PHASES=1` (patch 43 extra monitoring lines).
+
+`docker/scripts/container/dist-win.sh` copies both wrappers into the package
+and asserts CRLF-only text files; `docker/scripts/pkg.sh` lists both in its
+package verification and CRLF loop. `tools/test_launchers.py` (run by
+`make ci-tests` from the repo root) guards CRLF-only, `setlocal`, the `call`
+and exit-code propagation, guarded knob sets, knob names against this document
+/ baseline `.bat` / `docker/patches/*.patch` corpus (typo guard, excluding the
+wrappers themselves plus a mutation check on a temp copy with a typo'd knob
+name), that the baseline `.bat` does not override wrapper knobs, and the
+`[launcher]` log wiring (including wrapper-only log classification). `README-WIN.txt`
+"WHICH LAUNCHER TO USE" documents the three launchers. (Note: patch 46
+`snaprel` was not present on main when these wrappers were created; if a
+future `PS3RECOMP_VK_SNAP_DEFER` knob ships default-OFF, add it to
+`LittleBigRecomp-FAST.bat` and `tools/test_launchers.py`.)

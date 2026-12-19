@@ -66,7 +66,7 @@ HOST_OUT="$ROOT_DIR/out/$OUT_SUB"
 fail=0
 
 echo "==> Verifying package in ${PKG#$ROOT_DIR/}"
-for f in LittleBigRecomp.exe LittleBigRecomp.bat README-WIN.txt EBOOT.elf.sha256; do
+for f in LittleBigRecomp.exe LittleBigRecomp.bat LittleBigRecomp-FAST.bat LittleBigRecomp-EXPERIMENTAL.bat README-WIN.txt EBOOT.elf.sha256; do
   if [ -s "$PKG/$f" ]; then
     printf '  OK      %s (%s bytes)\n' "$f" "$(stat -c%s "$PKG/$f")"
   else
@@ -76,7 +76,7 @@ for f in LittleBigRecomp.exe LittleBigRecomp.bat README-WIN.txt EBOOT.elf.sha256
 done
 
 # CRLF-only line endings for the Windows text files.
-for f in LittleBigRecomp.bat README-WIN.txt; do
+for f in LittleBigRecomp.bat LittleBigRecomp-FAST.bat LittleBigRecomp-EXPERIMENTAL.bat README-WIN.txt; do
   [ -s "$PKG/$f" ] || continue
   bad_lines="$(awk '{ if ($0 !~ /\r$/) print NR }' "$PKG/$f" | head -5 | tr '\n' ',')"
   if [ -n "$bad_lines" ]; then
