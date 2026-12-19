@@ -1,25 +1,26 @@
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index 0b24fe2..2f70869 100644
+index 0b24fe2..13cc179 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
-@@ -2041,6 +2041,16 @@ static struct { void* host; uint32_t guest; } g_inv[PPU_HASH_SIZE];
+@@ -2041,6 +2041,17 @@ static struct { void* host; uint32_t guest; } g_inv[PPU_HASH_SIZE];
  static uint32_t g_inv_n = 0;
  extern "C" uint32_t ppu_prof_resolve_host(void* ra)
  {
 +    /* ps3recomp-lbp-profhot: called on EVERY lv2 syscall and HLE call (it
 +     * stamps the sampling-profiler breadcrumb), and the LBP main thread issues
 +     * 400-700k usleep(0)/s plus most HLE calls through the same few lifted
-+     * call sites. A per-thread last-RA cache turns the 16-step binary search
-+     * over a ~700 KB table (a cache miss chain) into one compare on the hot
-+     * repeat; the answer is a pure function of the host address. Separate
-+     * thread-local slots: no shared state, no lock. */
++     * call sites. A per-thread last-RA cache turns the binary search (<= 18
++     * steps over the ~4 MiB host->guest inverse table, a cache miss chain)
++     * into one compare on the hot repeat; the answer is a pure function of
++     * the host address. Separate thread-local slots: no shared state, no
++     * lock. */
 +    static PPU_THREAD_LOCAL void*    s_prof_last_ra;
 +    static PPU_THREAD_LOCAL uint32_t s_prof_last_guest;
 +    if (ra && ra == s_prof_last_ra) return s_prof_last_guest;
      if (!g_inv_n) {
          for (uint32_t i = 0; i < PPU_HASH_SIZE; i++)
              if (g_fn[i]) { g_inv[g_inv_n].host = (void*)g_fn[i]; g_inv[g_inv_n].guest = g_addr[i]; g_inv_n++; }
-@@ -2057,7 +2067,9 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
+@@ -2057,7 +2068,9 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
      uint32_t lo = 0, hi = g_inv_n;
      while (lo < hi) { uint32_t mid = (lo + hi) / 2;
          if (g_inv[mid].host <= ra) lo = mid + 1; else hi = mid; }
@@ -30,7 +31,7 @@ index 0b24fe2..2f70869 100644
  }
  
  static ppu_fn ppu_lookup(uint32_t a)
-@@ -3083,6 +3095,19 @@ static inline int ps3_sc_guest_slot(uint64_t n)
+@@ -3083,6 +3096,19 @@ static inline int ps3_sc_guest_slot(uint64_t n)
      }
  }
  
@@ -42,7 +43,7 @@ index 0b24fe2..2f70869 100644
 + * "--" blocked-time columns stay meaningful and the poll loop gets cheaper.
 + * Non-zero usleeps and all other syscalls keep the exact old accounting.
 + * [USLEEP] b0 counts are taken in sys_timer_usleep and are unaffected. */
-+static inline int ps3_sc_usleep0(uint64_t n, uint32_t r3)
++static inline int ps3_sc_usleep0(uint64_t n, uint64_t r3)
 +{
 +    return n == 141 && r3 == 0;
 +}
@@ -50,23 +51,23 @@ index 0b24fe2..2f70869 100644
  /* Cumulative us blocked inside lv2 syscall `num` since boot (0 when the
   * accumulator is off or num is not a profiled syscall). Diagnostic read. */
  extern "C" uint64_t ps3_scblock_cumulative(int num)
-@@ -3354,7 +3379,9 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+@@ -3354,7 +3380,9 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                       ps3_env_flag_on("PS3_HOSTPROF")) ? 1 : 0;
          }
          const int _gslot = s_sgp ? ps3_sc_guest_slot(num) : -1;
 -        if (s_sbp || _gslot >= 0) {
 +        /* ps3recomp-lbp-profhot: usleep(0) yield takes the untimed path (see
 +         * ps3_sc_usleep0); every other profiled syscall is timed as before. */
-+        if (!ps3_sc_usleep0(num, (uint32_t)ctx->gpr[3]) && (s_sbp || _gslot >= 0)) {
++        if (!ps3_sc_usleep0(num, ctx->gpr[3]) && (s_sbp || _gslot >= 0)) {
              uint32_t _a3=(uint32_t)ctx->gpr[3], _a4=(uint32_t)ctx->gpr[4], _a5=(uint32_t)ctx->gpr[5];
              uint64_t _a6=ctx->gpr[6];
              unsigned long long _t0 = ps3_qpc_us();
 diff --git a/tools/test_profhot.py b/tools/test_profhot.py
 new file mode 100644
-index 0000000..9114ac8
+index 0000000..fd5216a
 --- /dev/null
 +++ b/tools/test_profhot.py
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,325 @@
 +#!/usr/bin/env python3
 +"""ps3recomp-lbp-profhot synthetic checks (no game data).
 +
@@ -107,10 +108,10 @@ index 0000000..9114ac8
 +    'cache fast path missing'
 +assert 's_prof_last_ra = ra; s_prof_last_guest = guest;' in src, \
 +    'cache fill missing'
-+assert 'static inline int ps3_sc_usleep0(uint64_t n, uint32_t r3)' in src, \
++assert 'static inline int ps3_sc_usleep0(uint64_t n, uint64_t r3)' in src, \
 +    'usleep(0) helper missing'
-+assert 'if (!ps3_sc_usleep0(num, (uint32_t)ctx->gpr[3]) && (s_sbp || _gslot >= 0)) {' in src, \
-+    'usleep(0) skip not wired into the lv2_syscall timed-path condition'
++assert 'if (!ps3_sc_usleep0(num, ctx->gpr[3]) && (s_sbp || _gslot >= 0)) {' in src, \
++    'usleep(0) skip not wired into the lv2_syscall timed-path condition (64-bit r3)'
 +assert src.count('ps3_sc_account(') == 2 and \
 +    'if (_gslot >= 0) ps3_sc_account(_gslot, (uint64_t)_dt_us);' in src, \
 +    'ps3_sc_account must stay inside the timed path only (declaration + one call)'
@@ -144,7 +145,7 @@ index 0000000..9114ac8
 +registry_chunk = src[i0:i1_end]
 +
 +slot_fn = extract_fn(src, 'static inline int ps3_sc_guest_slot(uint64_t n)')
-+usleep0_fn = extract_fn(src, 'static inline int ps3_sc_usleep0(uint64_t n, uint32_t r3)')
++usleep0_fn = extract_fn(src, 'static inline int ps3_sc_usleep0(uint64_t n, uint64_t r3)')
 +
 +HARNESS = r'''
 +#include <atomic>
@@ -263,20 +264,27 @@ index 0000000..9114ac8
 +        t1.join(); t2.join();
 +        CHECK(bad.load() == 0);
 +    }
-+    /* timing: cache hit vs independent binary search (informational) */
++    /* timing: cache hit vs independent binary search, INFORMATIONAL ONLY.
++     * No wall-clock assertion here: CI/owner hosts can be heavily loaded
++     * (preempted loops) and correctness is enforced by the checks above. */
 +    {
-+        const int N = 2000000;
-+        auto t0 = std::chrono::steady_clock::now();
++        const int N = 500000, TRIALS = 3;
++        double best_cached = 1e18, best_bsearch = 1e18;
 +        uint32_t acc = 0;
-+        for (int n = 0; n < N; n++) acc += ppu_prof_resolve_host(hot);
-+        auto t1 = std::chrono::steady_clock::now();
-+        for (int n = 0; n < N; n++) acc += ref_resolve(hot);
-+        auto t2 = std::chrono::steady_clock::now();
-+        double ns_cached = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;
-+        double ns_bsearch = std::chrono::duration<double, std::nano>(t2 - t1).count() / N;
-+        printf("  resolve: cached %.2f ns/call, binary search %.2f ns/call (acc=%u)\n",
-+               ns_cached, ns_bsearch, acc);
-+        CHECK(ns_cached < 50.0);   /* sanity, not a perf gate */
++        for (int t = 0; t < TRIALS; t++) {
++            auto t0 = std::chrono::steady_clock::now();
++            for (int n = 0; n < N; n++) acc += ppu_prof_resolve_host(hot);
++            auto t1 = std::chrono::steady_clock::now();
++            for (int n = 0; n < N; n++) acc += ref_resolve(hot);
++            auto t2 = std::chrono::steady_clock::now();
++            double c = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;
++            double b = std::chrono::duration<double, std::nano>(t2 - t1).count() / N;
++            if (c < best_cached) best_cached = c;
++            if (b < best_bsearch) best_bsearch = b;
++        }
++        printf("  resolve (best of %d, informational): cached %.2f ns/call,"
++               " binary search %.2f ns/call (acc=%u)\n",
++               TRIALS, best_cached, best_bsearch, acc);
 +    }
 +    if (g_fail) { fprintf(stderr, "FAIL: %d cache check(s)\n", g_fail); return 1; }
 +    puts("  cache: registry/direct/inside/between/NULL/random/2-thread equivalence OK");
@@ -294,7 +302,7 @@ index 0000000..9114ac8
 +#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
 +
 +/* the production timed-path predicate of lv2_syscall (profhot version) */
-+static int timed_path_taken(int s_sbp, int s_sgp, uint64_t num, uint32_t r3)
++static int timed_path_taken(int s_sbp, int s_sgp, uint64_t num, uint64_t r3)
 +{
 +    const int gslot = s_sgp ? ps3_sc_guest_slot(num) : -1;
 +    return !ps3_sc_usleep0(num, r3) && (s_sbp || gslot >= 0);
@@ -314,6 +322,9 @@ index 0000000..9114ac8
 +    CHECK(ps3_sc_usleep0(141, 1) == 0);
 +    CHECK(ps3_sc_usleep0(141, 300) == 0);
 +    CHECK(ps3_sc_usleep0(141, 0xFFFFFFFFu) == 0);
++    /* 64-bit r3: high half set must NOT be treated as usleep(0) (the handler
++     * reads the full 64-bit argument via LV2_ARG_U64) */
++    CHECK(ps3_sc_usleep0(141, 0x100000000ULL) == 0);
 +    CHECK(ps3_sc_usleep0(92, 0) == 0);
 +    CHECK(ps3_sc_usleep0(0, 0) == 0);
 +
