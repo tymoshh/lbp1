@@ -435,7 +435,7 @@ index f60706d..f0c7c5b 100644
      /* Mark tag as in-progress */
      mfc->tag_completed &= ~(1u << tag);
 diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
-index 1e6cb34..e6c0605 100644
+index 1e6cb34..b36c477 100644
 --- a/runtime/spu/spu_fmod_lift.c
 +++ b/runtime/spu/spu_fmod_lift.c
 @@ -132,6 +132,14 @@ typedef struct {
@@ -453,7 +453,7 @@ index 1e6cb34..e6c0605 100644
  } fmod_plugin;
  
  typedef struct {
-@@ -409,6 +417,74 @@ uint64_t spu_fmod_signature_fp(const uint8_t* code, uint32_t code_size)
+@@ -409,6 +417,85 @@ uint64_t spu_fmod_signature_fp(const uint8_t* code, uint32_t code_size)
      return h;
  }
  
@@ -481,6 +481,17 @@ index 1e6cb34..e6c0605 100644
 +        h *= 1099511628211ULL;
 +    }
 +    return h;
++}
++
++/* Exposed for host tests (no behavior change): the shared window/finish
++ * pieces and a read-only prefix-state probe. */
++uint64_t spu_fmod_signature_window(const uint8_t* code)
++{
++    return fmod_fnv_sig_window(code);
++}
++uint64_t spu_fmod_signature_finish(uint64_t h, uint32_t code_size)
++{
++    return fmod_fnv_sig_finish(h, code_size);
 +}
 +
 +/* Fast reject: with a recorded prefix, a differing prefix cannot match the
@@ -528,7 +539,22 @@ index 1e6cb34..e6c0605 100644
  static uint64_t fmod_bytes_hash(const uint8_t* p, uint32_t n)
  {
      uint64_t h = 1469598103934665603ULL;
-@@ -462,6 +538,8 @@ void spu_fmod_register_plugin(int image_id, uint32_t code_va, uint32_t code_size
+@@ -427,6 +514,14 @@ static int find_plugin_by_id(int image_id)
+     return -1;
+ }
+ 
++int spu_fmod_plugin_prefix_state(int image_id)
++{
++    for (unsigned i = 0; i < s_plugin_count; i++)
++        if (s_plugins[i].registered && s_plugins[i].image_id == image_id)
++            return __atomic_load_n(&s_plugins[i].prefix_state, __ATOMIC_ACQUIRE);
++    return -1;
++}
++
+ void spu_fmod_register_plugin(int image_id, uint32_t code_va, uint32_t code_size,
+                               uint64_t sig_fp, uint64_t gate_fp, const char* name)
+ {
+@@ -462,6 +557,8 @@ void spu_fmod_register_plugin(int image_id, uint32_t code_va, uint32_t code_size
      p->fn_begin = 0;
      p->fn_count = 0;
      p->disabled = 0;
@@ -537,18 +563,20 @@ index 1e6cb34..e6c0605 100644
      if (spu_fmod_lift_on()) g_spu_fmod_armed = 1;
      spu_lifted_bump();
  }
-@@ -614,6 +692,10 @@ static void register_instance(spu_context* ctx, int plugin_idx, uint32_t base,
+@@ -614,6 +711,12 @@ static void register_instance(spu_context* ctx, int plugin_idx, uint32_t base,
      if (!p->registered) return;
      if ((uint64_t)code_start + p->code_size > SPU_LS_SIZE) return;
      if (code_start != base + p->code_va) return;      /* internal consistency */
 +    /* Record the content prefix only after the full signature + segment gate
 +     * proof (both callers verified it), so a prefix can never come from a
-+     * merely signature-colliding block. */
-+    fmod_prefix_record((fmod_plugin*)p, ctx->ls + code_start);
++     * merely signature-colliding block. Legacy mode (knob=0) keeps the old
++     * no-prefix path. */
++    if (spu_dma_fast_enabled())
++        fmod_prefix_record((fmod_plugin*)p, ctx->ls + code_start);
      fmod_touch_ctx(ctx);
      /* A complete matching segment supersedes any partial-load accumulation
       * for it (and any tracker whose candidate range it overwrites). */
-@@ -849,7 +931,8 @@ static int fmod_find_hit(spu_context* ctx, uint32_t lsa, int readonly, fmod_hit*
+@@ -849,7 +952,8 @@ static int fmod_find_hit(spu_context* ctx, uint32_t lsa, int readonly, fmod_hit*
                  uint64_t cs64 = (uint64_t)base + p->code_va;
                  if (cs64 + p->code_size > SPU_LS_SIZE) continue;
                  uint32_t cs = (uint32_t)cs64;
@@ -558,7 +586,7 @@ index 1e6cb34..e6c0605 100644
                  if (spu_workload_fingerprint(ctx->ls + cs, p->code_size) != p->gate_fp) continue;
                  if (m_plugin >= 0 && (m_plugin != (int)pi || m_base != base)) {
                      m_plugin = -2;
-@@ -2259,7 +2342,7 @@ static void fmod_partial_try_complete(spu_context* ctx, unsigned slot)
+@@ -2259,7 +2363,7 @@ static void fmod_partial_try_complete(spu_context* ctx, unsigned slot)
      spu_fmod_partial* pt = &ctx->fmod_partial[slot];
      if (!pt->plugin || pt->plugin > (uint32_t)s_plugin_count) return;
      int pi = (int)pt->plugin - 1;
@@ -567,7 +595,7 @@ index 1e6cb34..e6c0605 100644
      if (!p->registered || !p->fn_count) { fmod_partial_clear(ctx, slot); return; }
      uint32_t code_start = pt->code_start;
      uint32_t nbits = (p->code_size + 15u) >> 4;
-@@ -2267,7 +2350,8 @@ static void fmod_partial_try_complete(spu_context* ctx, unsigned slot)
+@@ -2267,7 +2371,8 @@ static void fmod_partial_try_complete(spu_context* ctx, unsigned slot)
      for (uint32_t i = 0; i < nbits; i++)
          if (!(pt->covered[i >> 5] & (1u << (i & 31)))) return;
      if (code_start < p->code_va) { fmod_partial_clear(ctx, slot); return; }
@@ -577,7 +605,7 @@ index 1e6cb34..e6c0605 100644
          spu_workload_fingerprint(ctx->ls + code_start, p->code_size) != p->gate_fp) {
          fmod_partial_clear(ctx, slot);
          return;
-@@ -2309,14 +2393,15 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+@@ -2309,14 +2414,15 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
      /* Content-signature registration: the GET wrote the whole executable
       * segment of a known plugin at some runtime code_start (= base + code_va).
       * Require the size signature AND the full segment hash to match. */
@@ -595,7 +623,7 @@ index 1e6cb34..e6c0605 100644
          if (spu_workload_fingerprint(ctx->ls + lsa, p->code_size) != p->gate_fp) continue;
          n_match++;
          if (n_match == 1) match_p = (int)pi;
-@@ -2366,7 +2451,7 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+@@ -2366,7 +2472,7 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
       * the chunk is smaller than the whole segment. */
      int open_p = -1, open_n = 0;
      for (unsigned pi = 0; pi < s_plugin_count; pi++) {
@@ -604,7 +632,7 @@ index 1e6cb34..e6c0605 100644
          if (!p->registered || !p->fn_count) continue;
          if (size >= p->code_size) continue;              /* full GET handled above */
          if (p->code_size > (uint32_t)(SPU_FMOD_PARTIAL_BITS * 16)) continue;
-@@ -2375,7 +2460,7 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+@@ -2375,7 +2481,7 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
          if ((lsa & 15u) || (size & 15u)) continue;
          if (lsa < p->code_va) continue;
          if ((uint64_t)lsa + p->code_size > SPU_LS_SIZE) continue;
@@ -613,6 +641,24 @@ index 1e6cb34..e6c0605 100644
          open_n++;
          if (open_n == 1) open_p = (int)pi;
          else break;
+diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
+index c45d1b2..0839833 100644
+--- a/runtime/spu/spu_fmod_lift.h
++++ b/runtime/spu/spu_fmod_lift.h
+@@ -70,6 +70,13 @@ unsigned spu_fmod_verify_count(void);         /* self-checks per entry, 0 = off
+ /* FNV-1a-64 over the first min(256, code_size) bytes of code followed by the
+  * 4-byte big-endian code_size; identical to tools/lbp_fmod_bases.py. */
+ uint64_t spu_fmod_signature_fp(const uint8_t* code, uint32_t code_size);
++/* ps3recomp-lbp-dmafast test hooks: the shared FNV window/finish pieces used
++ * by fmod_sig_matches() (window = hash of the first 256 bytes; finish appends
++ * the 4-byte big-endian code_size) and a read-only plugin prefix_state probe
++ * (0 unknown, 1 recording, 2 valid; -1 plugin not registered). */
++uint64_t spu_fmod_signature_window(const uint8_t* code);
++uint64_t spu_fmod_signature_finish(uint64_t h, uint32_t code_size);
++int spu_fmod_plugin_prefix_state(int image_id);
+ 
+ /* Pure probe: lifted function for lsa through a resident instance owned by
+  * this context whose gate passes, or NULL. No ctx/counter side effects (the
 diff --git a/runtime/spu/spu_job_prof.c b/runtime/spu/spu_job_prof.c
 index 1aa29cb..e8b6562 100644
 --- a/runtime/spu/spu_job_prof.c
@@ -692,10 +738,10 @@ index 09f61d7..b3336b1 100644
   * 2 clock reads per timed op). Default OFF even with PS3_PMWAIT_PROF=1: keeps
 diff --git a/runtime/spu/tests/test_spu_dma_fast.c b/runtime/spu/tests/test_spu_dma_fast.c
 new file mode 100644
-index 0000000..2d31484
+index 0000000..91bf82e
 --- /dev/null
 +++ b/runtime/spu/tests/test_spu_dma_fast.c
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,525 @@
 +/* ps3recomp-lbp-dmafast synthetic differential fixture (no game data, no SPU
 + * image). Compiles the real spu_channels.c (includes spu_dma.h) and the real
 + * spu_fmod_lift.c / spu_coherency.c / spu_job_prof.c:
@@ -720,6 +766,7 @@ index 0000000..2d31484
 +#include <string.h>
 +#include <setjmp.h>
 +#include <time.h>
++#include <pthread.h>
 +
 +static uint8_t guest_memory[16u << 20];
 +uint8_t* vm_base = guest_memory;
@@ -976,9 +1023,33 @@ index 0000000..2d31484
 +            mfc_tag_poll(&peer, 1);
 +        }
 +    }
-+    /* Barrier commands (legacy path) still bookkeeping-compatible */
-+    mfc_issue(&ctx, 0, 0, 0, 0, 5, MFC_BARRIER_CMD);
-+    mfc_tag_poll(&ctx, 5);
++    /* Command-variant fallback coverage (must stay on the legacy path even
++     * if a future gate broadens to mfc_is_get/mfc_is_put/mfc_is_list): fence
++     * GETB/GETF/PUTB/PUTF (normal and low-EA malformed), GETL/PUTL list
++     * commands, SDCRZ valid/invalid, BARRIER/EIEIO/SYNC. All observable in
++     * LS/guest state or deterministic stderr. */
++    for (int i = 0; i < 0x300; i++) {
++        ctx.ls[0x4000 + i] = (uint8_t)(0xA0 + i);
++        ctx.ls[0x4100 + i] = (uint8_t)(0xB0 + i);
++        guest_memory[0x210000 + i] = (uint8_t)(0x40 + i);
++    }
++    mfc_issue(&ctx, 0x4200, 0, 0x210000, 64, 1, MFC_GETB_CMD); mfc_tag_poll(&ctx, 1);
++    mfc_issue(&ctx, 0x4300, 0, 0x210100, 64, 2, MFC_GETF_CMD); mfc_tag_poll(&ctx, 2);
++    mfc_issue(&ctx, 0x4100, 0, 0x220000, 64, 3, MFC_PUTB_CMD); mfc_tag_poll(&ctx, 3);
++    mfc_issue(&ctx, 0x4200, 0, 0x220100, 64, 4, MFC_PUTF_CMD); mfc_tag_poll(&ctx, 4);
++    mfc_issue(&ctx, 0x4100, 0, 0x00008000, 64, 5, MFC_PUTB_CMD); mfc_tag_poll(&ctx, 5);
++    mfc_issue(&ctx, 0x4100, 0, 0x00008000, 64, 6, MFC_PUTF_CMD); mfc_tag_poll(&ctx, 6);
++    spu_ls_write32(&ctx, 0x9000, 32u); spu_ls_write32(&ctx, 0x9004, 0x210000u);
++    spu_ls_write32(&ctx, 0x9008, 16u); spu_ls_write32(&ctx, 0x900c, 0x210100u);
++    mfc_issue(&ctx, 0x4400, 0, 0x9000, 16, 7, MFC_GETL_CMD); mfc_tag_poll(&ctx, 7);
++    spu_ls_write32(&ctx, 0x9100, 16u); spu_ls_write32(&ctx, 0x9104, 0x220200u);
++    spu_ls_write32(&ctx, 0x9108, 32u); spu_ls_write32(&ctx, 0x910c, 0x220300u);
++    mfc_issue(&ctx, 0x4100, 0, 0x9100, 16, 1, MFC_PUTL_CMD); mfc_tag_poll(&ctx, 1);
++    mfc_issue(&ctx, 0, 0, 0x230000, 256, 2, MFC_SDCRZ_CMD); mfc_tag_poll(&ctx, 2);
++    mfc_issue(&ctx, 0, 0, 0x230100, 100, 3, MFC_SDCRZ_CMD); mfc_tag_poll(&ctx, 3);
++    mfc_issue(&ctx, 0, 0, 0, 0, 4, MFC_BARRIER_CMD); mfc_tag_poll(&ctx, 4);
++    mfc_issue(&ctx, 0, 0, 0, 0, 5, MFC_EIEIO_CMD); mfc_tag_poll(&ctx, 5);
++    mfc_issue(&ctx, 0, 0, 0, 0, 6, MFC_SYNC_CMD); mfc_tag_poll(&ctx, 6);
 +    uint32_t dmask_end = dispatch_all(&ctx);
 +    uint64_t h = state_hash(&ctx, &peer);
 +    printf("diff nops=%ld hash=%016llX dmask_init=%02X dmask_mid=%02X dmask_end=%02X put_n=%llu\n",
@@ -989,29 +1060,163 @@ index 0000000..2d31484
 +
 +static int run_sig(void)
 +{
++    /* Test the real shared window/finish helpers against spu_fmod_signature_fp
++     * (no duplicated formula in this file) plus independent golden hashes for
++     * a deterministic pattern (gives the scalar reference a fixed oracle too). */
++    static const struct { uint32_t sz; uint64_t fp; } gold[] = {
++        { 1u, 0x32A486421D40D729ULL },
++        { 63u, 0x8DF8665F4764D006ULL },
++        { 255u, 0x8B17C37B7E1BD006ULL },
++        { 256u, 0x0F9D80356870180AULL },
++        { 1000u, 0xBC5E928348ACAA80ULL },
++    };
 +    uint8_t buf[1024];
 +    int fails = 0;
-+    for (int pass = 0; pass < 2; pass++) {
-+        for (uint32_t sz = 1; sz <= 1024; sz++) {
-+            if (pass == 0 && (sz > 300 && sz != 512)) continue;
-+            for (uint32_t k = 0; k < sz; k++) buf[k] = (uint8_t)(k * 73u + sz * 17u + pass);
-+            uint64_t ref = spu_fmod_signature_fp(buf, sz);
-+            uint64_t got;
-+            if (sz >= 256) {
-+                uint64_t h = 1469598103934665603ULL;
-+                for (int i = 0; i < 256; i++) { h ^= buf[i]; h *= 1099511628211ULL; }
-+                uint8_t szb[4] = { (uint8_t)(sz >> 24), (uint8_t)(sz >> 16),
-+                                   (uint8_t)(sz >> 8), (uint8_t)sz };
-+                for (int i = 0; i < 4; i++) { h ^= szb[i]; h *= 1099511628211ULL; }
-+                got = h;
-+            } else {
-+                got = ref;
-+            }
-+            if (ref != got) fails++;
-+        }
++    for (uint32_t sz = 1; sz <= 1024; sz++) {
++        for (uint32_t k = 0; k < sz; k++) buf[k] = (uint8_t)(k * 73u + sz * 17u);
++        uint64_t ref = spu_fmod_signature_fp(buf, sz);
++        uint64_t got = ref;
++        if (sz >= 256)
++            got = spu_fmod_signature_finish(spu_fmod_signature_window(buf), sz);
++        if (got != ref) fails++;
++        for (unsigned g = 0; g < sizeof gold / sizeof gold[0]; g++)
++            if (gold[g].sz == sz && gold[g].fp != ref) fails++;
 +    }
-+    printf("sig cases=1331 fails=%d\n", fails);
++    printf("sig cases=1024 gold=%u fails=%d\n",
++           (unsigned)(sizeof gold / sizeof gold[0]), fails);
 +    return fails ? 1 : 0;
++}
++
++/* Prefix fast reject must only be recorded after the full signature AND gate
++ * proof: a GET whose first 256 bytes match the signature but whose remaining
++ * segment differs fails the gate and must leave prefix_state 0 (a mutation
++ * recording from a signature-only match turns it 2). Then a valid load
++ * registers and records the prefix (fast mode; legacy knob=0 records none). */
++static int run_prefixgate(void)
++{
++    static spu_context ctx;
++    enum { SZ = 0x800, EA = 0x900000, LSA = 0x10000 };
++    init_all();
++    spu_context_init(&ctx, 0);
++    ctx.image_id = 4;
++    uint8_t code[SZ];
++    for (uint32_t k = 0; k < SZ; k++) code[k] = (uint8_t)(k * 29u + 11u);
++    memcpy(guest_memory + EA, code, SZ);
++    uint64_t sig = spu_fmod_signature_fp(code, SZ);
++    uint64_t gate = spu_workload_fingerprint(code, SZ);
++    spu_fmod_register_plugin(73, 0x80, SZ, sig, gate, "pgate");
++    spu_fmod_begin_register(73);
++    spu_fmod_register_function(0x80, dummy_fn);
++    guest_memory[EA + 300] ^= 0x55;          /* sig unchanged, gate mismatch */
++    mfc_issue(&ctx, LSA, 0, EA, SZ, 1, MFC_GET_CMD);
++    mfc_tag_poll(&ctx, 1);
++    int bad_state = spu_fmod_plugin_prefix_state(73);
++    spu_fmod_fn fn = 0;
++    int bad_disp = spu_fmod_dispatch(&ctx, LSA, &fn);
++    guest_memory[EA + 300] ^= 0x55;
++    mfc_issue(&ctx, LSA, 0, EA, SZ, 2, MFC_GET_CMD);
++    mfc_tag_poll(&ctx, 2);
++    int good_state = spu_fmod_plugin_prefix_state(73);
++    fn = 0;
++    int good_disp = spu_fmod_dispatch(&ctx, LSA, &fn);
++    printf("prefixgate bad_state=%d bad_disp=%d good_state=%d good_disp=%d\n",
++           bad_state, bad_disp, good_state, good_disp);
++    return 0;
++}
++
++/* PM-selected TLS mirror (g_spu_pmw_active / spu_pmwait_selected_fast) must
++ * match spu_pmwait_selected() at every transition and on fresh threads, with
++ * PS3_PMWAIT_PROF on and off. Runs main-thread transitions and 4 threads with
++ * one thread active while the others verify their own mirror stays 0. */
++#define PMM_NTH 4
++static int g_pmm_fail;
++static pthread_barrier_t g_pmm_bar;
++static void pmm_expect(int want, const char* where)
++{
++    int sel = spu_pmwait_selected() ? 1 : 0;
++    int fast = spu_pmwait_selected_fast() ? 1 : 0;
++    int act = __atomic_load_n(&g_spu_pmw_active, __ATOMIC_RELAXED) ? 1 : 0;
++    if (sel != want || fast != want || act != want) {
++        __atomic_add_fetch(&g_pmm_fail, 1, __ATOMIC_RELAXED);
++        fprintf(stderr, "PMM FAIL %s: want=%d sel=%d fast=%d act=%d\n",
++                where, want, sel, fast, act);
++    }
++}
++static void* pmm_thread(void* arg)
++{
++    int idx = (int)(intptr_t)arg;
++    int on = spu_pmwait_enabled();
++    pmm_expect(0, "thread-initial");
++    if (idx == 0) {
++        if (on) spu_pmwait_dispatch_enter();
++        pmm_expect(on ? 1 : 0, "thread0-enter");
++    } else {
++        pmm_expect(0, "threadN-idle");
++    }
++    pthread_barrier_wait(&g_pmm_bar);
++    pmm_expect((idx == 0 && on) ? 1 : 0, "thread-cross");
++    if (idx == 0 && on) spu_pmwait_dispatch_exit();
++    pmm_expect(0, "thread0-exit");
++    pthread_barrier_wait(&g_pmm_bar);
++    if (on) {
++        spu_pmwait_dispatch_enter();
++        pmm_expect(1, "thread-own-enter");
++        spu_pmwait_run_enter(1);
++        pmm_expect(1, "thread-own-run-enter");
++        spu_pmwait_run_exit();
++        pmm_expect(1, "thread-own-run-exit");
++        spu_pmwait_dispatch_exit();
++    } else {
++        spu_pmwait_dispatch_enter();
++        spu_pmwait_run_enter(1);
++        spu_pmwait_run_exit();
++        spu_pmwait_dispatch_exit();
++    }
++    pmm_expect(0, "thread-own-exit");
++    return NULL;
++}
++static int run_pmmirror(void)
++{
++    int on = spu_pmwait_enabled();
++    g_pmm_fail = 0;
++    pmm_expect(0, "start");
++    spu_pmwait_dispatch_enter();
++    pmm_expect(on ? 1 : 0, "dispatch-enter");
++    spu_pmwait_run_enter(1);
++    pmm_expect(on ? 1 : 0, "run1-enter-nested");
++    spu_pmwait_run_exit();
++    pmm_expect(on ? 1 : 0, "run1-exit-nested");
++    spu_pmwait_dispatch_exit();
++    pmm_expect(0, "dispatch-exit");
++    spu_pmwait_run_enter(1);
++    pmm_expect(on ? 1 : 0, "run1-enter");
++    spu_pmwait_run_enter(0);
++    pmm_expect(on ? 1 : 0, "run0-enter-nested");
++    spu_pmwait_run_exit();
++    pmm_expect(on ? 1 : 0, "run0-exit-nested");
++    spu_pmwait_run_exit();
++    pmm_expect(0, "run1-exit");
++    spu_pmwait_run_enter(0);
++    pmm_expect(0, "run0-enter");
++    spu_pmwait_run_exit();
++    pmm_expect(0, "run0-exit");
++    spu_pmwait_dispatch_enter();
++    pmm_expect(on ? 1 : 0, "dispatch2-enter");
++    spu_pmwait_run_enter(0);
++    pmm_expect(on ? 1 : 0, "run0-under-dispatch");
++    spu_pmwait_run_exit();
++    pmm_expect(on ? 1 : 0, "run0-under-dispatch-exit");
++    spu_pmwait_dispatch_exit();
++    pmm_expect(0, "dispatch2-exit");
++
++    pthread_t th[PMM_NTH];
++    pthread_barrier_init(&g_pmm_bar, NULL, PMM_NTH);
++    for (int i = 0; i < PMM_NTH; i++)
++        pthread_create(&th[i], NULL, pmm_thread, (void*)(intptr_t)i);
++    for (int i = 0; i < PMM_NTH; i++) pthread_join(th[i], NULL);
++    pthread_barrier_destroy(&g_pmm_bar);
++    printf("pmmirror on=%d fails=%d\n", on, g_pmm_fail);
++    return g_pmm_fail ? 1 : 0;
 +}
 +
 +static uint64_t now_ns(void)
@@ -1056,16 +1261,18 @@ index 0000000..2d31484
 +    const char* mode = argc > 1 ? argv[1] : "diff";
 +    if (!strcmp(mode, "diff")) return run_diff(argc > 2 ? atol(argv[2]) : 4000);
 +    if (!strcmp(mode, "sig")) return run_sig();
++    if (!strcmp(mode, "prefixgate")) return run_prefixgate();
++    if (!strcmp(mode, "pmmirror")) return run_pmmirror();
 +    if (!strcmp(mode, "bench")) return run_bench(argc > 2 ? atol(argv[2]) : 20000);
 +    fprintf(stderr, "unknown mode %s\n", mode);
 +    return 2;
 +}
 diff --git a/tools/test_spu_dma_fast.py b/tools/test_spu_dma_fast.py
 new file mode 100644
-index 0000000..1da4695
+index 0000000..d051917
 --- /dev/null
 +++ b/tools/test_spu_dma_fast.py
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,228 @@
 +#!/usr/bin/env python3
 +"""ps3recomp-lbp-dmafast host checks (no game data, no SPU image).
 +
@@ -1078,14 +1285,24 @@ index 0000000..1da4695
 +           registration, GET/PUT 4 B..16 KiB, malformed fallback, POISON-DMA,
 +           peer/self reserved-line coherent PUTs, GETLLAR, tag updates,
 +           WWS LS-0xC00 fallback, image-22 flag, plugin invalidation+reload,
-+           dispatch masks). Runs with PS3_SPU_DMA_FAST unset, =1 and =0 and
++           dispatch masks, and legacy-path command variants: GETB/GETF/
++           PUTB/PUTF (normal + low-EA malformed), GETL/PUTL, SDCRZ valid/
++           invalid, BARRIER/EIEIO/SYNC). Runs with PS3_SPU_DMA_FAST unset, =1 and =0 and
 +           requires identical stdout + stderr (ctx pointer normalized, since
 +           a separate process has a different ASLR base): bit-exact old path
 +           differential. Also repeats under PS3_HOSTPROF/PS3_PMWAIT_PROF hooks
 +           and with PS3_FMOD_LIFT=0;
-+  * bench: 2 KiB GET/PUT and 16 B GET; asserts the fast path is faster (the
-+           registered-plugin 2 KiB GET removes the per-GET plugin signature
-+           hashes and the DMA env-check maze).
++  * prefixgate: a signature-matching/gate-mismatching GET leaves the plugin
++           prefix unrecorded (0); a valid load records it (2 in fast mode, 0
++           in legacy knob=0 mode) and dispatches.
++  * pmmirror: g_spu_pmw_active / spu_pmwait_selected_fast() ==
++           spu_pmwait_selected() across dispatch/run transitions, nesting,
++           knob off/on and 4 fresh threads (one active, others must see 0).
++  * source guards: reserved-span PUT copy under lock-line lock, unreserved
++           re-check notify under lock, prefix record only in register_instance,
++           exact plain GET/PUT fast-path opcode gate.
++  * bench: 2 KiB GET/PUT and 16 B GET, timing reported only (informational,
++           no wall-clock pass/fail assertion).
 +"""
 +import os
 +import re
@@ -1153,7 +1370,70 @@ index 0000000..1da4695
 +    r = subprocess.run([str(binp), 'sig'], capture_output=True, text=True,
 +                       timeout=30, env=clean_env())
 +    assert r.returncode == 0 and 'fails=0' in r.stdout, (r.returncode, r.stdout, r.stderr)
-+    print('sig shared-window signature derivation: PASS')
++    print('sig shared-window signature derivation + golden hashes: PASS')
++
++    # ---- commit-time source guards -----------------------------------------
++    # 1. Reserved-span PUT copy MUST stay under the lock-line lock (and the
++    #    unreserved re-check loop's notify under it), matching legacy.
++    dma_h = (SPU / 'spu_dma.h').read_text()
++    m = re.search(
++        r'int span_reserved = spu_coh_range_reserved\(a0, a1\);\s*'
++        r'if \(span_reserved\) \{(.*?)\n        \} else \{(.*?)\n        \}',
++        dma_h, re.S)
++    assert m, 'fast PUT reserved-span structure not found in spu_dma.h'
++    def ordered(text, needles, where):
++        pos = -1
++        for nd in needles:
++            p = text.find(nd, pos + 1)
++            assert p >= 0, ('missing/out-of-order %r in %s' % (nd, where), text)
++            pos = p
++    ordered(m.group(1),
++            ['spu_lockline_lock();', 'spu_dma_copy(ea_ptr, ls_ptr, size);',
++             'spu_coh_notify_write_except(a, spu);', 'spu_lockline_unlock();'],
++            'reserved-span PUT')
++    ordered(m.group(2),
++            ['spu_dma_copy(ea_ptr, ls_ptr, size);',
++             'if (spu_coh_line_reserved(a)) {', 'spu_lockline_lock();',
++             'spu_coh_notify_write_except(a, spu);', 'spu_lockline_unlock();'],
++            'unreserved PUT re-check')
++    # 2. Prefix recording exists only inside register_instance (after the
++    #    callers' signature + full-segment gate proofs), never in fmod_sig_matches.
++    lift = (SPU / 'spu_fmod_lift.c').read_text()
++    assert lift.count('fmod_prefix_record(') == 2, (
++        'fmod_prefix_record must be definition + one register_instance call')
++    msig = re.search(r'static int fmod_sig_matches\(.*?\n\}', lift, re.S)
++    assert msig and 'fmod_prefix_record' not in msig.group(0), (
++        'fmod_sig_matches records the prefix before the gate proof')
++    mreg = re.search(r'static void register_instance\(.*?\n\}', lift, re.S)
++    assert mreg and 'fmod_prefix_record(' in mreg.group(0), (
++        'register_instance does not record the prefix after the gate proof')
++    # 3. Fast path only accepts the exact plain GET/PUT opcodes.
++    msub = re.search(r'static inline int mfc_submit\(.*?\n\}', dma_h, re.S)
++    assert msub and 'cmd == MFC_GET_CMD || cmd == MFC_PUT_CMD' in msub.group(0), (
++        'fast submit gate must require exact plain GET/PUT commands')
++    print('source guards (lock span / prefix record / exact opcode gate): PASS')
++
++    # ---- prefix gate-before-record behavioral differential ------------------
++    for extra, expect in (
++        ({'PS3_FMOD_LIFT': '1', 'PS3_SPU_DMA_FAST': '1'},
++         'prefixgate bad_state=0 bad_disp=0 good_state=2 good_disp=1'),
++        ({'PS3_FMOD_LIFT': '1'},
++         'prefixgate bad_state=0 bad_disp=0 good_state=2 good_disp=1'),
++        ({'PS3_FMOD_LIFT': '1', 'PS3_SPU_DMA_FAST': '0'},
++         'prefixgate bad_state=0 bad_disp=0 good_state=0 good_disp=1'),
++    ):
++        r = subprocess.run([str(binp), 'prefixgate'], capture_output=True,
++                           text=True, timeout=30, env=clean_env(extra))
++        assert r.returncode == 0 and expect in r.stdout, (extra, r.returncode, r.stdout, r.stderr)
++    print('prefix recorded only after signature+gate (fast=1 state=2, legacy=0 state=0): PASS')
++
++    # ---- PM-selected TLS mirror transitions / fresh threads -----------------
++    for extra, want in (({'PS3_PMWAIT_PROF': '1'}, 'pmmirror on=1 fails=0'),
++                        ({}, 'pmmirror on=0 fails=0')):
++        r = subprocess.run([str(binp), 'pmmirror'], capture_output=True,
++                           text=True, timeout=30, env=clean_env(extra))
++        assert r.returncode == 0 and want in r.stdout, (extra, r.returncode, r.stdout, r.stderr)
++    print('PM TLS mirror transitions + 4-thread isolation (knob on/off): PASS')
 +
 +    # ---- diff --------------------------------------------------------------
 +    def run_diff(extra, n=3000):
@@ -1212,8 +1492,12 @@ index 0000000..1da4695
 +          (fm['get2k'], fm['put2k'], fm['get16']))
 +    print('bench slow ns/dma: get2k=%.1f put2k=%.1f get16=%.1f' %
 +          (sm['get2k'], sm['put2k'], sm['get16']))
-+    assert fm['get2k'] < sm['get2k'] * 0.5, (fm, sm)
-+    assert fm['put2k'] < sm['put2k'] * 0.9, (fm, sm)
-+    assert fm['get16'] < sm['get16'], (fm, sm)
-+    print('bench fast-vs-legacy: PASS')
++    print('bench ratios (fast/slow): get2k=%.3f put2k=%.3f get16=%.3f' %
++          (fm['get2k'] / sm['get2k'], fm['put2k'] / sm['put2k'],
++           fm['get16'] / sm['get16']))
++    # Timing is informational only (no wall-clock pass/fail assertion: loaded
++    # or 4-core CI hosts can swing single-run ratios).
++    for v in (*fm.values(), *sm.values()):
++        assert v > 0.0 and v < 1e9, (fm, sm)
++    print('bench timing reported (informational; no assertion): DONE')
 +    print('test_spu_dma_fast: ALL PASS')
