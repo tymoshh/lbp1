@@ -327,6 +327,17 @@ patchstack_verify_sentinels() {
              "sleep_precise_posix:runtime/syscalls/sys_timer.c" \
              "o1000p99:runtime/syscalls/sys_timer.c" \
              "SPU_FMOD_PARTIAL_MAX:runtime/spu/spu_context.h" \
+             "spu_fmod_mixer_exit_note:runtime/spu/spu_channels.c" \
+             "word=0x%08X lr/r0=0x%05X:runtime/spu/spu_channels.c" \
+             "PS3_FMOD_LIFT_REVERIFY:runtime/spu/spu_fmod_lift.c" \
+             "g_spu_claimed_reverify:runtime/spu/spu_fmod_lift.c" \
+             "g_spu_interp_fence_hi:runtime/spu/spu_interp.c" \
+             "g_spu_interp_fenced:runtime/spu/spu_interp.h" \
+             "spu_fmod_lift_disable_all:runtime/spu/spu_fmod_lift.h" \
+             "[LWM-STUCK]:runtime/ppu/ppu_sysprx.cpp" \
+             "int secs = 12;:runtime/ppu/tests/boot_main.cpp" \
+             "spu_fmod_mixer_dead_pc:runtime/ppu/tests/boot_main.cpp" \
+             "taskset task ended (persistent SPU:runtime/spu/spu_workload.c" \
              "fmod_partial_reset_range:runtime/spu/spu_fmod_lift.c" \
              "fmod_partial_try_complete:runtime/spu/spu_fmod_lift.c" \
              "fmod_invalidate_instances:runtime/spu/spu_fmod_lift.c" \
