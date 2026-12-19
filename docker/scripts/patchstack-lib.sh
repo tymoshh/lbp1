@@ -347,7 +347,7 @@ patchstack_verify_sentinels() {
              "PS3RECOMP_VK_TEST_OBJ_LIMIT:libs/video/rsx_vulkan_backend.c" \
              "vk_snap_evict_pooled_views:libs/video/rsx_vulkan_backend.c" \
              "umamode=%d:libs/video/rsx_vulkan_backend.c" \
-             "objfail=%llu:libs/video/rsx_vulkan_backend.c"; do
+             "objfail=%llu:libs/video/rsx_vulkan_backend.c" \
              "PS3_VBLANK_BEAT:runtime/ppu/tests/boot_main.cpp" \
              "vblank_beater:runtime/ppu/tests/boot_main.cpp" \
              "vblank_beat_wait:runtime/ppu/tests/boot_main.cpp" \
