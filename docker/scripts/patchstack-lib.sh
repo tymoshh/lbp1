@@ -133,6 +133,7 @@ patchstack_verify_sentinels() {
            tools/test_frametime.py \
            tools/test_usleep_precise.py \
            tests/test_usleep_precise.c \
+           tools/test_audio_guest_miss.py \
            tools/test_vblank_beat.py \
            tools/test_profhot.py \
            runtime/spu/spu_pm_native.c \
@@ -412,6 +413,25 @@ patchstack_verify_sentinels() {
              "spu_pm_lookup_helper:runtime/spu/spu_pm_native.c" \
              "spu_pm_native_test_disable:runtime/spu/spu_pm_native.c" \
              "spu_fmod_ls_dirty(ctx, 0, SPU_LS_SIZE):runtime/spu/spu_pm_native.c" \
+             "PS3_PM_NATIVE_SKIP:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_shadow_suppress:runtime/spu/spu_pm_native.h" \
+             "spu_pm_native_shadow_suppress:runtime/spu/spu_pm_native.c" \
+             "spu_pm_native_shadow_suppress:runtime/spu/spu_channels.c" \
+             "spu_pm_native_shadow_suppress:runtime/spu/spu_drain.c" \
+             "e->entry == pc:runtime/spu/spu_pm_native.c" \
+             "spu_pm_find_verify(verify_fn, ctx):runtime/spu/spu_pm_native.c" \
+             "syn_lifted2:runtime/spu/tests/test_spu_pm_native.c" \
+             "test_spu_spuchan.c:tools/test_spuchan.py" \
+             "__builtin_expect(g_spu_pm_native_on, 0):runtime/spu/spu_drain.c" \
+             "__builtin_expect(g_spu_pm_native_on, 0):runtime/spu/spu_channels.c" \
+             "extern int g_spu_pm_native_on:runtime/spu/spu_pm_native.h" \
+             "same_pc:runtime/spu/spu_pm_native.c" \
+             "return s_vblank_count;:libs/video/cellGcmSys.c" \
+             "hp_guest_zero:libs/audio/cellAudio.c" \
+             "slot_hash:libs/audio/cellAudio.c" \
+             "guest_zero:runtime/diag/hostprof.h" \
+             "guest_zero/s=:runtime/ppu/tests/boot_main.cpp" \
+             "guest_stale/s=:runtime/ppu/tests/boot_main.cpp" \
              "test_rsx_engine_opt.c:tools/test_rsx_engine_opt.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then

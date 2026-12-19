@@ -1,0 +1,469 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index 22dfe02..adf52b6 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -128,6 +128,7 @@ typedef struct {
+     /* For address reporting to guest */
+     u64                  port_addr;      /* guest-visible buffer address */
+     u64                  read_idx_addr;  /* guest-visible read index address */
++    u32                  slot_hash[CELL_AUDIO_BLOCK_32]; /* hostprof: last hash per ring slot */
+ } AudioPortSlot;
+ 
+ static int            s_audio_initialized = 0;
+@@ -156,6 +157,17 @@ static unsigned long long g_audio_dropped;   /* frames the device had no room fo
+ static uint64_t hp_mix_blocks, hp_prod_samples, hp_cons_samples;
+ static uint64_t hp_fill_min = ~0ull, hp_fill_max;
+ static uint64_t hp_underruns, hp_overruns;
++/* Guest-producer health: a running port's ring slot read as all-zero (the
++ * guest did not write it since the last clear -> silence played) or carrying
++ * bytes identical to the previous read of that slot. Interpret both together
++ * with the block rate: guest_zero is a proxy for guest-producer misses (it
++ * cannot tell a missed write from a deliberately-silent block), while
++ * guest_stale only means the guest wrote identical non-zero bytes again into
++ * the same ring slot -- that includes legitimate constant/looped blocks, not
++ * only a miss. Host `underruns` only says the WASAPI buffer was empty; these
++ * say the GUEST mixer did not keep up its real-time block deadline.
++ * Diagnostic only (PS3_HOSTPROF=1). */
++static uint64_t hp_guest_zero, hp_guest_stale;
+ 
+ static void hp_fill_add(uint64_t v)
+ {
+@@ -493,6 +505,34 @@ static void audio_mix_one_block(void)
+         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
+         float* src = port->buffer + block_offset;
+ 
++        /* Guest-producer health (PS3_HOSTPROF only, negligible cost): is this
++         * slot fresh? The mixer clears a slot after consuming it, so an
++         * all-zero slot means the guest did not write it in time (silence
++         * played); a hash equal to the previous read of this slot means the
++         * guest wrote identical non-zero bytes again (a stale repeat, but also
++         * legitimate constant/looped content -- not necessarily a miss; read
++         * with guest_zero and the block rate). 256 frames x 2ch = 512 words
++         * (8ch = 2048) at ~187 blocks/s per port, run only while hostprof is
++         * on. */
++        if (hostprof_enabled()) {
++            u32 h = 2166136261u;
++            int allz = 1;
++            const u32 words = CELL_AUDIO_BLOCK_SAMPLES * nch;
++            for (u32 i = 0; i < words; i++) {
++                u32 v;
++                memcpy(&v, (const u8*)src + (size_t)i * 4u, 4);
++                if (v) allz = 0;
++                h ^= v; h *= 16777619u;
++            }
++            if (allz)
++                __atomic_fetch_add(&hp_guest_zero, 1ull, __ATOMIC_RELAXED);
++            else if (block_idx < CELL_AUDIO_BLOCK_32 &&
++                     port->slot_hash[block_idx] == h)
++                __atomic_fetch_add(&hp_guest_stale, 1ull, __ATOMIC_RELAXED);
++            if (block_idx < CELL_AUDIO_BLOCK_32)
++                port->slot_hash[block_idx] = h;
++        }
++
+         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
+          * vs which block the read cursor is on -- distinguishes "writer never
+          * writes" from "writer and reader cycle out of phase". */
+@@ -857,6 +897,7 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
+     port->param.nBlock   = nblk;
+     port->read_index  = 0;
+     port->write_index = 0;
++    memset(port->slot_hash, 0, sizeof port->slot_hash);
+ 
+     /* Allocate the audio buffer in GUEST memory so portAddr/readIndexAddr are
+      * real guest addresses (the game's mixer -- FMOD here -- writes PCM there
+@@ -1187,6 +1228,8 @@ int cellAudio_hostprof_read(hostprof_audio_snap* out)
+     out->fill_max     = __atomic_exchange_n(&hp_fill_max, 0ull, __ATOMIC_RELAXED);
+     out->underruns    = __atomic_load_n(&hp_underruns, __ATOMIC_RELAXED);
+     out->overruns     = __atomic_load_n(&hp_overruns, __ATOMIC_RELAXED);
++    out->guest_zero   = __atomic_load_n(&hp_guest_zero, __ATOMIC_RELAXED);
++    out->guest_stale  = __atomic_load_n(&hp_guest_stale, __ATOMIC_RELAXED);
+     return 1;
+ }
+ 
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 1720df8..87c8c32 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -3573,12 +3573,18 @@ s32 cellGcmUnreserveIoMapSize(u32 size)
+     return CELL_OK;
+ }
+ 
+-/* Return incrementing VBlank counter */
++/* Return current VBlank counter (read-only, like the hardware counter) */
+ u32 cellGcmGetVBlankCount(void)
+ {
+-    /* Approximate: increment each time queried (games use this for timing) */
++    /* Read-only: the count is advanced once per vblank beat (cellGcmTickVBlank
++     * / cellGcm_request_tick), exactly like hardware, and polling it must not
++     * mutate it. The old `return s_vblank_count++;` advanced the counter on
++     * every query, so a title that timed itself off this call got a lockstep
++     * clock of one tick per poll (slow motion at a low poll rate) and the
++     * guest vblank handler received a count that drifted with the number of
++     * queries. */
+     if (pace_stats_enabled()) pace_stats_add(PACE_VBLANKCOUNT_POLLS, 1);
+-    return s_vblank_count++;
++    return s_vblank_count;
+ }
+ 
+ /* Return tile info for a given index */
+diff --git a/runtime/diag/hostprof.h b/runtime/diag/hostprof.h
+index d8cfa65..47398d7 100644
+--- a/runtime/diag/hostprof.h
++++ b/runtime/diag/hostprof.h
+@@ -225,6 +225,8 @@ typedef struct hostprof_audio_snap {
+     uint64_t fill_max;        /* device queued frames, window max */
+     uint64_t underruns;       /* cumulative: mixer woke with the device buffer empty */
+     uint64_t overruns;        /* cumulative frames dropped (host buffer full) */
++    uint64_t guest_zero;      /* cumulative: active port slots read as all-zero (producer missed / silent block) */
++    uint64_t guest_stale;     /* cumulative: active port slots identical to the previous read */
+ } hostprof_audio_snap;
+ 
+ /* Implemented in libs/audio/cellAudio.c. Returns 1 when audio was initialised
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 1469ff7..1c26acb 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -1567,6 +1567,8 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       const uint64_t dmix  = au.mix_blocks - hp_aprev.mix_blocks;
+                       const uint64_t dund  = au.underruns - hp_aprev.underruns;
+                       const uint64_t dov   = au.overruns - hp_aprev.overruns;
++                      const uint64_t dgz   = au.guest_zero - hp_aprev.guest_zero;
++                      const uint64_t dgs   = au.guest_stale - hp_aprev.guest_stale;
+                       char fmin[32], fmax[32];
+                       if (au.fill_min == ~0ull) snprintf(fmin, sizeof fmin, "-");
+                       else snprintf(fmin, sizeof fmin, "%llu", (unsigned long long)au.fill_min);
+@@ -1574,10 +1576,12 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       fprintf(stderr,
+                               "[AUDIO] t=%.0fs mix_blocks/s=%.1f prod_frames/s=%.0f"
+                               " cons_frames/s=%.0f ring_fill_min=%s ring_fill_max=%s"
+-                              " underruns/s=%.1f overruns_frames/s=%.0f\n",
++                              " underruns/s=%.1f overruns_frames/s=%.0f"
++                              " guest_zero/s=%.1f guest_stale/s=%.1f\n",
+                               t_sec, (double)dmix / win_s, (double)dprod / win_s,
+                               (double)dcons / win_s, fmin, fmax,
+-                              (double)dund / win_s, (double)dov / win_s);
++                              (double)dund / win_s, (double)dov / win_s,
++                              (double)dgz / win_s, (double)dgs / win_s);
+                       hp_aprev = au;
+                   }
+                   struct HpIRow { int img; uint32_t pc; uint64_t de, ds; };
+diff --git a/tools/test_audio_guest_miss.py b/tools/test_audio_guest_miss.py
+new file mode 100644
+index 0000000..1e40d8e
+--- /dev/null
++++ b/tools/test_audio_guest_miss.py
+@@ -0,0 +1,314 @@
++#!/usr/bin/env python3
++"""Synthetic checks for ps3recomp-lbp-gcmclock audio guest-miss counters (no game data).
++
++Compiles the real libs/audio/cellAudio.c with a fake producer and a fake
++hostprof_enabled() switch (plus a minimal SDL2 shim so no SDL2 dev package or
++device is needed):
++  * fresh non-zero block -> neither guest_zero nor guest_stale;
++  * silent/never-written slot (the mixer clears a slot after consuming it) ->
++    guest_zero;
++  * same block bytes read again from the same ring slot -> guest_stale;
++  * mixed zero + stale round;
++  * PortOpen resets slot_hash (no false stale after reopen);
++  * hostprof OFF: no counter update and read returns 0;
++  * hostprof fields are read from runtime/diag/hostprof.h and the [AUDIO]
++    line in boot_main.cpp prints guest_zero/s= and guest_stale/s=;
++  * source guards for the PS3_HOSTPROF gate, slot_hash reset and atomic adds;
++  * overhead measurement (informational timing printed; generous sanity bound
++    only) for 2ch and 8ch active ports.
++"""
++import os
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic cellAudio fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++audio_src = (ROOT / 'libs/audio/cellAudio.c').read_text(encoding='utf-8')
++hp_h = (ROOT / 'runtime/diag/hostprof.h').read_text(encoding='utf-8')
++boot_src = (ROOT / 'runtime/ppu/tests/boot_main.cpp').read_text(encoding='utf-8')
++
++# ---- source guards ---------------------------------------------------------
++assert 'u32                  slot_hash[CELL_AUDIO_BLOCK_32]' in audio_src, \
++    'per-slot hash storage missing from AudioPortSlot'
++assert 'static uint64_t hp_guest_zero, hp_guest_stale;' in audio_src, \
++    'guest miss counters missing'
++assert 'if (hostprof_enabled()) {\n            u32 h = 2166136261u;' in audio_src, \
++    'slot hash loop not behind hostprof_enabled()'
++assert 'if (allz)\n                __atomic_fetch_add(&hp_guest_zero' in audio_src, \
++    'guest_zero increment missing/misgated'
++assert 'port->slot_hash[block_idx] == h)' in audio_src, \
++    'stale compare missing'
++assert 'memset(port->slot_hash, 0, sizeof port->slot_hash);' in audio_src, \
++    'slot_hash not reset on PortOpen'
++assert 'out->guest_zero   = __atomic_load_n(&hp_guest_zero' in audio_src, \
++    'guest_zero not exported'
++assert 'out->guest_stale  = __atomic_load_n(&hp_guest_stale' in audio_src, \
++    'guest_stale not exported'
++assert 'uint64_t guest_zero;' in hp_h and 'uint64_t guest_stale;' in hp_h, \
++    'hostprof_audio_snap fields missing'
++assert 'guest_zero/s=%.1f guest_stale/s=%.1f' in boot_src, \
++    '[AUDIO] line does not print the new counters'
++assert 'const uint64_t dgz   = au.guest_zero - hp_aprev.guest_zero;' in boot_src, \
++    '[AUDIO] window delta for guest_zero missing'
++assert 'const uint64_t dgs   = au.guest_stale - hp_aprev.guest_stale;' in boot_src, \
++    '[AUDIO] window delta for guest_stale missing'
++
++FIXTURE = r'''
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <time.h>
++
++static int g_test_hp = 1;
++#include "libs/audio/cellAudio.c"
++
++int hostprof_enabled(void) { return g_test_hp; }
++
++/* stubs for the memory inline hooks (same set as libs/audio/tests/test_audio_ring.c) */
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++
++static int fails;
++#define CHECK(c) do { if (!(c)) { \
++    fprintf(stderr, "FAIL: %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
++
++static void write_block_be(AudioPortSlot* port, unsigned block, uint32_t seed)
++{
++    const u32 nch = (u32)port->param.nChannel;
++    float* p = port->buffer + block * CELL_AUDIO_BLOCK_SAMPLES * nch;
++    for (unsigned s = 0; s < CELL_AUDIO_BLOCK_SAMPLES * nch; s++) {
++        const u32 v = 0x3F800000u + (seed & 0xFFFFu) + (s & 0xFFu) * 0x100u;
++        u8* b = (u8*)&p[s];
++        b[0] = (u8)(v >> 24); b[1] = (u8)(v >> 16);
++        b[2] = (u8)(v >> 8);  b[3] = (u8)v;
++    }
++}
++
++static hostprof_audio_snap snap(void)
++{
++    hostprof_audio_snap s;
++    memset(&s, 0, sizeof s);
++    const int r = cellAudio_hostprof_read(&s);
++    CHECK(r == 1);
++    return s;
++}
++
++static double now_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
++}
++
++/* time 20000 mixes, minimum of 5 alternating on/off trials */
++static double bench_ns(int on, unsigned nch)
++{
++    (void)nch;
++    g_test_hp = on;
++    double best = 1e30;
++    for (int t = 0; t < 5; t++) {
++        const double t0 = now_ns();
++        for (int i = 0; i < 20000; i++) audio_mix_one_block();
++        const double dt = now_ns() - t0;
++        if (dt < best) best = dt;
++    }
++    return best / 20000.0;
++}
++
++int main(void)
++{
++    vm_base = mmap(NULL, 0x100000000ULL, PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANON, -1, 0);
++    CHECK(vm_base != MAP_FAILED);
++    mutex_init(&s_audio_mutex);
++    s_audio_initialized = 1;
++
++    /* open port 0: 2ch, 8 blocks */
++    vm_write64(0x100, 2);
++    vm_write64(0x108, 8);
++    CHECK(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
++    CHECK(cellAudioPortStart(0) == CELL_OK);
++    AudioPortSlot* port = &s_ports[0];
++    CHECK(port->param.nChannel == 2 && port->param.nBlock == 8);
++
++    hostprof_audio_snap a0 = snap();
++    CHECK(a0.guest_zero == 0 && a0.guest_stale == 0);
++
++    /* round 1: producer wrote every slot with distinct fresh data */
++    for (unsigned b = 0; b < 8; b++) write_block_be(port, b, b + 1);
++    for (int i = 0; i < 8; i++) audio_mix_one_block();
++    hostprof_audio_snap a1 = snap();
++    CHECK(a1.guest_zero - a0.guest_zero == 0);
++    CHECK(a1.guest_stale - a0.guest_stale == 0);
++    CHECK(a1.cons_samples - a0.cons_samples == 8 * 256);
++    for (unsigned b = 0; b < 8; b++) {
++        const float* p = port->buffer + b * CELL_AUDIO_BLOCK_SAMPLES * 2;
++        int allz = 1;
++        for (unsigned s = 0; s < CELL_AUDIO_BLOCK_SAMPLES * 2; s++)
++            if (((const u32*)p)[s] != 0) { allz = 0; break; }
++        CHECK(allz);   /* mixer cleared every consumed slot */
++    }
++
++    /* round 2: producer re-sends the identical per-slot bytes (stale repeat) */
++    for (unsigned b = 0; b < 8; b++) write_block_be(port, b, b + 1);
++    for (int i = 0; i < 8; i++) audio_mix_one_block();
++    hostprof_audio_snap a2 = snap();
++    CHECK(a2.guest_stale - a1.guest_stale == 8);
++    CHECK(a2.guest_zero - a1.guest_zero == 0);
++
++    /* round 3: producer stalls (did not write): every slot reads all-zero */
++    for (int i = 0; i < 8; i++) audio_mix_one_block();
++    hostprof_audio_snap a3 = snap();
++    CHECK(a3.guest_zero - a2.guest_zero == 8);
++    CHECK(a3.guest_stale - a2.guest_stale == 0);
++
++    /* round 4: mixed - slot 0 fresh (different seed), others unwritten */
++    write_block_be(port, 0, 77);
++    for (int i = 0; i < 8; i++) audio_mix_one_block();
++    hostprof_audio_snap a4 = snap();
++    CHECK(a4.guest_zero - a3.guest_zero == 7);
++    CHECK(a4.guest_stale - a3.guest_stale == 0);
++
++    /* hostprof off: no hash/no counter movement, read returns 0 */
++    g_test_hp = 0;
++    write_block_be(port, 0, 77);
++    for (int i = 0; i < 8; i++) audio_mix_one_block();
++    {
++        hostprof_audio_snap off;
++        memset(&off, 0, sizeof off);
++        CHECK(cellAudio_hostprof_read(&off) == 0);
++    }
++    g_test_hp = 1;
++    hostprof_audio_snap a5 = snap();
++    CHECK(a5.guest_zero == a4.guest_zero);
++    CHECK(a5.guest_stale == a4.guest_stale);
++
++    /* PortClose/PortOpen resets slot_hash: read a known non-zero slot 0 with
++     * hostprof ON before closing, then write the SAME bytes into slot 0 after
++     * reopen. Without the PortOpen memset this read would match slot_hash[0]
++     * and report stale; with it the first read of the reopened port is fresh. */
++    write_block_be(port, 0, 88);
++    audio_mix_one_block();
++    hostprof_audio_snap pre_close = snap();
++    CHECK(pre_close.guest_stale == a5.guest_stale);   /* seed 88 differs from 77 */
++    CHECK(pre_close.guest_zero == a5.guest_zero);
++    CHECK(cellAudioPortClose(0) == CELL_OK);
++    CHECK(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
++    CHECK(cellAudioPortStart(0) == CELL_OK);
++    port = &s_ports[0];
++    write_block_be(port, 0, 88);                       /* SAME bytes as pre-close */
++    audio_mix_one_block();
++    hostprof_audio_snap a6 = snap();
++    CHECK(a6.guest_stale == pre_close.guest_stale);
++    CHECK(a6.guest_zero == pre_close.guest_zero);
++
++    /* hostprof read requires audio initialised */
++    g_test_hp = 1;
++    s_audio_initialized = 0;
++    {
++        hostprof_audio_snap ni;
++        CHECK(cellAudio_hostprof_read(&ni) == 0);
++    }
++    s_audio_initialized = 1;
++
++    /* overhead measurement: 2ch and 8ch */
++    {
++        /* restart with 2ch port already open; fill slots so data is realistic */
++        for (int i = 0; i < 8; i++) write_block_be(port, i, i + 1);
++        const double off2 = bench_ns(0, 2);
++        for (int i = 0; i < 8; i++) write_block_be(port, i, i + 1);
++        const double on2 = bench_ns(1, 2);
++        CHECK(on2 - off2 < 20000.0);   /* generous: 20 us vs 5333 us block */
++
++        CHECK(cellAudioPortClose(0) == CELL_OK);
++        vm_write64(0x100, 8);
++        CHECK(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
++        CHECK(cellAudioPortStart(0) == CELL_OK);
++        port = &s_ports[0];
++        const double off8 = bench_ns(0, 8);
++        for (int i = 0; i < 8; i++) write_block_be(port, i, i + 1);
++        const double on8 = bench_ns(1, 8);
++        CHECK(on8 - off8 < 20000.0);
++        printf("  audio mix 2ch: %.0f ns/block off, %.0f ns/block hostprof (%.0f ns delta)\n",
++               off2, on2, on2 - off2);
++        printf("  audio mix 8ch: %.0f ns/block off, %.0f ns/block hostprof (%.0f ns delta)\n",
++               off8, on8, on8 - off8);
++    }
++
++    if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
++    puts("OK");
++    return 0;
++}
++'''
++
++with tempfile.TemporaryDirectory(prefix='audio-guest-miss-') as td:
++    tmp = Path(td)
++    (tmp / 'SDL2').mkdir()
++    (tmp / 'SDL2' / 'SDL.h').write_text(r'''
++#ifndef TEST_SDL_SHIM_H
++#define TEST_SDL_SHIM_H
++#include <stdint.h>
++#include <stddef.h>
++typedef uint32_t SDL_AudioDeviceID;
++typedef struct SDL_AudioSpec {
++    int freq; int format; int channels; int samples; int padding; void* callback;
++} SDL_AudioSpec;
++#define SDL_INIT_AUDIO 0x10
++#define AUDIO_F32SYS  0x8120
++static inline int SDL_InitSubSystem(uint32_t f) { (void)f; return 0; }
++static inline uint32_t SDL_WasInit(uint32_t f) { (void)f; return 0; }
++static inline const char* SDL_GetError(void) { return "shim"; }
++static inline SDL_AudioDeviceID SDL_OpenAudioDevice(const char* n, int c,
++        const SDL_AudioSpec* w, SDL_AudioSpec* h, int ch) {
++    (void)n; (void)c; (void)w; (void)h; (void)ch; return 0;
++}
++static inline void SDL_PauseAudioDevice(SDL_AudioDeviceID d, int p) { (void)d; (void)p; }
++static inline void SDL_CloseAudioDevice(SDL_AudioDeviceID d) { (void)d; }
++static inline int SDL_QueueAudio(SDL_AudioDeviceID d, const void* b, uint32_t l) {
++    (void)d; (void)b; (void)l; return 0;
++}
++static inline uint32_t SDL_GetQueuedAudioSize(SDL_AudioDeviceID d) { (void)d; return 0; }
++static inline void SDL_Delay(uint32_t ms) { (void)ms; }
++#endif
++''')
++    src = tmp / 'fixture.c'
++    src.write_text(FIXTURE)
++    exe = tmp / 'fixture'
++    cc = os.environ.get('CC') or ('clang' if os.path.exists('/usr/bin/clang') else 'cc')
++    cmd = [cc, '-std=gnu17', '-O2', '-Wall', '-Wextra', '-Wno-unused-function', '-UNDEBUG',
++           '-DPS3RECOMP_AUDIO_USE_SDL2',
++           '-ffunction-sections', '-fdata-sections',
++           '-I', str(ROOT), '-I', str(ROOT / 'include'), '-I', str(tmp), str(src),
++           '-Wl,--gc-sections', '-o', str(exe)]
++    r = subprocess.run(cmd, capture_output=True, text=True)
++    if r.returncode != 0:
++        print(r.stdout)
++        print(r.stderr)
++        raise SystemExit('FAIL: fixture compile failed')
++    if r.stderr.strip():
++        print(r.stderr, end='')
++        if 'warning:' in r.stderr:
++            raise SystemExit('FAIL: fixture compile warnings (treat as errors)')
++    env = {k: v for k, v in os.environ.items() if not k.startswith('PS3_')}
++    r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60, env=env)
++    print(r.stdout, end='')
++    if r.returncode != 0:
++        print(r.stderr, end='')
++        raise SystemExit('FAIL: audio guest-miss checks failed')
++
++print('PASS: [AUDIO] guest_zero/guest_stale counters count misses/stale slots and reset on PortOpen; overhead printed is negligible')
