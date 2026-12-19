@@ -276,6 +276,9 @@ patchstack_verify_sentinels() {
              "vk_snap_key_full_equal:libs/video/rsx_vulkan_backend.c" \
              "vk_snap_pool_purge_colour_target:libs/video/rsx_vulkan_backend.c" \
              "bad_key=%llu:libs/video/rsx_vulkan_backend.c" \
+             "bad_double=%llu:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_detach_from_depths:libs/video/rsx_vulkan_backend.c" \
+             "peakmb=%.1f:libs/video/rsx_vulkan_backend.c" \
              "PS3_FRAMETIME:runtime/diag/frametime.c" \
              "[FRAMETIME]:runtime/diag/frametime.c" \
              "frametime_print_total:runtime/diag/frametime.c" \

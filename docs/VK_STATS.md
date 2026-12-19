@@ -367,14 +367,20 @@ With `PS3RECOMP_VK_STATS=1`:
   counts).
 - Shutdown prints one total line
   `[RSX vulkan][SNAP] new= recycled= deferred= forced_wait= destroyed=
-  evicted= live= pool= retire= poolmb= bad_reuse= bad_key= waits= defer=
-  poolmax= retiremax= poolmbmax=`: cumulative snapshot destinations created,
-  recycled, deferred releases, forced waits, images destroyed, stale pool
-  entries evicted, live snapshot image objects (must be 0 after engine
-  shutdown), remaining pool/retire entries (must be 0), pool+retire MB at
-  shutdown (0) and the configured byte cap, the independent key-verification
-  invariant `bad_key` and fence-reuse invariant `bad_reuse` (both must be 0), a
-  successful submit+wait count, and the knob/cap values.
+  evicted= live= pool= retire= poolmb= peakmb= bad_reuse= bad_key=
+  bad_double= waits= defer= poolmax= retiremax= poolmbcap=`: cumulative
+  snapshot destinations created, recycled, deferred releases, forced waits,
+  images destroyed, stale pool entries evicted, live snapshot image objects
+  (must be 0 after engine shutdown), remaining pool/retire entries (must be 0),
+  `poolmb` = pool+retire MB at shutdown (0), `peakmb` = **measured high-water**
+  of pool+retire bytes during the run, `poolmbcap` = configured cap, invariants
+  `bad_key` (pool key match mismatch), `bad_reuse` (recycled before fence) and
+  `bad_double` (snapshot handle released/retired twice) — all must be 0 — a
+  successful submit+wait count, and the knob/cap values. The byte accounting is
+  an estimate `w*h*bpp` (not `VkMemoryRequirements`), excludes live surface
+  snapshot destinations, and allows one over-cap in-flight release held until
+  its wait (so `peakmb <= poolmbcap + one image`; a 1080p RGBA16F image is
+  16.6 MB, so default POOL=4 can hold 66 MB of the 96 MB cap).
 - A healthy deferred run shows `recycled > 0`, `deferred ==` snapshot releases,
   `forced_wait` small/bounded (count/byte caps), `evicted > 0` after a target
   resize, `VK_FL_DESTROY` (`fl=` sixth field, `d`) far below the old path,
@@ -382,10 +388,12 @@ With `PS3RECOMP_VK_STATS=1`:
   `[DRAW]` line and the patch 44 `[BATCH]` line are unchanged; `cclr` release
   clears still occur (now at reap/wait time for snapshot images).
 - `vk_snap_stream` (ctest on lavapipe) runs the DEFER x FAST matrix on a
-  135-draw stream (RGBA8/RGBA16F colour feedback, depth R32F/RGBA8 resolve
-  destinations, display full-resolution feedback, RT A/B/A, 128->64 and
+  136-draw stream (RGBA8/RGBA16F colour feedback, depth R32F/RGBA8 resolve
+  destinations, ZETA depth-target recreate 1280->1408 with snapshots
+  outstanding, display full-resolution feedback, RT A/B/A, 128->64 and
   96->48 resizes, mid-stream readbacks) and asserts image equality, the
   invariants above, the wait/flush drop, bounded `forced_wait`, stale
-  eviction, the byte cap, plus `RETIRE=64/2`, `POOL=0`, `POOL_MB=1` and
-  `BATCH=0` variants (test-only seam `PS3RECOMP_VK_SNAP_TEST_USAGE_ALT=1`
+  eviction, measured `peakmb` (`POOL_MB=1`: 3.90 MB > 1 MB cap and <= cap +
+  one 3.69 MB image), plus `RETIRE=64/2`, `POOL=0`, `POOL_MB=1` and `BATCH=0`
+  variants (test-only seam `PS3RECOMP_VK_SNAP_TEST_USAGE_ALT=1`
   alternates a colour-copy usage bit to cover the usage key).
