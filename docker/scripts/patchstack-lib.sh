@@ -313,6 +313,14 @@ patchstack_verify_sentinels() {
              "sleep_precise_timer:runtime/syscalls/sys_timer.c" \
              "sleep_precise_posix:runtime/syscalls/sys_timer.c" \
              "o1000p99:runtime/syscalls/sys_timer.c" \
+             "SPU_FMOD_PARTIAL_MAX:runtime/spu/spu_context.h" \
+             "fmod_partial_reset_range:runtime/spu/spu_fmod_lift.c" \
+             "fmod_partial_try_complete:runtime/spu/spu_fmod_lift.c" \
+             "fmod_invalidate_instances:runtime/spu/spu_fmod_lift.c" \
+             "fmod_drop_instance:runtime/spu/spu_fmod_lift.c" \
+             "normalize:runtime/spu/spu_fmod_lift.c" \
+             "shadow->status = SPU_STATUS_RUNNING:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_note_get() (via spu_overlay_note_get:runtime/spu/spu_dma.h" \
              "PS3RECOMP_RSX_DEPTH_GPU:libs/video/rsx_draw_engine.c" \
              "PS3RECOMP_RSX_MEMO:libs/video/rsx_draw_engine.c" \
              "eng_bind_replay:libs/video/rsx_draw_engine.c" \
