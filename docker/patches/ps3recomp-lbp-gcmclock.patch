@@ -1,5 +1,5 @@
 diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
-index 22dfe02..ff69880 100644
+index 22dfe02..adf52b6 100644
 --- a/libs/audio/cellAudio.c
 +++ b/libs/audio/cellAudio.c
 @@ -128,6 +128,7 @@ typedef struct {
@@ -10,30 +10,37 @@ index 22dfe02..ff69880 100644
  } AudioPortSlot;
  
  static int            s_audio_initialized = 0;
-@@ -156,6 +157,13 @@ static unsigned long long g_audio_dropped;   /* frames the device had no room fo
+@@ -156,6 +157,17 @@ static unsigned long long g_audio_dropped;   /* frames the device had no room fo
  static uint64_t hp_mix_blocks, hp_prod_samples, hp_cons_samples;
  static uint64_t hp_fill_min = ~0ull, hp_fill_max;
  static uint64_t hp_underruns, hp_overruns;
 +/* Guest-producer health: a running port's ring slot read as all-zero (the
-+ * guest did not write it since the last clear -> silence played) or identical
-+ * to the previous read of that slot (stale repeat). Host `underruns` only
-+ * says the WASAPI buffer was empty; these say the GUEST mixer missed its
-+ * real-time block deadline. Diagnostic only (PS3_HOSTPROF=1), and the
-+ * all-zero test cannot tell a missed write from a deliberately-silent block. */
++ * guest did not write it since the last clear -> silence played) or carrying
++ * bytes identical to the previous read of that slot. Interpret both together
++ * with the block rate: guest_zero is a proxy for guest-producer misses (it
++ * cannot tell a missed write from a deliberately-silent block), while
++ * guest_stale only means the guest wrote identical non-zero bytes again into
++ * the same ring slot -- that includes legitimate constant/looped blocks, not
++ * only a miss. Host `underruns` only says the WASAPI buffer was empty; these
++ * say the GUEST mixer did not keep up its real-time block deadline.
++ * Diagnostic only (PS3_HOSTPROF=1). */
 +static uint64_t hp_guest_zero, hp_guest_stale;
  
  static void hp_fill_add(uint64_t v)
  {
-@@ -493,6 +501,31 @@ static void audio_mix_one_block(void)
+@@ -493,6 +505,34 @@ static void audio_mix_one_block(void)
          u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
          float* src = port->buffer + block_offset;
  
 +        /* Guest-producer health (PS3_HOSTPROF only, negligible cost): is this
 +         * slot fresh? The mixer clears a slot after consuming it, so an
 +         * all-zero slot means the guest did not write it in time (silence
-+         * played); a hash equal to the previous read of this slot means a
-+         * stale repeat. 256 frames x 2ch = 512 words (8ch = 2048) at ~187
-+         * blocks/s per port, run only while hostprof is on. */
++         * played); a hash equal to the previous read of this slot means the
++         * guest wrote identical non-zero bytes again (a stale repeat, but also
++         * legitimate constant/looped content -- not necessarily a miss; read
++         * with guest_zero and the block rate). 256 frames x 2ch = 512 words
++         * (8ch = 2048) at ~187 blocks/s per port, run only while hostprof is
++         * on. */
 +        if (hostprof_enabled()) {
 +            u32 h = 2166136261u;
 +            int allz = 1;
@@ -56,7 +63,7 @@ index 22dfe02..ff69880 100644
          /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
           * vs which block the read cursor is on -- distinguishes "writer never
           * writes" from "writer and reader cycle out of phase". */
-@@ -857,6 +890,7 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
+@@ -857,6 +897,7 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
      port->param.nBlock   = nblk;
      port->read_index  = 0;
      port->write_index = 0;
@@ -64,7 +71,7 @@ index 22dfe02..ff69880 100644
  
      /* Allocate the audio buffer in GUEST memory so portAddr/readIndexAddr are
       * real guest addresses (the game's mixer -- FMOD here -- writes PCM there
-@@ -1187,6 +1221,8 @@ int cellAudio_hostprof_read(hostprof_audio_snap* out)
+@@ -1187,6 +1228,8 @@ int cellAudio_hostprof_read(hostprof_audio_snap* out)
      out->fill_max     = __atomic_exchange_n(&hp_fill_max, 0ull, __ATOMIC_RELAXED);
      out->underruns    = __atomic_load_n(&hp_underruns, __ATOMIC_RELAXED);
      out->overruns     = __atomic_load_n(&hp_overruns, __ATOMIC_RELAXED);
@@ -142,10 +149,10 @@ index 1469ff7..1c26acb 100644
                    struct HpIRow { int img; uint32_t pc; uint64_t de, ds; };
 diff --git a/tools/test_audio_guest_miss.py b/tools/test_audio_guest_miss.py
 new file mode 100644
-index 0000000..76861a8
+index 0000000..1e40d8e
 --- /dev/null
 +++ b/tools/test_audio_guest_miss.py
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,314 @@
 +#!/usr/bin/env python3
 +"""Synthetic checks for ps3recomp-lbp-gcmclock audio guest-miss counters (no game data).
 +
@@ -346,16 +353,24 @@ index 0000000..76861a8
 +    CHECK(a5.guest_zero == a4.guest_zero);
 +    CHECK(a5.guest_stale == a4.guest_stale);
 +
-+    /* PortClose/PortOpen resets slot_hash: same bytes on slot 0 is not stale */
++    /* PortClose/PortOpen resets slot_hash: read a known non-zero slot 0 with
++     * hostprof ON before closing, then write the SAME bytes into slot 0 after
++     * reopen. Without the PortOpen memset this read would match slot_hash[0]
++     * and report stale; with it the first read of the reopened port is fresh. */
++    write_block_be(port, 0, 88);
++    audio_mix_one_block();
++    hostprof_audio_snap pre_close = snap();
++    CHECK(pre_close.guest_stale == a5.guest_stale);   /* seed 88 differs from 77 */
++    CHECK(pre_close.guest_zero == a5.guest_zero);
 +    CHECK(cellAudioPortClose(0) == CELL_OK);
 +    CHECK(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
 +    CHECK(cellAudioPortStart(0) == CELL_OK);
 +    port = &s_ports[0];
-+    write_block_be(port, 0, 0);
++    write_block_be(port, 0, 88);                       /* SAME bytes as pre-close */
 +    audio_mix_one_block();
 +    hostprof_audio_snap a6 = snap();
-+    CHECK(a6.guest_stale == a5.guest_stale);
-+    CHECK(a6.guest_zero == a5.guest_zero);
++    CHECK(a6.guest_stale == pre_close.guest_stale);
++    CHECK(a6.guest_zero == pre_close.guest_zero);
 +
 +    /* hostprof read requires audio initialised */
 +    g_test_hp = 1;
