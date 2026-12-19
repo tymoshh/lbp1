@@ -55,7 +55,7 @@ index 14ee4bb..f60706d 100644
           * reference pass records exactly the bytes that landed in LS (what
           * this GET read, after any own-PUT ordering or env substitution), not
 diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
-index 4705024..292e336 100644
+index 4705024..169b891 100644
 --- a/runtime/spu/spu_fmod_lift.c
 +++ b/runtime/spu/spu_fmod_lift.c
 @@ -545,6 +545,33 @@ static int fmod_ls_in_range(uint32_t lsa)
@@ -224,7 +224,7 @@ index 4705024..292e336 100644
  /* Find the plugin entry for lsa in ctx's own instance table. Overlapping
   * instances are each checked by their own full-segment hash; exactly one must
   * match. When PS3_FMOD_LIFT_CONFIRM=0 and no instance exists, content-scan the
-@@ -1747,6 +1822,15 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
+@@ -1747,6 +1822,26 @@ static int verify_entry(spu_context* ctx, const fmod_hit* h, uint32_t lsa)
      g_spu_interp_shadow_evt[0] = run->ref_ev[0];
      g_spu_interp_shadow_evt[1] = run->ref_ev[1];
      g_spu_interp_shadow_evt[2] = run->ref_ev[2];
@@ -235,12 +235,23 @@ index 4705024..292e336 100644
 +     * sets its trampoline and returns, then spu_fmod_shadow_drain() exits on
 +     * status != RUNNING leaving the rest of the entry unexecuted. Owner log
 +     * image 86 entry 0x252F8 ls@0x27035: exactly the four-lane table write at
-+     * base+0x1EB0 missing, 6 bytes vs interpreter. */
++     * base+0x1EB0 missing, 6 bytes vs interpreter.
++     * Production asymmetry (documented in docs/PATCH_STACK.md slot 47, not
++     * hidden by this check): the real lifted dispatch path leaves ctx->status
++     * exactly as the caller had it (spu_run_lifted_job_abi contexts start at
++     * SPU_STATUS_STOPPED=0), while the interpreter reference normalizes it to
++     * RUNNING. The host drain paths reachable after a lifted plugin returns
++     * (spu_drain_call / SPU_DRAIN trampoline loops, spu_smc_microstep,
++     * spu_run_with_halt) do not gate trampoline execution on ctx->status; the
++     * only status check is the interpreter's own RUNNING rejoin test after it
++     * sets status on entry. Verify normalizes the shadow like the reference
++     * interpreter so the comparison is over architectural output, not the
++     * pre-existing status side-effect difference. */
 +    shadow->status = SPU_STATUS_RUNNING;
      void (*saved_tramp)(spu_context*) = g_spu_trampoline_fn;
      g_spu_trampoline_fn = 0;
      h->fn(shadow);
-@@ -2007,6 +2091,57 @@ void spu_fmod_count_interp(const spu_context* ctx, uint32_t lsa)
+@@ -2007,6 +2102,57 @@ void spu_fmod_count_interp(const spu_context* ctx, uint32_t lsa)
  
  /* ---- MFC GET / PUT / direct-store hooks --------------------------------- */
  
@@ -298,7 +309,7 @@ index 4705024..292e336 100644
  void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
  {
      if (!spu_fmod_lift_on() || !ctx || !ctx->ls || !size) return;
-@@ -2016,12 +2151,13 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+@@ -2016,12 +2162,13 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
      if (ctx->ls != ctx->ls_store) return;      /* raw SPU: no instance ownership */
      if (lsa >= SPU_LS_SIZE || (uint64_t)lsa + size > SPU_LS_SIZE) return;
  
@@ -317,7 +328,7 @@ index 4705024..292e336 100644
  
      /* Content-signature registration: the GET wrote the whole executable
       * segment of a known plugin at some runtime code_start (= base + code_va).
-@@ -2043,14 +2179,74 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+@@ -2043,14 +2190,74 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
          const fmod_plugin* p = &s_plugins[match_p];
          uint32_t base = lsa - p->code_va;
          register_instance(mc, match_p, base, lsa);

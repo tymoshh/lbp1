@@ -444,6 +444,7 @@ static void put_code(spu_context* ctx, uint32_t code_start, const uint8_t* code,
 static uint8_t s_codeA[64], s_codeB[64], s_codeC[512], s_codeD[64], s_codeE[64];
 static uint8_t s_codeF[64], s_codeG[64], s_codeR[64], s_codeH[16][64];
 static uint8_t s_codeT[64];   /* trampoline-entry status-normalization test */
+static uint8_t s_codeBig2[0x6430]; /* second big plugin for mixed-chunk safety */
 static uint8_t s_codeBig[0x6430];   /* image-69-size plugin: > one 16 KiB GET */
 #define ENTRY_NAT 0x90u
 #define CODE_VA   0x80u
@@ -485,6 +486,7 @@ int main(void)
     fill_pattern(s_codeG, sizeof s_codeG, 13);
     fill_pattern(s_codeR, sizeof s_codeR, 15);
     fill_pattern(s_codeBig, sizeof s_codeBig, 15 * 7 + 1);
+    fill_pattern(s_codeBig2, sizeof s_codeBig2, 15 * 7 + 9);
     fill_pattern(s_codeT, sizeof s_codeT, 91);
     for (int i = 0; i < 16; i++)
         fill_pattern(s_codeH[i], sizeof s_codeH[i], 17 + i * 3);
@@ -513,6 +515,7 @@ int main(void)
     reg_plugin(84, s_codeH[12], sizeof s_codeH[12], ENTRY_NAT, lifted_extra_nopending_ack, "extra_nopending_ack");
     reg_plugin(85, s_codeH[13], sizeof s_codeH[13], ENTRY_NAT, lifted_ack_overflow, "ack_overflow");
     reg_plugin(86, s_codeBig, sizeof s_codeBig, ENTRY_NAT, lifted_good, "multi_get_big");
+    reg_plugin(88, s_codeBig2, sizeof s_codeBig2, ENTRY_NAT, lifted_good, "multi_get_big2");
     reg_plugin(87, s_codeT, sizeof s_codeT, ENTRY_NAT, lifted_tramp_entry, "tramp_status");
     spu_fmod_register_function(0x98, lifted_tramp_helper);
 
@@ -758,6 +761,99 @@ int main(void)
         spu_fmod_note_get(&c4, cs, big_n);
         ck(spu_fmod_instance_for(&c4, 86, &ob, &ocs) && ob == b,
            "multi-GET: full single GET registers and supersedes partial state");
+
+        /* Negative completion gate: every granule covered by valid-looking
+         * GETs, but one byte after the 256-byte signature differs from the
+         * lifted image. The completion full-segment hash must reject it
+         * (mutation M1 removing the check would register -> test FAIL). */
+        static spu_context c5, c6, c7, c8, c9, c10;
+        spu_context_init(&c5, 0); c5.image_id = 4; c5.status = SPU_STATUS_RUNNING;
+        spu_context_init(&c6, 0); c6.image_id = 4; c6.status = SPU_STATUS_RUNNING;
+        spu_context_init(&c7, 0); c7.image_id = 4; c7.status = SPU_STATUS_RUNNING;
+        spu_context_init(&c8, 0); c8.image_id = 4; c8.status = SPU_STATUS_RUNNING;
+        spu_context_init(&c9, 0); c9.image_id = 4; c9.status = SPU_STATUS_RUNNING;
+        spu_context_init(&c10, 0); c10.image_id = 4; c10.status = SPU_STATUS_RUNNING;
+        b = 0x04000; cs = b + CODE_VA;
+        put_code(&c5, cs, s_codeBig, big_n);
+        c5.ls[cs + 0x5000] ^= 0xFF;                  /* corrupt in tail chunk */
+        spu_fmod_note_get(&c5, cs, 0x4000);
+        ck(!spu_fmod_instance_for(&c5, 86, &ob, &ocs),
+           "hash gate: corrupted first chunk still tracks as partial");
+        spu_fmod_note_get(&c5, cs + 0x4000, big_n - 0x4000);
+        ck(!spu_fmod_instance_for(&c5, 86, &ob, &ocs),
+           "hash gate: completed coverage with a corrupt byte outside sig does not register");
+        ck(!spu_fmod_confirm_required() ||
+           spu_fmod_resolve(&c5, b + ENTRY_NAT) == NULL,
+           "hash gate: corrupt completion is not served (CONFIRM=1)");
+
+        /* Negative opening gate: first chunk at code_start has a damaged
+         * signature block (first 256 bytes), tail chunks correct. */
+        put_code(&c6, cs, s_codeBig, big_n);
+        c6.ls[cs + 0x10] ^= 0x5A;
+        spu_fmod_note_get(&c6, cs, 0x4000);
+        ck(!spu_fmod_instance_for(&c6, 86, &ob, &ocs),
+           "signature gate: wrong first-256 chunk opens no tracker");
+        spu_fmod_note_get(&c6, cs + 0x4000, big_n - 0x4000);
+        ck(!spu_fmod_instance_for(&c6, 86, &ob, &ocs),
+           "signature gate: wrong-signature load never registers");
+        ck(!spu_fmod_confirm_required() ||
+           spu_fmod_resolve(&c6, b + ENTRY_NAT) == NULL,
+           "signature gate: wrong-signature load is not served (CONFIRM=1)");
+
+        /* Ordering: reverse chunk order (tail first, head second): the tail
+         * cannot open a tracker and the lone head stays partial (safe
+         * interpreted fallback, never a false registration). */
+        put_code(&c7, cs, s_codeBig, big_n);
+        spu_fmod_note_get(&c7, cs + 0x4000, big_n - 0x4000);
+        ck(!spu_fmod_instance_for(&c7, 86, &ob, &ocs),
+           "ordering: tail chunk alone opens no tracker");
+        spu_fmod_note_get(&c7, cs, 0x4000);
+        ck(!spu_fmod_instance_for(&c7, 86, &ob, &ocs),
+           "ordering: reverse chunk order does not register (safe interpreted)");
+        ck(!spu_fmod_confirm_required() ||
+           spu_fmod_resolve(&c7, b + ENTRY_NAT) == NULL,
+           "ordering: reverse-order partial load is not served (CONFIRM=1)");
+
+        /* Ordering: an overlapping duplicate chunk with different bytes after
+         * the first chunk was counted; completion must still hash live LS. */
+        put_code(&c8, cs, s_codeBig, big_n);
+        spu_fmod_note_get(&c8, cs, 0x4000);
+        c8.ls[cs + 0x1000] ^= 0xA5;
+        spu_fmod_note_get(&c8, cs + 0x1000, 0x1000);  /* overlapping duplicate */
+        spu_fmod_note_get(&c8, cs + 0x4000, big_n - 0x4000);
+        ck(!spu_fmod_instance_for(&c8, 86, &ob, &ocs),
+           "ordering: overlapping duplicate chunk with different bytes does not register");
+        ck(!spu_fmod_confirm_required() ||
+           spu_fmod_resolve(&c8, b + ENTRY_NAT) == NULL,
+           "ordering: corrupted overlapping duplicate is not served (CONFIRM=1)");
+
+        /* Ordering: the whole already-counted first chunk is reloaded with
+         * one different byte before the tail completes. */
+        put_code(&c9, cs, s_codeBig, big_n);
+        spu_fmod_note_get(&c9, cs, 0x4000);
+        c9.ls[cs + 0x2000] ^= 0x3C;
+        spu_fmod_note_get(&c9, cs, 0x4000);           /* reload first chunk */
+        spu_fmod_note_get(&c9, cs + 0x4000, big_n - 0x4000);
+        ck(!spu_fmod_instance_for(&c9, 86, &ob, &ocs),
+           "ordering: reloaded chunk with different bytes does not register");
+        ck(!spu_fmod_confirm_required() ||
+           spu_fmod_resolve(&c9, b + ENTRY_NAT) == NULL,
+           "ordering: reload-corrupted load is not served (CONFIRM=1)");
+
+        /* Mixed plugins: plugin A's valid head chunk opens A's tracker; the
+         * tail is plugin B's bytes. Completion must never register A (neither
+         * plugin B, whose head never arrived). */
+        put_code(&c10, cs, s_codeBig, big_n);
+        spu_fmod_note_get(&c10, cs, 0x4000);          /* A head */
+        memcpy(c10.ls + cs + 0x4000, s_codeBig2 + 0x4000, big_n - 0x4000);
+        spu_fmod_note_get(&c10, cs + 0x4000, big_n - 0x4000);  /* B tail */
+        ck(!spu_fmod_instance_for(&c10, 86, &ob, &ocs),
+           "mixed plugins: B tail over A head never registers A");
+        ck(!spu_fmod_instance_for(&c10, 88, &ob, &ocs),
+           "mixed plugins: incomplete B tail alone does not register B");
+        ck(!spu_fmod_confirm_required() ||
+           spu_fmod_resolve(&c10, b + ENTRY_NAT) == NULL,
+           "mixed plugins: mixed-chunk load is not served (CONFIRM=1)");
     }
 
     /* 8e. Exact-range gate invalidation and stale-instance drop (patch 47
