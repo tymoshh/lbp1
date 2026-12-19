@@ -142,7 +142,13 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_spu_pm_native_lifted.c \
            runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c \
            runtime/spu/tests/test_spu_pm_native_88d8_lifted.c \
-           tools/test_spu_pm_native.py; do
+           tools/test_spu_pm_native.py \
+           runtime/spu/spu_fmod_kernels.c \
+           runtime/spu/spu_fmod_kernels.h \
+           runtime/spu/tests/test_fmod_kernels.c \
+           runtime/spu/tests/test_fmod_adpcm_kernels.c \
+           tools/test_fmod_kernels.py \
+           tools/test_fmod_adpcm_kernels.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -432,7 +438,25 @@ patchstack_verify_sentinels() {
              "guest_zero:runtime/diag/hostprof.h" \
              "guest_zero/s=:runtime/ppu/tests/boot_main.cpp" \
              "guest_stale/s=:runtime/ppu/tests/boot_main.cpp" \
-             "test_rsx_engine_opt.c:tools/test_rsx_engine_opt.py"; do
+             "test_rsx_engine_opt.c:tools/test_rsx_engine_opt.py" \
+             "PS3_FMOD_KERNELS:runtime/spu/spu_fmod_kernels.c" \
+             "spu_fmod_kernel_dispatch:runtime/spu/spu_context.h" \
+             "g_spu_fmod_kernels_on:runtime/spu/spu_context.h" \
+             "spu_fmod_kernel_dispatch:runtime/spu/spu_drain.c" \
+             "spu_fmod_kernels_init:runtime/spu/spu_drain.c" \
+             "spu_fmod_instance_image_id:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_instance_image_id:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_kernels.c:tools/test_spuchan.py" \
+             "spu_fmod_kernels.c:tools/test_spu_context_registries.py" \
+             "spu_fmod_kernels.c:tools/test_spufast.py" \
+             "spu_fmod_kernels.c:tools/test_spu_fmod_lift.py" \
+             "spu_fmod_kernels.c:tools/test_spu_interpreter_handoff.py" \
+             "spu_fmod_kernels.c:tools/test_spu_machine_status.py" \
+             "spu_fmod_kernels:tools/test_spurs_scheduler.py" \
+             "spu_fmod_kernels.c:tools/test_spu_sdcrz.py" \
+             "spu_fmod_kernels.c:tools/test_spu_ls_writers.py" \
+             "Single pass over the table:runtime/diag/hostprof.c" \
+             "brute-force reference top-64:tools/test_hostprof.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

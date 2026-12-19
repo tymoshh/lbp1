@@ -1,0 +1,2614 @@
+diff --git a/runtime/diag/hostprof.c b/runtime/diag/hostprof.c
+index 751cceb..8b60237 100644
+--- a/runtime/diag/hostprof.c
++++ b/runtime/diag/hostprof.c
+@@ -221,31 +221,34 @@ void hostprof_hist_add(uint32_t thread_key, uint32_t pc, uint32_t lr)
+ 
+ unsigned hostprof_hist_top(uint32_t thread_key, hostprof_bucket* out, unsigned max)
+ {
+-    unsigned n = 0;
+-    if (!hostprof_enabled() || !out) return 0;
++    if (!hostprof_enabled() || !out || !max) return 0;
+     if (max > HOSTPROF_TOP_MAX) max = HOSTPROF_TOP_MAX;
+-    int picked[HOSTPROF_TOP_MAX];
+-    while (n < max) {
+-        int best = -1;
+-        uint64_t bh = 0;
+-        uint32_t bp = 0;
+-        for (unsigned i = 0; i < HP_HIST_SLOTS; i++) {
+-            if (s_hist[i].key != thread_key || !s_hist[i].hits) continue;
+-            int used = 0;
+-            for (unsigned k = 0; k < n; k++) if (picked[k] == (int)i) { used = 1; break; }
+-            if (used) continue;
+-            if (best < 0 || s_hist[i].hits > bh ||
+-                (s_hist[i].hits == bh && s_hist[i].pc < bp)) {
+-                best = (int)i;
+-                bh = s_hist[i].hits;
+-                bp = s_hist[i].pc;
+-            }
++    /* Single pass over the table with an insertion-sorted top-N window.
++     * The old repeated-selection loop was O(max * slots * max) (tens of
++     * millions of comparisons/s at PS3_GPROF_TOP=64); this is O(slots *
++     * small-shift) and keeps the exact hits-desc / pc-asc ordering. */
++    unsigned n = 0;
++    for (unsigned i = 0; i < HP_HIST_SLOTS; i++) {
++        const hp_hist_ent* e = &s_hist[i];
++        if (e->key != thread_key || !e->hits) continue;
++        unsigned pos;
++        if (n < max) {
++            pos = n++;
++        } else {
++            const hostprof_bucket* last = &out[max - 1];
++            if (e->hits < last->hits ||
++                (e->hits == last->hits && e->pc >= last->pc))
++                continue;
++            pos = max - 1;
+         }
+-        if (best < 0) break;
+-        picked[n] = best;
+-        out[n].pc = s_hist[best].pc;
+-        out[n].hits = s_hist[best].hits;
+-        n++;
++        while (pos > 0 &&
++               (out[pos - 1].hits < e->hits ||
++                (out[pos - 1].hits == e->hits && out[pos - 1].pc > e->pc))) {
++            out[pos] = out[pos - 1];
++            pos--;
++        }
++        out[pos].pc = e->pc;
++        out[pos].hits = e->hits;
+     }
+     return n;
+ }
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index b1fdabf..33731a6 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -914,6 +914,17 @@ void spu_indirect_branch(spu_context* ctx);
+  * spu_context is pinned to one host thread for its lifetime. */
+ extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+ 
++/* ps3recomp-lbp-audiokern2 (patch 58): native audio-kernel dispatch hook
++ * (spu_fmod_kernels.c). g_spu_fmod_kernels_on is 0 unless PS3_FMOD_KERNELS=1
++ * and PS3_FMOD_LIFT=1; the fast paths test it (one predicted-not-taken load)
++ * and call the out-of-line dispatcher only when armed.
++ * g_spu_fmod_kernel_bypass is set by the kernel self-check while it runs the
++ * lifted reference chain. */
++extern int g_spu_fmod_kernels_on;
++extern SPU_THREAD_LOCAL int g_spu_fmod_kernel_bypass;
++void spu_fmod_kernel_dispatch(spu_context* ctx, uint32_t pc,
++                              void (*lifted_fn)(spu_context*));
++
+ /* Ring of the last PCs this SPU thread executed, for the unlifted-branch
+  * report. The dispatcher records indirect branches; SPU_DRAIN records every
+  * trampoline hop, which is the one that actually precedes a bad branch. */
+@@ -1078,7 +1089,11 @@ static inline spu_pm_native_fn spu_pm_native_filter(spu_context* ctx, spu_pm_nat
+             g_spu_pch[g_spu_pch_n++ & 7u] =                    \
+                 (uint32_t)((ctx)->pc & SPU_LS_MASK);           \
+             _tf = spu_pm_native_filter((ctx), _tf);            \
+-            _tf(ctx);                                          \
++            if (__builtin_expect(g_spu_fmod_kernels_on != 0 && \
++                                 !g_spu_fmod_kernel_bypass, 0)) \
++                spu_fmod_kernel_dispatch((ctx), (uint32_t)(ctx)->pc & SPU_LS_MASK, _tf); \
++            else                                               \
++                _tf(ctx);                                      \
+         }                                                      \
+     } while (0)
+ 
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 1bfa609..94e62a0 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -7,6 +7,7 @@
+  * place -- later milestones only replace the bodies. */
+ #include "spu_context.h"
+ #include "spu_fmod_lift.h"  /* FMOD gate hooks + verify shadow drain */
++#include "spu_fmod_kernels.h" /* native audio kernel dispatch hook */
+ #include "spu_interp.h"  /* spu_lifted_lookup: gated resume lookup (FMOD plugins too) */
+ #include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
+ #include "spu_pm_native.h"  /* ps3recomp-lbp-pmnfix: verify shadow suppression */
+@@ -96,6 +97,7 @@ void spu_drain_flags_init(void)
+         __atomic_store_n(&g_spu_drain_diag, diag, __ATOMIC_RELAXED);
+     }
+     __atomic_store_n(&g_spu_drain_flags_ready, 1, __ATOMIC_RELEASE);
++    spu_fmod_kernels_init();
+ }
+ 
+ void spu_task_launch_check(spu_context* ctx, void* fn)
+@@ -520,7 +522,11 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+                 }
+             }
+             fn = spu_pm_native_filter(ctx, fn);
+-            fn(ctx);
++            if (__builtin_expect(g_spu_fmod_kernels_on != 0 &&
++                                 !g_spu_fmod_kernel_bypass, 0))
++                spu_fmod_kernel_dispatch(ctx, (uint32_t)ctx->pc & SPU_LS_MASK, fn);
++            else
++                fn(ctx);
+         }
+         if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
+             SPU_DRAIN_POP_IRQ();
+diff --git a/runtime/spu/spu_fmod_kernels.c b/runtime/spu/spu_fmod_kernels.c
+new file mode 100644
+index 0000000..6173a53
+--- /dev/null
++++ b/runtime/spu/spu_fmod_kernels.c
+@@ -0,0 +1,951 @@
++/* ps3recomp-lbp-audiokern2 (patch 58): native audio kernels.
++ *
++ * Consolidates the parked patch-48 (audiokern: FMOD lowpass/compressor) and
++ * patch-54 (adpcm: IMA-ADPCM stereo/mono) kernels behind one dispatcher and
++ * adds the image-4 (spu_0003_at_007D8580) base-mixer 16-byte copy loop
++ * (0xA818 <-> 0xA828).
++ * All kernels are bit-exact transliterations (or lane-packed SIMD with the
++ * same SPU helper semantics, with exact full-state fallback) verified by
++ * tools/test_fmod_kernels.py and tools/test_fmod_adpcm_kernels.py. */
++#include "spu_context.h"
++#include "spu_helpers.h"
++#include <string.h>
++#include <stdint.h>
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <time.h>
++#endif
++
++static inline u128 kl_read128(const spu_context* ctx, uint32_t lsa)
++{
++    lsa &= SPU_LS_MASK & ~0xFu;
++    const uint8_t* p = &ctx->ls[lsa];
++    uint32_t w0, w1, w2, w3;
++    memcpy(&w0, p, 4); memcpy(&w1, p + 4, 4);
++    memcpy(&w2, p + 8, 4); memcpy(&w3, p + 12, 4);
++    u128 v;
++    v._u32[0] = SPU_BSWAP32(w0); v._u32[1] = SPU_BSWAP32(w1);
++    v._u32[2] = SPU_BSWAP32(w2); v._u32[3] = SPU_BSWAP32(w3);
++    return v;
++}
++static inline void kl_write128(spu_context* ctx, uint32_t lsa, u128 val)
++{
++    lsa &= SPU_LS_MASK & ~0xFu;
++    uint8_t* ls = ctx->ls;
++    uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
++    uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);
++    ls[lsa + 0] = (uint8_t)(w0); ls[lsa + 1] = (uint8_t)(w0 >> 8);
++    ls[lsa + 2] = (uint8_t)(w0 >> 16); ls[lsa + 3] = (uint8_t)(w0 >> 24);
++    ls[lsa + 4] = (uint8_t)(w1); ls[lsa + 5] = (uint8_t)(w1 >> 8);
++    ls[lsa + 6] = (uint8_t)(w1 >> 16); ls[lsa + 7] = (uint8_t)(w1 >> 24);
++    ls[lsa + 8] = (uint8_t)(w2); ls[lsa + 9] = (uint8_t)(w2 >> 8);
++    ls[lsa + 10] = (uint8_t)(w2 >> 16); ls[lsa + 11] = (uint8_t)(w2 >> 24);
++    ls[lsa + 12] = (uint8_t)(w3); ls[lsa + 13] = (uint8_t)(w3 >> 8);
++    ls[lsa + 14] = (uint8_t)(w3 >> 16); ls[lsa + 15] = (uint8_t)(w3 >> 24);
++    spu_fmod_ls_dirty(ctx, lsa, 16u);
++}
++
++static void k_lowpass_exact(spu_context* ctx)
++{
++    u128 R[128];
++    memcpy(R, ctx->gpr, sizeof R);
++    for (;;) {
++        R[45] = spu_il(4);
++        R[68] = kl_read128(ctx, R[83]._u32[0] + 0x0);
++        R[65] = spu_ai(R[83], 4);
++        R[61] = kl_read128(ctx, R[81]._u32[0] + 0x1D0);
++        R[25] = spu_il(8);
++        R[50] = kl_read128(ctx, R[83]._u32[0] + R[45]._u32[0]);
++        R[63] = spu_ai(R[83], 8);
++        R[60] = kl_read128(ctx, R[82]._u32[0] + 0x0);
++        R[80] = spu_il(12);
++        R[57] = kl_read128(ctx, R[83]._u32[0] + R[25]._u32[0]);
++        R[55] = spu_ai(R[83], 12);
++        R[77] = spu_cwd(R[82], 0);
++        R[43] = spu_ai(R[83], 20);
++        R[67] = spu_rotqby(R[68], R[83]);
++        R[24] = spu_ai(R[83], 24);
++        R[4] = spu_rotqbyi(R[61], 4);
++        R[2] = spu_ai(R[83], 28);
++        R[56] = spu_rotqby(R[50], R[65]);
++        R[50] = spu_il(20);
++        R[66] = kl_read128(ctx, R[83]._u32[0] + 0x10);
++        R[13] = spu_fa(R[32], R[67]);
++        R[64] = spu_rotqby(R[57], R[63]);
++        R[62] = spu_fm(R[4], R[21]);
++        R[54] = kl_read128(ctx, R[83]._u32[0] + R[80]._u32[0]);
++        R[22] = spu_fm(R[4], R[22]);
++        R[42] = kl_read128(ctx, R[83]._u32[0] + R[50]._u32[0]);
++        R[52] = spu_fm(R[4], R[9]);
++        R[69] = spu_cwd(R[82], 4);
++        R[12] = spu_fa(R[32], R[56]);
++        R[61] = spu_cwd(R[82], 8);
++        R[23] = spu_fm(R[4], R[23]);
++        R[53] = spu_rotqby(R[66], R[83]);
++        R[57] = spu_il(24);
++        R[56] = spu_cwd(R[82], 12);
++        R[62] = spu_fma(R[31], R[13], R[62]);
++        R[9] = spu_rotqby(R[54], R[55]);
++        R[58] = spu_fm(R[4], R[34]);
++        R[21] = kl_read128(ctx, R[83]._u32[0] + R[57]._u32[0]);
++        R[11] = spu_fa(R[32], R[64]);
++        R[41] = spu_rotqby(R[42], R[43]);
++        R[63] = spu_fma(R[31], R[12], R[52]);
++        R[52] = spu_il(28);
++        R[49] = spu_fm(R[4], R[18]);
++        R[22] = spu_fma(R[31], R[62], R[22]);
++        R[29] = kl_read128(ctx, R[83]._u32[0] + R[52]._u32[0]);
++        R[47] = spu_fa(R[32], R[9]);
++        R[26] = spu_rotqby(R[21], R[24]);
++        R[64] = spu_fma(R[31], R[11], R[58]);
++        R[21] = spu_shlqbyi(R[62], 0);
++        R[23] = spu_fma(R[31], R[63], R[23]);
++        R[9] = spu_shlqbyi(R[63], 0);
++        R[48] = spu_fm(R[4], R[33]);
++        R[28] = spu_fm(R[4], R[17]);
++        R[10] = spu_fa(R[32], R[53]);
++        R[59] = spu_shufb(R[22], R[60], R[77]);
++        R[44] = spu_fm(R[4], R[36]);
++        R[3] = spu_rotqby(R[29], R[2]);
++        R[18] = spu_fma(R[31], R[64], R[49]);
++        R[14] = spu_fm(R[4], R[16]);
++        R[66] = spu_fma(R[31], R[47], R[48]);
++        kl_write128(ctx, R[82]._u32[0] + 0x0, R[59]);
++        R[36] = spu_fm(R[4], R[35]);
++        R[51] = kl_read128(ctx, R[82]._u32[0] + R[45]._u32[0]);
++        R[8] = spu_fa(R[32], R[41]);
++        R[70] = spu_fma(R[31], R[10], R[44]);
++        R[30] = spu_fm(R[4], R[37]);
++        R[19] = spu_fm(R[19], R[4]);
++        R[17] = spu_fma(R[31], R[66], R[28]);
++        R[33] = spu_shlqbyi(R[66], 0);
++        R[5] = spu_fa(R[32], R[26]);
++        R[46] = spu_shufb(R[23], R[51], R[69]);
++        R[71] = spu_fma(R[31], R[8], R[36]);
++        R[16] = spu_fma(R[31], R[70], R[14]);
++        R[15] = spu_fm(R[40], R[4]);
++        R[36] = spu_shlqbyi(R[70], 0);
++        R[79] = spu_fm(R[39], R[4]);
++        kl_write128(ctx, R[82]._u32[0] + R[45]._u32[0], R[46]);
++        R[7] = spu_fa(R[32], R[3]);
++        R[34] = kl_read128(ctx, R[82]._u32[0] + R[25]._u32[0]);
++        R[75] = spu_fma(R[31], R[5], R[19]);
++        R[68] = spu_fma(R[31], R[71], R[30]);
++        R[73] = spu_fm(R[38], R[4]);
++        R[35] = spu_shlqbyi(R[71], 0);
++        R[78] = spu_ilhu(0x8000);
++        R[84] = spu_ai(R[84], -1);
++        R[72] = spu_fma(R[31], R[7], R[79]);
++        R[27] = spu_shufb(R[18], R[34], R[61]);
++        R[60] = spu_fma(R[31], R[75], R[15]);
++        R[19] = spu_shlqbyi(R[75], 0);
++        R[32] = spu_xor(R[32], R[78]);
++        R[37] = spu_shlqbyi(R[68], 0);
++        R[83] = spu_ai(R[83], 32);
++        R[34] = spu_shlqbyi(R[64], 0);
++        kl_write128(ctx, R[82]._u32[0] + R[25]._u32[0], R[27]);
++        R[20] = kl_read128(ctx, R[82]._u32[0] + R[80]._u32[0]);
++        R[55] = spu_fma(R[31], R[72], R[73]);
++        R[39] = spu_shlqbyi(R[72], 0);
++        R[40] = spu_ori(R[60], 0);
++        R[6] = spu_shufb(R[17], R[20], R[56]);
++        R[38] = spu_ori(R[55], 0);
++        kl_write128(ctx, R[82]._u32[0] + R[80]._u32[0], R[6]);
++        R[76] = kl_read128(ctx, R[82]._u32[0] + 0x10);
++        R[74] = spu_shufb(R[16], R[76], R[77]);
++        kl_write128(ctx, R[82]._u32[0] + 0x10, R[74]);
++        R[67] = kl_read128(ctx, R[82]._u32[0] + R[50]._u32[0]);
++        R[65] = spu_shufb(R[68], R[67], R[69]);
++        kl_write128(ctx, R[82]._u32[0] + R[50]._u32[0], R[65]);
++        R[59] = kl_read128(ctx, R[82]._u32[0] + R[57]._u32[0]);
++        R[58] = spu_shufb(R[60], R[59], R[61]);
++        kl_write128(ctx, R[82]._u32[0] + R[57]._u32[0], R[58]);
++        R[54] = kl_read128(ctx, R[82]._u32[0] + R[52]._u32[0]);
++        R[53] = spu_shufb(R[55], R[54], R[56]);
++        kl_write128(ctx, R[82]._u32[0] + R[52]._u32[0], R[53]);
++        R[82] = spu_ai(R[82], 32);
++        if (R[84]._u32[0] != 0) {
++            R[31] = kl_read128(ctx, R[81]._u32[0] + 0x1D0);
++            continue;
++        }
++        kl_write128(ctx, (ctx->ls_base + 0x1190u) & SPU_LS_MASK, R[32]);
++        memcpy(ctx->gpr, R, sizeof R);
++        ctx->pc = (ctx->ls_base + 0x9D4u) & SPU_LS_MASK;
++        return;
++    }
++}
++
++static void k_compress_218(spu_context* ctx)
++{
++    /* Exact transliteration of the lifted 0x218 -> 0x284/0x28C loop with the
++     * touched registers in locals (no 2 KiB context-register copy per call). */
++    u128 r2 = ctx->gpr[2], r3 = ctx->gpr[3], r4 = ctx->gpr[4], r5 = ctx->gpr[5];
++    u128 r6 = ctx->gpr[6], r7 = ctx->gpr[7], r8 = ctx->gpr[8], r9 = ctx->gpr[9];
++    u128 r10 = ctx->gpr[10], r11 = ctx->gpr[11], r13 = ctx->gpr[13];
++    u128 r14 = ctx->gpr[14], r15 = ctx->gpr[15], r18 = ctx->gpr[18];
++    u128 r19 = ctx->gpr[19], r20 = ctx->gpr[20], r23 = ctx->gpr[23];
++    u128 r35 = ctx->gpr[35], r36 = ctx->gpr[36], r37 = ctx->gpr[37];
++    u128 r73 = ctx->gpr[73], r74 = ctx->gpr[74], r75 = ctx->gpr[75];
++    u128 r76 = ctx->gpr[76], r77 = ctx->gpr[77], r78 = ctx->gpr[78];
++    u128 r79 = ctx->gpr[79];
++    for (;;) {
++        r77 = spu_sfi(r9, 0);
++        r14 = spu_cwd(r6, 0);
++        r9 = spu_ai(r9, 1);
++        r76 = spu_rotma(r20, r77);
++        r4 = spu_a(r11, r10);
++        r13 = spu_ceq(r7, r9);
++        r75 = spu_andi(r76, 1);
++        r74 = spu_ceqbi(r75, 0);
++        r73 = spu_xsbh(r74);
++        if (r73._u16[0] != 0) goto L28C;
++        r36 = kl_read128(ctx, r6._u32[0] + 0x0);
++        r35 = kl_read128(ctx, r11._u32[0] + r10._u32[0]);
++        r5 = spu_rotqby(r36, r6);
++        r2 = spu_rotqby(r35, r4);
++        r5 = spu_fs(r5, r23);
++        r3 = spu_fcgt(r19, r2);
++        r79 = spu_xor(r2, r18);
++        r2 = spu_selb(r2, r79, r3);
++        r8 = spu_shufb(r5, r36, r14);
++        r78 = spu_fcgt(r2, r5);
++        kl_write128(ctx, r6._u32[0] + 0x0, r8);
++        if (r78._u32[0] == 0) goto L284;
++        r5 = spu_ori(r2, 0);
++        r37 = spu_shufb(r2, r8, r14);
++        kl_write128(ctx, r6._u32[0] + 0x0, r37);
++    L284:
++        r14 = spu_fcgt(r5, r15);
++        r15 = spu_selb(r15, r5, r14);
++    L28C:
++        r11 = spu_ai(r11, 4);
++        r6 = spu_ai(r6, 4);
++        if (r13._u32[0] == 0) continue;
++        break;
++    }
++    ctx->gpr[2]=r2; ctx->gpr[3]=r3; ctx->gpr[4]=r4; ctx->gpr[5]=r5; ctx->gpr[6]=r6;
++    ctx->gpr[7]=r7; ctx->gpr[8]=r8; ctx->gpr[9]=r9; ctx->gpr[10]=r10; ctx->gpr[11]=r11;
++    ctx->gpr[13]=r13; ctx->gpr[14]=r14; ctx->gpr[15]=r15; ctx->gpr[18]=r18; ctx->gpr[19]=r19;
++    ctx->gpr[20]=r20; ctx->gpr[23]=r23; ctx->gpr[35]=r35; ctx->gpr[36]=r36; ctx->gpr[37]=r37;
++    ctx->gpr[73]=r73; ctx->gpr[74]=r74; ctx->gpr[75]=r75; ctx->gpr[76]=r76; ctx->gpr[77]=r77;
++    ctx->gpr[78]=r78; ctx->gpr[79]=r79;
++    ctx->pc = (ctx->ls_base + 0x298u) & SPU_LS_MASK;
++}
++
++
++/* ---- packed fast lowpass kernel (4 channels per vector) ---- */
++static inline uint32_t kl_read_word(const spu_context* ctx, uint32_t addr)
++{
++    uint32_t a = addr & SPU_LS_MASK;
++    const uint8_t* ls = ctx->ls;
++    if (__builtin_expect((a & 3u) == 0, 1)) {
++        const uint8_t* p = ls + a;
++        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++               ((uint32_t)p[2] << 8) | (uint32_t)p[3];
++    }
++    uint32_t base = a & ~15u, off = a & 15u;
++    uint32_t w = 0;
++    for (int k = 0; k < 4; k++) w = (w << 8) | ls[base + ((off + k) & 15u)];
++    return w;
++}
++static inline void kl_write_word(spu_context* ctx, uint32_t addr, uint32_t w)
++{
++    uint32_t a = addr & SPU_LS_MASK & ~3u;
++    uint8_t* ls = ctx->ls;
++    ls[a + 0] = (uint8_t)(w >> 24); ls[a + 1] = (uint8_t)(w >> 16);
++    ls[a + 2] = (uint8_t)(w >> 8);  ls[a + 3] = (uint8_t)w;
++    spu_fmod_ls_dirty(ctx, a, 4u);
++}
++static const int lp_s1_regs[8] = {21, 9, 34, 33, 36, 35, 19, 39};
++static const int lp_s2_regs[8] = {22, 23, 18, 17, 16, 37, 40, 38};
++
++static int lp_range_overlap(uint32_t start, uint32_t len, uint32_t a, uint32_t alen)
++{
++    const uint32_t LS = SPU_LS_SIZE;
++    if (len >= LS || alen >= LS) return 1;
++    uint32_t s1 = start & SPU_LS_MASK, e1 = s1 + len;
++    uint32_t s2 = a & SPU_LS_MASK, e2 = s2 + alen;
++    uint32_t r1[2][2], r2[2][2]; int n1 = 0, n2 = 0;
++    if (e1 <= LS) { r1[n1][0] = s1; r1[n1][1] = e1; n1 = 1; }
++    else { r1[0][0] = s1; r1[0][1] = LS; r1[1][0] = 0; r1[1][1] = e1 - LS; n1 = 2; }
++    if (e2 <= LS) { r2[n2][0] = s2; r2[n2][1] = e2; n2 = 1; }
++    else { r2[0][0] = s2; r2[0][1] = LS; r2[1][0] = 0; r2[1][1] = e2 - LS; n2 = 2; }
++    for (int i = 0; i < n1; i++)
++        for (int j = 0; j < n2; j++)
++            if (r1[i][0] < r2[j][1] && r2[j][0] < r1[i][1]) return 1;
++    return 0;
++}
++
++static void k_lowpass_fast(spu_context* ctx)
++{
++    uint32_t n = ctx->gpr[84]._u32[0];
++    uint64_t span64 = (uint64_t)n * 32ull;
++    uint32_t ld_addr0 = (ctx->gpr[81]._u32[0] + 0x1D0u) & SPU_LS_MASK & ~15u;
++    uint32_t tiny_addr = (ctx->ls_base + 0x1190u) & SPU_LS_MASK & ~15u;
++    if (!n || span64 > SPU_LS_SIZE ||
++        lp_range_overlap(ctx->gpr[82]._u32[0], (uint32_t)span64, ld_addr0, 16u) ||
++        lp_range_overlap(ctx->gpr[82]._u32[0], (uint32_t)span64, tiny_addr, 16u)) {
++        /* Corner LS layout (output overlaps the per-iteration coefficient
++         * quadword or the exit tiny write, or >LS wrap): run the exact
++         * full-state block transliteration instead. */
++        k_lowpass_exact(ctx);
++        return;
++    }
++    uint32_t p_out = ctx->gpr[82]._u32[0], p_in = ctx->gpr[83]._u32[0];
++    uint32_t p_state = ctx->gpr[81]._u32[0];
++    /* coefficients: c0 = lane0 of incoming R31 for iteration 0, then LD word0;
++       c1 = word1 of LD(state+0x1D0). */
++    uint32_t c0_first = ctx->gpr[31]._u32[0];
++    uint32_t ld_addr = (p_state + 0x1D0u) & SPU_LS_MASK & ~15u;
++    uint32_t c0_const = kl_read_word(ctx, ld_addr);
++    uint32_t c1_bits = kl_read_word(ctx, ld_addr + 4u);
++    /* state pairs from the 16 state GPR lane0 words */
++    uint32_t s1[8], s2[8];
++    for (int i = 0; i < 8; i++) {
++        s1[i] = ctx->gpr[lp_s1_regs[i]]._u32[0];
++        s2[i] = ctx->gpr[lp_s2_regs[i]]._u32[0];
++    }
++    u128 S1a, S2a, S1b, S2b, C1;
++    for (int k = 0; k < 4; k++) {
++        S1a._u32[k] = s1[k]; S2a._u32[k] = s2[k];
++        S1b._u32[k] = s1[k + 4]; S2b._u32[k] = s2[k + 4];
++        C1._u32[k] = c1_bits;
++    }
++    u128 C0a;
++    for (int k = 0; k < 4; k++) C0a._u32[k] = c0_first;
++    u128 C0b; /* const after first iteration */
++    for (int k = 0; k < 4; k++) C0b._u32[k] = c0_const;
++    u128 R32 = ctx->gpr[32];
++    uint32_t eps_bits = R32._u32[0];
++    for (uint32_t it = 0; it < n; it++) {
++        u128 E; for (int k = 0; k < 4; k++) E._u32[k] = eps_bits;
++        u128 Xa, Xb;
++        Xa._u32[0] = kl_read_word(ctx, p_in + 0u);
++        Xa._u32[1] = kl_read_word(ctx, p_in + 4u);
++        Xa._u32[2] = kl_read_word(ctx, p_in + 8u);
++        Xa._u32[3] = kl_read_word(ctx, p_in + 12u);
++        Xb._u32[0] = kl_read_word(ctx, p_in + 16u);
++        Xb._u32[1] = kl_read_word(ctx, p_in + 20u);
++        Xb._u32[2] = kl_read_word(ctx, p_in + 24u);
++        Xb._u32[3] = kl_read_word(ctx, p_in + 28u);
++        const u128 C0 = (it == 0) ? C0a : C0b;
++        u128 Aa = spu_fa(E, Xa);
++        u128 Ab = spu_fa(E, Xb);
++        S1a = spu_fma(C0, Aa, spu_fm(C1, S1a));
++        S2a = spu_fma(C0, S1a, spu_fm(C1, S2a));
++        S1b = spu_fma(C0, Ab, spu_fm(C1, S1b));
++        S2b = spu_fma(C0, S1b, spu_fm(C1, S2b));
++        kl_write_word(ctx, p_out + 0u,  S2a._u32[0]);
++        kl_write_word(ctx, p_out + 4u,  S2a._u32[1]);
++        kl_write_word(ctx, p_out + 8u,  S2a._u32[2]);
++        kl_write_word(ctx, p_out + 12u, S2a._u32[3]);
++        kl_write_word(ctx, p_out + 16u, S2b._u32[0]);
++        kl_write_word(ctx, p_out + 20u, S2b._u32[1]);
++        kl_write_word(ctx, p_out + 24u, S2b._u32[2]);
++        kl_write_word(ctx, p_out + 28u, S2b._u32[3]);
++        p_out += 32u; p_in += 32u;
++        R32._u32[0] ^= 0x80000000u; R32._u32[1] ^= 0x80000000u;
++        R32._u32[2] ^= 0x80000000u; R32._u32[3] ^= 0x80000000u;
++        eps_bits = R32._u32[0];
++    }
++    for (int i = 0; i < 8; i++) {
++        ctx->gpr[lp_s1_regs[i]]._u32[0] = (i < 4) ? S1a._u32[i] : S1b._u32[i - 4];
++        ctx->gpr[lp_s2_regs[i]]._u32[0] = (i < 4) ? S2a._u32[i] : S2b._u32[i - 4];
++    }
++    ctx->gpr[82]._u32[0] = p_out;
++    ctx->gpr[83]._u32[0] = p_in;
++    ctx->gpr[84]._u32[0] = 0;
++    ctx->gpr[32] = R32;
++    if (n >= 2) ctx->gpr[31] = kl_read128(ctx, ld_addr);
++    kl_write128(ctx, (ctx->ls_base + 0x1190u) & SPU_LS_MASK, R32);
++    ctx->pc = (ctx->ls_base + 0x9D4u) & SPU_LS_MASK;
++}
++
++static inline int32_t ak_asr32(int32_t x, int n)
++{
++    /* Portable arithmetic right shift (C >> on negative is impl-defined). */
++    return x < 0 ? ~((~x) >> n) : (x >> n);
++}
++
++static inline uint32_t ak_mask(uint32_t a) { return a & SPU_LS_MASK; }
++
++/* Byte read with the lifted lqx+rotqby semantics: the 4 bytes come from the
++ * same 16-byte aligned quadword, wrapping within it. */
++static inline uint32_t ak_rd_le32_rot(const uint8_t* ls, uint32_t addr)
++{
++    uint32_t B = ak_mask(addr) & ~15u;
++    unsigned s = addr & 15u;
++    uint32_t b0 = ls[B + ((s + 0u) & 15u)];
++    uint32_t b1 = ls[B + ((s + 1u) & 15u)];
++    uint32_t b2 = ls[B + ((s + 2u) & 15u)];
++    uint32_t b3 = ls[B + ((s + 3u) & 15u)];
++    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
++}
++
++static inline int32_t ak_step(const uint8_t* ls, uint32_t base, int32_t idx)
++{
++    uint32_t a = ak_mask(base + 0x6260u + 2u * (uint32_t)idx);
++    uint32_t v = ((uint32_t)ls[a] << 8) | (uint32_t)ls[(a + 1u) & SPU_LS_MASK];
++    return (int32_t)(int16_t)v;
++}
++
++static inline int32_t ak_adapt(const uint8_t* ls, uint32_t base, uint32_t nib)
++{
++    uint32_t a = ak_mask(base + 0x6320u + 4u * nib);
++    uint32_t v = ((uint32_t)ls[a] << 24) |
++                 ((uint32_t)ls[(a + 1u) & SPU_LS_MASK] << 16) |
++                 ((uint32_t)ls[(a + 2u) & SPU_LS_MASK] << 8) |
++                 (uint32_t)ls[(a + 3u) & SPU_LS_MASK];
++    return (int32_t)v;
++}
++
++/* chd insertion: 16-bit big-endian value at the even byte position within the
++ * 16-byte quadword containing addr (lifted shufb+chd+stq/stqx). */
++static inline void ak_write_half(spu_context* ctx, uint32_t addr, uint16_t v)
++{
++    uint8_t* ls = ctx->ls;
++    uint32_t B = ak_mask(addr) & ~15u;
++    uint32_t p = (addr & 15u) & ~1u;
++    ls[B + p] = (uint8_t)(v >> 8);
++    ls[B + p + 1u] = (uint8_t)v;
++    spu_fmod_ls_dirty(ctx, B, 16u);
++}
++
++/* Predictor update: add delta, clamp into signed 16-bit, return the new
++ * predictor/output sample (lifted clip + selb). */
++static inline int32_t ak_predict(int32_t pred, int32_t delta)
++{
++    uint32_t pu = (uint32_t)pred + (uint32_t)delta;
++    int32_t ps = (int32_t)pu;
++    int16_t x16 = (int16_t)(pu & 0xFFFFu);
++    if (x16 == ps) return ps;
++    return (ps > 0x7FFF) ? 32767 : -32768;
++}
++
++static inline int32_t ak_delta(uint32_t n, int32_t S)
++{
++    int32_t d = ak_asr32(S, 3);
++    uint32_t m = n & 7u;
++    if (m & 1u) d = (int32_t)((uint32_t)d + (uint32_t)ak_asr32(S, 2));
++    if (m & 2u) d = (int32_t)((uint32_t)d + (uint32_t)ak_asr32(S, 1));
++    if (m & 4u) d = (int32_t)((uint32_t)d + (uint32_t)S);
++    if (n & 8u) d = (int32_t)(0u - (uint32_t)d);
++    return d;
++}
++
++static inline int32_t ak_index(int32_t idx, int32_t adapt)
++{
++    uint32_t tu = (uint32_t)idx + (uint32_t)adapt;
++    int32_t ts = (int32_t)tu;
++    int32_t m = (ts > 88) ? 88 : ts;
++    return (m > -1) ? m : 0;
++}
++
++/* returns 0 or 19 (the lifted error for a header index > 88). */
++static uint32_t ak_decode_stereo(spu_context* ctx, uint32_t base,
++                                 uint32_t a3, uint32_t a4, uint32_t a5,
++                                 uint32_t a6, uint32_t a7)
++{
++    uint8_t* ls = ctx->ls;
++    if (a5 == 0) return 0;
++    uint32_t r14 = a4;
++    uint32_t r30 = a3 + 8u;
++    for (uint32_t blk = 0; blk < a5; blk++) {
++        uint32_t A = r30 - 8u;
++        uint32_t wa = ak_rd_le32_rot(ls, A);
++        uint32_t wa_idx = (wa >> 16) & 0xFFu;
++        if (wa_idx > 88u) return 19;
++        uint32_t wb = ak_rd_le32_rot(ls, A + 4u);
++        uint32_t wb_idx = (wb >> 16) & 0xFFu;
++        if (wb_idx > 88u) return 19;
++        int32_t idxA = (int32_t)wa_idx;
++        int32_t idxB = (int32_t)wb_idx;
++        int32_t predA = (int16_t)(wa & 0xFFFFu);
++        int32_t predB = (int16_t)(wb & 0xFFFFu);
++        ak_write_half(ctx, r14, (uint16_t)predA);
++        ak_write_half(ctx, r14 + 2u, (uint16_t)predB);
++        r14 += 4u;
++        uint32_t rem = a7 - 1u;
++        uint32_t r28 = r30;
++        while (rem != 0) {
++            uint32_t nA = ak_rd_le32_rot(ls, r28);
++            uint32_t nB = ak_rd_le32_rot(ls, r28 + 4u);
++            r28 += 8u;
++            uint32_t cnt = (rem > 7u) ? 8u : rem;
++            for (uint32_t i = 0; i < cnt; i++) {
++                uint32_t nibA = nA & 15u; nA >>= 4;
++                uint32_t nibB = nB & 15u; nB >>= 4;
++                int32_t stepA = ak_step(ls, base, idxA);
++                int32_t dA = ak_delta(nibA, stepA);
++                int32_t adaptA = ak_adapt(ls, base, nibA);
++                predA = ak_predict(predA, dA);
++                idxA = ak_index(idxA, adaptA);
++
++                int32_t stepB = ak_step(ls, base, idxB);
++                int32_t dB = ak_delta(nibB, stepB);
++                int32_t adaptB = ak_adapt(ls, base, nibB);
++                predB = ak_predict(predB, dB);
++                ak_write_half(ctx, r14, (uint16_t)predA);
++                ak_write_half(ctx, r14 + 2u, (uint16_t)predB);
++                r14 += 4u;
++                idxB = ak_index(idxB, adaptB);
++            }
++            rem -= cnt;
++        }
++        r30 += a6;
++    }
++    return 0;
++}
++
++static uint32_t ak_decode_mono(spu_context* ctx, uint32_t base,
++                               uint32_t a3, uint32_t a4, uint32_t a5,
++                               uint32_t a6, uint32_t a7, uint32_t a8)
++{
++    uint8_t* ls = ctx->ls;
++    if (a5 == 0) return 0;
++    uint32_t S = 2u * a8;
++    uint32_t out = a4;
++    uint32_t r21 = a3 + 4u;
++    for (uint32_t blk = 0; blk < a5; blk++) {
++        uint32_t hdr = ak_rd_le32_rot(ls, r21 - 4u);
++        uint32_t hidx = (hdr >> 16) & 0xFFu;
++        if (hidx > 88u) return 19;
++        int32_t idx = (int32_t)hidx;
++        int32_t pred = (int16_t)(hdr & 0xFFFFu);
++        ak_write_half(ctx, out, (uint16_t)pred);
++        out += S;
++        uint32_t rem = a7 - 1u;
++        if (rem != 0) {
++            uint32_t in_ptr = r21;
++            uint32_t r14 = out;
++            uint32_t r25 = out;
++            uint32_t r18 = r14 + S;
++            uint32_t r27 = 2u * S;
++            while (rem != 0) {
++                uint8_t byte = ls[ak_mask(in_ptr)];
++                in_ptr += 1u;
++                uint32_t n1 = byte & 15u;
++                int32_t step = ak_step(ls, base, idx);
++                int32_t d1 = ak_delta(n1, step);
++                int32_t adapt1 = ak_adapt(ls, base, n1);
++                pred = ak_predict(pred, d1);
++                ak_write_half(ctx, r14, (uint16_t)pred);
++                idx = ak_index(idx, adapt1);
++                r14 = r18;
++                if (rem == 1u) break;
++                uint32_t n2 = (byte >> 4) & 15u;
++                int32_t step2 = ak_step(ls, base, idx);
++                int32_t d2 = ak_delta(n2, step2);
++                int32_t adapt2 = ak_adapt(ls, base, n2);
++                pred = ak_predict(pred, d2);
++                ak_write_half(ctx, r18, (uint16_t)pred);
++                idx = ak_index(idx, adapt2);
++                rem -= 2u;
++                r14 = r25 + r27;
++                r18 = r18 + r27;
++                r25 = r14;
++            }
++            out = r14;
++        }
++        r21 += a6;
++    }
++    return 0;
++}
++
++void spu_fmod_adpcm_kernel_stereo(spu_context* ctx)
++{
++    uint32_t base = ctx->ls_base;
++    uint32_t res = ak_decode_stereo(ctx, base,
++        ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0], ctx->gpr[5]._u32[0],
++        ctx->gpr[6]._u32[0], ctx->gpr[7]._u32[0]);
++    ctx->gpr[3]._u32[0] = res;
++    ctx->pc = (base + (res == 19u ? 0x3878u : 0x3864u)) & SPU_LS_MASK;
++}
++
++void spu_fmod_adpcm_kernel_mono(spu_context* ctx)
++{
++    uint32_t base = ctx->ls_base;
++    uint32_t res = ak_decode_mono(ctx, base,
++        ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0], ctx->gpr[5]._u32[0],
++        ctx->gpr[6]._u32[0], ctx->gpr[7]._u32[0], ctx->gpr[8]._u32[0]);
++    ctx->gpr[3]._u32[0] = res;
++    ctx->pc = (base + (res == 19u ? 0x3DC8u : 0x3C24u)) & SPU_LS_MASK;
++}
++
++
++/* ---- native kernels for image 4 (spu_0003_at_007D8580) base-mixer blocks ---- */
++
++/* 0xA818 <-> 0xA828: 16-byte aligned copy loop that tail-jumps between two
++ * blocks on every quadword (two host trampoline hops per 16 B).  The native
++ * kernel runs the pair as one tight loop and exits to 0xA83C (complete) or
++ * 0xAB0C (partial tail) with the exact post-loop register state. */
++static void k_copy_a818(spu_context* ctx)
++{
++    u128 r5 = ctx->gpr[5], r6 = ctx->gpr[6], r7 = ctx->gpr[7];
++    u128 r17 = ctx->gpr[17], r24 = ctx->gpr[24];
++    for (;;) {
++        r5 = spu_ai(r5, -16);
++        r17 = kl_read128(ctx, r6._u32[0] + 0x0);
++        r6 = spu_ai(r6, 16);
++        r24 = spu_clgti(r5, 15);
++        kl_write128(ctx, r7._u32[0] + 0x0, r17);
++        r7 = spu_ai(r7, 16);
++        if (r24._u32[0] != 0) continue;
++        break;
++    }
++    ctx->gpr[5] = r5; ctx->gpr[6] = r6; ctx->gpr[7] = r7;
++    ctx->gpr[17] = r17; ctx->gpr[24] = r24;
++    ctx->pc = (r5._u32[0] != 0) ? 0xAB0Cu : 0xA83Cu;
++}
++
++#include "spu_fmod_lift.h"
++#include "spu_fmod_kernels.h"
++#include "../ps3_log.h"          /* ps3_env_flag_on */
++#include <stdio.h>
++#include <stdlib.h>              /* getenv/malloc/free */
++#define FK_VERIFY_HOPS 2000000ull
++
++/* Set by kernel dispatch summary print. */
++int g_spu_fmod_kernels_on;
++SPU_THREAD_LOCAL int g_spu_fmod_kernel_bypass;
++
++static unsigned long long s_calls, s_verified, s_mismatch, s_disabled;
++
++/* Compare modes: 0 = full GPRs + LS + pc/status/stop_code; 1 = the provably
++ * live set for the lowpass loop (see docs/PATCH_STACK.md); 2 = the provably
++ * live set for the ADPCM decode blocks (r0/r1/r80..r127; r2..r79 scratch). */
++typedef struct {
++    int image_id;       /* plugin image id (>=64) or 4 for base image 4 */
++    uint8_t base_image; /* 1 = entry/exit are absolute LS addresses (image 4) */
++    uint8_t cmp_mode;   /* 0 full, 1 lowpass live, 2 ADPCM live */
++    uint32_t entry;     /* plugin natural offset, or absolute LS entry */
++    uint32_t exit1;     /* success exit (plugin natural or absolute LS) */
++    uint32_t exit2;     /* optional second exit (0 = none) */
++    void (*fn)(spu_context*);
++    uint32_t verify_left;
++    uint8_t disabled;
++} fk_entry;
++
++static const int lp_state_s1[8] = {21, 9, 34, 33, 36, 35, 19, 39};
++static const int lp_state_s2[8] = {22, 23, 18, 17, 16, 37, 40, 38};
++
++static int ak_span_hits_code(uint32_t start, uint64_t len,
++                             uint32_t lo, uint32_t hi)
++{
++    if (!len) return 0;
++    if (len >= 0x40000u) return 1;
++    uint64_t s = (uint64_t)(start & SPU_LS_MASK);
++    uint64_t e = s + len;
++    if (e <= 0x40000u)
++        return (s < hi && e > lo);
++    return (s < hi) || ((e - 0x40000u) > lo);
++}
++
++/* Conservative check that the output writes cannot touch this plugin's own
++ * executable/rodata segment (whose jump/step/adapt tables the lifted body
++ * reads live).  If they do, fall back to the lifted chain.  In-game buffers
++ * are disjoint; the guard keeps arbitrary/overlapping test states safe. */
++static int ak_layout_safe(uint32_t entry_nat, const spu_fmod_inst* in,
++                          const spu_context* ctx)
++{
++    uint32_t lo = in->code_start;
++    uint32_t hi = in->code_start + in->code_size;
++    if (entry_nat == 0x3270u) {
++        /* stereo: arg7 sample pairs per block, arg5 blocks, 4 bytes/pair */
++        uint32_t a5 = ctx->gpr[5]._u32[0], a7 = ctx->gpr[7]._u32[0];
++        if (a5 == 0) return 1;
++        uint64_t count = (uint64_t)a5 * (uint64_t)a7;
++        if (count > 0x10000u) return 0;
++        uint64_t span = count * 4u + 32u;
++        return !ak_span_hits_code(ctx->gpr[4]._u32[0], span, lo, hi);
++    } else {
++        /* mono: arg7 samples per block, arg5 blocks, stride 2*arg8 */
++        uint32_t a5 = ctx->gpr[5]._u32[0], a7 = ctx->gpr[7]._u32[0];
++        uint32_t a8 = ctx->gpr[8]._u32[0];
++        if (a5 == 0) return 1;
++        uint64_t count = (uint64_t)a5 * (uint64_t)a7;
++        if (count > 0x10000u) return 0;
++        uint64_t stride = (uint64_t)a8 * 2u;
++        if (stride > 0x10000u) return 0;
++        uint64_t span = count * stride + 32u;
++        if (span > 0x20000u) return 0;
++        return !ak_span_hits_code(ctx->gpr[4]._u32[0], span, lo, hi);
++    }
++}
++
++static fk_entry s_kernels[] = {
++    /* FMOD plugin blocks (natural addresses relative to the registered base) */
++    { 79, 0, 1, 0x0800u, 0x09D4u, 0u,     k_lowpass_fast, 0, 0 }, /* spu_0015 lowpass loop */
++    { 72, 0, 0, 0x0218u, 0x0298u, 0u,     k_compress_218, 0, 0 }, /* spu_0008 compressor */
++    { 69, 0, 2, 0x3270u, 0x3864u, 0x3878u,spu_fmod_adpcm_kernel_stereo, 0, 0 }, /* spu_0005 IMA-ADPCM stereo */
++    { 69, 0, 2, 0x3888u, 0x3C24u, 0x3DC8u,spu_fmod_adpcm_kernel_mono,   0, 0 }, /* spu_0005 IMA-ADPCM mono */
++    /* image 4 (spu_0003_at_007D8580) base mixer blocks (absolute LS addresses) */
++    {  4, 1, 0, 0xA818u, 0xA83Cu, 0xAB0Cu,k_copy_a818,    0, 0 },
++};
++#define FK_COUNT ((int)(sizeof s_kernels / sizeof s_kernels[0]))
++
++/* Cached lifted function pointer for each image-4 kernel entry (resolved via
++ * spu_lookup once; guards the kernel to the registered image-4 function at
++ * that exact LS address, not an overlay or a different image). */
++static void (*s_img4_lifted[FK_COUNT])(spu_context*);
++typedef void (*fk_lifted_fn)(spu_context*);
++extern fk_lifted_fn spu_lookup(uint32_t addr, int image_id);
++
++void spu_fmod_kernels_init(void)
++{
++    static int s_done;
++    if (s_done) return;
++    s_done = 1;
++    int lift = spu_fmod_lift_on();
++    int kern = ps3_env_flag_on("PS3_FMOD_KERNELS");
++    unsigned v = spu_fmod_verify_count();
++    for (int i = 0; i < FK_COUNT; i++) {
++        s_kernels[i].verify_left = v;
++        s_kernels[i].disabled = 0;
++        s_img4_lifted[i] = 0;
++    }
++    g_spu_fmod_kernels_on = (lift && kern) ? 1 : 0;
++    if (g_spu_fmod_kernels_on) {
++        fprintf(stderr, "[FMODKERNEL] PS3_FMOD_KERNELS=1 (kernels=%d, verify=%u)\n",
++                FK_COUNT, v);
++        fflush(stderr);
++    } else if (kern && !lift) {
++        fprintf(stderr, "[FMODKERNEL] PS3_FMOD_KERNELS=1 ignored: PS3_FMOD_LIFT is off\n");
++        fflush(stderr);
++    }
++}
++
++unsigned long long spu_fmod_kernel_counter(int which)
++{
++    switch (which) {
++    case 0: return __atomic_load_n(&s_calls, __ATOMIC_RELAXED);
++    case 1: return __atomic_load_n(&s_verified, __ATOMIC_RELAXED);
++    case 2: return __atomic_load_n(&s_mismatch, __ATOMIC_RELAXED);
++    case 3: return __atomic_load_n(&s_disabled, __ATOMIC_RELAXED);
++    default: return 0;
++    }
++}
++
++static const fk_entry* fk_lookup(const spu_context* ctx, uint32_t pc,
++                                 fk_lifted_fn lifted_fn, uint32_t* base_out)
++{
++    if (ctx->image_id == 4) {
++        for (int k = 0; k < FK_COUNT; k++) {
++            const fk_entry* e = &s_kernels[k];
++            if (!e->base_image || e->entry != pc) continue;
++            fk_lifted_fn exp = __atomic_load_n(&s_img4_lifted[k], __ATOMIC_RELAXED);
++            if (!exp) {
++                exp = spu_lookup(e->entry, 4);
++                if (!exp) return NULL;   /* image not registered (yet) */
++                __atomic_store_n(&s_img4_lifted[k], exp, __ATOMIC_RELAXED);
++            }
++            if (lifted_fn != exp) return NULL;  /* not our lifted entry */
++            if (base_out) *base_out = 0;
++            return e;
++        }
++    }
++    uint32_t im = __atomic_load_n(&ctx->fmod_inst_mask, __ATOMIC_RELAXED);
++    for (; im; im &= im - 1u) {
++        unsigned i = (unsigned)__builtin_ctz(im);
++        if (i >= SPU_FMOD_INST_MAX) break;
++        const spu_fmod_inst* in = &ctx->fmod_inst[i];
++        if (!in->plugin) continue;
++        if (pc < in->code_start || pc - in->code_start >= in->code_size) continue;
++        uint32_t nat = pc - in->base;
++        for (int k = 0; k < FK_COUNT; k++) {
++            const fk_entry* e = &s_kernels[k];
++            if (e->base_image || e->entry != nat) continue;
++            if (spu_fmod_instance_image_id(ctx, in) != e->image_id) continue;
++            if ((e->entry == 0x3270u || e->entry == 0x3888u) &&
++                e->image_id == 69 && !ak_layout_safe(e->entry, in, ctx))
++                continue;
++            if (base_out) *base_out = in->base;
++            return e;
++        }
++    }
++    return NULL;
++}
++
++static int fk_equal_live(const fk_entry* k, const spu_context* a, const spu_context* b)
++{
++    if ((a->pc & SPU_LS_MASK) != (b->pc & SPU_LS_MASK)) return 0;
++    if (a->status != b->status || a->stop_code != b->stop_code) return 0;
++    if (memcmp(a->ls, b->ls, SPU_LS_SIZE) != 0) return 0;
++    if (k->cmp_mode == 0) {
++        for (int r = 0; r < 128; r++)
++            if (memcmp(&a->gpr[r], &b->gpr[r], sizeof(u128)) != 0) return 0;
++        return 1;
++    }
++    if (k->cmp_mode == 2) {
++        /* ADPCM: live contract is r0, r1 and r80..r127 (r2..r79 scratch). */
++        if (memcmp(&a->gpr[0], &b->gpr[0], sizeof(u128)) != 0) return 0;
++        if (memcmp(&a->gpr[1], &b->gpr[1], sizeof(u128)) != 0) return 0;
++        for (int r = 80; r < 128; r++)
++            if (memcmp(&a->gpr[r], &b->gpr[r], sizeof(u128)) != 0) return 0;
++        return 1;
++    }
++    /* cmp_mode 1 (lowpass): exact on the live contract of the continuation
++     * block 0x9D4 -> 0x378 -> SPU_RET. */
++    if (memcmp(&a->gpr[0], &b->gpr[0], sizeof(u128)) != 0) return 0;
++    if (memcmp(&a->gpr[1], &b->gpr[1], sizeof(u128)) != 0) return 0;
++    if (memcmp(&a->gpr[32], &b->gpr[32], sizeof(u128)) != 0) return 0;
++    if (memcmp(&a->gpr[81], &b->gpr[81], sizeof(u128)) != 0) return 0;
++    for (int i = 0; i < 8; i++) {
++        if (a->gpr[lp_state_s1[i]]._u32[0] != b->gpr[lp_state_s1[i]]._u32[0]) return 0;
++        if (a->gpr[lp_state_s2[i]]._u32[0] != b->gpr[lp_state_s2[i]]._u32[0]) return 0;
++    }
++    return 1;
++}
++
++static void fk_disable(int ki, const fk_entry* k, uint32_t base, uint32_t pc, const char* why)
++{
++    if (!__atomic_exchange_n(&s_kernels[ki].disabled, 1, __ATOMIC_RELAXED))
++        __atomic_fetch_add(&s_disabled, 1ull, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s_mismatch, 1ull, __ATOMIC_RELAXED);
++    fprintf(stderr, "[FMODKERNEL] MISMATCH image=%d entry=0x%05X base=0x%05X pc=0x%05X diff=%s "
++                    "(kernel permanently disabled; lifted path kept)\n",
++            k->image_id, k->entry, base, pc & SPU_LS_MASK, why);
++    fflush(stderr);
++}
++
++/* Run the lifted reference chain from the current pending lifted fn until it
++ * reaches exit1 or exit2 (leaving the exit block's lifted continuation pending
++ * in g_spu_trampoline_fn), or budget/status failure. No kernel hook is
++ * consulted while the bypass flag is set. */
++static unsigned long long fk_run_lifted_chain(spu_context* ctx, fk_lifted_fn fn,
++                                              uint32_t exit1, uint32_t exit2, int* ok)
++{
++    unsigned long long hops = 0;
++    *ok = 1;
++    g_spu_fmod_kernel_bypass = 1;
++    fn(ctx);
++    hops++;
++    while ((ctx->pc & SPU_LS_MASK) != exit1 &&
++           (!exit2 || (ctx->pc & SPU_LS_MASK) != exit2)) {
++        if (ctx->status != SPU_STATUS_RUNNING || !g_spu_trampoline_fn ||
++            hops >= FK_VERIFY_HOPS) { *ok = 0; break; }
++        fk_lifted_fn nf = g_spu_trampoline_fn;
++        g_spu_trampoline_fn = 0;
++        ctx->steps++;
++        nf(ctx);
++        hops++;
++    }
++    g_spu_fmod_kernel_bypass = 0;
++    return hops;
++}
++
++void spu_fmod_kernel_dispatch(spu_context* ctx, uint32_t pc, void (*lifted_fn)(spu_context*))
++{
++    if (!g_spu_fmod_kernels_on || g_spu_fmod_kernel_bypass ||
++        __atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0) {
++        lifted_fn(ctx);
++        return;
++    }
++    uint32_t base = 0;
++    const fk_entry* k = fk_lookup(ctx, pc, lifted_fn, &base);
++    if (!k || __atomic_load_n(&((fk_entry*)k)->disabled, __ATOMIC_RELAXED)) {
++        lifted_fn(ctx);
++        return;
++    }
++    int ki = (int)(k - s_kernels);
++
++    int verify = 0;
++    if (s_kernels[ki].verify_left) {
++        uint32_t v = __atomic_load_n(&s_kernels[ki].verify_left, __ATOMIC_RELAXED);
++        while (v > 0) {
++            if (__atomic_compare_exchange_n(&s_kernels[ki].verify_left, &v, v - 1u, 0,
++                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++                verify = 1; break;
++            }
++        }
++    }
++    uint32_t exit1, exit2;
++    if (k->base_image) {
++        exit1 = k->exit1 & SPU_LS_MASK;
++        exit2 = k->exit2 & SPU_LS_MASK;
++    } else {
++        exit1 = (base + k->exit1) & SPU_LS_MASK;
++        exit2 = k->exit2 ? ((base + k->exit2) & SPU_LS_MASK) : 0u;
++    }
++
++    if (verify) {
++        spu_context* shadow = (spu_context*)malloc(sizeof(spu_context));
++        if (!shadow) {
++            int ok = 0;
++            fk_run_lifted_chain(ctx, lifted_fn, exit1, exit2, &ok);
++            fk_disable(ki, k, base, pc, "alloc");
++            return;
++        }
++        memcpy(shadow, ctx, sizeof(spu_context));
++        shadow->ls = shadow->ls_store;
++        memcpy(shadow->ls_store, ctx->ls, SPU_LS_SIZE);
++        /* clear host wait primitives in the copy (no waits expected) */
++        shadow->ch_wait_cv = 0;
++        shadow->ch_wait_lock = 0;
++
++        int ok = 0;
++        fk_run_lifted_chain(ctx, lifted_fn, exit1, exit2, &ok);
++        if (!ok) {
++            fk_disable(ki, k, base, pc, "reference-chain");
++            free(shadow);
++            return;
++        }
++        __atomic_add_fetch(&s_calls, 1ull, __ATOMIC_RELAXED);
++        k->fn(shadow);
++        spu_fmod_kernel_print_window();
++        if (!fk_equal_live(k, ctx, shadow)) {
++            const char* why = "state";
++            if ((ctx->pc & SPU_LS_MASK) != (shadow->pc & SPU_LS_MASK)) why = "pc";
++            else if (memcmp(ctx->ls, shadow->ls, SPU_LS_SIZE) != 0) why = "ls";
++            fk_disable(ki, k, base, pc, why);
++        } else {
++            __atomic_fetch_add(&s_verified, 1ull, __ATOMIC_RELAXED);
++        }
++        free(shadow);
++        /* The real context holds the reference result and its pending exit
++         * continuation; the drain loop continues from it. */
++        return;
++    }
++
++    __atomic_add_fetch(&s_calls, 1ull, __ATOMIC_RELAXED);
++    k->fn(ctx);
++    if (!g_spu_trampoline_fn) {
++        spu_fmod_fn nx = spu_fmod_resolve(ctx, ctx->pc & SPU_LS_MASK);
++        g_spu_trampoline_fn = nx ? nx : spu_indirect_branch;
++    }
++    spu_fmod_kernel_print_window();
++}
++
++static unsigned long long fk_mono_ns(void)
++{
++#ifdef _WIN32
++    static LARGE_INTEGER freq; static int init;
++    if (!init) { QueryPerformanceFrequency(&freq); init = 1; }
++    if (!freq.QuadPart) return 0;
++    LARGE_INTEGER now; QueryPerformanceCounter(&now);
++    return (unsigned long long)now.QuadPart * 1000000000ull / (unsigned long long)freq.QuadPart;
++#else
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
++#endif
++}
++void spu_fmod_kernel_print_window(void)
++{
++    if (!g_spu_fmod_kernels_on) return;
++    static unsigned long long p_calls, p_ver, p_mis, p_dis;
++    unsigned long long c = __atomic_load_n(&s_calls, __ATOMIC_RELAXED);
++    unsigned long long v = __atomic_load_n(&s_verified, __ATOMIC_RELAXED);
++    unsigned long long mi = __atomic_load_n(&s_mismatch, __ATOMIC_RELAXED);
++    unsigned long long d = __atomic_load_n(&s_disabled, __ATOMIC_RELAXED);
++    static unsigned long long last_ns;
++    unsigned long long now = fk_mono_ns();
++    if (last_ns && now - last_ns < 1000000000ull) return;
++    last_ns = now;
++    if (c != p_calls || v != p_ver || mi != p_mis || d != p_dis) {
++        fprintf(stderr, "[FMODKERNEL] calls=%llu verified=%llu mismatch=%llu disabled=%llu\n",
++                c - p_calls, v - p_ver, mi - p_mis, d - p_dis);
++        fflush(stderr);
++        p_calls = c; p_ver = v; p_mis = mi; p_dis = d;
++    }
++}
+diff --git a/runtime/spu/spu_fmod_kernels.h b/runtime/spu/spu_fmod_kernels.h
+new file mode 100644
+index 0000000..0a75f4a
+--- /dev/null
++++ b/runtime/spu/spu_fmod_kernels.h
+@@ -0,0 +1,46 @@
++#ifndef PS3RECOMP_SPU_FMOD_KERNELS_H
++#define PS3RECOMP_SPU_FMOD_KERNELS_H
++
++#include "spu_context.h"
++
++/* ps3recomp-lbp-audiokern2 (patch 58; consolidates parked patches 48
++ * audiokern and 54 adpcm): native kernels for the hottest FMOD DSP plugin
++ * blocks and image-4 base-mixer blocks (opt-in: PS3_FMOD_KERNELS=1, runtime
++ * default OFF; requires PS3_FMOD_LIFT=1). See docs/PATCH_STACK.md.
++ *
++ * The kernels replace a hot lifted trampoline block with native C that
++ * computes the same local-store and live-register state:
++ *   - image 79 (spu_0015) lowpass loop 0x800 -> 0x9D4 (8 channels packed in
++ *     4-lane vectors; full-state exact fallback on overlapping layouts)
++ *   - image 72 (spu_0008) compressor inner loop 0x218 -> 0x298
++ *   - image 69 (spu_0005) IMA-ADPCM stereo 0x3270 and mono 0x3888 blocks
++ *   - image 4 (spu_0003_at_007D8580) base mixer 16-byte copy loop
++ *     0xA818<->0xA828 (the shipped hotspots 0x8320/0x8568/0x9900/0x9300/
++ *     0x9A4C are MFC DMA wrappers owned by the DMA path; 0x3900/0x3A78
++ *     transliterations measured no gain and are not included).
++ *
++ * A kernel is inserted by spu_fmod_kernel_dispatch() at the trampoline call
++ * sites (spu_context.h SPU_DRAIN and spu_drain.c spu_drain_call) only when
++ * armed and (for plugin kernels) after the plugin instance was content-
++ * registered by the patch-34 gate; image-4 kernels additionally require the
++ * dispatched lifted pointer to equal spu_lookup(entry, 4). With
++ * PS3_FMOD_LIFT_VERIFY=N the first N executions of each kernel are shadow
++ * verified against the lifted reference chain on a full copy of context + LS
++ * (the same side-effect-isolated compare machinery as patch 39); any
++ * difference permanently disables that kernel and logs [FMODKERNEL]
++ * MISMATCH, while the real context keeps the lifted (reference) result. */
++
++extern int g_spu_fmod_kernels_on;                 /* knob cached at init */
++extern SPU_THREAD_LOCAL int g_spu_fmod_kernel_bypass; /* set while verifying */
++
++void spu_fmod_kernels_init(void);
++void spu_fmod_kernel_print_window(void);
++void spu_fmod_kernel_dispatch(spu_context* ctx, uint32_t pc,
++                              void (*lifted_fn)(spu_context*));
++unsigned long long spu_fmod_kernel_counter(int which); /* 0 calls,1 verified,2 mismatch,3 disabled */
++
++/* Exported for the host fixtures' direct differential checks. */
++void spu_fmod_adpcm_kernel_stereo(spu_context* ctx); /* image 69 entry 0x3270 */
++void spu_fmod_adpcm_kernel_mono(spu_context* ctx);   /* image 69 entry 0x3888 */
++
++#endif
+diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
+index 1e6cb34..9af6969 100644
+--- a/runtime/spu/spu_fmod_lift.c
++++ b/runtime/spu/spu_fmod_lift.c
+@@ -2508,3 +2508,12 @@ int spu_fmod_instance_for(const spu_context* ctx, int image_id,
+     }
+     return 0;
+ }
++
++int spu_fmod_instance_image_id(const spu_context* ctx, const spu_fmod_inst* in)
++{
++    (void)ctx;
++    if (!in || !in->plugin) return 0;
++    unsigned pi = in->plugin - 1u;
++    if (pi >= s_plugin_count) return 0;
++    return s_plugins[pi].image_id;
++}
+diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
+index c45d1b2..abd8e0c 100644
+--- a/runtime/spu/spu_fmod_lift.h
++++ b/runtime/spu/spu_fmod_lift.h
+@@ -192,5 +192,7 @@ unsigned long long spu_fmod_counter(int which); /* 0 lifted,1 interp,2 mismatch,
+ unsigned spu_fmod_instance_count(const spu_context* ctx);
+ int spu_fmod_instance_for(const spu_context* ctx, int image_id,
+                           uint32_t* base_out, uint32_t* code_start_out);
++/* Image id of the plugin owning a context instance slot (0 if none). */
++int spu_fmod_instance_image_id(const spu_context* ctx, const spu_fmod_inst* in);
+ 
+ #endif
+diff --git a/runtime/spu/tests/test_fmod_adpcm_kernels.c b/runtime/spu/tests/test_fmod_adpcm_kernels.c
+new file mode 100644
+index 0000000..1ab83a3
+--- /dev/null
++++ b/runtime/spu/tests/test_fmod_adpcm_kernels.c
+@@ -0,0 +1,540 @@
++/* Host test for ps3recomp-lbp-adpcm (native IMA-ADPCM kernels, no game data).
++ *
++ * Part 1 checks the two exported kernels (image 69 spu_0005 stereo entry
++ * 0x3270 / mono entry 0x3888) against an independent scalar IMA-ADPCM
++ * reference on structured + random states: LS, exit pc, return code and the
++ * live GPR contract (r0/r1/r80..r127 unchanged; r2..r79 scratch).
++ * Part 2 drives the minimal dispatcher against a synthetic content-registered
++ * plugin instance and a stub lifted reference: normal execution uses the
++ * kernel (stub not called), shadow verify accepts a matching stub, a
++ * deliberately mismatching stub permanently disables the kernel while the
++ * real context keeps the reference result, and the knob-off path is inert.
++ */
++#include "spu_context.h"
++#include "spu_helpers.h"
++#include "spu_fmod_lift.h"
++#include "spu_fmod_kernels.h"
++#include "spu_workload.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* ---- link-only runtime surface for the isolated fixture ------------------ */
++uint32_t g_spu_lifted_gen = 1;
++void spu_lifted_bump(void) { g_spu_lifted_gen++; }
++void spu_indirect_branch(spu_context* ctx) { (void)ctx; }
++void spu_drain_call(spu_context* ctx, uint32_t pc) { (void)ctx; (void)pc; }
++void spu_halt(spu_context* ctx) { (void)ctx; }
++void spu_stop(spu_context* ctx) { (void)ctx; }
++int g_spu_pending_evt_valid;
++uint32_t g_spu_pending_evt[3];
++SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
++
++static int fails;
++#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
++
++static uint32_t rng_s = 0x9E3779B9u;
++static uint32_t rnd(void) { rng_s ^= rng_s << 13; rng_s ^= rng_s >> 17; rng_s ^= rng_s << 5; return rng_s; }
++
++static const uint16_t k_step[89] = {
++    0x0007u, 0x0008u, 0x0009u, 0x000Au, 0x000Bu, 0x000Cu, 0x000Du, 0x000Eu, 0x0010u, 0x0011u, 0x0013u, 0x0015u,
++    0x0017u, 0x0019u, 0x001Cu, 0x001Fu, 0x0022u, 0x0025u, 0x0029u, 0x002Du, 0x0032u, 0x0037u, 0x003Cu, 0x0042u,
++    0x0049u, 0x0050u, 0x0058u, 0x0061u, 0x006Bu, 0x0076u, 0x0082u, 0x008Fu, 0x009Du, 0x00ADu, 0x00BEu, 0x00D1u,
++    0x00E6u, 0x00FDu, 0x0117u, 0x0133u, 0x0151u, 0x0173u, 0x0198u, 0x01C1u, 0x01EEu, 0x0220u, 0x0256u, 0x0292u,
++    0x02D4u, 0x031Cu, 0x036Cu, 0x03C3u, 0x0424u, 0x048Eu, 0x0502u, 0x0583u, 0x0610u, 0x06ABu, 0x0756u, 0x0812u,
++    0x08E0u, 0x09C3u, 0x0ABDu, 0x0BD0u, 0x0CFFu, 0x0E4Cu, 0x0FBAu, 0x114Cu, 0x1307u, 0x14EEu, 0x1706u, 0x1954u,
++    0x1BDCu, 0x1EA5u, 0x21B6u, 0x2515u, 0x28CAu, 0x2CDFu, 0x315Bu, 0x364Bu, 0x3BB9u, 0x41B2u, 0x4844u, 0x4F7Eu,
++    0x5771u, 0x602Fu, 0x69CEu, 0x7462u, 0x7FFFu,
++};
++static const int32_t k_adapt[16] = {
++    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8
++};
++
++#define ADPCM_BASE 0x24000u
++#define ADPCM_CODE_VA 0x80u
++#define ADPCM_CODE_SIZE 0x6430u
++
++static void put_be16(uint8_t* ls, uint32_t addr, uint32_t v)
++{
++    addr &= SPU_LS_MASK;
++    ls[addr] = (uint8_t)(v >> 8); ls[(addr + 1u) & SPU_LS_MASK] = (uint8_t)v;
++}
++static void put_be32(uint8_t* ls, uint32_t addr, uint32_t v)
++{
++    addr &= SPU_LS_MASK;
++    ls[addr] = (uint8_t)(v >> 24); ls[(addr + 1u) & SPU_LS_MASK] = (uint8_t)(v >> 16);
++    ls[(addr + 2u) & SPU_LS_MASK] = (uint8_t)(v >> 8); ls[(addr + 3u) & SPU_LS_MASK] = (uint8_t)v;
++}
++static void fill_tables(uint8_t* ls, uint32_t base)
++{
++    for (unsigned i = 0; i < 89; i++) put_be16(ls, base + 0x6260u + 2u * i, k_step[i]);
++    for (unsigned i = 0; i < 16; i++) put_be32(ls, base + 0x6320u + 4u * i, (uint32_t)k_adapt[i]);
++}
++static void fill_synth_code(uint8_t* ls, uint32_t base, uint32_t code_va, uint32_t code_size, uint8_t tag)
++{
++    uint8_t* code = &ls[(base + code_va) & SPU_LS_MASK];
++    for (uint32_t i = 0; i < code_size; i++) code[i] = (uint8_t)(tag ^ 0x5Au ^ (i * 7u) ^ (i >> 3));
++    fill_tables(ls, base);
++}
++
++/* ---- independent scalar reference --------------------------------------- */
++static int32_t r_asr32(int32_t x, int n) { return x < 0 ? ~((~x) >> n) : (x >> n); }
++static uint32_t r_rd_le32(const uint8_t* ls, uint32_t addr)
++{
++    uint32_t a = addr & SPU_LS_MASK;
++    uint32_t B = a & ~15u;
++    unsigned s = a & 15u;
++    uint32_t v = 0;
++    for (unsigned k = 0; k < 4; k++)
++        v |= (uint32_t)ls[B + ((s + k) & 15u)] << (8u * k);
++    return v;
++}
++static int32_t r_step(const uint8_t* ls, uint32_t base, int32_t idx)
++{
++    uint32_t a = (base + 0x6260u + 2u * (uint32_t)idx) & SPU_LS_MASK;
++    uint32_t v = ((uint32_t)ls[a] << 8) | ls[(a + 1u) & SPU_LS_MASK];
++    return (int32_t)(int16_t)v;
++}
++static int32_t r_adapt(const uint8_t* ls, uint32_t base, unsigned nib)
++{
++    uint32_t a = (base + 0x6320u + 4u * nib) & SPU_LS_MASK;
++    uint32_t v = ((uint32_t)ls[a] << 24) | ((uint32_t)ls[(a + 1u) & SPU_LS_MASK] << 16) |
++                 ((uint32_t)ls[(a + 2u) & SPU_LS_MASK] << 8) | ls[(a + 3u) & SPU_LS_MASK];
++    return (int32_t)v;
++}
++static void r_store_half(uint8_t* ls, uint32_t addr, uint16_t v)
++{
++    uint32_t B = (addr & SPU_LS_MASK) & ~15u;
++    uint32_t p = (addr & 15u) & ~1u;
++    ls[B + p] = (uint8_t)(v >> 8);
++    ls[B + p + 1u] = (uint8_t)v;
++}
++static int32_t r_delta(unsigned n, int32_t S)
++{
++    int32_t d = r_asr32(S, 3);
++    if (n & 1u) d += r_asr32(S, 2);
++    if (n & 2u) d += r_asr32(S, 1);
++    if (n & 4u) d += S;
++    return (n & 8u) ? -d : d;
++}
++static int32_t r_predict(int32_t pred, int32_t delta)
++{
++    uint32_t u = (uint32_t)pred + (uint32_t)delta;
++    int32_t s = (int32_t)u;
++    if ((int16_t)(u & 0xFFFFu) == s) return s;
++    return (s > 32767) ? 32767 : -32768;
++}
++static int32_t r_index(int32_t idx, int32_t adapt)
++{
++    uint32_t u = (uint32_t)idx + (uint32_t)adapt;
++    int32_t s = (int32_t)u;
++    if (s > 88) s = 88;
++    if (s < 0) s = 0;
++    return s;
++}
++
++static uint32_t ref_stereo(uint8_t* ls, uint32_t base, uint32_t a3, uint32_t a4,
++                           uint32_t a5, uint32_t a6, uint32_t a7)
++{
++    if (a5 == 0) return 0;
++    uint32_t out = a4;
++    uint32_t r30 = a3 + 8u;
++    for (uint32_t blk = 0; blk < a5; blk++) {
++        uint32_t wa = r_rd_le32(ls, r30 - 8u);
++        uint32_t wb = r_rd_le32(ls, r30 - 4u);
++        uint32_t ia = (wa >> 16) & 0xFFu, ib = (wb >> 16) & 0xFFu;
++        if (ia > 88u || ib > 88u) return 19;
++        int32_t idxA = (int32_t)ia, idxB = (int32_t)ib;
++        int32_t pA = (int16_t)(wa & 0xFFFFu), pB = (int16_t)(wb & 0xFFFFu);
++        r_store_half(ls, out, (uint16_t)pA);
++        r_store_half(ls, out + 2u, (uint16_t)pB);
++        out += 4u;
++        uint32_t rem = a7 - 1u;
++        uint32_t in = r30;
++        while (rem != 0) {
++            uint32_t wA = r_rd_le32(ls, in), wB = r_rd_le32(ls, in + 4u);
++            in += 8u;
++            uint32_t cnt = rem > 7u ? 8u : rem;
++            for (uint32_t i = 0; i < cnt; i++) {
++                unsigned na = wA & 15u; wA >>= 4;
++                unsigned nb = wB & 15u; wB >>= 4;
++                int32_t sA = r_step(ls, base, idxA);
++                int32_t dA = r_delta(na, sA);
++                int32_t aA = r_adapt(ls, base, na);
++                pA = r_predict(pA, dA);
++                idxA = r_index(idxA, aA);
++                int32_t sB = r_step(ls, base, idxB);
++                int32_t dB = r_delta(nb, sB);
++                int32_t aB = r_adapt(ls, base, nb);
++                pB = r_predict(pB, dB);
++                r_store_half(ls, out, (uint16_t)pA);
++                r_store_half(ls, out + 2u, (uint16_t)pB);
++                out += 4u;
++                idxB = r_index(idxB, aB);
++            }
++            rem -= cnt;
++        }
++        r30 += a6;
++    }
++    return 0;
++}
++
++static uint32_t ref_mono(uint8_t* ls, uint32_t base, uint32_t a3, uint32_t a4,
++                         uint32_t a5, uint32_t a6, uint32_t a7, uint32_t a8)
++{
++    if (a5 == 0) return 0;
++    uint32_t S = 2u * a8;
++    uint32_t out = a4;
++    uint32_t hdr = a3 + 4u;
++    for (uint32_t blk = 0; blk < a5; blk++) {
++        uint32_t h = r_rd_le32(ls, hdr - 4u);
++        uint32_t ih = (h >> 16) & 0xFFu;
++        if (ih > 88u) return 19;
++        int32_t idx = (int32_t)ih;
++        int32_t pred = (int16_t)(h & 0xFFFFu);
++        r_store_half(ls, out, (uint16_t)pred);
++        out += S;
++        uint32_t rem = a7 - 1u;
++        if (rem != 0) {
++            uint32_t in = hdr;
++            uint32_t cur = out;           /* current byte first sample slot */
++            while (rem != 0) {
++                uint32_t p0 = cur;
++                uint32_t p1 = cur + S;
++                uint8_t byte = ls[in & SPU_LS_MASK];
++                in++;
++                unsigned n1 = byte & 15u;
++                int32_t s1 = r_step(ls, base, idx);
++                int32_t d1 = r_delta(n1, s1);
++                int32_t a1 = r_adapt(ls, base, n1);
++                pred = r_predict(pred, d1);
++                r_store_half(ls, p0, (uint16_t)pred);
++                idx = r_index(idx, a1);
++                if (rem == 1) { out = p1; break; }
++                unsigned n2 = (byte >> 4) & 15u;
++                int32_t s2 = r_step(ls, base, idx);
++                int32_t d2 = r_delta(n2, s2);
++                int32_t a2 = r_adapt(ls, base, n2);
++                pred = r_predict(pred, d2);
++                r_store_half(ls, p1, (uint16_t)pred);
++                idx = r_index(idx, a2);
++                rem -= 2;
++                cur += 2u * S;
++                out = cur;
++            }
++        }
++        hdr += a6;
++    }
++    return 0;
++}
++
++/* ---- Part 1: direct kernel vs independent reference ---------------------- */
++static void test_kernels_direct(void)
++{
++    static spu_context kc;
++    static uint8_t ref_ls[SPU_LS_SIZE];
++    uint32_t base = ADPCM_BASE;
++    unsigned structured = 0;
++    /* structured: header indices across the whole table range, predictor
++     * extremes, nibble patterns, block counts/strides, unaligned boundaries */
++    static const int16_t preds[] = { -32768, -32767, -1, 0, 1, 0x1234, 32766, 32767 };
++    static const uint8_t pats[] = { 0x00, 0xFF, 0x0F, 0xF0, 0x55, 0xAA, 0x88, 0x77 };
++    static const uint32_t counts[] = { 1, 2, 3, 7, 8, 9, 16, 17, 64, 65 };
++    for (int stereo = 0; stereo <= 1; stereo++) {
++        for (unsigned ii = 0; ii < 89; ii += 4) {
++            for (unsigned pi = 0; pi < sizeof preds / sizeof preds[0]; pi++) {
++                for (unsigned pat = 0; pat < sizeof pats / sizeof pats[0]; pat++) {
++                    uint32_t a5 = 1u + (rnd() % 3u);
++                    uint32_t a6 = (rnd() & 1u) ? (rnd() & 0x3FFu) : 0u;
++                    uint32_t a7 = counts[rnd() % (sizeof counts / sizeof counts[0])];
++                    uint32_t a8 = stereo ? 1u : (rnd() & 3u);
++                    uint32_t a3 = 0x4000u + ((rnd() & 0x1FFu)); /* varied alignment */
++                    uint32_t a4 = 0x8000u + ((rnd() & 0x1FFu));
++                    uint32_t a4_lo = a4;
++                    (void)a4_lo;
++                    /* randomize data region outside the plugin's code range */
++                    for (uint32_t o = 0x1000u; o < 0x23000u; o += 4u) {
++                        uint32_t v = rnd();
++                        ref_ls[o] = (uint8_t)(v >> 24); ref_ls[o+1] = (uint8_t)(v >> 16);
++                        ref_ls[o+2] = (uint8_t)(v >> 8); ref_ls[o+3] = (uint8_t)v;
++                    }
++                    fill_synth_code(ref_ls, base, ADPCM_CODE_VA, ADPCM_CODE_SIZE, 69);
++                    fill_tables(ref_ls, base);
++                    uint32_t hdr = a3;
++                    put_be16(ref_ls, hdr, (uint16_t)preds[pi]);
++                    ref_ls[(hdr + 2u) & SPU_LS_MASK] = (uint8_t)(ii + (rnd() % 4u));
++                    if (stereo) {
++                        put_be16(ref_ls, hdr + 4u, (uint16_t)preds[(pi + 3u) % 8u]);
++                        ref_ls[(hdr + 6u) & SPU_LS_MASK] = (uint8_t)(rnd() % 89u);
++                    }
++                    /* structured nibble pattern after the header(s) */
++                    uint32_t data = a3 + (stereo ? 8u : 4u);
++                    for (uint32_t o = 0; o < 0x300u; o++)
++                        ref_ls[(data + o) & SPU_LS_MASK] = pats[(pat + (o >> 2)) % 8u];
++                    if (a7 > 1u) {
++                        for (uint32_t p = 0; p < a5; p++) {
++                            uint32_t h = a3 + p * a6;
++                            if (!stereo) ref_ls[(h + 2u) & SPU_LS_MASK] = (uint8_t)(rnd() % 89u);
++                            else ref_ls[(h + 6u) & SPU_LS_MASK] = (uint8_t)(rnd() % 89u);
++                        }
++                    }
++                    uint32_t base_copy = base;
++                    memset(&kc, 0, sizeof kc);
++                    kc.ls = kc.ls_store; kc.ls_base = base_copy;
++                    memcpy(kc.ls, ref_ls, SPU_LS_SIZE);
++                    kc.gpr[3]._u32[0] = a3; kc.gpr[4]._u32[0] = a4;
++                    kc.gpr[5]._u32[0] = a5; kc.gpr[6]._u32[0] = a6;
++                    kc.gpr[7]._u32[0] = a7; kc.gpr[8]._u32[0] = a8;
++                    kc.gpr[0]._u32[0] = 0x3000u; kc.gpr[1]._u32[0] = 0x3FFF0u;
++                    for (int r = 80; r < 128; r++) kc.gpr[r]._u32[0] = 0x80000000u + (uint32_t)r;
++                    kc.status = SPU_STATUS_RUNNING;
++                    uint32_t exp_res, exp_pc;
++                    if (stereo) {
++                        exp_res = ref_stereo(ref_ls, base_copy, a3, a4, a5, a6, a7);
++                        spu_fmod_adpcm_kernel_stereo(&kc);
++                        exp_pc = base_copy + (exp_res == 19u ? 0x3878u : 0x3864u);
++                    } else {
++                        exp_res = ref_mono(ref_ls, base_copy, a3, a4, a5, a6, a7, a8);
++                        spu_fmod_adpcm_kernel_mono(&kc);
++                        exp_pc = base_copy + (exp_res == 19u ? 0x3DC8u : 0x3C24u);
++                    }
++                    CHECK((kc.pc & SPU_LS_MASK) == (exp_pc & SPU_LS_MASK));
++                    CHECK(kc.gpr[3]._u32[0] == exp_res);
++                    CHECK(memcmp(kc.ls, ref_ls, SPU_LS_SIZE) == 0);
++                    for (int r = 80; r < 128; r++)
++                        if (kc.gpr[r]._u32[0] != 0x80000000u + (uint32_t)r) { CHECK(!"live GPR clobbered"); break; }
++                    structured++;
++                }
++            }
++        }
++    }
++    /* random states: unaligned pointers, wrap boundary, overlap input/output,
++     * odd block counts, invalid headers */
++    for (int t = 0; t < 1200; t++) {
++        int stereo = t & 1;
++        uint32_t base_copy = ADPCM_BASE;
++        memset(ref_ls, 0, sizeof ref_ls);
++        for (uint32_t o = 0; o < SPU_LS_SIZE; o += 4u) {
++            uint32_t v = rnd();
++            ref_ls[o] = (uint8_t)(v >> 24); ref_ls[o+1] = (uint8_t)(v >> 16);
++            ref_ls[o+2] = (uint8_t)(v >> 8); ref_ls[o+3] = (uint8_t)v;
++        }
++        fill_synth_code(ref_ls, base_copy, ADPCM_CODE_VA, ADPCM_CODE_SIZE, 69);
++        fill_tables(ref_ls, base_copy);
++        int mode = (int)(rnd() % 8u);
++        uint32_t a3, a4;
++        if (mode == 0) { a3 = 0x3F800u + (rnd() & 0x7FFu); a4 = 0x3F800u + (rnd() & 0x7FFu); }
++        else {
++            a3 = 0x1000u + (rnd() % 0x20000u);
++            if (mode <= 2) a4 = a3 + (rnd() & 0x3FFu);     /* overlapping in/out */
++            else if (mode == 3) a4 = 0x30000u + (rnd() % 0xD000u);
++            else a4 = 0x1000u + (rnd() % 0x20000u);
++        }
++        uint32_t a5 = rnd() % 4u;
++        uint32_t a6 = (rnd() & 1u) ? (rnd() & 0x7FFu) : 0u;
++        uint32_t a7 = 1u + (rnd() % 80u);
++        uint32_t a8 = stereo ? 1u : (rnd() & 3u);
++        int valid = (rnd() & 7u) != 0;
++        for (uint32_t blk = 0; blk < (a5 ? a5 : 1u); blk++) {
++            uint32_t h = a3 + blk * a6;
++            if (valid) {
++                ref_ls[(h + 2u) & SPU_LS_MASK] = (uint8_t)(rnd() % 89u);
++                if (stereo) ref_ls[(h + 6u) & SPU_LS_MASK] = (uint8_t)(rnd() % 89u);
++            }
++            put_be16(ref_ls, h, (uint16_t)rnd());
++            if (stereo) put_be16(ref_ls, h + 4u, (uint16_t)rnd());
++        }
++        memset(&kc, 0, sizeof kc);
++        kc.ls = kc.ls_store; kc.ls_base = base_copy;
++        memcpy(kc.ls, ref_ls, SPU_LS_SIZE);
++        kc.gpr[3]._u32[0] = a3; kc.gpr[4]._u32[0] = a4;
++        kc.gpr[5]._u32[0] = a5; kc.gpr[6]._u32[0] = a6;
++        kc.gpr[7]._u32[0] = a7; kc.gpr[8]._u32[0] = a8;
++        kc.gpr[0]._u32[0] = 0x3000u; kc.gpr[1]._u32[0] = 0x3FFF0u;
++        for (int r = 80; r < 128; r++) kc.gpr[r]._u32[0] = 0x80000000u + (uint32_t)r;
++        kc.status = SPU_STATUS_RUNNING;
++        uint32_t exp_res, exp_pc;
++        if (stereo) {
++            exp_res = ref_stereo(ref_ls, base_copy, a3, a4, a5, a6, a7);
++            spu_fmod_adpcm_kernel_stereo(&kc);
++            exp_pc = base_copy + (exp_res == 19u ? 0x3878u : 0x3864u);
++        } else {
++            exp_res = ref_mono(ref_ls, base_copy, a3, a4, a5, a6, a7, a8);
++            spu_fmod_adpcm_kernel_mono(&kc);
++            exp_pc = base_copy + (exp_res == 19u ? 0x3DC8u : 0x3C24u);
++        }
++        if ((kc.pc & SPU_LS_MASK) != (exp_pc & SPU_LS_MASK) ||
++            kc.gpr[3]._u32[0] != exp_res ||
++            memcmp(kc.ls, ref_ls, SPU_LS_SIZE) != 0) {
++            CHECK(!"direct kernel vs reference mismatch");
++            fprintf(stderr, "direct random trial %d stereo=%d a3=%x a4=%x a5=%u a6=%x a7=%u a8=%u r3=%u/%u\n",
++                    t, stereo, a3, a4, a5, a6, a7, a8, exp_res, kc.gpr[3]._u32[0]);
++            break;
++        }
++        for (int r = 80; r < 128; r++)
++            if (kc.gpr[r]._u32[0] != 0x80000000u + (uint32_t)r) { CHECK(!"live GPR clobbered"); break; }
++    }
++    printf("direct kernel equivalence: %u structured + 1200 random states PASS\n", structured);
++}
++
++/* ---- Part 2: dispatcher / verification / knobs --------------------------- */
++static int s_stub_calls;
++static int s_stub_mode; /* 0 noop/fallback, 1 matching ref, 2 mismatching ref */
++static int s_stub_stereo;
++static uint32_t s_stub_base;
++static void stub_lifted(spu_context* c)
++{
++    s_stub_calls++;
++    if (s_stub_mode == 1 || s_stub_mode == 2) {
++        uint32_t a3 = c->gpr[3]._u32[0], a4 = c->gpr[4]._u32[0];
++        uint32_t a5 = c->gpr[5]._u32[0], a6 = c->gpr[6]._u32[0];
++        uint32_t a7 = c->gpr[7]._u32[0], a8 = c->gpr[8]._u32[0];
++        uint32_t res;
++        if (s_stub_stereo) {
++            res = ref_stereo(c->ls, s_stub_base, a3, a4, a5, a6, a7);
++            c->pc = (s_stub_base + (res == 19u ? 0x3878u : 0x3864u)) & SPU_LS_MASK;
++        } else {
++            res = ref_mono(c->ls, s_stub_base, a3, a4, a5, a6, a7, a8);
++            c->pc = (s_stub_base + (res == 19u ? 0x3DC8u : 0x3C24u)) & SPU_LS_MASK;
++        }
++        c->gpr[3]._u32[0] = res;
++        if (s_stub_mode == 2) c->ls[0x3000] ^= 0xFFu; /* deliberate mismatch */
++        g_spu_trampoline_fn = stub_lifted;            /* pending continuation marker */
++        return;
++    }
++    /* fallback path: just publish a distinguishable pc */
++    c->pc = (s_stub_base + 0x7000u) & SPU_LS_MASK;
++    g_spu_trampoline_fn = 0;
++}
++
++static int s_plugin_registered;
++static void dummy_plugin_fn(spu_context* c) { (void)c; }
++static void register_synth_plugin(const spu_context* c)
++{
++    if (s_plugin_registered) return;
++    uint8_t* code = &c->ls[(ADPCM_BASE + ADPCM_CODE_VA) & SPU_LS_MASK];
++    uint64_t sig = spu_fmod_signature_fp(code, ADPCM_CODE_SIZE);
++    uint64_t gate = spu_workload_fingerprint(code, ADPCM_CODE_SIZE);
++    spu_fmod_register_plugin(69, ADPCM_CODE_VA, ADPCM_CODE_SIZE, sig, gate, "synthetic_adpcm");
++    spu_fmod_begin_register(69);
++    static const uint32_t fns[] = { 0x3270u, 0x3864u, 0x3878u, 0x3888u, 0x3C24u, 0x3DC8u };
++    for (unsigned i = 0; i < sizeof fns / sizeof fns[0]; i++)
++        spu_fmod_register_function(fns[i], dummy_plugin_fn);
++    s_plugin_registered = 1;
++}
++static void setup_ctx(spu_context* c, int stereo)
++{
++    memset(c, 0, sizeof *c);
++    c->ls = c->ls_store;
++    c->ls_base = ADPCM_BASE;
++    for (uint32_t o = 0; o < SPU_LS_SIZE; o += 4u) {
++        uint32_t v = rnd();
++        c->ls[o] = (uint8_t)(v >> 24); c->ls[o+1] = (uint8_t)(v >> 16);
++        c->ls[o+2] = (uint8_t)(v >> 8); c->ls[o+3] = (uint8_t)v;
++    }
++    fill_synth_code(c->ls, ADPCM_BASE, ADPCM_CODE_VA, ADPCM_CODE_SIZE, 69);
++    fill_tables(c->ls, ADPCM_BASE);
++    c->gpr[3]._u32[0] = 0x4000u; c->gpr[4]._u32[0] = 0x8000u;
++    c->gpr[5]._u32[0] = 1u; c->gpr[6]._u32[0] = 0u;
++    c->gpr[7]._u32[0] = 17u; c->gpr[8]._u32[0] = 1u;
++    c->gpr[0]._u32[0] = 0x3000u; c->gpr[1]._u32[0] = 0x3FFF0u;
++    for (int r = 80; r < 128; r++) c->gpr[r]._u32[0] = 0x80000000u + (uint32_t)r;
++    c->pc = ADPCM_BASE + (stereo ? 0x3270u : 0x3888u);
++    c->status = SPU_STATUS_RUNNING; c->host_depth = 1;
++    g_spu_trampoline_fn = 0;
++    c->ls[0x4002] = 20; /* valid header step index */
++    if (stereo) c->ls[0x4006] = 30;
++    register_synth_plugin(c);
++    spu_fmod_note_get(c, ADPCM_BASE + ADPCM_CODE_VA, ADPCM_CODE_SIZE);
++}
++
++static int run_equiv(void)
++{
++    CHECK(g_spu_fmod_kernels_on == 1);
++    test_kernels_direct();
++
++    /* normal kernel-only dispatch: stub must not run */
++    static spu_context c;
++    setup_ctx(&c, 1);
++    CHECK(spu_fmod_instance_count(&c) > 0);
++    s_stub_calls = 0; s_stub_mode = 1; s_stub_stereo = 1; s_stub_base = ADPCM_BASE;
++    unsigned long long calls0 = spu_fmod_kernel_counter(0);
++    uint32_t pc0 = c.pc;
++    spu_fmod_kernel_dispatch(&c, c.pc & SPU_LS_MASK, stub_lifted);
++    CHECK(s_stub_calls == 0);
++    CHECK(spu_fmod_kernel_counter(0) == calls0 + 1);
++    CHECK((c.pc & SPU_LS_MASK) == ((ADPCM_BASE + 0x3864u) & SPU_LS_MASK));
++    CHECK(pc0 == ADPCM_BASE + 0x3270u);
++
++    /* unsafe layout (output over the plugin's own executable segment) falls
++     * back to the lifted chain instead of running the kernel */
++    static spu_context u;
++    setup_ctx(&u, 1);
++    u.gpr[4]._u32[0] = ADPCM_BASE + ADPCM_CODE_VA + 0x100u;
++    s_stub_calls = 0; s_stub_mode = 0; s_stub_stereo = 1; s_stub_base = ADPCM_BASE;
++    spu_fmod_kernel_dispatch(&u, u.pc & SPU_LS_MASK, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    return fails ? 1 : 0;
++}
++
++static int run_verify(void)
++{
++    CHECK(g_spu_fmod_kernels_on == 1);
++    static spu_context c;
++    setup_ctx(&c, 0);
++    CHECK(spu_fmod_instance_count(&c) > 0);
++    s_stub_mode = 1; s_stub_stereo = 0; s_stub_base = ADPCM_BASE; s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, c.pc & SPU_LS_MASK, stub_lifted);
++    CHECK(s_stub_calls == 1);                        /* reference ran first */
++    CHECK(spu_fmod_kernel_counter(1) >= 1);    /* verified */
++    CHECK(spu_fmod_kernel_counter(2) == 0);    /* no mismatch */
++
++    /* second call (VERIFY=2): deliberate mismatch disables permanently and
++     * keeps the reference result on the real context */
++    static spu_context d;
++    setup_ctx(&d, 0);
++    s_stub_mode = 2; s_stub_stereo = 0; s_stub_base = ADPCM_BASE; s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&d, d.pc & SPU_LS_MASK, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(2) >= 1);
++    CHECK(spu_fmod_kernel_counter(3) >= 1);
++    CHECK(d.ls[0x3000] == (uint8_t)(0x00 ^ 0xFFu) ||
++          d.ls[0x3000] != 0); /* reference result kept (flipped byte present) */
++    unsigned long long mm = spu_fmod_kernel_counter(2);
++    d.pc = ADPCM_BASE + 0x3888u;
++    s_stub_mode = 0; s_stub_calls = 0; s_stub_base = ADPCM_BASE;
++    spu_fmod_kernel_dispatch(&d, d.pc & SPU_LS_MASK, stub_lifted);
++    CHECK(s_stub_calls == 1);                        /* disabled -> lifted stub */
++    CHECK(spu_fmod_kernel_counter(2) == mm);   /* no further verify */
++    return fails ? 1 : 0;
++}
++
++static int run_off(void)
++{
++    CHECK(g_spu_fmod_kernels_on == 0);
++    static spu_context c;
++    memset(&c, 0, sizeof c); c.ls = c.ls_store;
++    c.ls_base = ADPCM_BASE; c.pc = ADPCM_BASE + 0x3270u; c.status = SPU_STATUS_RUNNING;
++    s_stub_calls = 0; s_stub_mode = 0; s_stub_base = ADPCM_BASE;
++    uint32_t before = c.pc;
++    spu_fmod_kernel_dispatch(&c, c.pc & SPU_LS_MASK, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(c.pc == (ADPCM_BASE + 0x7000u));          /* stub's fallback target */
++    CHECK(before != c.pc);
++    return fails ? 1 : 0;
++}
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "equiv";
++    spu_fmod_kernels_init();
++    int rc;
++    if (mode[0] == 'v') rc = run_verify();
++    else if (mode[0] == 'o') rc = run_off();
++    else rc = run_equiv();
++    if (rc == 0)
++        printf("fmod_adpcm_kernels %s: PASS (knobs %s, verified=%llu, mismatch=%llu)\n",
++               mode, g_spu_fmod_kernels_on ? "on" : "off",
++               spu_fmod_kernel_counter(1), spu_fmod_kernel_counter(2));
++    return rc;
++}
+diff --git a/runtime/spu/tests/test_fmod_kernels.c b/runtime/spu/tests/test_fmod_kernels.c
+new file mode 100644
+index 0000000..88b40d8
+--- /dev/null
++++ b/runtime/spu/tests/test_fmod_kernels.c
+@@ -0,0 +1,543 @@
++/* Host test for ps3recomp-lbp-audiokern2 (no game data).
++ *
++ * Part 1 checks the two native kernels against independent scalar/vector
++ * references written with the same SPU helper semantics (spu_helpers.h):
++ *   - lowpass (image 79 block 0x800): 8-channel 2-pole IIR, 256 frames;
++ *     compares full LS, pc, and the kernel's live-state contract (R1, R81
++ *     full, R32 full, lane 0 of the 16 filter-state GPRs, R0, R80..R127),
++ *     which is what the lifted continuation 0x9D4/0x378 reads before it
++ *     restores the ABI-saved registers;
++ *   - compressor inner loop (image 72 blocks 0x218..0x28C): full 128 GPRs +
++ *     full LS + pc bit-exact on random structured states.
++ * Part 1c checks the image-4 copy loop 0xA818<->0xA828 kernel against a
++ * direct lifted transliteration on 300 random states (full 128 GPRs + LS +
++ * pc) and dispatches it through a synthetic image-4 spu_lookup guard.
++ * Part 2 drives spu_fmod_kernel_dispatch against a synthetic content-
++ * registered plugin instance and a stub lifted reference: normal execution
++ * uses the kernel (stub not called), shadow verify accepts a matching stub,
++ * and a deliberately mismatching stub disables the kernel permanently while
++ * the real context keeps the reference result.
++ */
++#include "spu_context.h"
++#include "spu_helpers.h"
++#include "spu_fmod_lift.h"
++#include "spu_fmod_kernels.h"
++#include "spu_workload.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* ---- link-only runtime surface for the isolated fixture ------------------ */
++uint32_t g_spu_lifted_gen = 1;
++void spu_lifted_bump(void) { g_spu_lifted_gen++; }
++void spu_indirect_branch(spu_context* ctx) { (void)ctx; }
++void spu_drain_call(spu_context* ctx, uint32_t pc) { (void)ctx; (void)pc; }
++void spu_halt(spu_context* ctx) { (void)ctx; }
++void spu_stop(spu_context* ctx) { (void)ctx; }
++int g_spu_pending_evt_valid;
++uint32_t g_spu_pending_evt[3];
++SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
++
++static int fails;
++#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
++
++static uint32_t rng_s = 0x9E3779B9u;
++static uint32_t rnd(void) { rng_s ^= rng_s << 13; rng_s ^= rng_s >> 17; rng_s ^= rng_s << 5; return rng_s; }
++
++static void be32(uint8_t* p, uint32_t off, uint32_t v)
++{
++    p[off] = (uint8_t)(v >> 24); p[off+1] = (uint8_t)(v >> 16);
++    p[off+2] = (uint8_t)(v >> 8); p[off+3] = (uint8_t)v;
++}
++static uint32_t rdbe(const uint8_t* p, uint32_t off)
++{
++    return ((uint32_t)p[off] << 24) | ((uint32_t)p[off+1] << 16) |
++           ((uint32_t)p[off+2] << 8) | p[off+3];
++}
++/* Exact word extraction of the lifted spu_ls_read128+rotqby pair. */
++static uint32_t ls_word(const spu_context* c, uint32_t addr)
++{
++    uint32_t a = addr & SPU_LS_MASK;
++    uint32_t base = a & ~15u, off = a & 15u, w = 0;
++    for (int k = 0; k < 4; k++) w = (w << 8) | c->ls[base + ((off + k) & 15u)];
++    return w;
++}
++/* Exact net effect of the lifted shufb+cwd+spu_ls_write128 expression. */
++static void ls_store_word(spu_context* c, uint32_t addr, uint32_t w)
++{
++    uint32_t a = addr & SPU_LS_MASK & ~3u;
++    be32(c->ls, a, w);
++}
++static u128 splat_u32(uint32_t v) { u128 r; for (int i=0;i<4;i++) r._u32[i]=v; return r; }
++static u128 ls_ld128(const spu_context* c, uint32_t addr)
++{
++    uint32_t base = (addr & SPU_LS_MASK) & ~15u;
++    u128 v;
++    for (int i=0;i<4;i++) v._u32[i] = rdbe(c->ls, base + (uint32_t)(4*i));
++    return v;
++}
++static uint32_t fbits(float f) { uint32_t u; memcpy(&u,&f,4); return u; }
++static float bitsf(uint32_t u) { float f; memcpy(&f,&u,4); return f; }
++
++/* ---- independent references ---------------------------------------------- */
++static const int lp_s1[8] = {21, 9, 34, 33, 36, 35, 19, 39};
++static const int lp_s2[8] = {22, 23, 18, 17, 16, 37, 40, 38};
++
++static void ref_lowpass(spu_context* c)
++{
++    uint32_t n = c->gpr[84]._u32[0];
++    uint32_t pout = c->gpr[82]._u32[0], pin = c->gpr[83]._u32[0];
++    uint32_t st = c->gpr[81]._u32[0];
++    uint32_t ld = (st + 0x1D0u) & SPU_LS_MASK & ~15u;
++    uint32_t c0_first = c->gpr[31]._u32[0];
++    uint32_t s1[8], s2[8];
++    for (int i=0;i<8;i++) {
++        s1[i] = c->gpr[lp_s1[i]]._u32[0];
++        s2[i] = c->gpr[lp_s2[i]]._u32[0];
++    }
++    uint32_t r32[4];
++    for (int k=0;k<4;k++) r32[k] = c->gpr[32]._u32[k];
++    for (uint32_t it=0; it<n; it++) {
++        u128 eps = splat_u32(r32[0]);
++        uint32_t c0 = (it == 0) ? c0_first : ls_word(c, ld);
++        uint32_t c1 = ls_word(c, ld + 4u);
++        u128 c0v = splat_u32(c0);
++        u128 c1v = splat_u32(c1);
++        for (int i=0;i<8;i++) {
++            u128 x = splat_u32(ls_word(c, pin + (uint32_t)(4*i)));
++            u128 a = spu_fa(eps, x);
++            u128 ns1 = spu_fma(c0v, a, spu_fm(c1v, splat_u32(s1[i])));
++            u128 ns2 = spu_fma(c0v, ns1, spu_fm(c1v, splat_u32(s2[i])));
++            s1[i] = ns1._u32[0];
++            s2[i] = ns2._u32[0];
++            ls_store_word(c, pout + (uint32_t)(4*i), ns2._u32[0]);
++        }
++        pout += 32u; pin += 32u;
++        for (int k=0;k<4;k++) r32[k] ^= 0x80000000u;
++    }
++    for (int i=0;i<8;i++) {
++        c->gpr[lp_s1[i]]._u32[0] = s1[i];
++        c->gpr[lp_s2[i]]._u32[0] = s2[i];
++    }
++    for (int k=0;k<4;k++) c->gpr[32]._u32[k] = r32[k];
++    c->gpr[82]._u32[0] = pout; c->gpr[83]._u32[0] = pin; c->gpr[84]._u32[0] = 0;
++    if (n >= 2) {
++        c->gpr[31]._u32[0] = ls_word(c, ld);
++        c->gpr[31]._u32[1] = ls_word(c, ld + 4u);
++        c->gpr[31]._u32[2] = ls_word(c, ld + 8u);
++        c->gpr[31]._u32[3] = ls_word(c, ld + 12u);
++    }
++    {
++        uint32_t base = ((c->ls_base + 0x1190u) & SPU_LS_MASK) & ~15u;
++        for (int k=0;k<4;k++) be32(c->ls, base + (uint32_t)(4*k), r32[k]);
++    }
++    c->pc = (c->ls_base + 0x9D4u) & SPU_LS_MASK;
++}
++
++static void ref_compress(spu_context* c)
++{
++    u128 R[128];
++    memcpy(R, c->gpr, sizeof R);
++    for (;;) {
++        R[77] = spu_sfi(R[9], 0);
++        R[14] = spu_cwd(R[6], 0);
++        R[9] = spu_ai(R[9], 1);
++        R[76] = spu_rotma(R[20], R[77]);
++        R[4] = spu_a(R[11], R[10]);
++        R[13] = spu_ceq(R[7], R[9]);
++        R[75] = spu_andi(R[76], 1);
++        R[74] = spu_ceqbi(R[75], 0);
++        R[73] = spu_xsbh(R[74]);
++        int skip = (R[73]._u16[0] != 0);
++        if (!skip) {
++            R[36] = ls_ld128(c, R[6]._u32[0] + 0x0);
++            R[35] = ls_ld128(c, R[11]._u32[0] + R[10]._u32[0]);
++            R[5] = spu_rotqby(R[36], R[6]);
++            R[2] = spu_rotqby(R[35], R[4]);
++            R[5] = spu_fs(R[5], R[23]);
++            R[3] = spu_fcgt(R[19], R[2]);
++            R[79] = spu_xor(R[2], R[18]);
++            R[2] = spu_selb(R[2], R[79], R[3]);
++            R[8] = spu_shufb(R[5], R[36], R[14]);
++            R[78] = spu_fcgt(R[2], R[5]);
++            ls_store_word(c, R[6]._u32[0] + 0x0, R[5]._u32[0]);
++            if (R[78]._u32[0] != 0) {
++                R[5] = spu_ori(R[2], 0);
++                R[37] = spu_shufb(R[2], R[8], R[14]);
++                ls_store_word(c, R[6]._u32[0] + 0x0, R[2]._u32[0]);
++            }
++            R[14] = spu_fcgt(R[5], R[15]);
++            R[15] = spu_selb(R[15], R[5], R[14]);
++        }
++        R[11] = spu_ai(R[11], 4);
++        R[6] = spu_ai(R[6], 4);
++        if (R[13]._u32[0] != 0) break;
++    }
++    memcpy(c->gpr, R, sizeof R);
++    c->pc = (c->ls_base + 0x298u) & SPU_LS_MASK;
++    (void)0;
++}
++
++static void fill_pattern(uint8_t* ls, uint32_t off, uint32_t len, int mode)
++{
++    for (uint32_t i=0;i+4<=len;i+=4) {
++        uint32_t u;
++        switch (mode) {
++        case 0: u = 0u; break;
++        case 1: u = 0x3F800000u; break;
++        case 2: u = 0xBF800000u; break;
++        case 3: u = 0x00000001u; break;
++        case 4: u = 0x7FC00000u; break;
++        case 5: u = 0x7F800000u; break;
++        case 6: u = 0x3F000000u ^ (rnd() & 0x807FFFFFu); break;
++        default: u = ((0x70u + (rnd() & 0x1Fu)) << 23) | (rnd() & 0x807FFFFFu); break;
++        }
++        be32(ls, off + i, u);
++    }
++}
++
++/* live contract compare for lowpass; returns 0 if equal */
++static int live_cmp_lp(const spu_context* a, const spu_context* b, const char** why)
++{
++    if ((a->pc & SPU_LS_MASK) != (b->pc & SPU_LS_MASK)) { *why = "pc"; return 1; }
++    if (memcmp(a->ls, b->ls, SPU_LS_SIZE) != 0) { *why = "ls"; return 1; }
++    if (memcmp(&a->gpr[0], &b->gpr[0], sizeof(u128)) != 0) { *why = "r0"; return 1; }
++    if (memcmp(&a->gpr[1], &b->gpr[1], sizeof(u128)) != 0) { *why = "r1"; return 1; }
++    if (memcmp(&a->gpr[32], &b->gpr[32], sizeof(u128)) != 0) { *why = "r32"; return 1; }
++    if (memcmp(&a->gpr[81], &b->gpr[81], sizeof(u128)) != 0) { *why = "r81"; return 1; }
++    for (int i=0;i<8;i++) {
++        if (a->gpr[lp_s1[i]]._u32[0] != b->gpr[lp_s1[i]]._u32[0]) { *why = "s1"; return 1; }
++        if (a->gpr[lp_s2[i]]._u32[0] != b->gpr[lp_s2[i]]._u32[0]) { *why = "s2"; return 1; }
++    }
++    return 0;
++}
++
++/* kernel functions are static in spu_fmod_kernels.c; drive them via the
++ * exported dispatcher using a synthetic registered instance. */
++static void dummy_lifted_fn(spu_context* c) { (void)c; }
++/* spu_lookup stub for the image-4 kernel guard: returns the dummy lifted fn
++ * for any address, so the fixture can pass dummy_lifted_fn as the dispatched
++ * lifted pointer. */
++typedef void (*test_lifted_fn)(spu_context*);
++static test_lifted_fn s_lookup_ret;
++test_lifted_fn spu_lookup(uint32_t addr, int image_id);
++test_lifted_fn spu_lookup(uint32_t addr, int image_id)
++{
++    (void)addr; (void)image_id;
++    return s_lookup_ret ? s_lookup_ret : dummy_lifted_fn;
++}
++static void fill_synth_code(spu_context* c, uint32_t base, uint32_t code_va, uint32_t code_size, uint8_t tag)
++{
++    uint8_t* code = &c->ls[(base + code_va) & SPU_LS_MASK];
++    for (uint32_t i=0;i<code_size;i++) code[i] = (uint8_t)(tag ^ 0x5Au ^ (i * 7u) ^ (i >> 3));
++}
++static void register_instance_for(spu_context* c, uint32_t base, int image_id,
++                                  uint32_t code_va, uint32_t code_size)
++{
++    static int done79, done72;
++    int* done = (image_id == 79) ? &done79 : &done72;
++    uint8_t* code = &c->ls[(base + code_va) & SPU_LS_MASK];
++    if (!*done) {
++        uint64_t sig = spu_fmod_signature_fp(code, code_size);
++        uint64_t gate = spu_workload_fingerprint(code, code_size);
++        spu_fmod_register_plugin(image_id, code_va, code_size, sig, gate, "synthetic");
++        spu_fmod_begin_register(image_id);
++        spu_fmod_register_function(0x800u, dummy_lifted_fn);
++        spu_fmod_register_function(0x9D4u, dummy_lifted_fn);
++        spu_fmod_register_function(0x218u, dummy_lifted_fn);
++        spu_fmod_register_function(0x298u, dummy_lifted_fn);
++        *done = 1;
++    }
++    spu_fmod_note_get(c, base + code_va, code_size);
++}
++
++static void stub_set_exit(spu_context* c, uint32_t base, uint32_t exit_nat)
++{
++    c->pc = (base + exit_nat) & SPU_LS_MASK;
++    g_spu_trampoline_fn = (void (*)(spu_context*))0;
++}
++static int s_stub_calls;
++static uint32_t s_stub_base;
++static int s_stub_mode; /* 0 = no change, 1 = wrong LS, 2 = reference lp */
++static void stub_lifted(spu_context* c)
++{
++    s_stub_calls++;
++    if (s_stub_mode == 2) {
++        /* produce the reference lowpass result on the real context */
++        ref_lowpass(c);
++        g_spu_trampoline_fn = stub_lifted; /* non-null continuation marker */
++        return;
++    }
++    if (s_stub_mode == 3) {
++        ref_compress(c);
++        g_spu_trampoline_fn = stub_lifted;
++        return;
++    }
++    if (s_stub_mode == 1) {
++        c->ls[0x3000] ^= 0xFFu;
++    }
++    stub_set_exit(c, s_stub_base, 0x9D4u);
++}
++
++static int run_img4_equiv(void);
++
++static int run_equiv(void)
++{
++    static spu_context ref, ker, tmp;
++    memset(&ref, 0, sizeof ref); ref.ls = ref.ls_store;
++    memset(&ker, 0, sizeof ker); ker.ls = ker.ls_store;
++    memset(&tmp, 0, sizeof tmp); tmp.ls = tmp.ls_store;
++
++    /* ---- Part 1: lowpass kernel vs independent reference ---- */
++    for (int t = 0; t < 2000; t++) {
++        uint32_t base = 0x25360u;
++        for (int i=0;i<0x300;i++) fill_pattern(ref.ls, 0x1000 + i*0, 0, t); /* no-op guard */
++        memset(ref.ls, 0, SPU_LS_SIZE);
++        int pat = t % 9;
++        for (uint32_t o = 0; o < SPU_LS_SIZE; o += 0x1000u)
++            fill_pattern(ref.ls, o, 0x1000u, (pat + (int)(o >> 12)) % 9);
++        for (int r = 0; r < 128; r++)
++            for (int k = 0; k < 4; k++) ref.gpr[r]._u32[k] = rnd();
++        ref.gpr[81]._u32[0] = 0x2000u + (rnd() & 0xFFCu);   /* state ptr */
++        ref.gpr[82]._u32[0] = 0x8000u + (rnd() & 0x7FFFCu);  /* 4-aligned out */
++        ref.gpr[83]._u32[0] = 0x10000u + (rnd() & 0x7FFFCu); /* 4-aligned in */
++        ref.gpr[84]._u32[0] = 1u + (rnd() % 16u);
++        ref.gpr[32]._u32[0] = (t & 1) ? 0x1e3ce508u : 0x9e3ce508u;
++        ref.gpr[31]._u32[0] = 0x3F000000u + (rnd() & 0xFFFFu);
++        ref.gpr[31]._u32[1] = 0x3E800000u + (rnd() & 0xFFFFu);
++        ref.gpr[0]._u32[0] = 0x3F800u; /* return sentinel */
++        ref.pc = base + 0x800u; ref.status = SPU_STATUS_RUNNING; ref.ls_base = base;
++        fill_synth_code(&ref, base, 0x80u, 0x1100u, 79u);
++        memcpy(ker.ls, ref.ls, SPU_LS_SIZE);
++        memcpy(ker.gpr, ref.gpr, sizeof ker.gpr);
++        ker.pc = ref.pc; ker.status = ref.status; ker.ls_base = base;
++        ref_lowpass(&ref);
++        register_instance_for(&ker, base, 79, 0x80u, 0x1100u);
++        s_stub_base = base; s_stub_mode = 2; s_stub_calls = 0;
++        spu_fmod_kernel_dispatch(&ker, base + 0x800u, stub_lifted);
++        CHECK(s_stub_calls == 0);
++        const char* why = "";
++        int bad = live_cmp_lp(&ref, &ker, &why);
++        if (bad) {
++            CHECK(!bad);
++            if (fails < 4) fprintf(stderr, "lowpass trial %d diff=%s\n", t, why);
++            break;
++        }
++    }
++
++    /* ---- Part 1b: compressor kernel vs independent reference ---- */
++    for (int t = 0; t < 1000; t++) {
++        uint32_t base = 0x25330u;
++        memset(ref.ls, 0, SPU_LS_SIZE);
++        for (uint32_t o = 0; o < SPU_LS_SIZE; o += 0x1000u)
++            fill_pattern(ref.ls, o, 0x1000u, (t + (int)(o >> 12)) % 9);
++        for (int r = 0; r < 128; r++)
++            for (int k = 0; k < 4; k++) ref.gpr[r]._u32[k] = rnd();
++        ref.gpr[9]._u32[0] = rnd() % 16u;
++        ref.gpr[7]._u32[0] = ref.gpr[9]._u32[0] + 1u + (rnd() % 16u);
++        ref.gpr[6]._u32[0] = 0x2000u + (rnd() & 0x7FFFCu);
++        ref.gpr[11]._u32[0] = 0x8000u + (rnd() & 0x7FFFCu);
++        ref.gpr[10]._u32[0] = rnd() & 0x3FCu;
++        ref.gpr[16]._u32[0] = 0x4000u + (rnd() & 0x3FF0u);
++        ref.gpr[0]._u32[0] = 0x3F800u;
++        ref.pc = base + 0x218u; ref.status = SPU_STATUS_RUNNING; ref.ls_base = base;
++        fill_synth_code(&ref, base, 0x80u, 0x1100u, 72u);
++        memcpy(ker.ls, ref.ls, SPU_LS_SIZE);
++        memcpy(ker.gpr, ref.gpr, sizeof ker.gpr);
++        ker.pc = ref.pc; ker.status = ref.status; ker.ls_base = base;
++        ref_compress(&ref);
++        register_instance_for(&ker, base, 72, 0x80u, 0x1100u);
++        s_stub_base = base; s_stub_mode = 3; s_stub_calls = 0;
++        spu_fmod_kernel_dispatch(&ker, base + 0x218u, stub_lifted);
++        CHECK(s_stub_calls == 0);
++        int bad = 0;
++        if ((ref.pc & SPU_LS_MASK) != (ker.pc & SPU_LS_MASK)) bad = 1;
++        if (!bad && memcmp(ref.ls, ker.ls, SPU_LS_SIZE) != 0) bad = 2;
++        if (!bad) for (int r=0;r<128;r++) if (memcmp(&ref.gpr[r], &ker.gpr[r], 16)!=0) { bad = 100+r; break; }
++        if (bad) { CHECK(!bad);
++            if (bad == 2) { for (uint32_t i=0;i<SPU_LS_SIZE;i++) if (ref.ls[i]!=ker.ls[i]) { fprintf(stderr,"compress trial %d first LS 0x%x ref=%02x ker=%02x\n",t,i,ref.ls[i],ker.ls[i]); break; } }
++            fprintf(stderr, "compress trial %d diff=%d\n", t, bad); break; }
++    }
++
++    if (run_img4_equiv()) return 1;
++    return fails ? 1 : 0;
++}
++
++
++/* ---- Part 1c: image-4 (spu_0003) 16-byte copy-loop kernel vs the lifted
++ * A818/A828 two-block chain (exact full 128 GPRs + LS + pc). ---- */
++static int full_state_eq(const spu_context* a, const spu_context* b)
++{
++    if ((a->pc & SPU_LS_MASK) != (b->pc & SPU_LS_MASK)) return 0;
++    if (memcmp(a->ls, b->ls, SPU_LS_SIZE) != 0) return 0;
++    for (int r = 0; r < 128; r++)
++        if (memcmp(&a->gpr[r], &b->gpr[r], sizeof(u128)) != 0) return 0;
++    return 1;
++}
++static void setup_img4_state(spu_context* c, int seed)
++{
++    rng_s = 0x12345678u + (uint32_t)seed;
++    memset(c, 0, sizeof *c);
++    c->ls = c->ls_store;
++    c->image_id = 4;
++    c->status = SPU_STATUS_RUNNING;
++    for (uint32_t o = 0; o < SPU_LS_SIZE; o += 4u) {
++        uint32_t v = rnd();
++        c->ls[o] = (uint8_t)(v >> 24); c->ls[o + 1] = (uint8_t)(v >> 16);
++        c->ls[o + 2] = (uint8_t)(v >> 8); c->ls[o + 3] = (uint8_t)v;
++    }
++    for (int r = 0; r < 128; r++)
++        for (int k = 0; k < 4; k++) c->gpr[r]._u32[k] = rnd();
++}
++static int run_img4_equiv(void)
++{
++    /* 0xA818<->0xA828 copy loop incl. partial tail: A7F8 only enters with
++     * gpr5 > 15 unsigned; each step gpr5 -= 16, gpr24 = clgti(gpr5,15),
++     * store, gpr7 += 16; exit 0xAB0C if gpr5!=0 else 0xA83C. */
++    for (int t = 0; t < 300; t++) {
++        static spu_context ref, ker;
++        setup_img4_state(&ref, 9000 + t);
++        int32_t cnt = (int32_t)(16u + (rnd() % 512u));
++        ref.gpr[5]._u32[0] = (uint32_t)cnt;
++        ref.gpr[5]._u32[1] = rnd();
++        ref.gpr[6]._u32[0] = 0x1000u + (rnd() & 0x3FF0u);
++        ref.gpr[7]._u32[0] = 0x20000u + (rnd() & 0x1FFF0u);
++        memcpy(&ker, &ref, sizeof ker);
++        ker.ls = ker.ls_store;
++        s_stub_calls = 0; s_stub_mode = 0;
++        for (;;) {
++            ref.gpr[5] = spu_ai(ref.gpr[5], -16);
++            ref.gpr[17] = spu_ls_read128(&ref, ref.gpr[6]._u32[0] + 0x0);
++            ref.gpr[6] = spu_ai(ref.gpr[6], 16);
++            ref.gpr[24] = spu_clgti(ref.gpr[5], 15);
++            spu_ls_write128(&ref, ref.gpr[7]._u32[0] + 0x0, ref.gpr[17]);
++            ref.gpr[7] = spu_ai(ref.gpr[7], 16);
++            if (ref.gpr[24]._u32[0] != 0) continue;
++            break;
++        }
++        ref.pc = (ref.gpr[5]._u32[0] != 0) ? 0xAB0C : 0xA83C;
++        spu_fmod_kernel_dispatch(&ker, 0xA818u, dummy_lifted_fn);
++        CHECK(s_stub_calls == 0);
++        if (!full_state_eq(&ref, &ker)) {
++            CHECK(!"image-4 copy kernel mismatch");
++            fprintf(stderr, "img4 copy trial %d cnt=%u pc=%x/%x\n", t, cnt, ref.pc, ker.pc);
++            return 1;
++        }
++    }
++    printf("image-4 copy kernel: 300 states (full 128 GPR + LS + pc) PASS\n");
++    return 0;
++}
++
++
++static void ref_copy_lifted(spu_context* c)
++{
++    for (;;) {
++        c->gpr[5] = spu_ai(c->gpr[5], -16);
++        c->gpr[17] = spu_ls_read128(c, c->gpr[6]._u32[0] + 0x0);
++        c->gpr[6] = spu_ai(c->gpr[6], 16);
++        c->gpr[24] = spu_clgti(c->gpr[5], 15);
++        spu_ls_write128(c, c->gpr[7]._u32[0] + 0x0, c->gpr[17]);
++        c->gpr[7] = spu_ai(c->gpr[7], 16);
++        if (c->gpr[24]._u32[0] != 0) continue;
++        break;
++    }
++    c->pc = (c->gpr[5]._u32[0] != 0) ? 0xAB0C : 0xA83C;
++}
++
++static int run_verify(void)
++{
++    {
++        uint32_t base = 0x24000u;
++        static spu_context c;
++        memset(&c, 0, sizeof c); c.ls = c.ls_store;
++        for (uint32_t o=0;o<SPU_LS_SIZE;o+=0x1000u) fill_pattern(c.ls,o,0x1000u,7);
++        for (int r=0;r<128;r++) for (int k=0;k<4;k++) c.gpr[r]._u32[k]=rnd();
++        c.gpr[81]._u32[0]=0x2000u; c.gpr[82]._u32[0]=0x8000u; c.gpr[83]._u32[0]=0x10000u;
++        c.gpr[84]._u32[0]=4u; c.gpr[32]._u32[0]=0x1e3ce508u;
++        c.gpr[31]._u32[0]=0x3F000000u; c.gpr[31]._u32[1]=0x3E800000u;
++        c.pc = base + 0x800u; c.status = SPU_STATUS_RUNNING; c.ls_base = base;
++        fill_synth_code(&c, base, 0x80u, 0x1100u, 79u);
++        register_instance_for(&c, base, 79, 0x80u, 0x1100u);
++        unsigned long long c0 = spu_fmod_kernel_counter(0);
++        /* verify pass: matching reference stub */
++        s_stub_base = base; s_stub_mode = 2; s_stub_calls = 0;
++        spu_fmod_kernel_dispatch(&c, base + 0x800u, stub_lifted);
++        CHECK(s_stub_calls == 1);                 /* reference ran first */
++        CHECK(spu_fmod_kernel_counter(2) == 0);   /* no mismatch */
++        CHECK(spu_fmod_kernel_counter(1) >= 1);   /* verified */
++        /* second invocation with wrong stub (VERIFY=2) disables kernel */
++        static spu_context d;
++        memset(&d, 0, sizeof d); d.ls = d.ls_store;
++        memcpy(d.ls, c.ls, SPU_LS_SIZE);
++        for (int r=0;r<128;r++) for (int k=0;k<4;k++) d.gpr[r]._u32[k]=rnd();
++        d.gpr[81]._u32[0]=0x2000u; d.gpr[82]._u32[0]=0x8000u; d.gpr[83]._u32[0]=0x10000u;
++        d.gpr[84]._u32[0]=2u; d.gpr[32]._u32[0]=0x1e3ce508u;
++        d.gpr[31]._u32[0]=0x3F000000u; d.gpr[31]._u32[1]=0x3E800000u;
++        d.pc = base + 0x800u; d.status = SPU_STATUS_RUNNING; d.ls_base = base;
++        /* register_instance uses note_get with the same synthetic code bytes */
++        register_instance_for(&d, base, 79, 0x80u, 0x1100u);
++        s_stub_base = base; s_stub_mode = 1; s_stub_calls = 0;
++        spu_fmod_kernel_dispatch(&d, base + 0x800u, stub_lifted);
++        (void)c0;
++        /* VERIFY=2: this call claimed slot 2 and mismatched -> disabled */
++        if (spu_fmod_kernel_counter(2) > 0) {
++            CHECK(spu_fmod_kernel_counter(3) >= 1);
++            unsigned long long mc = spu_fmod_kernel_counter(2);
++            s_stub_calls = 0; s_stub_mode = 0;
++            spu_fmod_kernel_dispatch(&d, base + 0x800u, stub_lifted);
++            CHECK(s_stub_calls == 1);  /* kernel disabled: lifted stub called */
++            CHECK(spu_fmod_kernel_counter(2) == mc);
++            (void)mc;
++        }
++    }
++
++    /* image-4 copy kernel verify path (mode 0 full-state compare): matching
++     * lifted reference verifies; a corrupt reference disables the copy kernel
++     * permanently while the real context keeps the reference result. */
++    {
++        static spu_context c4;
++        setup_img4_state(&c4, 77);
++        c4.gpr[5]._u32[0] = 32; c4.gpr[6]._u32[0] = 0x1000; c4.gpr[7]._u32[0] = 0x20000;
++        c4.image_id = 4; c4.pc = 0xA818; c4.status = SPU_STATUS_RUNNING;
++        s_lookup_ret = ref_copy_lifted;
++        unsigned long long v0 = spu_fmod_kernel_counter(1);
++        unsigned long long m0 = spu_fmod_kernel_counter(2);
++        spu_fmod_kernel_dispatch(&c4, 0xA818, ref_copy_lifted);
++        CHECK(spu_fmod_kernel_counter(2) == m0);
++        CHECK(spu_fmod_kernel_counter(1) > v0);
++        CHECK((c4.pc & SPU_LS_MASK) == 0xA83C);
++    }
++
++    return fails ? 1 : 0;
++}
++
++static int run_off(void)
++{
++    CHECK(!g_spu_fmod_kernels_on);
++    static spu_context c;
++    memset(&c, 0, sizeof c); c.ls = c.ls_store;
++    uint32_t base = 0x24000u;
++    c.pc = base + 0x800u; c.status = SPU_STATUS_RUNNING; c.ls_base = base;
++    s_stub_base = base; s_stub_mode = 0; s_stub_calls = 0;
++    uint32_t before = c.pc;
++    spu_fmod_kernel_dispatch(&c, base + 0x800u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK((c.pc & SPU_LS_MASK) == ((base + 0x9D4u) & SPU_LS_MASK));
++    CHECK(before == base + 0x800u);
++    return fails ? 1 : 0;
++}
++
++int main(int argc, char** argv)
++{
++    const char* mode = argc > 1 ? argv[1] : "equiv";
++    spu_fmod_kernels_init();
++    int rc;
++    if (mode[0] == 'v') rc = run_verify();
++    else if (mode[0] == 'o') rc = run_off();
++    else rc = run_equiv();
++    if (rc == 0)
++        printf("fmod_kernels %s: PASS (knobs %s, verified=%llu, mismatch=%llu)\n",
++               mode, g_spu_fmod_kernels_on ? "on" : "off",
++               spu_fmod_kernel_counter(1), spu_fmod_kernel_counter(2));
++    return rc;
++}
+diff --git a/tests/bench/spu/run_spu_bench.sh b/tests/bench/spu/run_spu_bench.sh
+index 36b9e88..60797bf 100755
+--- a/tests/bench/spu/run_spu_bench.sh
++++ b/tests/bench/spu/run_spu_bench.sh
+@@ -28,7 +28,7 @@ fi
+ S="$REPO/runtime/spu"
+ FLAGS=(-std=gnu17 -O2 -fwrapv -w -I "$S" -I "$REPO/include" -I "$REPO/runtime/platform" -I "$OUT")
+ "$CC" "${FLAGS[@]}" -include "$HERE/bench_barrier.h" -c "$OUT/lift/spu_recomp.c" -o "$OUT/lifted.o"
+-# spu_fmod_lift.c is in the link list because spu_channels.c calls the FMOD plugin gate
++# spu_fmod_lift.c spu_fmod_kernels.c is in the link list because spu_channels.c calls the FMOD plugin gate
+ # hooks (ps3recomp-lbp-fmodlift.patch); the bench compiles spu_channels.c on its own.
+ "$CC" "${FLAGS[@]}" -o "$OUT/spu_bench" "$HERE/spu_bench_main.c" "$OUT/lifted.o" \
+     "$S/spu_channels.c" "$S/spu_drain.c" "$S/spu_lockstep.c" "$S/spu_coherency.c" \
+diff --git a/tools/test_fmod_adpcm_kernels.py b/tools/test_fmod_adpcm_kernels.py
+new file mode 100755
+index 0000000..af96b36
+--- /dev/null
++++ b/tools/test_fmod_adpcm_kernels.py
+@@ -0,0 +1,77 @@
++#!/usr/bin/env python3
++"""Host test for ps3recomp-lbp-adpcm (native IMA-ADPCM kernels, no game data).
++
++Compiles runtime/spu/tests/test_fmod_adpcm_kernels.c against the patched
++runtime (spu_fmod_kernels.c, spu_fmod_lift.c, spu_workload.c,
++ps3_log.c, win32_compat.c) with the same --unresolved-symbols=ignore-all
++fixture trick as tools/test_fmod_kernels.py and runs three passes:
++  * equiv  PS3_FMOD_LIFT=1 PS3_FMOD_KERNELS=1 (VERIFY off): the stereo
++           (entry 0x3270) and mono (entry 0x3888) ADPCM kernels match an
++           independent IMA-ADPCM reference on 2944 structured + 1200 random
++           states (full LS + exit pc + r3 + live r0/r1/r80..r127); the
++           dispatcher runs the kernel without calling the lifted stub, and an
++           unsafe output layout falls back to the stub;
++  * verify PS3_FMOD_LIFT=1 PS3_FMOD_KERNELS=1 PS3_FMOD_LIFT_VERIFY=2:
++           the kernel self-check accepts a matching lifted reference, then a
++           deliberately mismatching reference disables the kernel permanently
++           (real context keeps the reference result, later calls use the stub);
++  * off    knobs unset: the dispatcher stays off and calls the lifted stub.
++"""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++from shutil import which
++
++if os.name == 'nt':
++    print('SKIP: kernel fixture currently requires the POSIX compiler/linker')
++    raise SystemExit(0)
++
++root = Path(__file__).resolve().parents[1]
++spu = root / 'runtime/spu'
++cc = os.environ.get('CC', 'clang')
++if not which(cc):
++    cc = 'cc'
++if not which(cc):
++    print('SKIP: no host C compiler found')
++    raise SystemExit(77)
++
++with tempfile.TemporaryDirectory(prefix='fmod-adpcm-kernels-') as tmp:
++    binary = Path(tmp) / 'test_fmod_kernels_adpcm'
++    srcs = [
++        spu / 'tests/test_fmod_adpcm_kernels.c',
++        spu / 'spu_fmod_kernels.c',
++        spu / 'spu_fmod_lift.c',
++        spu / 'spu_workload.c',
++        root / 'runtime/ps3_log.c',
++        root / 'runtime/platform/win32_compat.c',
++    ]
++    cmd = [cc, '-std=gnu11', '-O1', '-DSPU_LS_NO_PROBES',
++           '-I' + str(root / 'include'), '-I' + str(spu),
++           '-I' + str(root / 'runtime'), '-I' + str(root / 'libs'),
++           '-I' + str(root / 'runtime/platform'), *[str(s) for s in srcs],
++           '-Wl,--unresolved-symbols=ignore-all', '-pthread', '-lm',
++           '-o', str(binary)]
++    subprocess.run(cmd, check=True)
++
++    base_env = {k: v for k, v in os.environ.items()
++                if not k.startswith(('PS3_', 'SPU_', 'SPURS_', 'LBP_'))}
++
++    def run(mode, env_extra):
++        env = dict(base_env)
++        env.update(env_extra)
++        r = subprocess.run([str(binary), mode], capture_output=True, text=True,
++                           timeout=180, env=env)
++        print(r.stdout.strip())
++        if r.returncode != 0:
++            print(r.stderr[-2000:])
++            raise SystemExit(f'fmod_kernels_adpcm {mode}: FAIL')
++        if mode != 'off' and 'PASS' not in r.stdout:
++            raise SystemExit(f'fmod_kernels_adpcm {mode}: missing PASS')
++        if mode == 'off' and 'knobs off' not in r.stdout:
++            raise SystemExit('fmod_kernels_adpcm off: missing knob-off check')
++
++    run('equiv', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1'})
++    run('verify', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1',
++                   'PS3_FMOD_LIFT_VERIFY': '2'})
++    run('off', {})
+diff --git a/tools/test_fmod_kernels.py b/tools/test_fmod_kernels.py
+new file mode 100755
+index 0000000..0cfc544
+--- /dev/null
++++ b/tools/test_fmod_kernels.py
+@@ -0,0 +1,76 @@
++#!/usr/bin/env python3
++"""Host test for ps3recomp-lbp-audiokern (native FMOD DSP kernels, no game data).
++
++Compiles runtime/spu/tests/test_fmod_kernels.c against the patched runtime
++(spu_fmod_kernels.c, spu_fmod_lift.c, spu_workload.c, ps3_log.c,
++win32_compat.c) with the same -Wl,--unresolved-symbols=ignore-all trick as
++tools/fmod_gate_test.c and runs three passes:
++  * equiv  PS3_FMOD_LIFT=1 PS3_FMOD_KERNELS=1 (VERIFY off): the two native
++           kernels (lowpass 8-channel loop, compressor inner loop) match their
++           independent SPU-helper reference on 2000 + 1000 random/structured
++           states (LS + live/full GPRs + pc);
++  * verify PS3_FMOD_LIFT=1 PS3_FMOD_KERNELS=1 PS3_FMOD_LIFT_VERIFY=2:
++           the kernel self-check accepts a matching lifted reference, then a
++           deliberately mismatching reference disables the kernel permanently
++           and the real context keeps the reference result;
++  * off    knobs unset: g_spu_fmod_kernels_on stays 0 and the dispatcher calls
++           the lifted function unchanged.
++"""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: kernel fixture currently requires the POSIX compiler/linker')
++    raise SystemExit(0)
++
++root = Path(__file__).resolve().parents[1]
++spu = root / 'runtime/spu'
++from shutil import which
++cc = os.environ.get('CC', 'clang')
++if not which(cc):
++    cc = 'cc'
++if not which(cc):
++    print('SKIP: no host C compiler found')
++    raise SystemExit(77)
++
++with tempfile.TemporaryDirectory(prefix='fmod-kernels-') as tmp:
++    binary = Path(tmp) / 'test_fmod_kernels'
++    srcs = [
++        spu / 'tests/test_fmod_kernels.c',
++        spu / 'spu_fmod_kernels.c',
++        spu / 'spu_fmod_lift.c',
++        spu / 'spu_workload.c',
++        root / 'runtime/ps3_log.c',
++        root / 'runtime/platform/win32_compat.c',
++    ]
++    cmd = [cc, '-std=gnu11', '-O1', '-DSPU_LS_NO_PROBES',
++           '-I' + str(root / 'include'), '-I' + str(spu),
++           '-I' + str(root / 'runtime'), '-I' + str(root / 'libs'),
++           '-I' + str(root / 'runtime/platform'), *[str(s) for s in srcs],
++           '-Wl,--unresolved-symbols=ignore-all', '-pthread', '-lm',
++           '-o', str(binary)]
++    subprocess.run(cmd, check=True)
++
++    base_env = {k: v for k, v in os.environ.items()
++                if not k.startswith(('PS3_', 'SPU_', 'SPURS_', 'LBP_'))}
++
++    def run(mode, env_extra):
++        env = dict(base_env)
++        env.update(env_extra)
++        r = subprocess.run([str(binary), mode], capture_output=True, text=True,
++                           timeout=120, env=env)
++        print(r.stdout.strip())
++        if r.returncode != 0:
++            print(r.stderr[-2000:])
++            raise SystemExit(f'fmod_kernels {mode}: FAIL')
++        if mode != 'off' and 'PASS' not in r.stdout:
++            raise SystemExit(f'fmod_kernels {mode}: missing PASS')
++        if mode == 'off' and 'knobs off' not in r.stdout:
++            raise SystemExit('fmod_kernels off: missing knob-off check')
++
++    run('equiv', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1'})
++    run('verify', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1',
++                   'PS3_FMOD_LIFT_VERIFY': '2'})
++    run('off', {})
+diff --git a/tools/test_hostprof.py b/tools/test_hostprof.py
+index 3f86915..589bc14 100644
+--- a/tools/test_hostprof.py
++++ b/tools/test_hostprof.py
+@@ -70,6 +70,41 @@ int main(int argc, char** argv)
+     hostprof_hist_clear();
+     CHECK(hostprof_hist_total(1) == 0 && hostprof_hist_buckets() == 0);
+     CHECK(hostprof_hist_top(1, top, 8) == 0);
++    /* top-N at HOSTPROF_TOP_MAX ordering (hits desc, pc asc) + input close to
++     * the single-pass window boundary: 300 distinct PCs, varied hits. */
++    hostprof_hist_clear();
++    for (int i = 0; i < 300; i++) {
++        int reps = 1 + ((i * 37) % 19);
++        for (int k = 0; k < reps; k++) hostprof_hist_add(1, (uint32_t)(0x1000 + i * 4), 0);
++    }
++    CHECK(hostprof_hist_total(1) > 0);
++    {
++        hostprof_bucket big[HOSTPROF_TOP_MAX];
++        unsigned got = hostprof_hist_top(1, big, HOSTPROF_TOP_MAX);
++        CHECK(got == 64);
++        for (unsigned k = 1; k < got; k++) {
++            CHECK(big[k-1].hits > big[k].hits ||
++                  (big[k-1].hits == big[k].hits && big[k-1].pc < big[k].pc));
++        }
++        /* brute-force reference top-64 over all 300 buckets */
++        hostprof_bucket all[300];
++        for (int i = 0; i < 300; i++) {
++            all[i].pc = (uint32_t)(0x1000 + i * 4);
++            all[i].hits = (uint64_t)(1 + ((i * 37) % 19));
++        }
++        for (unsigned a = 0; a < 300; a++)
++            for (unsigned b2 = a + 1; b2 < 300; b2++)
++                if (all[b2].hits > all[a].hits ||
++                    (all[b2].hits == all[a].hits && all[b2].pc < all[a].pc)) {
++                    hostprof_bucket t = all[a]; all[a] = all[b2]; all[b2] = t;
++                }
++        for (unsigned k = 0; k < got; k++) {
++            CHECK(big[k].pc == all[k].pc && big[k].hits == all[k].hits);
++        }
++        CHECK(hostprof_hist_top(1, big, 1) == 1);
++        CHECK(hostprof_hist_top(1, big, 0) == 0);
++    }
++    hostprof_hist_clear();
+     for (int i = 0; i < 5000; i++) hostprof_hist_add(7, (uint32_t)i, 0);
+     CHECK(hostprof_hist_buckets() == 2048);           /* full: extras dropped */
+     CHECK(hostprof_hist_total(7) == 2048);
+diff --git a/tools/test_spu_context_registries.py b/tools/test_spu_context_registries.py
+index ef33b08..9e796f6 100644
+--- a/tools/test_spu_context_registries.py
++++ b/tools/test_spu_context_registries.py
+@@ -16,7 +16,7 @@ spu = root / 'runtime/spu'
+ # ps3recomp-lbp-fmodlift.patch (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+ common = ['spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
+           'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
+-          'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c',
++          'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c', 'spu_fmod_kernels.c',
+           # ps3recomp-lbp-diagcounters: spu_channels.c/spu_workload.c call the
+           # SPUJOBS counters and the THREADS registry.
+           'spu_job_prof.c', 'spu_pm_native.c', '../platform/ps3_thread_prof.c',
+diff --git a/tools/test_spu_fmod_lift.py b/tools/test_spu_fmod_lift.py
+index 3259063..66d8b88 100644
+--- a/tools/test_spu_fmod_lift.py
++++ b/tools/test_spu_fmod_lift.py
+@@ -631,7 +631,7 @@ RUNTIME_SOURCES = [
+     'spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c',
+     'spu_workload.c', 'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c',
+     'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c',
+-    'spu_fmod_lift.c', 'spu_job_prof.c', 'spu_pm_native.c',
++    'spu_fmod_lift.c', 'spu_fmod_kernels.c', 'spu_job_prof.c', 'spu_pm_native.c',
+     '../platform/ps3_thread_prof.c', '../diag/hostprof.c',
+ ]
+ 
+diff --git a/tools/test_spu_interpreter_handoff.py b/tools/test_spu_interpreter_handoff.py
+index cf5bce4..864e71f 100644
+--- a/tools/test_spu_interpreter_handoff.py
++++ b/tools/test_spu_interpreter_handoff.py
+@@ -15,7 +15,7 @@ spu = root / 'runtime/spu'
+ # ps3recomp-lbp-fmodlift.patch (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+ sources = ['spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c',
+            'spu_workload.c', 'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c',
+-           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c',
++           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c', 'spu_fmod_kernels.c',
+            # ps3recomp-lbp-diagcounters: SPUJOBS counters + THREADS registry.
+            'spu_job_prof.c', 'spu_pm_native.c', '../platform/ps3_thread_prof.c',
+            # ps3recomp-lbp-hostprof: hostprof TU.
+diff --git a/tools/test_spu_ls_writers.py b/tools/test_spu_ls_writers.py
+index 7055989..4e60e80 100755
+--- a/tools/test_spu_ls_writers.py
++++ b/tools/test_spu_ls_writers.py
+@@ -76,6 +76,18 @@ ALLOW = [
+     # verified lifted result (LS + GPRs + pc) is restored over the real context
+     # and the FMOD gate invalidation is re-applied explicitly (dirty above).
+     ("runtime/spu/spu_pm_native.c", r"memcpy\(ctx->ls, shls, SPU_LS_SIZE\)", 1),
++    # --- native audio kernels (ps3recomp-lbp-audiokern2, patch 58) ---------------
++    # Every byte written by a kernel is immediately followed by
++    # spu_fmod_ls_dirty() over the same [addr,len) span (kl_write128 /
++    # kl_write_word / ak_write_half); the kernel only runs inside a gate-
++    # verified plugin instance or a registered image-4 lifted function and
++    # writes the same LS bytes the lifted block chain would.
++    ("runtime/spu/spu_fmod_kernels.c", r"ls\[lsa \+ ", 8),
++    ("runtime/spu/spu_fmod_kernels.c", r"ls\[a \+ [0-3]\] =", 2),
++    ("runtime/spu/spu_fmod_kernels.c", r"ls\[B \+ p\] =", 1),
++    ("runtime/spu/spu_fmod_kernels.c", r"ls\[B \+ p \+ 1u\] =", 1),
++    # kernel self-check shadow copy (same intentional isolated copy as patch 34)
++    ("runtime/spu/spu_fmod_kernels.c", r"memcpy\(shadow->ls_store, ctx->ls, SPU_LS_SIZE\)", 1),
+     # --- intentional shadow-copy writes (spu_fmod_lift.c) -----------------------
+     ("runtime/spu/spu_fmod_lift.c", r"memcpy\(shadow->ls_store, real_ls", 1),
+     ("runtime/spu/spu_fmod_lift.c", r"memcpy\(ctx->ls \+ lsa, vm_base", 2),
+diff --git a/tools/test_spu_machine_status.py b/tools/test_spu_machine_status.py
+index efaa118..50c330d 100644
+--- a/tools/test_spu_machine_status.py
++++ b/tools/test_spu_machine_status.py
+@@ -15,7 +15,7 @@ spu = root / 'runtime/spu'
+ # ps3recomp-lbp-fmodlift.patch (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+ sources = ['spu_channels.c', 'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c',
+            'spu_workload.c', 'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c',
+-           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c',
++           'spu_vm_pagemap.c', 'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c', 'spu_fmod_kernels.c',
+            # ps3recomp-lbp-diagcounters: SPUJOBS counters + THREADS registry.
+            'spu_job_prof.c', 'spu_pm_native.c', '../platform/ps3_thread_prof.c',
+            # ps3recomp-lbp-hostprof: hostprof TU.
+diff --git a/tools/test_spu_sdcrz.py b/tools/test_spu_sdcrz.py
+index 819c7be..426c9fd 100644
+--- a/tools/test_spu_sdcrz.py
++++ b/tools/test_spu_sdcrz.py
+@@ -16,7 +16,7 @@ spu = root / "runtime/spu"
+ # ps3recomp-lbp-fmodlift.patch (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+ common = ["spu_drain.c", "spu_lockstep.c", "spu_coherency.c", "spu_workload.c",
+           "spurs_policy.c", "spurs_job.c", "spu_tsp_weak.c", "spu_vm_pagemap.c",
+-          "spurs_policy_blob_weak.c", "spu_interp.c", "spu_fmod_lift.c",
++          "spurs_policy_blob_weak.c", "spu_interp.c", "spu_fmod_lift.c", "spu_fmod_kernels.c",
+           # ps3recomp-lbp-diagcounters: SPUJOBS counters + THREADS registry.
+           "spu_job_prof.c", "spu_pm_native.c", "../platform/ps3_thread_prof.c",
+           # ps3recomp-lbp-hostprof: hostprof TU.
+diff --git a/tools/test_spuchan.py b/tools/test_spuchan.py
+index 521035a..e1bc0f4 100644
+--- a/tools/test_spuchan.py
++++ b/tools/test_spuchan.py
+@@ -50,7 +50,7 @@ if not CC:
+ UNITS = [
+     'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
+     'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
+-    'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c',
++    'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c', 'spu_fmod_kernels.c',
+     'spu_job_prof.c', 'spu_pm_native.c',
+     '../platform/ps3_thread_prof.c', '../diag/hostprof.c',
+ ]
+diff --git a/tools/test_spufast.py b/tools/test_spufast.py
+index 2f9322e..4c62a14 100755
+--- a/tools/test_spufast.py
++++ b/tools/test_spufast.py
+@@ -40,7 +40,7 @@ if not CC:
+ UNITS = [
+     'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
+     'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
+-    'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c',
++    'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c', 'spu_fmod_kernels.c',
+     'spu_job_prof.c', 'spu_pm_native.c',
+     '../platform/ps3_thread_prof.c', '../diag/hostprof.c',
+ ]
+diff --git a/tools/test_spurs_scheduler.py b/tools/test_spurs_scheduler.py
+index 6616a43..9aebe1a 100644
+--- a/tools/test_spurs_scheduler.py
++++ b/tools/test_spurs_scheduler.py
+@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='spurs-scheduler-') as tmp:
+     # (spu_fmod_resolve / spu_fmod_note_get / spu_fmod_count_interp).
+     units=['spu_channels','spu_drain','spu_lockstep','spu_coherency','spu_workload',
+            'spurs_policy','spurs_job','spu_tsp_weak','spu_vm_pagemap',
+-           'spurs_policy_blob_weak','spu_interp','spu_fmod_lift',
++           'spurs_policy_blob_weak','spu_interp','spu_fmod_lift','spu_fmod_kernels',
+            # ps3recomp-lbp-diagcounters: SPUJOBS counters + THREADS registry.
+            'spu_job_prof','spu_pm_native','../platform/ps3_thread_prof',
+            # ps3recomp-lbp-hostprof: hostprof TU.

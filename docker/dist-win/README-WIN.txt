@@ -161,6 +161,15 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     PS3_PM_NATIVE=0 before launching to opt out
       PS3_PM_NATIVE_VERIFY=64       shadow-verify the first 64 calls of each
                                     native kernel entry against the lifted code
+      PS3_FMOD_KERNELS=1            native audio kernels (patch 58): FMOD
+                                    plugin lowpass/compressor/ADPCM loops
+                                    and the image-4 16-byte copy loop;
+                                    shadow-verified by PS3_FMOD_LIFT_VERIFY=64
+                                    and self-disabled per kernel on mismatch;
+                                    set PS3_FMOD_KERNELS=0 to opt out
+      PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row
+                                    instead of 8 (patch 42/58; symbolise
+                                    with tools/gprof_symbolize.py)
 
 The FMOD DSP plugin lift (PS3_FMOD_LIFT) is ON by default in both FAST and
 EXPERIMENTAL with the self-check (PS3_FMOD_LIFT_VERIFY=64) and periodic
@@ -170,7 +179,11 @@ segment; fixed in patch 56. To opt out for an A/B run, add
 `set "PS3_FMOD_LIFT=0"` before the call in the wrapper, or run
 `set "PS3_FMOD_LIFT=0"` in cmd before launching the wrapper. The EXPERIMENTAL
 native policy-module kernels are opt-out the same way with
-`set "PS3_PM_NATIVE=0"`.
+`set "PS3_PM_NATIVE=0"`. The EXPERIMENTAL native audio kernels are opt-out
+the same way with `set "PS3_FMOD_KERNELS=0"`; the 64-bucket [GPROF2]
+output is opt-out with `set "PS3_GPROF_TOP=8"` (or any value 1..64).
+The [GPROF2] PCs can be symbolised with `tools/gprof_symbolize.py LOG
+--lifted <lifted-tree>` (see docs/PATCH_STACK.md).
 
 Both wrappers only set variables that are not already defined ("if not
 defined"), so `set PS3_...=0` (or a different value) before launching, or
