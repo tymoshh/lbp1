@@ -33,9 +33,10 @@ EXP_BAT = DIST / "LittleBigRecomp-EXPERIMENTAL.bat"
 README = DIST / "README-WIN.txt"
 
 FAST_EXPECTED = {
-    "PS3_FMOD_LIFT": "0",
+    "PS3_FMOD_LIFT": "1",
     "PS3_FMOD_LIFT_VERIFY": "64",
     "PS3_FMOD_LIFT_DUMP": "16",
+    "PS3_FMOD_LIFT_REVERIFY": "4096",
     "PS3RECOMP_VK_BATCH_FAST": "1",
 }
 EXP_EXTRA = {
@@ -44,6 +45,8 @@ EXP_EXTRA = {
     "PS3_VK_GPU_TIME": "1",
     "PS3RECOMP_VK_STATS": "1",
     "PS3_VK_DRAW_PHASES": "1",
+    "PS3_PM_NATIVE": "1",
+    "PS3_PM_NATIVE_VERIFY": "64",
 }
 EXPERIMENTAL_EXPECTED = dict(FAST_EXPECTED, **EXP_EXTRA)
 
@@ -244,21 +247,21 @@ def main():
     # (a) drop "rem " from the real EXPERIMENTAL comment continuation line;
     # (b) insert a bare continuation line into a temp copy. Both must
     # be flagged, so the syntax guard above cannot silently rot.
-    unremmed = exp_b.replace(b"rem early-exit bug under investigation",
-                             b"early-exit bug under investigation")
+    unremmed = exp_b.replace(b"rem escaped the plugin segment; fixed in patch 56.",
+                             b"escaped the plugin segment; fixed in patch 56.")
     check(unremmed != exp_b, "mutation check removed the rem prefix line")
     mut_errs = batch_syntax_errors(unremmed, WRAPPER_VERBS, allow_blocks=False)
-    check(any("early-exit bug under investigation" in l for _, l in mut_errs)
+    check(any("escaped the plugin segment" in l for _, l in mut_errs)
           and len(mut_errs) == 1,
           "mutation check: EXPERIMENTAL with un-remed comment line is flagged (%r)" % mut_errs)
     with tempfile.TemporaryDirectory() as td:
         tp = Path(td) / "LittleBigRecomp-EXPERIMENTAL-mutant.bat"
         tp.write_bytes(exp_b.replace(
             b"@echo off\r\n",
-            b"@echo off\r\nearly-exit bug under investigation is fixed (patch 51); the native\r\n",
+            b"@echo off\r\nescaped the plugin segment; fixed in patch 56.\r\n",
             1))
         bare_errs = batch_syntax_errors(tp.read_bytes(), WRAPPER_VERBS, allow_blocks=False)
-    check(any("early-exit bug under investigation" in l for _, l in bare_errs),
+    check(any("escaped the plugin segment" in l for _, l in bare_errs),
           "mutation check: bare comment continuation line in a temp copy is flagged (%r)" % bare_errs)
 
     # ---- wrapper shape -----------------------------------------------------
@@ -392,9 +395,9 @@ def main():
         check(name in readme_text, "README-WIN.txt mentions %s" % name)
     for knob in all_knobs:
         check(knob in readme_text, "README-WIN.txt mentions %s" % knob)
-    check("OFF by default" in readme_text
-          and 'set "PS3_FMOD_LIFT=1"' in readme_text,
-          "README-WIN.txt documents the FMOD lift OFF default and its opt-in")
+    check('set "PS3_FMOD_LIFT=0"' in readme_text
+          and 'set "PS3_PM_NATIVE=0"' in readme_text,
+          "README-WIN.txt documents the FMOD lift and PM_NATIVE opt-out")
 
     # ---- packaging ---------------------------------------------------------
     dist_win = (ROOT / "docker" / "scripts" / "container" / "dist-win.sh").read_text()

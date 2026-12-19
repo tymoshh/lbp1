@@ -3128,20 +3128,24 @@ deleted and reported as "No stderr diagnostics were saved", exactly like an
 empty baseline log.
 
 - `LittleBigRecomp-FAST.bat` (recommended): verified-safe-by-design opt-ins
-  `PS3_FMOD_LIFT=0` (OFF by default since 2026-12-19: owner win-v24
-  EXPERIMENTAL logs show the real game froze after 60-78 s with the lift ON,
-  FMOD SPU task exited at LS 0xA74; opt back in with `set "PS3_FMOD_LIFT=1"`
-  before launching), `PS3_FMOD_LIFT_VERIFY=64`, `PS3_FMOD_LIFT_DUMP=16`
-  (self-checking audio plugin lift from patches 34/39: a mismatching plugin is
-  disabled permanently and logged, never trusted) and
+  `PS3_FMOD_LIFT=1` (self-checking audio plugin lift from patches 34/39 ON by
+  default; a mismatching plugin is disabled permanently and logged, never
+  trusted; opt out with `set "PS3_FMOD_LIFT=0"` before launching),
+  `PS3_FMOD_LIFT_VERIFY=64`, `PS3_FMOD_LIFT_DUMP=16`,
+  `PS3_FMOD_LIFT_REVERIFY=4096` (patch 56 periodic re-verification after the
+  first 64 calls; history: win-v24 froze at 60-78 s because the self-check's
+  reference pass escaped the plugin segment, fixed in patch 56) and
   `PS3RECOMP_VK_BATCH_FAST=1` (Vulkan batch fast path, patch 44; runtime
   default OFF).
-- `LittleBigRecomp-EXPERIMENTAL.bat` (testers): the FAST knobs (FMOD lift
-  also OFF by default) plus
-  not-yet-hardware-validated knobs `PS3_SPURS_WK_ARG9=1` (patch 41 SPURS
-  maxContention), `PS3_USLEEP_PRECISE=1` (patch 45), `PS3_VK_GPU_TIME=1`
-  (patch 43), `PS3RECOMP_VK_STATS=1` (patch 10; already the baseline default)
-  and `PS3_VK_DRAW_PHASES=1` (patch 43 extra monitoring lines).
+- `LittleBigRecomp-EXPERIMENTAL.bat` (testers): the FAST knobs (FMOD lift ON
+  by default) plus not-yet-hardware-validated knobs `PS3_SPURS_WK_ARG9=1`
+  (patch 41 SPURS maxContention), `PS3_USLEEP_PRECISE=1` (patch 45),
+  `PS3_VK_GPU_TIME=1` (patch 43), `PS3RECOMP_VK_STATS=1` (patch 10; already
+  the baseline default), `PS3_VK_DRAW_PHASES=1` (patch 43 extra monitoring
+  lines) and the native policy-module kernels `PS3_PM_NATIVE=1` /
+  `PS3_PM_NATIVE_VERIFY=64` (patch 51; the lld-link ICF fold of the verify
+  wrappers is fixed in patch 55; opt out with `set "PS3_PM_NATIVE=0"` before
+  launching). FAST does NOT set the `PS3_PM_NATIVE*` knobs.
 
 `docker/scripts/container/dist-win.sh` copies both wrappers into the package
 and asserts CRLF-only text files; `docker/scripts/pkg.sh` lists both in its

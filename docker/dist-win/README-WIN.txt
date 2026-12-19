@@ -124,23 +124,29 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     design fast-path opt-ins. It prints a short
                                     "[launcher] knobs: ..." banner first, then
                                     calls LittleBigRecomp.bat:
-      PS3_FMOD_LIFT=0               opt-in FMOD DSP plugin lift, OFF by
-                                    default (see the note below)
+      PS3_FMOD_LIFT=1               FMOD DSP plugin lift ON by default with
+                                    self-checking verify (see the note below);
+                                    set PS3_FMOD_LIFT=0 before launching to
+                                    opt out
       PS3_FMOD_LIFT_VERIFY=64       self-checking verify: the first 64 calls
                                     of every lifted entry are compared with the
                                     interpreter; a mismatching plugin is
                                     disabled permanently and logged
                                     ([FMODLIFT] MISMATCH), never trusted
       PS3_FMOD_LIFT_DUMP=16         print first differing bytes on a mismatch
+      PS3_FMOD_LIFT_REVERIFY=4096   periodic re-verification: every 4096th
+                                    call of each lifted entry after the first
+                                    64 calls is re-checked against the
+                                    interpreter (the reference pass is fenced
+                                    to the plugin segment, patch 56)
       PS3RECOMP_VK_BATCH_FAST=1     Vulkan batched-draw fast path (descriptor-
                                     set cache, persistent render pass, bind
                                     elision)
-  LittleBigRecomp-EXPERIMENTAL.bat  FAST (including the FMOD lift OFF default
+  LittleBigRecomp-EXPERIMENTAL.bat  FAST (including the FMOD lift ON default
                                     above) + knobs not yet validated on Windows
-                                    hardware (SPURS lane fix, precise sleep,
-                                    GPU time, draw phases; native policy-
-                                    module kernels are NOT included for
-                                    now), plus
+                                    hardware (native policy-module kernels,
+                                    SPURS lane fix, precise sleep, GPU time,
+                                    draw phases), plus
                                     extra monitoring lines for tester logs:
       PS3_SPURS_WK_ARG9=1           SPURS maxContention fix (more SPU lanes)
       PS3_USLEEP_PRECISE=1          precise timed usleep for sleeps >= 1 ms
@@ -149,13 +155,22 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     (already the baseline default)
       PS3_VK_DRAW_PHASES=1          per-draw phase timing lines ([RSX
                                     vulkan][DRAW]; needs PS3RECOMP_VK_STATS=1)
+      PS3_PM_NATIVE=1               native SPU policy-module kernels for the
+                                    hot lifted job-module functions (patch 51;
+                                    verify-wrapper ICF fix patch 55); set
+                                    PS3_PM_NATIVE=0 before launching to opt out
+      PS3_PM_NATIVE_VERIFY=64       shadow-verify the first 64 calls of each
+                                    native kernel entry against the lifted code
 
-The FMOD DSP plugin lift (PS3_FMOD_LIFT) is OFF by default in both FAST and
-EXPERIMENTAL because the real game froze after 60-78 s with it on (the FMOD
-SPU task exited at LS 0xA74 while holding the mixer lwmutexes, and main then
-blocked in sys_lwmutex_lock). To opt in for an A/B run, add
-`set "PS3_FMOD_LIFT=1"` before the call in the wrapper, or run
-`set "PS3_FMOD_LIFT=1"` in cmd before launching the wrapper.
+The FMOD DSP plugin lift (PS3_FMOD_LIFT) is ON by default in both FAST and
+EXPERIMENTAL with the self-check (PS3_FMOD_LIFT_VERIFY=64) and periodic
+re-verification (PS3_FMOD_LIFT_REVERIFY=4096). History: the win-v24 package
+froze at 60-78 s because the self-check's reference pass escaped the plugin
+segment; fixed in patch 56. To opt out for an A/B run, add
+`set "PS3_FMOD_LIFT=0"` before the call in the wrapper, or run
+`set "PS3_FMOD_LIFT=0"` in cmd before launching the wrapper. The EXPERIMENTAL
+native policy-module kernels are opt-out the same way with
+`set "PS3_PM_NATIVE=0"`.
 
 Both wrappers only set variables that are not already defined ("if not
 defined"), so `set PS3_...=0` (or a different value) before launching, or
