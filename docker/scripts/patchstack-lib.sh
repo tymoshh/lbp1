@@ -143,6 +143,8 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_spu_pm_native_a9e0_lifted.c \
            runtime/spu/tests/test_spu_pm_native_88d8_lifted.c \
            tools/test_spu_pm_native.py \
+           tools/test_spu_dma_fast.py \
+           runtime/spu/tests/test_spu_dma_fast.c \
            runtime/spu/spu_fmod_kernels.c \
            runtime/spu/spu_fmod_kernels.h \
            runtime/spu/tests/test_fmod_kernels.c \
@@ -169,6 +171,19 @@ patchstack_verify_sentinels() {
              "PS3_USLEEP0_NAP_US:runtime/syscalls/sys_timer.c" \
              "SPU_INTERP_UNLIFTED=0:runtime/spu/spu_channels.c" \
              "g_spu_dma_zero_rejected:runtime/spu/spu_dma.h" \
+             "PS3_SPU_DMA_FAST:runtime/spu/spu_dma.h" \
+             "spu_dma_fast_enabled:runtime/spu/spu_dma.h" \
+             "mfc_submit_fast:runtime/spu/spu_dma.h" \
+             "spu_dma_copy:runtime/spu/spu_dma.h" \
+             "spu_coh_range_reserved:runtime/spu/spu_coherency.h" \
+             "spu_coh_line_reserved:runtime/spu/spu_coherency.h" \
+             "g_spu_coh_armed:runtime/spu/spu_coherency.c" \
+             "spu_pmwait_selected_fast:runtime/spu/spu_pmwait.h" \
+             "g_spu_pmw_active:runtime/spu/spu_job_prof.c" \
+             "spu_pmwait_selected_fast:runtime/spu/spu_channels.c" \
+             "fmod_prefix_possible:runtime/spu/spu_fmod_lift.c" \
+             "fmod_sig_matches:runtime/spu/spu_fmod_lift.c" \
+             "fmod_prefix_record:runtime/spu/spu_fmod_lift.c" \
              "PS3_HOSTPROF:runtime/diag/hostprof.c" \
              "PS3_GPROF_HZ:runtime/diag/hostprof.c" \
              "GPROF2:runtime/ppu/tests/boot_main.cpp" \
@@ -444,8 +459,12 @@ patchstack_verify_sentinels() {
              "g_spu_fmod_kernels_on:runtime/spu/spu_context.h" \
              "spu_fmod_kernel_dispatch:runtime/spu/spu_drain.c" \
              "spu_fmod_kernels_init:runtime/spu/spu_drain.c" \
-             "spu_fmod_instance_image_id:runtime/spu/spu_fmod_lift.c" \
-             "spu_fmod_instance_image_id:runtime/spu/spu_fmod_lift.h" \
+             "spu_fmod_kernel_resolve:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_kernel_resolve:runtime/spu/spu_fmod_lift.h" \
+             "PS3_FMOD_KERNEL_COMPRESSOR:runtime/spu/spu_fmod_kernels.c" \
+             "PS3_FMOD_KERNEL_COPY:runtime/spu/spu_fmod_kernels.c" \
+             "spu_fmod_kernels.c:tests/bench/spu/run_spu_bench.sh" \
+             "spu_fmod_kernels.c:tools/test_spu_dma_fast.py" \
              "spu_fmod_kernels.c:tools/test_spuchan.py" \
              "spu_fmod_kernels.c:tools/test_spu_context_registries.py" \
              "spu_fmod_kernels.c:tools/test_spufast.py" \

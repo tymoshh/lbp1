@@ -61,14 +61,14 @@ index 751cceb..8b60237 100644
      return n;
  }
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index b1fdabf..33731a6 100644
+index b1fdabf..3eae337 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -914,6 +914,17 @@ void spu_indirect_branch(spu_context* ctx);
   * spu_context is pinned to one host thread for its lifetime. */
  extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
  
-+/* ps3recomp-lbp-audiokern2 (patch 58): native audio-kernel dispatch hook
++/* ps3recomp-lbp-audiokern2 (patch 59): native audio-kernel dispatch hook
 + * (spu_fmod_kernels.c). g_spu_fmod_kernels_on is 0 unless PS3_FMOD_KERNELS=1
 + * and PS3_FMOD_LIFT=1; the fast paths test it (one predicted-not-taken load)
 + * and call the out-of-line dispatcher only when armed.
@@ -82,12 +82,13 @@ index b1fdabf..33731a6 100644
  /* Ring of the last PCs this SPU thread executed, for the unlifted-branch
   * report. The dispatcher records indirect branches; SPU_DRAIN records every
   * trampoline hop, which is the one that actually precedes a bad branch. */
-@@ -1078,7 +1089,11 @@ static inline spu_pm_native_fn spu_pm_native_filter(spu_context* ctx, spu_pm_nat
+@@ -1078,7 +1089,12 @@ static inline spu_pm_native_fn spu_pm_native_filter(spu_context* ctx, spu_pm_nat
              g_spu_pch[g_spu_pch_n++ & 7u] =                    \
                  (uint32_t)((ctx)->pc & SPU_LS_MASK);           \
              _tf = spu_pm_native_filter((ctx), _tf);            \
 -            _tf(ctx);                                          \
-+            if (__builtin_expect(g_spu_fmod_kernels_on != 0 && \
++            if (__builtin_expect(__atomic_load_n(&g_spu_fmod_kernels_on, \
++                                                 __ATOMIC_RELAXED) != 0 && \
 +                                 !g_spu_fmod_kernel_bypass, 0)) \
 +                spu_fmod_kernel_dispatch((ctx), (uint32_t)(ctx)->pc & SPU_LS_MASK, _tf); \
 +            else                                               \
@@ -96,7 +97,7 @@ index b1fdabf..33731a6 100644
      } while (0)
  
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
-index 1bfa609..94e62a0 100644
+index 1bfa609..6742d5f 100644
 --- a/runtime/spu/spu_drain.c
 +++ b/runtime/spu/spu_drain.c
 @@ -7,6 +7,7 @@
@@ -107,20 +108,21 @@ index 1bfa609..94e62a0 100644
  #include "spu_interp.h"  /* spu_lifted_lookup: gated resume lookup (FMOD plugins too) */
  #include "spu_pmwait.h"  /* PS3_PMWAIT_PROF=1 PM wait/compute split */
  #include "spu_pm_native.h"  /* ps3recomp-lbp-pmnfix: verify shadow suppression */
-@@ -96,6 +97,7 @@ void spu_drain_flags_init(void)
+@@ -95,6 +96,7 @@ void spu_drain_flags_init(void)
+         __atomic_store_n(&g_spu_tailret_on, tailret, __ATOMIC_RELAXED);
          __atomic_store_n(&g_spu_drain_diag, diag, __ATOMIC_RELAXED);
      }
-     __atomic_store_n(&g_spu_drain_flags_ready, 1, __ATOMIC_RELEASE);
 +    spu_fmod_kernels_init();
+     __atomic_store_n(&g_spu_drain_flags_ready, 1, __ATOMIC_RELEASE);
  }
  
- void spu_task_launch_check(spu_context* ctx, void* fn)
-@@ -520,7 +522,11 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+@@ -520,7 +522,12 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
                  }
              }
              fn = spu_pm_native_filter(ctx, fn);
 -            fn(ctx);
-+            if (__builtin_expect(g_spu_fmod_kernels_on != 0 &&
++            if (__builtin_expect(__atomic_load_n(&g_spu_fmod_kernels_on,
++                                                 __ATOMIC_RELAXED) != 0 &&
 +                                 !g_spu_fmod_kernel_bypass, 0))
 +                spu_fmod_kernel_dispatch(ctx, (uint32_t)ctx->pc & SPU_LS_MASK, fn);
 +            else
@@ -130,16 +132,20 @@ index 1bfa609..94e62a0 100644
              SPU_DRAIN_POP_IRQ();
 diff --git a/runtime/spu/spu_fmod_kernels.c b/runtime/spu/spu_fmod_kernels.c
 new file mode 100644
-index 0000000..6173a53
+index 0000000..6d3319d
 --- /dev/null
 +++ b/runtime/spu/spu_fmod_kernels.c
-@@ -0,0 +1,951 @@
-+/* ps3recomp-lbp-audiokern2 (patch 58): native audio kernels.
+@@ -0,0 +1,1068 @@
++/* ps3recomp-lbp-audiokern2 (patch 59): native audio kernels.
 + *
 + * Consolidates the parked patch-48 (audiokern: FMOD lowpass/compressor) and
 + * patch-54 (adpcm: IMA-ADPCM stereo/mono) kernels behind one dispatcher and
 + * adds the image-4 (spu_0003_at_007D8580) base-mixer 16-byte copy loop
-+ * (0xA818 <-> 0xA828).
++ * (0xA818 <-> 0xA828).  Plugin kernels use the same read-only contract as
++ * the lifted dispatch (spu_fmod_kernel_resolve) and match the pending lifted
++ * function pointer; lowpass/ADPCM are on with the master knob, compressor
++ * and copy need PS3_FMOD_KERNEL_COMPRESSOR / PS3_FMOD_KERNEL_COPY (default
++ * OFF: measured below-the-dispatch-overhead raw gains on host).
 + * All kernels are bit-exact transliterations (or lane-packed SIMD with the
 + * same SPU helper semantics, with exact full-state fallback) verified by
 + * tools/test_fmod_kernels.py and tools/test_fmod_adpcm_kernels.py. */
@@ -750,7 +756,9 @@ index 0000000..6173a53
 +
 +/* Compare modes: 0 = full GPRs + LS + pc/status/stop_code; 1 = the provably
 + * live set for the lowpass loop (see docs/PATCH_STACK.md); 2 = the provably
-+ * live set for the ADPCM decode blocks (r0/r1/r80..r127; r2..r79 scratch). */
++ * live set for the ADPCM decode blocks (r0/r1/r80..r127; r2..r79 scratch;
++ * r3 is set by the exit block 0x3864/0x3878 after the compared prefix, so it
++ * is intentionally not compared). */
 +typedef struct {
 +    int image_id;       /* plugin image id (>=64) or 4 for base image 4 */
 +    uint8_t base_image; /* 1 = entry/exit are absolute LS addresses (image 4) */
@@ -761,6 +769,7 @@ index 0000000..6173a53
 +    void (*fn)(spu_context*);
 +    uint32_t verify_left;
 +    uint8_t disabled;
++    uint8_t enabled;    /* init: master on && this kernel's sub-knob */
 +} fk_entry;
 +
 +static const int lp_state_s1[8] = {21, 9, 34, 33, 36, 35, 19, 39};
@@ -782,11 +791,11 @@ index 0000000..6173a53
 + * executable/rodata segment (whose jump/step/adapt tables the lifted body
 + * reads live).  If they do, fall back to the lifted chain.  In-game buffers
 + * are disjoint; the guard keeps arbitrary/overlapping test states safe. */
-+static int ak_layout_safe(uint32_t entry_nat, const spu_fmod_inst* in,
-+                          const spu_context* ctx)
++static int ak_layout_safe(uint32_t entry_nat, uint32_t code_start,
++                          uint32_t code_size, const spu_context* ctx)
 +{
-+    uint32_t lo = in->code_start;
-+    uint32_t hi = in->code_start + in->code_size;
++    uint32_t lo = code_start;
++    uint32_t hi = code_start + code_size;
 +    if (entry_nat == 0x3270u) {
 +        /* stereo: arg7 sample pairs per block, arg5 blocks, 4 bytes/pair */
 +        uint32_t a5 = ctx->gpr[5]._u32[0], a7 = ctx->gpr[7]._u32[0];
@@ -810,14 +819,49 @@ index 0000000..6173a53
 +    }
 +}
 +
++/* Layout guard for the plugin kernels: refuse the native kernel (fall back to
++ * the lifted chain) when its LS output range could overwrite the plugin's own
++ * executable/rodata segment.  Mirrors the exact measured live region (plus a
++ * small slack) so malicious/overlapping states stay on the lifted path. */
++static int fk_plugin_layout_safe(const fk_entry* e, const spu_context* ctx,
++                                 uint32_t base, uint32_t code_start,
++                                 uint32_t code_size)
++{
++    uint32_t lo = code_start, hi = code_start + code_size;
++    if (e->image_id == 69 && (e->entry == 0x3270u || e->entry == 0x3888u))
++        return ak_layout_safe(e->entry, code_start, code_size, ctx);
++    if (e->image_id == 79 && e->entry == 0x0800u) {
++        uint32_t n = ctx->gpr[84]._u32[0];
++        uint64_t span64 = (uint64_t)n * 32ull;
++        if (!n) return 1;
++        if (span64 > SPU_LS_SIZE) return 0;
++        if (lp_range_overlap(ctx->gpr[82]._u32[0], (uint32_t)span64,
++                             lo, hi - lo))
++            return 0;
++        if (lp_range_overlap((base + 0x1190u) & SPU_LS_MASK, 16u,
++                             lo, hi - lo))
++            return 0;
++        return 1;
++    }
++    if (e->image_id == 72 && e->entry == 0x0218u) {
++        /* Loop increments r9 until r9 == r7; r6 advances 4 B per iteration. */
++        uint32_t r9 = ctx->gpr[9]._u32[0], r7 = ctx->gpr[7]._u32[0];
++        if (r7 <= r9) return 0;
++        uint64_t span = (uint64_t)(r7 - r9) * 4ull + 16ull;
++        if (span > SPU_LS_SIZE) return 0;
++        return !ak_span_hits_code(ctx->gpr[6]._u32[0], span, lo, hi);
++    }
++    return 1;
++}
++
 +static fk_entry s_kernels[] = {
 +    /* FMOD plugin blocks (natural addresses relative to the registered base) */
-+    { 79, 0, 1, 0x0800u, 0x09D4u, 0u,     k_lowpass_fast, 0, 0 }, /* spu_0015 lowpass loop */
-+    { 72, 0, 0, 0x0218u, 0x0298u, 0u,     k_compress_218, 0, 0 }, /* spu_0008 compressor */
-+    { 69, 0, 2, 0x3270u, 0x3864u, 0x3878u,spu_fmod_adpcm_kernel_stereo, 0, 0 }, /* spu_0005 IMA-ADPCM stereo */
-+    { 69, 0, 2, 0x3888u, 0x3C24u, 0x3DC8u,spu_fmod_adpcm_kernel_mono,   0, 0 }, /* spu_0005 IMA-ADPCM mono */
++    { 79, 0, 1, 0x0800u, 0x09D4u, 0u,     k_lowpass_fast, 0, 0, 0 }, /* spu_0015 lowpass loop */
++    { 72, 0, 0, 0x0218u, 0x0298u, 0u,     k_compress_218, 0, 0, 0 }, /* spu_0008 compressor */
++    { 69, 0, 2, 0x3270u, 0x3864u, 0x3878u,spu_fmod_adpcm_kernel_stereo, 0, 0, 0 }, /* spu_0005 IMA-ADPCM stereo */
++    { 69, 0, 2, 0x3888u, 0x3C24u, 0x3DC8u,spu_fmod_adpcm_kernel_mono,   0, 0, 0 }, /* spu_0005 IMA-ADPCM mono */
 +    /* image 4 (spu_0003_at_007D8580) base mixer blocks (absolute LS addresses) */
-+    {  4, 1, 0, 0xA818u, 0xA83Cu, 0xAB0Cu,k_copy_a818,    0, 0 },
++    {  4, 1, 0, 0xA818u, 0xA83Cu, 0xAB0Cu,k_copy_a818,    0, 0, 0 },
 +};
 +#define FK_COUNT ((int)(sizeof s_kernels / sizeof s_kernels[0]))
 +
@@ -830,28 +874,48 @@ index 0000000..6173a53
 +
 +void spu_fmod_kernels_init(void)
 +{
-+    static int s_done;
-+    if (s_done) return;
-+    s_done = 1;
++    /* Atomic-once init: another thread racing here waits for the winner so a
++     * kernel can never be observed with enabled/verify_left half-initialized
++     * (and a disabled kernel is never re-enabled by a second init call). */
++    static int s_init_state; /* 0 uninit, 1 initializing, 2 done */
++    int st = __atomic_load_n(&s_init_state, __ATOMIC_ACQUIRE);
++    if (st == 2) return;
++    int expected = 0;
++    if (!__atomic_compare_exchange_n(&s_init_state, &expected, 1, 0,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        while (__atomic_load_n(&s_init_state, __ATOMIC_ACQUIRE) != 2) {
++            /* one-time startup handoff only; winner finishes in microseconds */
++        }
++        return;
++    }
 +    int lift = spu_fmod_lift_on();
 +    int kern = ps3_env_flag_on("PS3_FMOD_KERNELS");
++    int comp = ps3_env_flag_on("PS3_FMOD_KERNEL_COMPRESSOR");
++    int copy = ps3_env_flag_on("PS3_FMOD_KERNEL_COPY");
 +    unsigned v = spu_fmod_verify_count();
++    int n_enabled = 0;
 +    for (int i = 0; i < FK_COUNT; i++) {
++        const fk_entry* e = &s_kernels[i];
++        int sub = e->base_image ? copy : (e->image_id == 72 ? comp : 1);
 +        s_kernels[i].verify_left = v;
 +        s_kernels[i].disabled = 0;
++        s_kernels[i].enabled = (uint8_t)(lift && kern && sub);
++        if (s_kernels[i].enabled) n_enabled++;
 +        s_img4_lifted[i] = 0;
 +    }
-+    g_spu_fmod_kernels_on = (lift && kern) ? 1 : 0;
-+    if (g_spu_fmod_kernels_on) {
-+        fprintf(stderr, "[FMODKERNEL] PS3_FMOD_KERNELS=1 (kernels=%d, verify=%u)\n",
-+                FK_COUNT, v);
++    int on = (lift && kern) ? 1 : 0;
++    __atomic_store_n(&g_spu_fmod_kernels_on, on, __ATOMIC_RELEASE);
++    if (on) {
++        fprintf(stderr, "[FMODKERNEL] PS3_FMOD_KERNELS=1 (kernels=%d, enabled=%d, "
++                        "compressor=%d, copy=%d, verify=%u)\n",
++                FK_COUNT, n_enabled, comp, copy, v);
 +        fflush(stderr);
 +    } else if (kern && !lift) {
 +        fprintf(stderr, "[FMODKERNEL] PS3_FMOD_KERNELS=1 ignored: PS3_FMOD_LIFT is off\n");
 +        fflush(stderr);
 +    }
++    __atomic_store_n(&s_init_state, 2, __ATOMIC_RELEASE);
 +}
-+
 +unsigned long long spu_fmod_kernel_counter(int which)
 +{
 +    switch (which) {
@@ -869,7 +933,7 @@ index 0000000..6173a53
 +    if (ctx->image_id == 4) {
 +        for (int k = 0; k < FK_COUNT; k++) {
 +            const fk_entry* e = &s_kernels[k];
-+            if (!e->base_image || e->entry != pc) continue;
++            if (!e->base_image || !e->enabled || e->entry != pc) continue;
 +            fk_lifted_fn exp = __atomic_load_n(&s_img4_lifted[k], __ATOMIC_RELAXED);
 +            if (!exp) {
 +                exp = spu_lookup(e->entry, 4);
@@ -881,28 +945,29 @@ index 0000000..6173a53
 +            return e;
 +        }
 +    }
-+    uint32_t im = __atomic_load_n(&ctx->fmod_inst_mask, __ATOMIC_RELAXED);
-+    for (; im; im &= im - 1u) {
-+        unsigned i = (unsigned)__builtin_ctz(im);
-+        if (i >= SPU_FMOD_INST_MAX) break;
-+        const spu_fmod_inst* in = &ctx->fmod_inst[i];
-+        if (!in->plugin) continue;
-+        if (pc < in->code_start || pc - in->code_start >= in->code_size) continue;
-+        uint32_t nat = pc - in->base;
-+        for (int k = 0; k < FK_COUNT; k++) {
-+            const fk_entry* e = &s_kernels[k];
-+            if (e->base_image || e->entry != nat) continue;
-+            if (spu_fmod_instance_image_id(ctx, in) != e->image_id) continue;
-+            if ((e->entry == 0x3270u || e->entry == 0x3888u) &&
-+                e->image_id == 69 && !ak_layout_safe(e->entry, in, ctx))
-+                continue;
-+            if (base_out) *base_out = in->base;
-+            return e;
-+        }
++    /* Plugin kernels: use the same read-only contract as the lifted dispatch
++     * (lift on, real LS, confirm range, content/state_gen gate, disabled,
++     * ONLY allowlist, MAX cap, registered lifted entry) and require the
++     * pending lifted function pointer to be that entry; spu_indirect_branch
++     * (or any other fn) is never hijacked. */
++    int img = 0;
++    uint32_t base = 0, code_start = 0, code_size = 0;
++    spu_fmod_fn fn = spu_fmod_kernel_resolve(ctx, pc, &img, &base,
++                                             &code_start, &code_size);
++    if (!fn || lifted_fn != fn) return NULL;
++    uint32_t nat = (pc - base) & SPU_LS_MASK;
++    for (int k = 0; k < FK_COUNT; k++) {
++        const fk_entry* e = &s_kernels[k];
++        if (e->base_image || !e->enabled || e->image_id != img ||
++            e->entry != nat)
++            continue;
++        if (!fk_plugin_layout_safe(e, ctx, base, code_start, code_size))
++            continue;
++        if (base_out) *base_out = base;
++        return e;
 +    }
 +    return NULL;
 +}
-+
 +static int fk_equal_live(const fk_entry* k, const spu_context* a, const spu_context* b)
 +{
 +    if ((a->pc & SPU_LS_MASK) != (b->pc & SPU_LS_MASK)) return 0;
@@ -971,9 +1036,17 @@ index 0000000..6173a53
 +    return hops;
 +}
 +
++static void fk_run_lifted_fallback(spu_context* ctx, void (*lifted_fn)(spu_context*))
++{
++    g_spu_fmod_kernel_bypass = 1;
++    lifted_fn(ctx);
++    g_spu_fmod_kernel_bypass = 0;
++}
++
 +void spu_fmod_kernel_dispatch(spu_context* ctx, uint32_t pc, void (*lifted_fn)(spu_context*))
 +{
-+    if (!g_spu_fmod_kernels_on || g_spu_fmod_kernel_bypass ||
++    if (!__atomic_load_n(&g_spu_fmod_kernels_on, __ATOMIC_RELAXED) ||
++        g_spu_fmod_kernel_bypass ||
 +        __atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0) {
 +        lifted_fn(ctx);
 +        return;
@@ -985,6 +1058,9 @@ index 0000000..6173a53
 +        return;
 +    }
 +    int ki = (int)(k - s_kernels);
++    /* Plugin lifted code is base-relative: the normal dispatch sets ls_base
++     * before calling the lifted fn.  Mirror it before verify/shadow/kernel. */
++    if (!k->base_image) ctx->ls_base = base;
 +
 +    int verify = 0;
 +    if (s_kernels[ki].verify_left) {
@@ -1008,9 +1084,8 @@ index 0000000..6173a53
 +    if (verify) {
 +        spu_context* shadow = (spu_context*)malloc(sizeof(spu_context));
 +        if (!shadow) {
-+            int ok = 0;
-+            fk_run_lifted_chain(ctx, lifted_fn, exit1, exit2, &ok);
 +            fk_disable(ki, k, base, pc, "alloc");
++            fk_run_lifted_fallback(ctx, lifted_fn);
 +            return;
 +        }
 +        memcpy(shadow, ctx, sizeof(spu_context));
@@ -1023,8 +1098,21 @@ index 0000000..6173a53
 +        int ok = 0;
 +        fk_run_lifted_chain(ctx, lifted_fn, exit1, exit2, &ok);
 +        if (!ok) {
++            /* Chain failed/diverted: restore the pre-call guest state from the
++             * shadow copy and run the normal lifted entry so the real context
++             * is never left mid-chain or stopped; kernel is disabled. */
++            memcpy(ctx->ls, shadow->ls_store, SPU_LS_SIZE);
++            spu_fmod_ls_dirty(ctx, 0, SPU_LS_SIZE);
++            memcpy(ctx->gpr, shadow->gpr, sizeof ctx->gpr);
++            ctx->pc = shadow->pc;
++            ctx->status = shadow->status;
++            ctx->stop_code = shadow->stop_code;
++            ctx->ls_base = shadow->ls_base;
++            ctx->host_depth = shadow->host_depth;
++            ctx->steps = shadow->steps;
 +            fk_disable(ki, k, base, pc, "reference-chain");
 +            free(shadow);
++            fk_run_lifted_fallback(ctx, lifted_fn);
 +            return;
 +        }
 +        __atomic_add_fetch(&s_calls, 1ull, __ATOMIC_RELAXED);
@@ -1047,56 +1135,87 @@ index 0000000..6173a53
 +    __atomic_add_fetch(&s_calls, 1ull, __ATOMIC_RELAXED);
 +    k->fn(ctx);
 +    if (!g_spu_trampoline_fn) {
-+        spu_fmod_fn nx = spu_fmod_resolve(ctx, ctx->pc & SPU_LS_MASK);
-+        g_spu_trampoline_fn = nx ? nx : spu_indirect_branch;
++        if (k->base_image) {
++            /* Static image-4 lifted functions tail-transfer to a direct
++             * lifted pointer; avoid the fmod resolve/indirect hop here. */
++            fk_lifted_fn nx = spu_lookup(ctx->pc & SPU_LS_MASK, 4);
++            g_spu_trampoline_fn = nx ? nx : spu_indirect_branch;
++        } else {
++            spu_fmod_fn nx = spu_fmod_resolve(ctx, ctx->pc & SPU_LS_MASK);
++            g_spu_trampoline_fn = nx ? nx : spu_indirect_branch;
++        }
 +    }
 +    spu_fmod_kernel_print_window();
 +}
-+
 +static unsigned long long fk_mono_ns(void)
 +{
 +#ifdef _WIN32
-+    static LARGE_INTEGER freq; static int init;
-+    if (!init) { QueryPerformanceFrequency(&freq); init = 1; }
-+    if (!freq.QuadPart) return 0;
-+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-+    return (unsigned long long)now.QuadPart * 1000000000ull / (unsigned long long)freq.QuadPart;
++    /* Seconds/remainder split avoids 64-bit QPC * 1e9 overflow (same shape
++     * as spu_fmod_lift.c mono_ns; overflows after 12-31 min on common QPC). */
++    static long long s_qpf;
++    static int s_qpf_init;
++    if (!__atomic_load_n(&s_qpf_init, __ATOMIC_ACQUIRE)) {
++        LARGE_INTEGER f;
++        QueryPerformanceFrequency(&f);
++        __atomic_store_n(&s_qpf, (long long)f.QuadPart, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_qpf_init, 1, __ATOMIC_RELEASE);
++    }
++    const unsigned long long qpf = (unsigned long long)__atomic_load_n(&s_qpf, __ATOMIC_RELAXED);
++    if (!qpf) return 0;
++    LARGE_INTEGER now;
++    QueryPerformanceCounter(&now);
++    const unsigned long long sec =
++        (unsigned long long)((long long)now.QuadPart / (long long)qpf);
++    const unsigned long long rem =
++        (unsigned long long)((long long)now.QuadPart % (long long)qpf);
++    return sec * 1000000000ull + (rem * 1000000000ull) / qpf;
 +#else
 +    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
 +    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
 +#endif
 +}
++static SPU_THREAD_LOCAL unsigned s_print_tick;
 +void spu_fmod_kernel_print_window(void)
 +{
-+    if (!g_spu_fmod_kernels_on) return;
-+    static unsigned long long p_calls, p_ver, p_mis, p_dis;
++    if (!__atomic_load_n(&g_spu_fmod_kernels_on, __ATOMIC_RELAXED)) return;
++    /* No clock read on every kernel call (it made small kernels slower than
++     * the lifted chain): only sample the clock on 1 of every 32 calls per
++     * thread (TLS counter, no atomic).  The report rate stays <=1/s. */
++    if ((++s_print_tick & 31u) != 0) return;
++    static unsigned long long p_calls, p_ver, p_mis, p_dis, last_ns;
++    unsigned long long now = fk_mono_ns();
++    unsigned long long last = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);
++    if (last && now - last < 1000000000ull) return;
++    /* One host thread wins the window; the other threads just return. */
++    if (!__atomic_compare_exchange_n(&last_ns, &last, now, 0,
++                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        return;
 +    unsigned long long c = __atomic_load_n(&s_calls, __ATOMIC_RELAXED);
 +    unsigned long long v = __atomic_load_n(&s_verified, __ATOMIC_RELAXED);
 +    unsigned long long mi = __atomic_load_n(&s_mismatch, __ATOMIC_RELAXED);
 +    unsigned long long d = __atomic_load_n(&s_disabled, __ATOMIC_RELAXED);
-+    static unsigned long long last_ns;
-+    unsigned long long now = fk_mono_ns();
-+    if (last_ns && now - last_ns < 1000000000ull) return;
-+    last_ns = now;
-+    if (c != p_calls || v != p_ver || mi != p_mis || d != p_dis) {
++    unsigned long long pc = __atomic_exchange_n(&p_calls, c, __ATOMIC_RELAXED);
++    unsigned long long pv = __atomic_exchange_n(&p_ver, v, __ATOMIC_RELAXED);
++    unsigned long long pm = __atomic_exchange_n(&p_mis, mi, __ATOMIC_RELAXED);
++    unsigned long long pd = __atomic_exchange_n(&p_dis, d, __ATOMIC_RELAXED);
++    if (c != pc || v != pv || mi != pm || d != pd) {
 +        fprintf(stderr, "[FMODKERNEL] calls=%llu verified=%llu mismatch=%llu disabled=%llu\n",
-+                c - p_calls, v - p_ver, mi - p_mis, d - p_dis);
++                c - pc, v - pv, mi - pm, d - pd);
 +        fflush(stderr);
-+        p_calls = c; p_ver = v; p_mis = mi; p_dis = d;
 +    }
 +}
 diff --git a/runtime/spu/spu_fmod_kernels.h b/runtime/spu/spu_fmod_kernels.h
 new file mode 100644
-index 0000000..0a75f4a
+index 0000000..6f00ead
 --- /dev/null
 +++ b/runtime/spu/spu_fmod_kernels.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,61 @@
 +#ifndef PS3RECOMP_SPU_FMOD_KERNELS_H
 +#define PS3RECOMP_SPU_FMOD_KERNELS_H
 +
 +#include "spu_context.h"
 +
-+/* ps3recomp-lbp-audiokern2 (patch 58; consolidates parked patches 48
++/* ps3recomp-lbp-audiokern2 (patch 59; consolidates parked patches 48
 + * audiokern and 54 adpcm): native kernels for the hottest FMOD DSP plugin
 + * blocks and image-4 base-mixer blocks (opt-in: PS3_FMOD_KERNELS=1, runtime
 + * default OFF; requires PS3_FMOD_LIFT=1). See docs/PATCH_STACK.md.
@@ -1105,23 +1224,38 @@ index 0000000..0a75f4a
 + * computes the same local-store and live-register state:
 + *   - image 79 (spu_0015) lowpass loop 0x800 -> 0x9D4 (8 channels packed in
 + *     4-lane vectors; full-state exact fallback on overlapping layouts)
-+ *   - image 72 (spu_0008) compressor inner loop 0x218 -> 0x298
++ *   - image 72 (spu_0008) compressor inner loop 0x218 -> 0x298 (opt-in
++ *     sub-knob PS3_FMOD_KERNEL_COMPRESSOR=1; default OFF)
 + *   - image 69 (spu_0005) IMA-ADPCM stereo 0x3270 and mono 0x3888 blocks
 + *   - image 4 (spu_0003_at_007D8580) base mixer 16-byte copy loop
-+ *     0xA818<->0xA828 (the shipped hotspots 0x8320/0x8568/0x9900/0x9300/
-+ *     0x9A4C are MFC DMA wrappers owned by the DMA path; 0x3900/0x3A78
-+ *     transliterations measured no gain and are not included).
++ *     0xA818<->0xA828 (opt-in sub-knob PS3_FMOD_KERNEL_COPY=1; default OFF;
++ *     the shipped hotspots 0x8320/0x8568/0x9900/0x9300/0x9A4C are MFC DMA
++ *     wrappers owned by the DMA path; 0x3900/0x3A78 transliterations measured
++ *     no gain and are not included).
 + *
 + * A kernel is inserted by spu_fmod_kernel_dispatch() at the trampoline call
 + * sites (spu_context.h SPU_DRAIN and spu_drain.c spu_drain_call) only when
-+ * armed and (for plugin kernels) after the plugin instance was content-
-+ * registered by the patch-34 gate; image-4 kernels additionally require the
-+ * dispatched lifted pointer to equal spu_lookup(entry, 4). With
-+ * PS3_FMOD_LIFT_VERIFY=N the first N executions of each kernel are shadow
-+ * verified against the lifted reference chain on a full copy of context + LS
-+ * (the same side-effect-isolated compare machinery as patch 39); any
-+ * difference permanently disables that kernel and logs [FMODKERNEL]
-+ * MISMATCH, while the real context keeps the lifted (reference) result. */
++ * armed and (for plugin kernels) spu_fmod_kernel_resolve() confirms the same
++ * lifted-path contract as spu_fmod_dispatch (lift on, real LS, confirm
++ * range, content/state_gen gate, plugin disabled, PS3_FMOD_LIFT_ONLY allow,
++ * PS3_FMOD_LIFT_MAX cap, registered lifted entry) AND the dispatched lifted
++ * pointer equals that entry (so _tf == spu_indirect_branch or any other fn is
++ * never hijacked). Image-4 static workload kernels are guarded by
++ * lifted_fn == spu_lookup(entry, 4); image-4 has no content hash gate.
++ * With PS3_FMOD_LIFT_VERIFY=N the first N executions of each kernel are
++ * shadow verified against the lifted reference chain on a context+LS copy:
++ * full 128 GPRs + LS + pc/status for cmp_mode 0 kernels, or the documented
++ * live contract for lowpass/ADPCM (ADPCM compares r0/r1/r80..r127; r3 is
++ * overwritten by the exit block and is not compared). Any difference
++ * permanently disables that kernel and logs [FMODKERNEL] MISMATCH, while the
++ * real context keeps the lifted (reference) result.  The verify reference
++ * chain runs the lifted functions directly with the kernel hook bypassed and
++ * restores the pre-call guest state + falls back to lifted if it fails; it
++ * never enters the interpreter (the patch-56 interpreter fence is therefore
++ * not armed here).  Residuals: `PS3_FMOD_LIFT_REVERIFY` re-arms plugin
++ * self-checks only, not kernel verify_left (kernels verify their first N
++ * calls); kernel loops do not poll the drain's per-hop interrupt checks, so
++ * a pending interrupt is deferred until the kernel exits. */
 +
 +extern int g_spu_fmod_kernels_on;                 /* knob cached at init */
 +extern SPU_THREAD_LOCAL int g_spu_fmod_kernel_bypass; /* set while verifying */
@@ -1138,40 +1272,79 @@ index 0000000..0a75f4a
 +
 +#endif
 diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
-index 1e6cb34..9af6969 100644
+index b36c477..591d00d 100644
 --- a/runtime/spu/spu_fmod_lift.c
 +++ b/runtime/spu/spu_fmod_lift.c
-@@ -2508,3 +2508,12 @@ int spu_fmod_instance_for(const spu_context* ctx, int image_id,
-     }
-     return 0;
+@@ -2252,6 +2252,44 @@ spu_fmod_fn spu_fmod_resolve(const spu_context* ctx, uint32_t lsa)
+     return h.fn;
  }
-+
-+int spu_fmod_instance_image_id(const spu_context* ctx, const spu_fmod_inst* in)
+ 
++/* Read-only contract check for the native audio-kernel dispatcher.
++ *
++ * Mirrors the normal lifted dispatch (spu_fmod_resolve/spu_fmod_dispatch):
++ * lift on, real LS (not a raw SPU mapping), confirm range, the per-context
++ * content/state_gen gate (fmod_find_hit -> eval_gate), plugin disabled,
++ * PS3_FMOD_LIFT_ONLY allowlist and PS3_FMOD_LIFT_MAX cap.  Returns the lifted
++ * plugin function and its registered base/image/instance range, or NULL.
++ * No lifted/interpreter counters are touched; a stale code segment (mutated
++ * bytes with fmod_ls_gen bumped) returns NULL here exactly as the lifted path
++ * refuses to serve it.  fk_lookup additionally requires the pending lifted
++ * function pointer to equal the returned fn (so a computed/indirect branch
++ * with _tf == spu_indirect_branch is never hijacked). */
++spu_fmod_fn spu_fmod_kernel_resolve(const spu_context* ctx, uint32_t lsa,
++                                    int* image_id_out, uint32_t* base_out,
++                                    uint32_t* code_start_out,
++                                    uint32_t* code_size_out)
 +{
-+    (void)ctx;
-+    if (!in || !in->plugin) return 0;
-+    unsigned pi = in->plugin - 1u;
-+    if (pi >= s_plugin_count) return 0;
-+    return s_plugins[pi].image_id;
++    if (!spu_fmod_lift_on() || !ctx || !ctx->ls || ctx->ls != ctx->ls_store)
++        return NULL;
++    if (__atomic_load_n(&g_spu_fmod_verify_active, __ATOMIC_RELAXED) != 0 &&
++        spu_fmod_shadow_ctx(ctx))
++        return NULL;
++    spu_context* mc = (spu_context*)ctx;
++    lsa &= SPU_LS_MASK;
++    if (s_confirm && !fmod_ls_in_range(lsa)) return NULL;
++    fmod_hit h;
++    if (!fmod_find_hit(mc, lsa, 0, &h)) return NULL;
++    const fmod_plugin* p = &s_plugins[h.plugin];
++    if (__atomic_load_n(&p->disabled, __ATOMIC_RELAXED)) return NULL;
++    if (!spu_fmod_allow(p->image_id)) return NULL;
++    if (spu_fmod_cap_hit()) return NULL;
++    if (image_id_out) *image_id_out = p->image_id;
++    if (base_out) *base_out = h.base;
++    if (code_start_out) *code_start_out = h.base + p->code_va;
++    if (code_size_out) *code_size_out = p->code_size;
++    return h.fn;
 +}
++
+ int spu_fmod_dispatch(spu_context* ctx, uint32_t lsa, spu_fmod_fn* fn_out)
+ {
+     if (!spu_fmod_lift_on() || !ctx) return 0;
 diff --git a/runtime/spu/spu_fmod_lift.h b/runtime/spu/spu_fmod_lift.h
-index c45d1b2..abd8e0c 100644
+index 0839833..8c1857a 100644
 --- a/runtime/spu/spu_fmod_lift.h
 +++ b/runtime/spu/spu_fmod_lift.h
-@@ -192,5 +192,7 @@ unsigned long long spu_fmod_counter(int which); /* 0 lifted,1 interp,2 mismatch,
- unsigned spu_fmod_instance_count(const spu_context* ctx);
- int spu_fmod_instance_for(const spu_context* ctx, int image_id,
-                           uint32_t* base_out, uint32_t* code_start_out);
-+/* Image id of the plugin owning a context instance slot (0 if none). */
-+int spu_fmod_instance_image_id(const spu_context* ctx, const spu_fmod_inst* in);
+@@ -193,6 +193,14 @@ void spu_fmod_mixer_exit_note(spu_context* ctx, uint32_t ls_pc);
+ uint32_t spu_fmod_mixer_dead_pc(void);
+ void spu_fmod_lift_disable_all(const char* reason);
  
- #endif
++/* Read-only guard for the native audio-kernel dispatcher: same gate/content/
++ * disabled/ONLY/MAX checks as spu_fmod_resolve and returns the lifted plugin
++ * function plus runtime base/image/executable range, or NULL. */
++spu_fmod_fn spu_fmod_kernel_resolve(const spu_context* ctx, uint32_t lsa,
++                                    int* image_id_out, uint32_t* base_out,
++                                    uint32_t* code_start_out,
++                                    uint32_t* code_size_out);
++
+ /* Test accessors (tools/fmod_gate_test.c and tools/test_spu_fmod_lift.py). */
+ int spu_fmod_plugin_disabled(int image_id);
+ unsigned long long spu_fmod_counter(int which); /* 0 lifted,1 interp,2 mismatch,3 verified */
 diff --git a/runtime/spu/tests/test_fmod_adpcm_kernels.c b/runtime/spu/tests/test_fmod_adpcm_kernels.c
 new file mode 100644
-index 0000000..1ab83a3
+index 0000000..437ec36
 --- /dev/null
 +++ b/runtime/spu/tests/test_fmod_adpcm_kernels.c
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,539 @@
 +/* Host test for ps3recomp-lbp-adpcm (native IMA-ADPCM kernels, no game data).
 + *
 + * Part 1 checks the two exported kernels (image 69 spu_0005 stereo entry
@@ -1582,7 +1755,6 @@ index 0000000..1ab83a3
 +}
 +
 +static int s_plugin_registered;
-+static void dummy_plugin_fn(spu_context* c) { (void)c; }
 +static void register_synth_plugin(const spu_context* c)
 +{
 +    if (s_plugin_registered) return;
@@ -1593,7 +1765,7 @@ index 0000000..1ab83a3
 +    spu_fmod_begin_register(69);
 +    static const uint32_t fns[] = { 0x3270u, 0x3864u, 0x3878u, 0x3888u, 0x3C24u, 0x3DC8u };
 +    for (unsigned i = 0; i < sizeof fns / sizeof fns[0]; i++)
-+        spu_fmod_register_function(fns[i], dummy_plugin_fn);
++        spu_fmod_register_function(fns[i], stub_lifted);
 +    s_plugin_registered = 1;
 +}
 +static void setup_ctx(spu_context* c, int stereo)
@@ -1714,10 +1886,10 @@ index 0000000..1ab83a3
 +}
 diff --git a/runtime/spu/tests/test_fmod_kernels.c b/runtime/spu/tests/test_fmod_kernels.c
 new file mode 100644
-index 0000000..88b40d8
+index 0000000..6140525
 --- /dev/null
 +++ b/runtime/spu/tests/test_fmod_kernels.c
-@@ -0,0 +1,543 @@
+@@ -0,0 +1,816 @@
 +/* Host test for ps3recomp-lbp-audiokern2 (no game data).
 + *
 + * Part 1 checks the two native kernels against independent scalar/vector
@@ -1750,7 +1922,8 @@ index 0000000..88b40d8
 +/* ---- link-only runtime surface for the isolated fixture ------------------ */
 +uint32_t g_spu_lifted_gen = 1;
 +void spu_lifted_bump(void) { g_spu_lifted_gen++; }
-+void spu_indirect_branch(spu_context* ctx) { (void)ctx; }
++static int s_indirect_calls;
++void spu_indirect_branch(spu_context* ctx) { (void)ctx; s_indirect_calls++; }
 +void spu_drain_call(spu_context* ctx, uint32_t pc) { (void)ctx; (void)pc; }
 +void spu_halt(spu_context* ctx) { (void)ctx; }
 +void spu_stop(spu_context* ctx) { (void)ctx; }
@@ -1946,6 +2119,7 @@ index 0000000..88b40d8
 +    (void)addr; (void)image_id;
 +    return s_lookup_ret ? s_lookup_ret : dummy_lifted_fn;
 +}
++static void stub_lifted(spu_context* c);
 +static void fill_synth_code(spu_context* c, uint32_t base, uint32_t code_va, uint32_t code_size, uint8_t tag)
 +{
 +    uint8_t* code = &c->ls[(base + code_va) & SPU_LS_MASK];
@@ -1962,10 +2136,10 @@ index 0000000..88b40d8
 +        uint64_t gate = spu_workload_fingerprint(code, code_size);
 +        spu_fmod_register_plugin(image_id, code_va, code_size, sig, gate, "synthetic");
 +        spu_fmod_begin_register(image_id);
-+        spu_fmod_register_function(0x800u, dummy_lifted_fn);
-+        spu_fmod_register_function(0x9D4u, dummy_lifted_fn);
-+        spu_fmod_register_function(0x218u, dummy_lifted_fn);
-+        spu_fmod_register_function(0x298u, dummy_lifted_fn);
++        spu_fmod_register_function(0x800u, stub_lifted);
++        spu_fmod_register_function(0x9D4u, stub_lifted);
++        spu_fmod_register_function(0x218u, stub_lifted);
++        spu_fmod_register_function(0x298u, stub_lifted);
 +        *done = 1;
 +    }
 +    spu_fmod_note_get(c, base + code_va, code_size);
@@ -1978,7 +2152,8 @@ index 0000000..88b40d8
 +}
 +static int s_stub_calls;
 +static uint32_t s_stub_base;
-+static int s_stub_mode; /* 0 = no change, 1 = wrong LS, 2 = reference lp */
++static uint32_t s_stub_exit_nat = 0x9D4u;
++static int s_stub_mode; /* 0 = noop exit, 1 = corrupt LS exit, 2 = ref lowpass, 3 = ref compress */
 +static void stub_lifted(spu_context* c)
 +{
 +    s_stub_calls++;
@@ -1996,10 +2171,178 @@ index 0000000..88b40d8
 +    if (s_stub_mode == 1) {
 +        c->ls[0x3000] ^= 0xFFu;
 +    }
-+    stub_set_exit(c, s_stub_base, 0x9D4u);
++    stub_set_exit(c, s_stub_base, s_stub_exit_nat);
 +}
 +
 +static int run_img4_equiv(void);
++static void setup_img4_state(spu_context* c, int seed);
++
++static void setup_plugin_ctx(spu_context* c, int plugin_image, uint32_t base)
++{
++    memset(c, 0, sizeof *c);
++    c->ls = c->ls_store;
++    c->image_id = 4; /* mixer task image; plugin instance owns plugin_image */
++    for (uint32_t o = 0; o < SPU_LS_SIZE; o += 0x1000u)
++        fill_pattern(c->ls, o, 0x1000u, 7);
++    for (int r = 0; r < 128; r++)
++        for (int k = 0; k < 4; k++) c->gpr[r]._u32[k] = rnd();
++    c->gpr[81]._u32[0] = 0x2000u; c->gpr[82]._u32[0] = 0x8000u;
++    c->gpr[83]._u32[0] = 0x10000u; c->gpr[84]._u32[0] = 4u;
++    c->gpr[32]._u32[0] = 0x1e3ce508u;
++    c->gpr[31]._u32[0] = 0x3F000000u; c->gpr[31]._u32[1] = 0x3E800000u;
++    c->gpr[0]._u32[0] = 0x3F800u;
++    c->pc = (base + (plugin_image == 72 ? 0x800u : 0x800u)) & SPU_LS_MASK;
++    c->status = SPU_STATUS_RUNNING; c->ls_base = base;
++    fill_synth_code(c, base, 0x80u, 0x1100u, (uint8_t)plugin_image);
++    register_instance_for(c, base, plugin_image, 0x80u, 0x1100u);
++}
++
++/* Gate coverage for plugin kernels (B1 tests): stale content after a code
++ * write, indirect-branch lifted_fn rejection, image-id table isolation,
++ * ONLY allowlist, MAX cap and disabled plugin.  Each must fall back to the
++ * lifted fn, never run a kernel, and never "verify" stale code. */
++static int run_gate_equiv(void)
++{
++    static spu_context c;
++    spu_fmod_fn fn = NULL;
++    /* stale content: mutate one code byte + invalidate the context gate */
++    setup_plugin_ctx(&c, 79, 0x24000u);
++    c.ls[(0x24800u + 0x100u) & SPU_LS_MASK] ^= 0xFFu;
++    spu_fmod_note_ls_write(&c, 0x24800u + 0x100u, 1u);
++    CHECK(spu_fmod_dispatch(&c, 0x24800u, &fn) == 0);
++    unsigned long long c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x9D4u;
++    s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++
++    /* lowpass output range overlapping the plugin code segment: layout guard
++     * must refuse the native kernel and fall back to the lifted stub. */
++    setup_plugin_ctx(&c, 79, 0x24000u);
++    c.gpr[82]._u32[0] = 0x24100u; c.gpr[84]._u32[0] = 4u; /* code starts 0x24080 */
++    c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x9D4u;
++    s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++
++    /* compressor source/dst range overlapping the plugin code segment: layout
++     * guard refuses it (code starts 0x24080). */
++    setup_plugin_ctx(&c, 72, 0x24000u);
++    c.gpr[9]._u32[0] = 0; c.gpr[7]._u32[0] = 4;
++    c.gpr[6]._u32[0] = 0x24080u; /* source data hits plugin code */
++    c.gpr[11]._u32[0] = 0x8000u; c.gpr[10]._u32[0] = 0; c.gpr[16]._u32[0] = 0x4000u;
++    c.pc = 0x24218u;
++    c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x298u;
++    s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24218u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++
++    /* pending lifted fn is spu_indirect_branch: never hijack the hop */
++    setup_plugin_ctx(&c, 79, 0x24000u);
++    c0 = spu_fmod_kernel_counter(0);
++    s_indirect_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24800u, spu_indirect_branch);
++    CHECK(s_indirect_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++
++    /* same natural entry (0x800) but plugin image 72: image-id table check
++     * must not choose the image-79 lowpass kernel. */
++    setup_plugin_ctx(&c, 72, 0x24000u);
++    c.pc = 0x24800u;
++    c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x9D4u;
++    s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++    return fails ? 1 : 0;
++}
++
++static int run_gate_disabled(void)
++{
++    static spu_context c;
++    setup_plugin_ctx(&c, 79, 0x24000u);
++    spu_fmod_lift_disable_all("test disable");
++    unsigned long long c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x9D4u;
++    s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++    return fails ? 1 : 0;
++}
++
++static int run_only(void)
++{
++    static spu_context c;
++    setup_plugin_ctx(&c, 79, 0x24000u);
++    unsigned long long c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x9D4u;
++    s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++    return fails ? 1 : 0;
++}
++
++static int run_max(void)
++{
++    static spu_context c;
++    setup_plugin_ctx(&c, 79, 0x24000u);
++    spu_fmod_fn fn = NULL;
++    CHECK(spu_fmod_cap_hit() == 0);
++    CHECK(spu_fmod_dispatch(&c, 0x24800u, &fn) == 1);
++    CHECK(fn == stub_lifted);
++    CHECK(spu_fmod_cap_hit() == 1);
++    unsigned long long c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x9D4u;
++    s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++    return fails ? 1 : 0;
++}
++
++/* Default (only PS3_FMOD_KERNELS=1): lowpass runs; compressor/copy need their
++ * sub-knobs and must fall through to the lifted path. */
++static int run_defaults(void)
++{
++    static spu_context c;
++    setup_plugin_ctx(&c, 79, 0x24000u);
++    unsigned long long c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
++    CHECK(s_stub_calls == 0);
++    CHECK(spu_fmod_kernel_counter(0) > c0);
++    CHECK((c.pc & SPU_LS_MASK) == ((0x24000u + 0x9D4u) & SPU_LS_MASK));
++
++    setup_plugin_ctx(&c, 72, 0x24000u);
++    c.pc = 0x24218u;
++    c.gpr[7]._u32[0] = 4; c.gpr[9]._u32[0] = 0;
++    c0 = spu_fmod_kernel_counter(0);
++    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x298u;
++    s_stub_calls = 0;
++    spu_fmod_kernel_dispatch(&c, 0x24218u, stub_lifted);
++    CHECK(s_stub_calls == 1);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++
++    static spu_context c4;
++    setup_img4_state(&c4, 55);
++    c4.gpr[5]._u32[0] = 32; c4.gpr[6]._u32[0] = 0x1000; c4.gpr[7]._u32[0] = 0x20000;
++    c4.pc = 0xA818;
++    s_lookup_ret = 0;
++    c0 = spu_fmod_kernel_counter(0);
++    uint32_t before = c4.gpr[5]._u32[0];
++    spu_fmod_kernel_dispatch(&c4, 0xA818u, dummy_lifted_fn);
++    CHECK(spu_fmod_kernel_counter(0) == c0);
++    CHECK(c4.gpr[5]._u32[0] == before);
++    return fails ? 1 : 0;
++}
 +
 +static int run_equiv(void)
 +{
@@ -2019,7 +2362,7 @@ index 0000000..88b40d8
 +        for (int r = 0; r < 128; r++)
 +            for (int k = 0; k < 4; k++) ref.gpr[r]._u32[k] = rnd();
 +        ref.gpr[81]._u32[0] = 0x2000u + (rnd() & 0xFFCu);   /* state ptr */
-+        ref.gpr[82]._u32[0] = 0x8000u + (rnd() & 0x7FFFCu);  /* 4-aligned out */
++        ref.gpr[82]._u32[0] = 0x4000u + (rnd() & 0x1BFF0u);  /* 4-aligned out, below plugin code */
 +        ref.gpr[83]._u32[0] = 0x10000u + (rnd() & 0x7FFFCu); /* 4-aligned in */
 +        ref.gpr[84]._u32[0] = 1u + (rnd() % 16u);
 +        ref.gpr[32]._u32[0] = (t & 1) ? 0x1e3ce508u : 0x9e3ce508u;
@@ -2033,7 +2376,7 @@ index 0000000..88b40d8
 +        ker.pc = ref.pc; ker.status = ref.status; ker.ls_base = base;
 +        ref_lowpass(&ref);
 +        register_instance_for(&ker, base, 79, 0x80u, 0x1100u);
-+        s_stub_base = base; s_stub_mode = 2; s_stub_calls = 0;
++        s_stub_base = base; s_stub_exit_nat = 0x9D4u; s_stub_mode = 2; s_stub_calls = 0;
 +        spu_fmod_kernel_dispatch(&ker, base + 0x800u, stub_lifted);
 +        CHECK(s_stub_calls == 0);
 +        const char* why = "";
@@ -2055,7 +2398,7 @@ index 0000000..88b40d8
 +            for (int k = 0; k < 4; k++) ref.gpr[r]._u32[k] = rnd();
 +        ref.gpr[9]._u32[0] = rnd() % 16u;
 +        ref.gpr[7]._u32[0] = ref.gpr[9]._u32[0] + 1u + (rnd() % 16u);
-+        ref.gpr[6]._u32[0] = 0x2000u + (rnd() & 0x7FFFCu);
++        ref.gpr[6]._u32[0] = 0x2000u + (rnd() & 0x3FFCu); /* below plugin code */
 +        ref.gpr[11]._u32[0] = 0x8000u + (rnd() & 0x7FFFCu);
 +        ref.gpr[10]._u32[0] = rnd() & 0x3FCu;
 +        ref.gpr[16]._u32[0] = 0x4000u + (rnd() & 0x3FF0u);
@@ -2067,7 +2410,7 @@ index 0000000..88b40d8
 +        ker.pc = ref.pc; ker.status = ref.status; ker.ls_base = base;
 +        ref_compress(&ref);
 +        register_instance_for(&ker, base, 72, 0x80u, 0x1100u);
-+        s_stub_base = base; s_stub_mode = 3; s_stub_calls = 0;
++        s_stub_base = base; s_stub_exit_nat = 0x298u; s_stub_mode = 3; s_stub_calls = 0;
 +        spu_fmod_kernel_dispatch(&ker, base + 0x218u, stub_lifted);
 +        CHECK(s_stub_calls == 0);
 +        int bad = 0;
@@ -2080,6 +2423,8 @@ index 0000000..88b40d8
 +    }
 +
 +    if (run_img4_equiv()) return 1;
++    if (run_gate_equiv()) return 1;
++    if (run_gate_disabled()) return 1;
 +    return fails ? 1 : 0;
 +}
 +
@@ -2144,13 +2489,29 @@ index 0000000..88b40d8
 +            return 1;
 +        }
 +    }
-+    printf("image-4 copy kernel: 300 states (full 128 GPR + LS + pc) PASS\n");
++    /* image-4 lifted_fn guard: a pending spu_indirect_branch must never be
++     * hijacked by the copy kernel (only the cached spu_lookup pointer may). */
++    {
++        static spu_context x;
++        setup_img4_state(&x, 901);
++        x.gpr[5]._u32[0] = 32; x.gpr[6]._u32[0] = 0x1000; x.gpr[7]._u32[0] = 0x20000;
++        x.pc = 0xA818;
++        unsigned long long c0 = spu_fmod_kernel_counter(0);
++        s_indirect_calls = 0;
++        spu_fmod_kernel_dispatch(&x, 0xA818u, spu_indirect_branch);
++        CHECK(s_indirect_calls == 1);
++        CHECK(spu_fmod_kernel_counter(0) == c0);
++    }
++    printf("image-4 copy kernel: 300 states (full 128 GPR + LS + pc) + guard PASS\n");
 +    return 0;
 +}
 +
 +
++static int s_copy_bad;
++static int s_copy_ref_calls;
 +static void ref_copy_lifted(spu_context* c)
 +{
++    s_copy_ref_calls++;
 +    for (;;) {
 +        c->gpr[5] = spu_ai(c->gpr[5], -16);
 +        c->gpr[17] = spu_ls_read128(c, c->gpr[6]._u32[0] + 0x0);
@@ -2161,71 +2522,152 @@ index 0000000..88b40d8
 +        if (c->gpr[24]._u32[0] != 0) continue;
 +        break;
 +    }
++    if (s_copy_bad) c->ls[0x3000] ^= 0xFFu;
 +    c->pc = (c->gpr[5]._u32[0] != 0) ? 0xAB0C : 0xA83C;
++}
++
++static void setup_lp_verify_ctx(spu_context* c, uint32_t base, uint32_t n)
++{
++    memset(c, 0, sizeof *c); c->ls = c->ls_store;
++    for (uint32_t o=0;o<SPU_LS_SIZE;o+=0x1000u) fill_pattern(c->ls,o,0x1000u,7);
++    for (int r=0;r<128;r++) for (int k=0;k<4;k++) c->gpr[r]._u32[k]=rnd();
++    c->gpr[81]._u32[0]=0x2000u; c->gpr[82]._u32[0]=0x8000u; c->gpr[83]._u32[0]=0x10000u;
++    c->gpr[84]._u32[0]=n; c->gpr[32]._u32[0]=0x1e3ce508u;
++    c->gpr[31]._u32[0]=0x3F000000u; c->gpr[31]._u32[1]=0x3E800000u;
++    c->pc = base + 0x800u; c->status = SPU_STATUS_RUNNING; c->ls_base = base;
++    c->image_id = 4;
++    fill_synth_code(c, base, 0x80u, 0x1100u, 79u);
++    register_instance_for(c, base, 79, 0x80u, 0x1100u);
++}
++static void setup_cmp_verify_ctx(spu_context* c, uint32_t base)
++{
++    memset(c, 0, sizeof *c); c->ls = c->ls_store;
++    for (uint32_t o=0;o<SPU_LS_SIZE;o+=0x1000u) fill_pattern(c->ls,o,0x1000u,6);
++    for (int r=0;r<128;r++) for (int k=0;k<4;k++) c->gpr[r]._u32[k]=rnd();
++    c->gpr[9]._u32[0]=0; c->gpr[7]._u32[0]=4; c->gpr[6]._u32[0]=0x2000u;
++    c->gpr[11]._u32[0]=0x8000u; c->gpr[10]._u32[0]=0; c->gpr[16]._u32[0]=0x4000u;
++    c->gpr[0]._u32[0]=0x3F800u;
++    c->pc = base + 0x218u; c->status = SPU_STATUS_RUNNING; c->ls_base = base;
++    c->image_id = 4;
++    fill_synth_code(c, base, 0x80u, 0x1100u, 72u);
++    register_instance_for(c, base, 72, 0x80u, 0x1100u);
 +}
 +
 +static int run_verify(void)
 +{
++    /* stale content under VERIFY: must not claim a verify slot, must not
++     * serve the kernel, and must not report verified. */
++    {
++        static spu_context c;
++        setup_lp_verify_ctx(&c, 0x24000u, 4u);
++        c.ls[(0x24800u + 0x100u) & SPU_LS_MASK] ^= 0xFFu;
++        spu_fmod_note_ls_write(&c, 0x24800u + 0x100u, 1u);
++        unsigned long long cc = spu_fmod_kernel_counter(0);
++        unsigned long long vv = spu_fmod_kernel_counter(1);
++        unsigned long long mm = spu_fmod_kernel_counter(2);
++        unsigned long long dd = spu_fmod_kernel_counter(3);
++        s_stub_base = 0x24000u; s_stub_exit_nat = 0x9D4u;
++        s_stub_mode = 0; s_stub_calls = 0;
++        spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
++        CHECK(s_stub_calls == 1);
++        CHECK(spu_fmod_kernel_counter(0) == cc);
++        CHECK(spu_fmod_kernel_counter(1) == vv);
++        CHECK(spu_fmod_kernel_counter(2) == mm);
++        CHECK(spu_fmod_kernel_counter(3) == dd);
++    }
++    /* ---- lowpass (cmp_mode 1) verify + unconditional mismatch/disable ---- */
 +    {
 +        uint32_t base = 0x24000u;
-+        static spu_context c;
-+        memset(&c, 0, sizeof c); c.ls = c.ls_store;
-+        for (uint32_t o=0;o<SPU_LS_SIZE;o+=0x1000u) fill_pattern(c.ls,o,0x1000u,7);
-+        for (int r=0;r<128;r++) for (int k=0;k<4;k++) c.gpr[r]._u32[k]=rnd();
-+        c.gpr[81]._u32[0]=0x2000u; c.gpr[82]._u32[0]=0x8000u; c.gpr[83]._u32[0]=0x10000u;
-+        c.gpr[84]._u32[0]=4u; c.gpr[32]._u32[0]=0x1e3ce508u;
-+        c.gpr[31]._u32[0]=0x3F000000u; c.gpr[31]._u32[1]=0x3E800000u;
-+        c.pc = base + 0x800u; c.status = SPU_STATUS_RUNNING; c.ls_base = base;
-+        fill_synth_code(&c, base, 0x80u, 0x1100u, 79u);
-+        register_instance_for(&c, base, 79, 0x80u, 0x1100u);
-+        unsigned long long c0 = spu_fmod_kernel_counter(0);
-+        /* verify pass: matching reference stub */
-+        s_stub_base = base; s_stub_mode = 2; s_stub_calls = 0;
++        static spu_context c, d;
++        setup_lp_verify_ctx(&c, base, 4u);
++        unsigned long long v0 = spu_fmod_kernel_counter(1);
++        unsigned long long m0 = spu_fmod_kernel_counter(2);
++        unsigned long long d0 = spu_fmod_kernel_counter(3);
++        s_stub_base = base; s_stub_exit_nat = 0x9D4u; s_stub_mode = 2; s_stub_calls = 0;
 +        spu_fmod_kernel_dispatch(&c, base + 0x800u, stub_lifted);
 +        CHECK(s_stub_calls == 1);                 /* reference ran first */
-+        CHECK(spu_fmod_kernel_counter(2) == 0);   /* no mismatch */
-+        CHECK(spu_fmod_kernel_counter(1) >= 1);   /* verified */
-+        /* second invocation with wrong stub (VERIFY=2) disables kernel */
-+        static spu_context d;
-+        memset(&d, 0, sizeof d); d.ls = d.ls_store;
-+        memcpy(d.ls, c.ls, SPU_LS_SIZE);
-+        for (int r=0;r<128;r++) for (int k=0;k<4;k++) d.gpr[r]._u32[k]=rnd();
-+        d.gpr[81]._u32[0]=0x2000u; d.gpr[82]._u32[0]=0x8000u; d.gpr[83]._u32[0]=0x10000u;
-+        d.gpr[84]._u32[0]=2u; d.gpr[32]._u32[0]=0x1e3ce508u;
-+        d.gpr[31]._u32[0]=0x3F000000u; d.gpr[31]._u32[1]=0x3E800000u;
-+        d.pc = base + 0x800u; d.status = SPU_STATUS_RUNNING; d.ls_base = base;
-+        /* register_instance uses note_get with the same synthetic code bytes */
-+        register_instance_for(&d, base, 79, 0x80u, 0x1100u);
-+        s_stub_base = base; s_stub_mode = 1; s_stub_calls = 0;
++        CHECK(spu_fmod_kernel_counter(2) == m0);  /* no mismatch */
++        CHECK(spu_fmod_kernel_counter(1) == v0 + 1); /* verified */
++        CHECK(spu_fmod_kernel_counter(3) == d0);
++
++        setup_lp_verify_ctx(&d, base, 2u);
++        s_stub_base = base; s_stub_exit_nat = 0x9D4u;
++        s_stub_mode = 1; s_stub_calls = 0;
 +        spu_fmod_kernel_dispatch(&d, base + 0x800u, stub_lifted);
-+        (void)c0;
-+        /* VERIFY=2: this call claimed slot 2 and mismatched -> disabled */
-+        if (spu_fmod_kernel_counter(2) > 0) {
-+            CHECK(spu_fmod_kernel_counter(3) >= 1);
-+            unsigned long long mc = spu_fmod_kernel_counter(2);
-+            s_stub_calls = 0; s_stub_mode = 0;
-+            spu_fmod_kernel_dispatch(&d, base + 0x800u, stub_lifted);
-+            CHECK(s_stub_calls == 1);  /* kernel disabled: lifted stub called */
-+            CHECK(spu_fmod_kernel_counter(2) == mc);
-+            (void)mc;
-+        }
++        CHECK(s_stub_calls == 1);
++        /* VERIFY=2 second slot: corrupt reference must mismatch + disable,
++         * unconditionally (no "if (mismatch>0)" guard). */
++        CHECK(spu_fmod_kernel_counter(2) == m0 + 1);
++        CHECK(spu_fmod_kernel_counter(3) == d0 + 1);
++        CHECK(spu_fmod_kernel_counter(1) == v0 + 1);
++        unsigned long long mc = spu_fmod_kernel_counter(2);
++        s_stub_calls = 0; s_stub_mode = 0;
++        spu_fmod_kernel_dispatch(&d, base + 0x800u, stub_lifted);
++        CHECK(s_stub_calls == 1);  /* kernel disabled: lifted stub called */
++        CHECK(spu_fmod_kernel_counter(2) == mc);
 +    }
 +
-+    /* image-4 copy kernel verify path (mode 0 full-state compare): matching
-+     * lifted reference verifies; a corrupt reference disables the copy kernel
-+     * permanently while the real context keeps the reference result. */
++    /* ---- compressor (cmp_mode 0 full GPR+LS) verify + corrupt reference ---- */
 +    {
-+        static spu_context c4;
++        uint32_t base = 0x24000u;
++        static spu_context c, d;
++        setup_cmp_verify_ctx(&c, base);
++        unsigned long long v0 = spu_fmod_kernel_counter(1);
++        unsigned long long m0 = spu_fmod_kernel_counter(2);
++        unsigned long long d0 = spu_fmod_kernel_counter(3);
++        s_stub_base = base; s_stub_exit_nat = 0x298u; s_stub_mode = 3; s_stub_calls = 0;
++        spu_fmod_kernel_dispatch(&c, base + 0x218u, stub_lifted);
++        CHECK(s_stub_calls == 1);
++        CHECK(spu_fmod_kernel_counter(2) == m0);
++        CHECK(spu_fmod_kernel_counter(1) == v0 + 1);
++        CHECK(spu_fmod_kernel_counter(3) == d0);
++
++        setup_cmp_verify_ctx(&d, base);
++        s_stub_base = base; s_stub_exit_nat = 0x298u;
++        s_stub_mode = 1; s_stub_calls = 0;
++        spu_fmod_kernel_dispatch(&d, base + 0x218u, stub_lifted);
++        CHECK(s_stub_calls == 1);
++        CHECK(spu_fmod_kernel_counter(2) == m0 + 1);
++        CHECK(spu_fmod_kernel_counter(3) == d0 + 1);
++        CHECK(spu_fmod_kernel_counter(1) == v0 + 1);
++        unsigned long long mc = spu_fmod_kernel_counter(2);
++        s_stub_calls = 0; s_stub_mode = 0;
++        spu_fmod_kernel_dispatch(&d, base + 0x218u, stub_lifted);
++        CHECK(s_stub_calls == 1);
++        CHECK(spu_fmod_kernel_counter(2) == mc);
++    }
++
++    /* ---- image-4 copy (cmp_mode 0) verify + corrupt reference ---- */
++    {
++        static spu_context c4, d4;
 +        setup_img4_state(&c4, 77);
 +        c4.gpr[5]._u32[0] = 32; c4.gpr[6]._u32[0] = 0x1000; c4.gpr[7]._u32[0] = 0x20000;
 +        c4.image_id = 4; c4.pc = 0xA818; c4.status = SPU_STATUS_RUNNING;
 +        s_lookup_ret = ref_copy_lifted;
++        s_copy_bad = 0;
 +        unsigned long long v0 = spu_fmod_kernel_counter(1);
 +        unsigned long long m0 = spu_fmod_kernel_counter(2);
++        unsigned long long d0 = spu_fmod_kernel_counter(3);
 +        spu_fmod_kernel_dispatch(&c4, 0xA818, ref_copy_lifted);
 +        CHECK(spu_fmod_kernel_counter(2) == m0);
-+        CHECK(spu_fmod_kernel_counter(1) > v0);
++        CHECK(spu_fmod_kernel_counter(1) == v0 + 1);
++        CHECK(spu_fmod_kernel_counter(3) == d0);
 +        CHECK((c4.pc & SPU_LS_MASK) == 0xA83C);
++
++        setup_img4_state(&d4, 78);
++        d4.gpr[5]._u32[0] = 32; d4.gpr[6]._u32[0] = 0x1000; d4.gpr[7]._u32[0] = 0x20000;
++        d4.image_id = 4; d4.pc = 0xA818; d4.status = SPU_STATUS_RUNNING;
++        s_copy_bad = 1; /* reference corrupts an LS byte after the copy */
++        spu_fmod_kernel_dispatch(&d4, 0xA818, ref_copy_lifted);
++        CHECK(spu_fmod_kernel_counter(2) == m0 + 1);
++        CHECK(spu_fmod_kernel_counter(3) == d0 + 1);
++        CHECK(spu_fmod_kernel_counter(1) == v0 + 1);
++        unsigned long long mc = spu_fmod_kernel_counter(2);
++        int ref_calls = s_copy_ref_calls;
++        s_copy_bad = 0;
++        spu_fmod_kernel_dispatch(&d4, 0xA818, ref_copy_lifted);
++        CHECK(s_copy_ref_calls == ref_calls + 1); /* disabled -> lifted ref */
++        CHECK(spu_fmod_kernel_counter(2) == mc);
 +    }
 +
 +    return fails ? 1 : 0;
@@ -2252,8 +2694,11 @@ index 0000000..88b40d8
 +    const char* mode = argc > 1 ? argv[1] : "equiv";
 +    spu_fmod_kernels_init();
 +    int rc;
-+    if (mode[0] == 'v') rc = run_verify();
-+    else if (mode[0] == 'o') rc = run_off();
++    if (strcmp(mode, "verify") == 0) rc = run_verify();
++    else if (strcmp(mode, "off") == 0) rc = run_off();
++    else if (strcmp(mode, "only") == 0) rc = run_only();
++    else if (strcmp(mode, "max") == 0) rc = run_max();
++    else if (strcmp(mode, "defaults") == 0) rc = run_defaults();
 +    else rc = run_equiv();
 +    if (rc == 0)
 +        printf("fmod_kernels %s: PASS (knobs %s, verified=%llu, mismatch=%llu)\n",
@@ -2262,18 +2707,26 @@ index 0000000..88b40d8
 +    return rc;
 +}
 diff --git a/tests/bench/spu/run_spu_bench.sh b/tests/bench/spu/run_spu_bench.sh
-index 36b9e88..60797bf 100755
+index 36b9e88..ad1fec9 100755
 --- a/tests/bench/spu/run_spu_bench.sh
 +++ b/tests/bench/spu/run_spu_bench.sh
-@@ -28,7 +28,7 @@ fi
+@@ -28,12 +28,13 @@ fi
  S="$REPO/runtime/spu"
  FLAGS=(-std=gnu17 -O2 -fwrapv -w -I "$S" -I "$REPO/include" -I "$REPO/runtime/platform" -I "$OUT")
  "$CC" "${FLAGS[@]}" -include "$HERE/bench_barrier.h" -c "$OUT/lift/spu_recomp.c" -o "$OUT/lifted.o"
 -# spu_fmod_lift.c is in the link list because spu_channels.c calls the FMOD plugin gate
-+# spu_fmod_lift.c spu_fmod_kernels.c is in the link list because spu_channels.c calls the FMOD plugin gate
- # hooks (ps3recomp-lbp-fmodlift.patch); the bench compiles spu_channels.c on its own.
+-# hooks (ps3recomp-lbp-fmodlift.patch); the bench compiles spu_channels.c on its own.
++# spu_fmod_lift.c and spu_fmod_kernels.c are in the link list because
++# spu_channels.c/spu_drain.c call the FMOD plugin gate and native audio kernel
++# hooks (ps3recomp-lbp-fmodlift*.patch); the bench compiles those TUs itself.
  "$CC" "${FLAGS[@]}" -o "$OUT/spu_bench" "$HERE/spu_bench_main.c" "$OUT/lifted.o" \
      "$S/spu_channels.c" "$S/spu_drain.c" "$S/spu_lockstep.c" "$S/spu_coherency.c" \
+     "$S/spu_workload.c" "$S/spurs_policy.c" "$S/spurs_job.c" "$S/spu_tsp_weak.c" \
+     "$S/spu_vm_pagemap.c" "$S/spurs_policy_blob_weak.c" "$S/spu_interp.c" "$S/spu_fmod_lift.c" \
+-    "$S/spu_job_prof.c" "$S/spu_pm_native.c" "$S/../platform/ps3_thread_prof.c" "$S/../diag/hostprof.c" \
++    "$S/spu_fmod_kernels.c" "$S/spu_job_prof.c" "$S/spu_pm_native.c" "$S/../platform/ps3_thread_prof.c" "$S/../diag/hostprof.c" \
+     "$REPO/runtime/platform/win32_compat.c" -lpthread -lm
+ "$OUT/spu_bench" "$@"
 diff --git a/tools/test_fmod_adpcm_kernels.py b/tools/test_fmod_adpcm_kernels.py
 new file mode 100755
 index 0000000..af96b36
@@ -2359,25 +2812,32 @@ index 0000000..af96b36
 +    run('off', {})
 diff --git a/tools/test_fmod_kernels.py b/tools/test_fmod_kernels.py
 new file mode 100755
-index 0000000..0cfc544
+index 0000000..7ddc528
 --- /dev/null
 +++ b/tools/test_fmod_kernels.py
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,89 @@
 +#!/usr/bin/env python3
 +"""Host test for ps3recomp-lbp-audiokern (native FMOD DSP kernels, no game data).
 +
 +Compiles runtime/spu/tests/test_fmod_kernels.c against the patched runtime
 +(spu_fmod_kernels.c, spu_fmod_lift.c, spu_workload.c, ps3_log.c,
 +win32_compat.c) with the same -Wl,--unresolved-symbols=ignore-all trick as
-+tools/fmod_gate_test.c and runs three passes:
-+  * equiv  PS3_FMOD_LIFT=1 PS3_FMOD_KERNELS=1 (VERIFY off): the two native
-+           kernels (lowpass 8-channel loop, compressor inner loop) match their
-+           independent SPU-helper reference on 2000 + 1000 random/structured
-+           states (LS + live/full GPRs + pc);
-+  * verify PS3_FMOD_LIFT=1 PS3_FMOD_KERNELS=1 PS3_FMOD_LIFT_VERIFY=2:
-+           the kernel self-check accepts a matching lifted reference, then a
-+           deliberately mismatching reference disables the kernel permanently
-+           and the real context keeps the reference result;
++tools/fmod_gate_test.c and runs these passes:
++  * equiv  PS3_FMOD_LIFT=1 PS3_FMOD_KERNELS=1 PS3_FMOD_KERNEL_COMPRESSOR=1
++           PS3_FMOD_KERNEL_COPY=1 (VERIFY off): lowpass 8-channel loop (2000),
++           compressor inner loop (1000) and image-4 copy loop (300) match
++           independent references; plugin gate tests (stale content,
++           spu_indirect_branch, image-id isolation, disabled plugin) fall back
++           to lifted;
++  * verify same + PS3_FMOD_LIFT_VERIFY=2: stale content never claims a slot;
++           lowpass/compressor/copy each verify a matching reference then a
++           corrupt reference (LS flip) increments mismatch/disabled
++           unconditionally and disables that kernel; real context keeps the
++           reference result; later calls use the lifted stub;
++  * defaults PS3_FMOD_KERNELS=1 only: lowpass runs, compressor/copy (sub-knobs
++           default OFF) fall through to lifted;
++  * only/max PS3_FMOD_LIFT_ONLY=999 / PS3_FMOD_LIFT_MAX=1: gate/allowlist/cap
++           reject the kernel and fall back to the lifted stub;
 +  * off    knobs unset: g_spu_fmod_kernels_on stays 0 and the dispatcher calls
 +           the lifted function unchanged.
 +"""
@@ -2435,9 +2895,15 @@ index 0000000..0cfc544
 +        if mode == 'off' and 'knobs off' not in r.stdout:
 +            raise SystemExit('fmod_kernels off: missing knob-off check')
 +
-+    run('equiv', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1'})
-+    run('verify', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1',
-+                   'PS3_FMOD_LIFT_VERIFY': '2'})
++    sub = {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1',
++           'PS3_FMOD_KERNEL_COMPRESSOR': '1', 'PS3_FMOD_KERNEL_COPY': '1'}
++    run('equiv', sub)
++    run('verify', dict(sub, PS3_FMOD_LIFT_VERIFY='2'))
++    run('defaults', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1'})
++    run('only', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1',
++                 'PS3_FMOD_LIFT_ONLY': '999'})
++    run('max', {'PS3_FMOD_LIFT': '1', 'PS3_FMOD_KERNELS': '1',
++                'PS3_FMOD_LIFT_MAX': '1'})
 +    run('off', {})
 diff --git a/tools/test_hostprof.py b/tools/test_hostprof.py
 index 3f86915..589bc14 100644
@@ -2498,6 +2964,18 @@ index ef33b08..9e796f6 100644
            # ps3recomp-lbp-diagcounters: spu_channels.c/spu_workload.c call the
            # SPUJOBS counters and the THREADS registry.
            'spu_job_prof.c', 'spu_pm_native.c', '../platform/ps3_thread_prof.c',
+diff --git a/tools/test_spu_dma_fast.py b/tools/test_spu_dma_fast.py
+index d051917..28dddfe 100644
+--- a/tools/test_spu_dma_fast.py
++++ b/tools/test_spu_dma_fast.py
+@@ -58,6 +58,7 @@ UNITS = [
+     'spu_drain.c', 'spu_lockstep.c', 'spu_coherency.c', 'spu_workload.c',
+     'spurs_policy.c', 'spurs_job.c', 'spu_tsp_weak.c', 'spu_vm_pagemap.c',
+     'spurs_policy_blob_weak.c', 'spu_interp.c', 'spu_fmod_lift.c',
++    'spu_fmod_kernels.c',
+     'spu_job_prof.c', 'spu_pm_native.c',
+     '../platform/ps3_thread_prof.c', '../diag/hostprof.c',
+ ]
 diff --git a/tools/test_spu_fmod_lift.py b/tools/test_spu_fmod_lift.py
 index 3259063..66d8b88 100644
 --- a/tools/test_spu_fmod_lift.py
@@ -2525,14 +3003,14 @@ index cf5bce4..864e71f 100644
             'spu_job_prof.c', 'spu_pm_native.c', '../platform/ps3_thread_prof.c',
             # ps3recomp-lbp-hostprof: hostprof TU.
 diff --git a/tools/test_spu_ls_writers.py b/tools/test_spu_ls_writers.py
-index 7055989..4e60e80 100755
+index 7055989..e91f83a 100755
 --- a/tools/test_spu_ls_writers.py
 +++ b/tools/test_spu_ls_writers.py
-@@ -76,6 +76,18 @@ ALLOW = [
+@@ -76,6 +76,20 @@ ALLOW = [
      # verified lifted result (LS + GPRs + pc) is restored over the real context
      # and the FMOD gate invalidation is re-applied explicitly (dirty above).
      ("runtime/spu/spu_pm_native.c", r"memcpy\(ctx->ls, shls, SPU_LS_SIZE\)", 1),
-+    # --- native audio kernels (ps3recomp-lbp-audiokern2, patch 58) ---------------
++    # --- native audio kernels (ps3recomp-lbp-audiokern2, patch 59) ---------------
 +    # Every byte written by a kernel is immediately followed by
 +    # spu_fmod_ls_dirty() over the same [addr,len) span (kl_write128 /
 +    # kl_write_word / ak_write_half); the kernel only runs inside a gate-
@@ -2542,6 +3020,8 @@ index 7055989..4e60e80 100755
 +    ("runtime/spu/spu_fmod_kernels.c", r"ls\[a \+ [0-3]\] =", 2),
 +    ("runtime/spu/spu_fmod_kernels.c", r"ls\[B \+ p\] =", 1),
 +    ("runtime/spu/spu_fmod_kernels.c", r"ls\[B \+ p \+ 1u\] =", 1),
++    # verify reference-chain failure restores pre-call LS (dirty over all LS)
++    ("runtime/spu/spu_fmod_kernels.c", r"memcpy\(ctx->ls, shadow->ls_store, SPU_LS_SIZE\)", 1),
 +    # kernel self-check shadow copy (same intentional isolated copy as patch 34)
 +    ("runtime/spu/spu_fmod_kernels.c", r"memcpy\(shadow->ls_store, ctx->ls, SPU_LS_SIZE\)", 1),
      # --- intentional shadow-copy writes (spu_fmod_lift.c) -----------------------
