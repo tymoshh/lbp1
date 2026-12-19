@@ -38,7 +38,7 @@ if not defined PS3_VK_DRAW_PHASES set "PS3_VK_DRAW_PHASES=1"
 rem PS3_PM_NATIVE / PS3_PM_NATIVE_VERIFY (patch 51): native kernels for
 rem the 3 hottest policy-module functions (0x6940, 0xA9E0, 0x88D8) with a
 rem per-call LS code hash guard; the verify shadow-checks the first 64
-calls against the lifted code and permanently disables on mismatch.
+rem calls against the lifted code and permanently disables on mismatch.
 if not defined PS3_PM_NATIVE set "PS3_PM_NATIVE=1"
 if not defined PS3_PM_NATIVE_VERIFY set "PS3_PM_NATIVE_VERIFY=64"
 
