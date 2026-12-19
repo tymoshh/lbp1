@@ -52,11 +52,11 @@ rem before launching to opt out.
 if not defined PS3_PM_NATIVE set "PS3_PM_NATIVE=1"
 if not defined PS3_PM_NATIVE_VERIFY set "PS3_PM_NATIVE_VERIFY=64"
 rem PS3_FMOD_KERNELS (patch 59): native audio kernels for the FMOD plugin
-rem lowpass and IMA-ADPCM loops (compressor and the image-4 16-byte copy
-rem loop are opt-in via PS3_FMOD_KERNEL_COMPRESSOR=1 / PS3_FMOD_KERNEL_COPY=1,
-rem default OFF and not enabled here), shadow-verified via
-rem PS3_FMOD_LIFT_VERIFY=64 and self-disabled per kernel on a mismatch.
-rem Set PS3_FMOD_KERNELS=0 before launching to opt out.
+rem lowpass loop and IMA-ADPCM loops (a7 >= 4; smaller blocks stay lifted;
+rem compressor and the image-4 16-byte copy loop are opt-in via
+rem PS3_FMOD_KERNEL_COMPRESSOR=1 / PS3_FMOD_KERNEL_COPY=1, default OFF and
+rem not enabled here), shadow-verified via PS3_FMOD_LIFT_VERIFY=64 and
+rem self-disabled per kernel on a mismatch. Set PS3_FMOD_KERNELS=0 to opt out.
 if not defined PS3_FMOD_KERNELS set "PS3_FMOD_KERNELS=1"
 rem PS3_GPROF_TOP (patch 42/59): print 64 [GPROF2] PC buckets per row
 rem instead of 8 so the scattered lifted mixer PCs are named; the top-N

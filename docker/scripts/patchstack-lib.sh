@@ -461,6 +461,13 @@ patchstack_verify_sentinels() {
              "spu_fmod_kernels_init:runtime/spu/spu_drain.c" \
              "spu_fmod_kernel_resolve:runtime/spu/spu_fmod_lift.c" \
              "spu_fmod_kernel_resolve:runtime/spu/spu_fmod_lift.h" \
+             "FMOD_FN_HASH_SIZE:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_kernel_plugin_ok:runtime/spu/spu_fmod_lift.c" \
+             "spu_fmod_kernel_plugin_ok:runtime/spu/spu_fmod_lift.h" \
+             "FK_ADPCM_MIN_A7:runtime/spu/spu_fmod_kernels.c" \
+             "fk_plugin_cache_lookup:runtime/spu/spu_fmod_kernels.c" \
+             "fk_neg_hit:runtime/spu/spu_fmod_kernels.c" \
+             "memcpy(ctx, shadow, sizeof:runtime/spu/spu_fmod_kernels.c" \
              "PS3_FMOD_KERNEL_COMPRESSOR:runtime/spu/spu_fmod_kernels.c" \
              "PS3_FMOD_KERNEL_COPY:runtime/spu/spu_fmod_kernels.c" \
              "spu_fmod_kernels.c:tests/bench/spu/run_spu_bench.sh" \

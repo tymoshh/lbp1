@@ -163,8 +163,9 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     native kernel entry against the lifted code
       PS3_FMOD_KERNELS=1            native audio kernels (patch 59): FMOD
                                     plugin lowpass and IMA-ADPCM loops
-                                    (compressor/image-4 copy need opt-in
-                                    PS3_FMOD_KERNEL_COMPRESSOR=1 /
+                                    (ADPCM only for a7 >= 4; smaller blocks
+                                    stay lifted; compressor/image-4 copy need
+                                    opt-in PS3_FMOD_KERNEL_COMPRESSOR=1 /
                                     PS3_FMOD_KERNEL_COPY=1, default OFF);
                                     shadow-verified by PS3_FMOD_LIFT_VERIFY=64
                                     and self-disabled per kernel on mismatch;
