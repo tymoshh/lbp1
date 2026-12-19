@@ -1,0 +1,714 @@
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index ecedfb9..1469ff7 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -95,6 +95,11 @@ void     ps3_load_prx_modules(void) {}
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <intrin.h>   /* _ReturnAddress */
++/* ps3recomp-lbp-vblankbeat: flag for CreateWaitableTimerExW (Win10 1803+);
++ * the SDK headers of older toolchains may not define it. */
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
++#endif
+ /* timeBeginPeriod: windows.h is included with WIN32_LEAN_AND_MEAN, which
+  * excludes the multimedia timer API, so it must be asked for by name -- and
+  * AFTER windows.h, since timeapi.h uses UINT and friends. */
+@@ -1706,6 +1711,168 @@ static int pace_vblank_next_due(int qpc, ULONGLONG now_t,
+     return 1;
+ }
+ 
++/* ps3recomp-lbp-vblankbeat: PS3_VBLANK_BEAT=1 (default OFF; owner A/B) moves
++ * the 60 Hz vblank/flip beat generation out of vblank_ticker into its own
++ * mostly-sleeping thread. Why: on hardware the vblank/flip interrupt is
++ * independent of RSX FIFO execution, but here the ticker thread both drained
++ * the FIFO and generated the beats. When the drain takes nearly a whole second
++ * per second (ultra-heavy phase: drain=982-1100 ms/s in the owner logs), the
++ * ticker only reaches cellGcmTickFlip between drains: PACE beats/s collapsed
++ * from 60 to 9-11 in those seconds (then a 116-247 beat catch-up burst) and
++ * the guest's flip wait (func_00379EB8, cellGcmGetFlipStatus + usleep(300))
++ * spun ~2000-2450 times/s for 63% of the frame. Default OFF keeps the
++ * original in-ticker beat loop byte-identical. */
++static int pace_vblank_beat(void)
++{
++    static int read = 0;
++    static int on = 0;
++    if (!read) {
++        on = ps3_env_flag_on("PS3_VBLANK_BEAT") ? 1 : 0;
++        read = 1;
++    }
++    return on;
++}
++
++/* Beat-thread lifetime: owned by vblank_ticker (created there, stopped and
++ * joined if the ticker ever returns). */
++static volatile LONG s_vblank_beat_stop = 0;
++static HANDLE s_vblank_beat_stop_ev = NULL;
++
++static int vblank_beat_stopping(void)
++{
++#ifdef _WIN32
++    return InterlockedCompareExchange(&s_vblank_beat_stop, 0, 0) != 0;
++#else
++    return __atomic_load_n(&s_vblank_beat_stop, __ATOMIC_ACQUIRE) != 0;
++#endif
++}
++
++static void vblank_beat_request_stop(void)
++{
++#ifdef _WIN32
++    InterlockedExchange(&s_vblank_beat_stop, 1);
++#else
++    __atomic_store_n(&s_vblank_beat_stop, 1, __ATOMIC_RELEASE);
++#endif
++    if (s_vblank_beat_stop_ev) SetEvent(s_vblank_beat_stop_ev);
++}
++
++/* Wait until the next beat deadline (next_us on the QPC clock, or next_t on
++ * the legacy GetTickCount64 ms clock), or until stop. Sleeps on the OS timer;
++ * NEVER spins (4-core rule) and wakes at most once per vblank. Windows: one
++ * high-resolution waitable timer (Win10 1803+; plain waitable timer fallback)
++ * + the stop event in one WaitForMultipleObjects. POSIX: absolute
++ * CLOCK_MONOTONIC deadline + relative nanosleep remainder loop (portable to
++ * devkitPro/newlib Switch; no clock_nanosleep). Called only by vblank_beater. */
++static void vblank_beat_wait(int qpc, ULONGLONG next_t, unsigned long long next_us)
++{
++    if (vblank_beat_stopping()) return;
++#ifdef _WIN32
++    static HANDLE s_timer = NULL;
++    if (!s_timer) {
++        s_timer = CreateWaitableTimerExW(NULL, NULL,
++                      CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
++        if (!s_timer) s_timer = CreateWaitableTimerW(NULL, TRUE, NULL);
++    }
++    for (;;) {
++        if (vblank_beat_stopping()) return;
++        unsigned long long rem_us;
++        if (qpc) {
++            const unsigned long long now = ps3_qpc_us();
++            rem_us = now < next_us ? next_us - now : 0ULL;
++        } else {
++            const ULONGLONG now = GetTickCount64();
++            rem_us = now < next_t ? (unsigned long long)(next_t - now) * 1000ULL : 0ULL;
++        }
++        if (!rem_us) return;
++        if (s_timer) {
++            /* Relative due time in 100 ns units, rounded UP by 2 us so the
++             * 1 us QPC clock reads >= the deadline on wake (never early; no
++             * spin tail). Cap ~3.5 min; the loop re-arms if woken early. */
++            unsigned long long units = rem_us * 10ULL + 20ULL;
++            if (units > 0x7FFFFFFFULL) units = 0x7FFFFFFFULL;
++            LARGE_INTEGER due;
++            due.QuadPart = -(LONGLONG)units;
++            if (SetWaitableTimer(s_timer, &due, 0, NULL, NULL, FALSE)) {
++                HANDLE hs[2];
++                DWORD n = 1;
++                hs[0] = s_timer;
++                if (s_vblank_beat_stop_ev) hs[n++] = s_vblank_beat_stop_ev;
++                const DWORD w = WaitForMultipleObjects(n, hs, FALSE, INFINITE);
++                if (n == 2 && w == WAIT_OBJECT_0 + 1) return;   /* stop event */
++                continue;
++            }
++        }
++        /* No waitable timer: Sleep rounded UP in ms (timeBeginPeriod(1) is
++         * already on in main); still no spin tail. */
++        {
++            DWORD ms = (DWORD)((rem_us + 999ULL) / 1000ULL);
++            if (ms == 0) ms = 1;
++            if (ms > 0x7FFFFFFFUL) ms = 0x7FFFFFFFUL;
++            Sleep(ms);
++        }
++    }
++#else
++    const unsigned long long dl_ns = qpc ? next_us * 1000ULL
++                                         : (unsigned long long)next_t * 1000000ULL;
++    for (;;) {
++        if (vblank_beat_stopping()) return;
++        struct timespec now;
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        const unsigned long long now_ns =
++            (unsigned long long)now.tv_sec * 1000000000ULL +
++            (unsigned long long)now.tv_nsec;
++        if (now_ns >= dl_ns) return;
++        const unsigned long long rem_ns = dl_ns - now_ns;
++        struct timespec ts;
++        ts.tv_sec  = (time_t)(rem_ns / 1000000000ULL);
++        ts.tv_nsec = (long)(rem_ns % 1000000000ULL);
++        if (nanosleep(&ts, NULL) != 0 && errno != EINTR) return;
++    }
++#endif
++}
++
++/* ps3recomp-lbp-vblankbeat: dedicated 60 Hz vblank/flip beat generator. It
++ * calls ONLY the lock-free beat primitives: cellGcmTickVBlank() increments
++ * s_vblank_count and ORs the atomic pending bit 1; cellGcmTickFlip() reads the
++ * atomic flip status and ORs the atomic pending bit 2 only while WAITING.
++ * Neither takes a lock nor touches the draw engine/drain (which stay on the
++ * ticker under s_gcm_fifo_lock), so calling them concurrently with the
++ * ticker's present/drain is safe. Guest handlers still run on guest threads
++ * via ppu_gcm_pump(). The pending accumulator is a single-slot bitmask
++ * (GCM_PENDING_SET), so a catch-up burst (after a stall) completes at most ONE
++ * pending flip per pump: flip semantic ordering is unchanged; the burst only
++ * restores the vblank count / schedule phase. */
++static DWORD WINAPI vblank_beater(LPVOID)
++{
++    ps3_thread_claim("vblank/beat", 0);
++    const int hz = pace_vblank_hz();
++    const int qpc = (hz > 0);
++    const unsigned long long interval_us = pace_vblank_interval_us(hz);
++    ULONGLONG next_t = GetTickCount64();
++    unsigned long long next_us = qpc ? ps3_qpc_us() : 0ULL;
++    while (!vblank_beat_stopping()) {
++        vblank_beat_wait(qpc, next_t, next_us);
++        if (vblank_beat_stopping()) break;
++        ULONGLONG now = GetTickCount64();
++        const unsigned long long now_us = qpc ? ps3_qpc_us() : 0ULL;
++        int fired = 0;
++        while (fired < 240 &&
++               pace_vblank_next_due(qpc, now, now_us,
++                                    &next_t, &next_us, interval_us)) {
++            cellGcmTickVBlank();
++            cellGcmTickFlip();
++            if (pace_stats_enabled()) pace_stats_add(PACE_BEATS, 1);
++            fired++;
++        }
++        if (fired >= 240) {                  /* fell too far behind -> resync */
++            next_t = now;
++            if (qpc) next_us = now_us;
++        }
++    }
++    return 0;
++}
++
+ static DWORD WINAPI vblank_ticker(LPVOID)
+ {
+     ps3_thread_claim("vblank/draw", 0);
+@@ -1756,6 +1923,22 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+         exit(1);
+     }
+ #endif
++    /* ps3recomp-lbp-vblankbeat: PS3_VBLANK_BEAT=1 (default OFF) starts the
++     * dedicated beat thread here, so its lifetime is the ticker's. If the
++     * thread cannot be created, fall back to the in-ticker beat loop. */
++    HANDLE beat_thread = NULL;
++    int beat_on = 0;
++    if (pace_vblank_beat()) {
++        s_vblank_beat_stop = 0;
++        s_vblank_beat_stop_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
++        beat_thread = CreateThread(NULL, 0, vblank_beater, NULL, 0, NULL);
++        if (beat_thread) {
++            beat_on = 1;
++        } else {
++            ps3_log_errf("[PACE] PS3_VBLANK_BEAT thread create failed; beats stay on the ticker\n");
++            if (s_vblank_beat_stop_ev) { CloseHandle(s_vblank_beat_stop_ev); s_vblank_beat_stop_ev = NULL; }
++        }
++    }
+     unsigned last_flip = 0;
+     /* The game's frame pacing (vblank/flip handlers -> display frame counter) must
+      * advance at ~60Hz regardless of how long present() blocks. On a hidden/occluded
+@@ -1775,8 +1958,12 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+          * does. */
+         cellGcm_fifo_kick_wait(4);
+         ULONGLONG now = GetTickCount64();
+-        const unsigned long long now_us = vblank_qpc ? ps3_qpc_us() : 0ULL;
+         int fired = 0;
++        /* beat_on (PS3_VBLANK_BEAT=1): the beater thread generates the 60 Hz
++         * beats; this thread only presents and drains the FIFO (below), so a
++         * long drain no longer postpones cellGcmTickFlip. OFF: original loop. */
++        if (!beat_on) {
++        const unsigned long long now_us = vblank_qpc ? ps3_qpc_us() : 0ULL;
+         while (fired < 240 &&
+                pace_vblank_next_due(vblank_qpc, now, now_us,
+                                     &next_tick, &next_tick_us, vblank_interval_us)) {
+@@ -1805,6 +1992,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+             next_tick = now;
+             if (vblank_qpc) next_tick_us = now_us;
+         }
++        }
+         /* Drain at the outer ~4ms cadence too (not just the 16ms tick):
+          * titles fence EVERY render pass on an RSX label the drain writes;
+          * at 16ms per fence wave's six passes paced the guest to ~7 fps.
+@@ -1855,6 +2043,17 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+             }
+         }
+     }
++    /* Not reached in a normal run (the ticker is the process lifetime); keeps
++     * the beat thread's lifetime owned here if the loop ever gains an exit. */
++    if (beat_thread) {
++        vblank_beat_request_stop();
++        WaitForSingleObject(beat_thread, 1000);
++        CloseHandle(beat_thread);
++        if (s_vblank_beat_stop_ev) {
++            CloseHandle(s_vblank_beat_stop_ev);
++            s_vblank_beat_stop_ev = NULL;
++        }
++    }
+     return 0;
+ }
+ 
+@@ -2510,6 +2709,11 @@ int main(int argc, char** argv)
+                          vhz > 0 ? vhz : 60, vhz > 0 ? "qpc" : "legacy",
+                          fi, nap);
+         }
++        /* ps3recomp-lbp-vblankbeat: print only when ON, so the default output
++         * stays byte-identical. */
++        if (pace_vblank_beat())
++            ps3_log_errf("[PACE] vblank_beat=1 (dedicated 60 Hz beat thread;"
++                         " ticker presents/drains only)\n");
+     }
+ 
+     /* <PPU ELF> [--username NAME] [--psnr host[:port]], flags in any order. */
+diff --git a/tools/test_vblank_beat.py b/tools/test_vblank_beat.py
+new file mode 100644
+index 0000000..8e057eb
+--- /dev/null
++++ b/tools/test_vblank_beat.py
+@@ -0,0 +1,448 @@
++#!/usr/bin/env python3
++"""ps3recomp-lbp-vblankbeat synthetic checks (PS3_VBLANK_BEAT=1, no game data).
++
++Extracts the real knob parser, beat schedule helpers, stop helpers and the
++vblank_beater thread from runtime/ppu/tests/boot_main.cpp into a small host
++program with a fake clock + condvar wait and drives it:
++  * PS3_VBLANK_BEAT default OFF, ps3_env_flag_on semantics;
++  * with a simulated 100 ms long drain on the ticker (declared in
++    vblank_beat_wait's fake), the beater keeps emitting ~60 Hz legacy beats
++    (16 ms lattice) and PS3_VBLANK_HZ=60 QPC beats, and emits them DURING the
++    drain instead of only between drains;
++  * the legacy ordering (beats generated in the ticker loop, a 100 ms drain per
++    beat) emits ~9-11 beats per simulated second (the owner-log ultra stall);
++  * catch-up burst after a 1 s stall fires <= 240 beats and still completes at
++    most ONE pending flip (single-slot pending bitmask): flip semantic order
++    unchanged;
++  * TickFlip does not set the flip bit when the status is not WAITING;
++  * stop flag stops + joins the thread;
++  * POSIX production vblank_beat_wait never returns early and does not spin;
++  * source guards: beater started inside vblank_ticker gated on the knob,
++    ticker beat loop skipped when the beater runs, no busy tail in the wait.
++"""
++import os
++import re
++import subprocess
++import tempfile
++import time
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic vblank-beat fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++boot_src = (ROOT / 'runtime/ppu/tests/boot_main.cpp').read_text(encoding='utf-8')
++
++# ---- source guards ---------------------------------------------------------
++assert 'PS3_VBLANK_BEAT' in boot_src, 'PS3_VBLANK_BEAT knob missing from boot_main.cpp'
++assert 'static int pace_vblank_beat(void)' in boot_src, 'knob parser missing'
++assert 'CreateThread(NULL, 0, vblank_beater, NULL, 0, NULL)' in boot_src, \
++    'vblank_beater is not started from vblank_ticker'
++assert 'if (pace_vblank_beat()) {' in boot_src, 'beater start not gated on the knob'
++assert 'if (!beat_on) {' in boot_src, \
++    'ticker beat loop is not skipped when the dedicated beater runs'
++assert 'vblank_beat_request_stop();' in boot_src, 'beater stop path missing'
++assert 'PS3_VBLANK_BEAT thread create failed' in boot_src, \
++    'beater creation failure does not fall back to the ticker beats'
++
++
++def extract(src, signature):
++    i = src.index(signature)
++    b = src.index('{', i)
++    depth = 0
++    j = b
++    while True:
++        c = src[j]
++        if c == '{':
++            depth += 1
++        elif c == '}':
++            depth -= 1
++            if depth == 0:
++                return src[i:j + 1]
++        j += 1
++
++
++wait_fn = extract(boot_src, 'static void vblank_beat_wait(')
++assert 'SwitchToThread' not in wait_fn and 'YieldProcessor' not in wait_fn, \
++    'vblank_beat_wait must not spin (4-core rule)'
++assert 'CreateWaitableTimerExW' in wait_fn and 'WaitForMultipleObjects' in wait_fn, \
++    'Windows wait must use a high-resolution waitable timer + stop event'
++assert 'nanosleep' in wait_fn and 'clock_nanosleep' not in wait_fn, \
++    'POSIX wait must use clock_gettime + relative nanosleep (Switch-safe)'
++
++parts = [
++    extract(boot_src, 'static int pace_vblank_beat(void)'),
++    'static volatile LONG s_vblank_beat_stop = 0;\n'
++    'static HANDLE s_vblank_beat_stop_ev = NULL;\n',
++    extract(boot_src, 'static int vblank_beat_stopping(void)'),
++    extract(boot_src, 'static void vblank_beat_request_stop(void)'),
++    extract(boot_src, 'static int pace_vblank_hz(void)'),
++    extract(boot_src, 'static unsigned long long pace_vblank_interval_us(int hz)'),
++    extract(boot_src, 'static int pace_vblank_next_due('),
++    extract(boot_src, 'static DWORD WINAPI vblank_beater(LPVOID)'),
++]
++
++HARNESS = r'''
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef void* HANDLE;
++typedef void* LPVOID;
++typedef uint32_t DWORD;
++typedef unsigned long long ULONGLONG;
++typedef int32_t LONG;
++typedef unsigned char BOOL;
++#ifndef WINAPI
++#define WINAPI
++#endif
++
++static int g_log_warn;
++static void ps3_log_errf(const char* fmt, ...) { (void)fmt; g_log_warn++; }
++
++static inline int ps3_env_flag_on(const char* name)
++{
++    const char* e = getenv(name);
++    return e && *e && *e != '0';
++}
++static void ps3_thread_claim(const char* name, uint32_t tid) { (void)name; (void)tid; }
++
++/* fake clock + parking condvar */
++static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
++static pthread_cond_t  g_park_cv = PTHREAD_COND_INITIALIZER;
++static unsigned long long g_now_us;
++static int g_parked;
++static unsigned long g_park_seq;
++static ULONGLONG g_last_wait_t;
++static unsigned long long g_last_wait_us;
++static int g_wait_blocks;
++
++static unsigned long long ps3_qpc_us(void) { return g_now_us; }
++static ULONGLONG GetTickCount64(void) { return g_now_us / 1000ULL; }
++
++static BOOL SetEvent(HANDLE h) { (void)h; return 1; }
++
++/* cellGcm beat primitives, modelled on cellGcmSys.c: TickVBlank always ORs
++ * bit 1 into the single-slot pending mask; TickFlip ORs bit 2 only while the
++ * flip status is WAITING (1). GCM_PENDING_SET counts overwrites. */
++static int g_flip_status = 1;
++static int g_pending;
++static int g_overwrites;
++static unsigned g_vbl_cnt, g_tickflip_calls, g_beats;
++static int g_flips_completed;
++static void cellGcmTickVBlank(void)
++{
++    g_vbl_cnt++;
++    if (g_pending & 1) g_overwrites++;
++    g_pending |= 1;
++}
++static void cellGcmTickFlip(void)
++{
++    g_tickflip_calls++;
++    if (g_flip_status == 1) {
++        if (g_pending & 2) g_overwrites++;
++        g_pending |= 2;
++    }
++}
++static void gcm_pump(void)
++{
++    const int p = g_pending;
++    g_pending = 0;
++    if (p & 2) { g_flip_status = 0; g_flips_completed++; }
++}
++
++static int g_pace_on = 1;
++static int pace_stats_enabled(void) { return g_pace_on; }
++#define PACE_BEATS 0
++static void pace_stats_add(unsigned slot, uint64_t v) { (void)slot; g_beats += (unsigned)v; }
++
++static void vblank_beat_wait(int qpc, ULONGLONG next_t, unsigned long long next_us);
++'''
++
++HARNESS += '\n/* --- extracted production code --- */\n' + '\n\n'.join(parts) + r'''
++
++/* fake wait: blocks on the condvar until the fake clock reaches the beat
++ * deadline (or stop), recording the deadline it parked on. */
++static void vblank_beat_wait(int qpc, ULONGLONG next_t, unsigned long long next_us)
++{
++    pthread_mutex_lock(&g_m);
++    for (;;) {
++        if (vblank_beat_stopping()) break;
++        const unsigned long long dl = qpc ? (unsigned long long)next_us
++                                          : (unsigned long long)next_t * 1000ULL;
++        if (g_now_us >= dl) break;
++        g_last_wait_t = next_t; g_last_wait_us = next_us;
++        g_parked = 1; g_park_seq++; g_wait_blocks++;
++        pthread_cond_broadcast(&g_park_cv);
++        pthread_cond_wait(&g_cv, &g_m);
++        g_parked = 0;
++    }
++    pthread_mutex_unlock(&g_m);
++}
++
++static void* beater_trampoline(void* p) { return (void*)(uintptr_t)vblank_beater(p); }
++
++static void sync_parked(void)
++{
++    pthread_mutex_lock(&g_m);
++    while (!g_parked) pthread_cond_wait(&g_park_cv, &g_m);
++    pthread_mutex_unlock(&g_m);
++}
++
++static void advance_us(unsigned long long delta)
++{
++    pthread_mutex_lock(&g_m);
++    const unsigned long seq = g_park_seq;
++    g_now_us += delta;
++    pthread_cond_broadcast(&g_cv);
++    while (!(g_parked && g_park_seq != seq))
++        pthread_cond_wait(&g_park_cv, &g_m);
++    pthread_mutex_unlock(&g_m);
++}
++
++static int mode_beater(int qpc, int verbose)
++{
++    g_flip_status = 1;
++    if (qpc) setenv("PS3_VBLANK_HZ", "60", 1);
++    else     unsetenv("PS3_VBLANK_HZ");
++    pthread_t th;
++    if (pthread_create(&th, NULL, beater_trampoline, NULL) != 0) return 1;
++    sync_parked();
++    const unsigned b0 = g_beats;
++    const unsigned v0 = g_vbl_cnt;
++    if (b0 != 1 || v0 != 1) {
++        fprintf(stderr, "start: beats=%u vbl=%u want 1/1\n", b0, v0);
++        return 1;
++    }
++    /* one simulated 100 ms long drain on the ticker: the beater must keep
++     * emitting beats while the ticker is stuck in cellGcm_rsx_process_fifo */
++    advance_us(100000);
++    const unsigned during = g_beats - b0;
++    const unsigned exp = 6u;   /* 16666*6=99996 <= 100000; 16*6=96 <= 100 */
++    if (during != exp) {
++        fprintf(stderr, "beats during 100ms drain=%u want %u (qpc=%d)\n", during, exp, qpc);
++        return 1;
++    }
++    /* complete one simulated second: ~60-63 beats (0 beat + 1000ms/interval) */
++    for (int i = 0; i < 9; i++) advance_us(100000);
++    const unsigned in1s = g_beats - b0;
++    if (in1s < 60 || in1s > 64) {
++        fprintf(stderr, "beats in 1s=%u want 60..64 (qpc=%d)\n", in1s, qpc);
++        return 1;
++    }
++    if (verbose) printf("  beater qpc=%d: %u beats/1s, %u during the 100ms drain\n",
++                        qpc, in1s, during);
++
++    /* catch-up burst + flip ordering: let the beater stall for 1.1 s, with one
++     * pending flip WAITING; the burst must still complete at most ONE flip */
++    g_pending = 0; g_overwrites = 0; g_flip_status = 1;
++    const int fc0 = g_flips_completed;
++    const unsigned b1 = g_beats;
++    advance_us(1100000);
++    const unsigned burst = g_beats - b1;
++    if (burst < 55 || burst > 70) {
++        fprintf(stderr, "catch-up burst=%u want ~66 (qpc=%d)\n", burst, qpc);
++        return 1;
++    }
++    if ((g_pending & 2) == 0) { fprintf(stderr, "no pending flip after burst\n"); return 1; }
++    if (g_overwrites == 0) { fprintf(stderr, "expected collapsed pending overwrites\n"); return 1; }
++    if (g_flips_completed != fc0) { fprintf(stderr, "flip completed without pump\n"); return 1; }
++    gcm_pump();
++    if (g_flips_completed != fc0 + 1 || g_flip_status != 0) {
++        fprintf(stderr, "burst pump completed %d flips (want 1)\n",
++                g_flips_completed - fc0);
++        return 1;
++    }
++    gcm_pump();
++    if (g_flips_completed != fc0 + 1) { fprintf(stderr, "second pump completed a flip\n"); return 1; }
++    /* status DONE: TickFlip must NOT set the flip bit on the next beats */
++    g_pending = 0;
++    advance_us(100000);
++    if (g_pending & 2) { fprintf(stderr, "TickFlip set flip bit while DONE\n"); return 1; }
++
++    if (qpc == 0) {
++        /* catch-up cap 240 + resync: a 10 s stall emits <= 240 beats in one
++         * pass, then the next deadline is resynced to now + 16 ms. */
++        g_flip_status = 0;
++        g_pending = 0;
++        const unsigned b2 = g_beats;
++        advance_us(10000000);
++        const unsigned cap_beats = g_beats - b2;
++        const ULONGLONG t_after = GetTickCount64();
++        if (cap_beats > 241) {
++            fprintf(stderr, "catch-up cap not applied: %u beats in one pass\n", cap_beats);
++            return 1;
++        }
++        if (g_last_wait_t != t_after + 16) {
++            fprintf(stderr, "resync failed: next_t=%llu want %llu\n",
++                    (unsigned long long)g_last_wait_t,
++                    (unsigned long long)(t_after + 16));
++            return 1;
++        }
++        if (verbose) printf("  catch-up cap: 10s stall -> %u beats, resynced to now+16ms\n",
++                            cap_beats);
++    }
++
++    /* stop + join */
++    vblank_beat_request_stop();
++    pthread_mutex_lock(&g_m);
++    pthread_cond_broadcast(&g_cv);
++    pthread_mutex_unlock(&g_m);
++    pthread_join(th, NULL);
++    return 0;
++}
++
++/* legacy ordering: beats generated only in the ticker loop, one ~100 ms drain
++ * per fired beat (the owner-log ultra phase: drain 982-1100 ms/s -> beats/s
++ * collapse to 9-11). Uses the same production pace_vblank_next_due(). */
++static int mode_legacy_sim(void)
++{
++    ULONGLONG next_t = 0;
++    unsigned long long next_us = 0;
++    double t_ms = 0.0;
++    int beats_in_1s = 0;
++    int guard = 0;
++    while (t_ms < 1000.0 && guard++ < 10000) {
++        t_ms += 4.0;                       /* cellGcm_fifo_kick_wait(4) */
++        const ULONGLONG cap_t = (ULONGLONG)t_ms;
++        int fired = 0;
++        while (fired < 240 &&
++               pace_vblank_next_due(0, cap_t, 0, &next_t, &next_us, 0)) {
++            if (t_ms < 1000.0) beats_in_1s++;
++            t_ms += 100.0;                 /* drain inside the beat loop */
++            fired++;
++        }
++    }
++    printf("  legacy ticker + 100ms drain: %d beats in the first simulated second\n",
++           beats_in_1s);
++    if (beats_in_1s < 5 || beats_in_1s > 15) {
++        fprintf(stderr, "legacy sim beats/1s=%d want ~9-10\n", beats_in_1s);
++        return 1;
++    }
++    return 0;
++}
++
++int main(int argc, char** argv)
++{
++    if (argc < 2) return 2;
++    const char* what = argv[1];
++    if (!strcmp(what, "knob")) {
++        printf("%d\n", pace_vblank_beat());
++        return 0;
++    }
++    if (!strcmp(what, "beater")) return mode_beater(atoi(argv[2]), argc > 3);
++    if (!strcmp(what, "legacy")) return mode_legacy_sim();
++    fprintf(stderr, "unknown mode %s\n", what);
++    return 2;
++}
++'''
++
++# second harness: the real POSIX vblank_beat_wait timing (never early, no hang)
++WAIT_HARNESS = r'''
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <time.h>
++typedef void* HANDLE;
++typedef uint32_t DWORD;
++typedef unsigned long long ULONGLONG;
++typedef int32_t LONG;
++static volatile LONG s_vblank_beat_stop = 0;
++static HANDLE s_vblank_beat_stop_ev = 0;
++static int vblank_beat_stopping(void) { return __atomic_load_n(&s_vblank_beat_stop, __ATOMIC_ACQUIRE) != 0; }
++static unsigned long long ps3_qpc_us(void)
++{
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (unsigned long long)ts.tv_sec * 1000000ULL + (unsigned long long)ts.tv_nsec / 1000ULL;
++}
++static ULONGLONG GetTickCount64(void) { return ps3_qpc_us() / 1000ULL; }
++'''
++
++WAIT_HARNESS += wait_fn + r'''
++
++int main(void)
++{
++    /* qpc clock: 30 ms deadline */
++    unsigned long long t0 = ps3_qpc_us();
++    vblank_beat_wait(1, 0, t0 + 30000ULL);
++    unsigned long long dt = ps3_qpc_us() - t0;
++    if (dt < 29500ULL || dt > 500000ULL) {
++        fprintf(stderr, "qpc wait returned after %llu us (want ~30000)\n",
++                (unsigned long long)dt);
++        return 1;
++    }
++    /* legacy ms clock */
++    ULONGLONG m0 = GetTickCount64();
++    vblank_beat_wait(0, m0 + 30ULL, 0);
++    ULONGLONG dm = GetTickCount64() - m0;
++    if (dm < 29ULL || dm > 500ULL) {
++        fprintf(stderr, "legacy wait returned after %llu ms (want ~30)\n",
++                (unsigned long long)dm);
++        return 1;
++    }
++    printf("  POSIX vblank_beat_wait: qpc %llu us, legacy %llu ms (never early)\n",
++           (unsigned long long)dt, (unsigned long long)dm);
++    return 0;
++}
++'''
++
++with tempfile.TemporaryDirectory(prefix='vblank-beat-') as td:
++    tmp = Path(td)
++    cc = os.environ.get('CC') or ('cc' if os.path.exists('/usr/bin/cc') else 'clang')
++    exe = tmp / 'harness'
++    src = tmp / 'harness.c'
++    src.write_text(HARNESS)
++    subprocess.run([cc, '-std=gnu17', '-O1', '-Wall', '-Wextra', '-UNDEBUG',
++                    '-pthread', str(src), '-o', str(exe)], check=True)
++
++    def run(env_extra, args, timeout=20):
++        env = {k: v for k, v in os.environ.items()
++               if k not in ('PS3_VBLANK_BEAT', 'PS3_VBLANK_HZ')}
++        env.update(env_extra)
++        return subprocess.run([str(exe)] + args, capture_output=True, text=True,
++                              timeout=timeout, env=env)
++
++    # knob default OFF + ps3_env_flag_on semantics (one process per value: cached)
++    for val, want in ((None, '0'), ('', '0'), ('0', '0'), ('01', '0'),
++                      ('1', '1'), ('yes', '1')):
++        env = {} if val is None else {'PS3_VBLANK_BEAT': val}
++        r = run(env, ['knob'])
++        if r.returncode != 0 or r.stdout.strip() != want:
++            raise SystemExit('FAIL: PS3_VBLANK_BEAT=%r -> %r want %r (%s)' % (
++                val, r.stdout.strip(), want, r.stderr.strip()))
++    print('  knob: PS3_VBLANK_BEAT default OFF; 1/yes ON; 0/empty/01 OFF')
++
++    for qpc in (0, 1):
++        r = run({}, ['beater', str(qpc), 'v'])
++        print(r.stdout, end='')
++        if r.returncode != 0:
++            print(r.stderr, end='')
++            raise SystemExit('FAIL: beater simulation (qpc=%d) failed' % qpc)
++
++    r = run({}, ['legacy'])
++    print(r.stdout, end='')
++    if r.returncode != 0:
++        print(r.stderr, end='')
++        raise SystemExit('FAIL: legacy stall simulation failed')
++
++    # real POSIX wait timing
++    wexe = tmp / 'wait'
++    wsrc = tmp / 'wait.c'
++    wsrc.write_text(WAIT_HARNESS)
++    subprocess.run([cc, '-std=gnu17', '-O1', '-Wall', '-Wextra', '-UNDEBUG',
++                    str(wsrc), '-o', str(wexe)], check=True)
++    t0 = time.time()
++    r = subprocess.run([str(wexe)], capture_output=True, text=True, timeout=10)
++    print(r.stdout, end='')
++    if r.returncode != 0:
++        print(r.stderr, end='')
++        raise SystemExit('FAIL: POSIX vblank_beat_wait timing check failed')
++    if time.time() - t0 > 5:
++        raise SystemExit('FAIL: POSIX wait took too long')
++
++print('PASS: vblank beat thread keeps 60 Hz across a long drain, legacy stalls, '
++      'catch-up burst preserves flip ordering')

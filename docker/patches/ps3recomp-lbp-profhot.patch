@@ -1,0 +1,395 @@
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 0b24fe2..13cc179 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -2041,6 +2041,17 @@ static struct { void* host; uint32_t guest; } g_inv[PPU_HASH_SIZE];
+ static uint32_t g_inv_n = 0;
+ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
+ {
++    /* ps3recomp-lbp-profhot: called on EVERY lv2 syscall and HLE call (it
++     * stamps the sampling-profiler breadcrumb), and the LBP main thread issues
++     * 400-700k usleep(0)/s plus most HLE calls through the same few lifted
++     * call sites. A per-thread last-RA cache turns the binary search (<= 18
++     * steps over the ~4 MiB host->guest inverse table, a cache miss chain)
++     * into one compare on the hot repeat; the answer is a pure function of
++     * the host address. Separate thread-local slots: no shared state, no
++     * lock. */
++    static PPU_THREAD_LOCAL void*    s_prof_last_ra;
++    static PPU_THREAD_LOCAL uint32_t s_prof_last_guest;
++    if (ra && ra == s_prof_last_ra) return s_prof_last_guest;
+     if (!g_inv_n) {
+         for (uint32_t i = 0; i < PPU_HASH_SIZE; i++)
+             if (g_fn[i]) { g_inv[g_inv_n].host = (void*)g_fn[i]; g_inv[g_inv_n].guest = g_addr[i]; g_inv_n++; }
+@@ -2057,7 +2068,9 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
+     uint32_t lo = 0, hi = g_inv_n;
+     while (lo < hi) { uint32_t mid = (lo + hi) / 2;
+         if (g_inv[mid].host <= ra) lo = mid + 1; else hi = mid; }
+-    return lo ? g_inv[lo - 1].guest : 0;
++    const uint32_t guest = lo ? g_inv[lo - 1].guest : 0;
++    s_prof_last_ra = ra; s_prof_last_guest = guest;
++    return guest;
+ }
+ 
+ static ppu_fn ppu_lookup(uint32_t a)
+@@ -3083,6 +3096,19 @@ static inline int ps3_sc_guest_slot(uint64_t n)
+     }
+ }
+ 
++/* ps3recomp-lbp-profhot: usleep(0) is lv2 syscall 141 with r3 == 0, the
++ * guest's scheduler yield: it returns immediately (no blocked time by
++ * design), yet the WWS barrier wait site (func_0037E8C8) calls it 100k-500k
++ * times/s on main. Skip the timed lv2_syscall path entirely for it (no pair
++ * of ps3_qpc_us() reads, no SCBLOCK accumulators, no ps3_sc_account) so the
++ * "--" blocked-time columns stay meaningful and the poll loop gets cheaper.
++ * Non-zero usleeps and all other syscalls keep the exact old accounting.
++ * [USLEEP] b0 counts are taken in sys_timer_usleep and are unaffected. */
++static inline int ps3_sc_usleep0(uint64_t n, uint64_t r3)
++{
++    return n == 141 && r3 == 0;
++}
++
+ /* Cumulative us blocked inside lv2 syscall `num` since boot (0 when the
+  * accumulator is off or num is not a profiled syscall). Diagnostic read. */
+ extern "C" uint64_t ps3_scblock_cumulative(int num)
+@@ -3354,7 +3380,9 @@ extern "C" void lv2_syscall(ppu_context* ctx)
+                      ps3_env_flag_on("PS3_HOSTPROF")) ? 1 : 0;
+         }
+         const int _gslot = s_sgp ? ps3_sc_guest_slot(num) : -1;
+-        if (s_sbp || _gslot >= 0) {
++        /* ps3recomp-lbp-profhot: usleep(0) yield takes the untimed path (see
++         * ps3_sc_usleep0); every other profiled syscall is timed as before. */
++        if (!ps3_sc_usleep0(num, ctx->gpr[3]) && (s_sbp || _gslot >= 0)) {
+             uint32_t _a3=(uint32_t)ctx->gpr[3], _a4=(uint32_t)ctx->gpr[4], _a5=(uint32_t)ctx->gpr[5];
+             uint64_t _a6=ctx->gpr[6];
+             unsigned long long _t0 = ps3_qpc_us();
+diff --git a/tools/test_profhot.py b/tools/test_profhot.py
+new file mode 100644
+index 0000000..fd5216a
+--- /dev/null
++++ b/tools/test_profhot.py
+@@ -0,0 +1,325 @@
++#!/usr/bin/env python3
++"""ps3recomp-lbp-profhot synthetic checks (no game data).
++
++1. Extracts the real PPU function registry + ppu_prof_resolve_host() from
++   runtime/ppu/ppu_loader.cpp into a C++ host harness and compares the
++   per-thread last-RA cache against an independent sorted binary search:
++   exact function addresses, addresses inside a lifted function, between
++   functions, before the first / after the last, NULL, repeated/hot RAs,
++   hash-colliding guest addresses, different RAs resolving to the same guest
++   function, random queries and two concurrent threads (thread-local slots).
++2. Extracts the real ps3_sc_guest_slot() / ps3_sc_usleep0() helpers and checks
++   the mapping + the timed-path predicate matrix.
++3. Source guards: cache is per-thread (PPU_THREAD_LOCAL), the usleep(0) skip is
++   wired into lv2_syscall's timed condition, ps3_sc_account stays inside the
++   timed path, and the [USLEEP] b0 counter lives in sys_timer_usleep (not in
++   the skipped path).
++"""
++import os
++import re
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic profhot fixture needs a POSIX C++ toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++src = (ROOT / 'runtime/ppu/ppu_loader.cpp').read_text(encoding='utf-8')
++timer_src = (ROOT / 'runtime/syscalls/sys_timer.c').read_text(encoding='utf-8')
++
++# ---- source guards ---------------------------------------------------------
++assert re.search(r'static PPU_THREAD_LOCAL void\*\s+s_prof_last_ra;', src), \
++    'last-RA cache is not thread-local (PPU_THREAD_LOCAL)'
++assert re.search(r'static PPU_THREAD_LOCAL uint32_t\s+s_prof_last_guest;', src), \
++    'last-guest cache is not thread-local (PPU_THREAD_LOCAL)'
++assert 'if (ra && ra == s_prof_last_ra) return s_prof_last_guest;' in src, \
++    'cache fast path missing'
++assert 's_prof_last_ra = ra; s_prof_last_guest = guest;' in src, \
++    'cache fill missing'
++assert 'static inline int ps3_sc_usleep0(uint64_t n, uint64_t r3)' in src, \
++    'usleep(0) helper missing'
++assert 'if (!ps3_sc_usleep0(num, ctx->gpr[3]) && (s_sbp || _gslot >= 0)) {' in src, \
++    'usleep(0) skip not wired into the lv2_syscall timed-path condition (64-bit r3)'
++assert src.count('ps3_sc_account(') == 2 and \
++    'if (_gslot >= 0) ps3_sc_account(_gslot, (uint64_t)_dt_us);' in src, \
++    'ps3_sc_account must stay inside the timed path only (declaration + one call)'
++assert 'uh_add(uh_bucket(usec));' in timer_src and \
++    'b0 is every usec==0 call' in timer_src, \
++    '[USLEEP] b0 counter must remain in sys_timer_usleep (unaffected by the skip)'
++
++# extract helper functions
++def extract_fn(text, signature):
++    i = text.index(signature)
++    b = text.index('{', i)
++    depth = 0
++    j = b
++    while True:
++        c = text[j]
++        if c == '{':
++            depth += 1
++        elif c == '}':
++            depth -= 1
++            if depth == 0:
++                return text[i:j + 1]
++        j += 1
++
++# registry chunk: ppu_fn typedef through the end of ppu_prof_resolve_host
++# (start searching after the typedef so the forward declaration at the top of
++# the file is not matched)
++i0 = src.index('typedef void (*ppu_fn)(ppu_context*);')
++sub = src[i0:]
++i1 = extract_fn(sub, 'extern "C" uint32_t ppu_prof_resolve_host(void* ra)')
++i1_end = i0 + sub.index(i1) + len(i1)
++registry_chunk = src[i0:i1_end]
++
++slot_fn = extract_fn(src, 'static inline int ps3_sc_guest_slot(uint64_t n)')
++usleep0_fn = extract_fn(src, 'static inline int ps3_sc_usleep0(uint64_t n, uint64_t r3)')
++
++HARNESS = r'''
++#include <atomic>
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++#include <vector>
++#include "runtime/ppu/ppu_tls.h"
++
++struct ppu_context;
++
++''' + registry_chunk + r'''
++
++static int g_fail;
++#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
++
++static const int NFN = 60000;   /* ~LBP lifted function count (68k) scale */
++static char g_host_code[NFN * 32] __attribute__((aligned(32)));
++
++struct Ref { void* host; uint32_t guest; };
++static std::vector<Ref> g_ref;
++
++static uint32_t ref_resolve(void* ra)
++{
++    /* independent lower_bound over the test's own sorted copy */
++    size_t lo = 0, hi = g_ref.size();
++    while (lo < hi) {
++        size_t mid = (lo + hi) / 2;
++        if (g_ref[mid].host <= ra) lo = mid + 1; else hi = mid;
++    }
++    return lo ? g_ref[lo - 1].guest : 0;
++}
++
++int main(void)
++{
++    /* register NFN functions with unique guest + host addresses; each (even,odd)
++     * pair of guest addresses differs by PPU_HASH_SIZE (0x40000) -> the same
++     * registry hash slot, so every other insert forces a probe chain */
++    for (int i = 0; i < NFN; i++) {
++        const uint32_t g = 0x00100000u + (uint32_t)(i / 2) * 8u
++                         + (uint32_t)(i & 1) * (uint32_t)PPU_HASH_SIZE;
++        void* h = (void*)(uintptr_t)(g_host_code + (size_t)i * 32);
++        g_ref.push_back({ h, g });
++        ppu_register_function(g, (ppu_fn)(uintptr_t)h);
++    }
++    std::sort(g_ref.begin(), g_ref.end(),
++              [](const Ref& a, const Ref& b) { return a.host < b.host; });
++
++    /* first call builds the inverse table; must match the reference for all */
++    for (size_t i = 0; i < g_ref.size(); i++) {
++        CHECK(ppu_prof_resolve_host(g_ref[i].host) == g_ref[i].guest);
++    }
++    /* addresses inside a lifted function (stride 32: +1..+31 stay inside) */
++    for (size_t i = 0; i < g_ref.size(); i++) {
++        char* h = (char*)g_ref[i].host;
++        for (int off = 1; off < 32; off += 7)
++            CHECK(ppu_prof_resolve_host(h + off) == g_ref[i].guest);
++    }
++    /* between functions / before first / after last */
++    for (size_t i = 1; i < g_ref.size(); i++) {
++        char* h = (char*)g_ref[i].host;
++        CHECK(ppu_prof_resolve_host(h - 1) == g_ref[i - 1].guest);
++    }
++    CHECK(ppu_prof_resolve_host((void*)(uintptr_t)0) == 0);
++    CHECK(ppu_prof_resolve_host((void*)((char*)g_ref[0].host - 1)) == 0);
++    CHECK(ppu_prof_resolve_host((char*)g_ref.back().host + 31) == g_ref.back().guest);
++    /* cache interaction with NULL: NULL must not be served from the cache */
++    CHECK(ppu_prof_resolve_host(g_ref.back().host) == g_ref.back().guest);
++    CHECK(ppu_prof_resolve_host((void*)(uintptr_t)0) == 0);
++    CHECK(ppu_prof_resolve_host(g_ref.back().host) == g_ref.back().guest);
++
++    /* repeated hot RA (cache hit), alternating with other RAs and with two
++     * different RAs inside the SAME function (same guest answer) */
++    void* hot = (void*)((char*)g_ref[g_ref.size() / 2].host + 8);
++    const uint32_t hot_g = ref_resolve(hot);
++    for (int n = 0; n < 100000; n++) {
++        CHECK(ppu_prof_resolve_host(hot) == hot_g);
++        if ((n & 1023) == 0) {
++            void* other = g_ref[(size_t)n % g_ref.size()].host;
++            CHECK(ppu_prof_resolve_host(other) == ref_resolve(other));
++        }
++    }
++    /* same function, different RA: miss then hit, same guest answer */
++    {
++        char* base = (char*)g_ref[g_ref.size() / 2].host;
++        CHECK(ppu_prof_resolve_host(base + 3) == hot_g);
++        CHECK(ppu_prof_resolve_host(base + 19) == hot_g);
++        CHECK(ppu_prof_resolve_host(base + 3) == hot_g);
++    }
++    /* random queries vs reference */
++    uint32_t s = 0x9E3779B9u;
++    for (int n = 0; n < 50000; n++) {
++        s = s * 1103515245u + 12345u;
++        size_t i = s % g_ref.size();
++        int off = (int)((s >> 16) % 64) - 16;
++        void* q = (void*)((char*)g_ref[i].host + off);
++        if (q < (void*)(uintptr_t)64) q = (void*)(uintptr_t)64;
++        CHECK(ppu_prof_resolve_host(q) == ref_resolve(q));
++    }
++    /* two threads hammering different RAs: thread-local cache isolation */
++    {
++        std::atomic<int> bad{0};
++        auto worker = [&](uint32_t sd) {
++            for (int n = 0; n < 30000; n++) {
++                sd = sd * 1664525u + 1013904223u;
++                size_t i = sd % g_ref.size();
++                void* q = (void*)((char*)g_ref[i].host + (int)((sd >> 8) % 32));
++                if (ppu_prof_resolve_host(q) != ref_resolve(q)) bad++;
++            }
++        };
++        std::thread t1(worker, 0xA1B2C3D4u), t2(worker, 0x55667788u);
++        t1.join(); t2.join();
++        CHECK(bad.load() == 0);
++    }
++    /* timing: cache hit vs independent binary search, INFORMATIONAL ONLY.
++     * No wall-clock assertion here: CI/owner hosts can be heavily loaded
++     * (preempted loops) and correctness is enforced by the checks above. */
++    {
++        const int N = 500000, TRIALS = 3;
++        double best_cached = 1e18, best_bsearch = 1e18;
++        uint32_t acc = 0;
++        for (int t = 0; t < TRIALS; t++) {
++            auto t0 = std::chrono::steady_clock::now();
++            for (int n = 0; n < N; n++) acc += ppu_prof_resolve_host(hot);
++            auto t1 = std::chrono::steady_clock::now();
++            for (int n = 0; n < N; n++) acc += ref_resolve(hot);
++            auto t2 = std::chrono::steady_clock::now();
++            double c = std::chrono::duration<double, std::nano>(t1 - t0).count() / N;
++            double b = std::chrono::duration<double, std::nano>(t2 - t1).count() / N;
++            if (c < best_cached) best_cached = c;
++            if (b < best_bsearch) best_bsearch = b;
++        }
++        printf("  resolve (best of %d, informational): cached %.2f ns/call,"
++               " binary search %.2f ns/call (acc=%u)\n",
++               TRIALS, best_cached, best_bsearch, acc);
++    }
++    if (g_fail) { fprintf(stderr, "FAIL: %d cache check(s)\n", g_fail); return 1; }
++    puts("  cache: registry/direct/inside/between/NULL/random/2-thread equivalence OK");
++    return 0;
++}
++'''
++
++HELPER = r'''
++#include <stdint.h>
++#include <stdio.h>
++
++''' + slot_fn + '\n\n' + usleep0_fn + r'''
++
++static int g_fail;
++#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
++
++/* the production timed-path predicate of lv2_syscall (profhot version) */
++static int timed_path_taken(int s_sbp, int s_sgp, uint64_t num, uint64_t r3)
++{
++    const int gslot = s_sgp ? ps3_sc_guest_slot(num) : -1;
++    return !ps3_sc_usleep0(num, r3) && (s_sbp || gslot >= 0);
++}
++
++int main(void)
++{
++    CHECK(ps3_sc_guest_slot(92) == 0);
++    CHECK(ps3_sc_guest_slot(102) == 1);
++    CHECK(ps3_sc_guest_slot(130) == 2);
++    CHECK(ps3_sc_guest_slot(141) == 3);
++    CHECK(ps3_sc_guest_slot(0) == -1);
++    CHECK(ps3_sc_guest_slot(93) == -1);
++    CHECK(ps3_sc_guest_slot(142) == -1);
++
++    CHECK(ps3_sc_usleep0(141, 0) == 1);
++    CHECK(ps3_sc_usleep0(141, 1) == 0);
++    CHECK(ps3_sc_usleep0(141, 300) == 0);
++    CHECK(ps3_sc_usleep0(141, 0xFFFFFFFFu) == 0);
++    /* 64-bit r3: high half set must NOT be treated as usleep(0) (the handler
++     * reads the full 64-bit argument via LV2_ARG_U64) */
++    CHECK(ps3_sc_usleep0(141, 0x100000000ULL) == 0);
++    CHECK(ps3_sc_usleep0(92, 0) == 0);
++    CHECK(ps3_sc_usleep0(0, 0) == 0);
++
++    /* usleep(0) is never timed, even with SCBLOCK+GUEST_PROF+HOSTPROF all on */
++    CHECK(timed_path_taken(1, 1, 141, 0) == 0);
++    CHECK(timed_path_taken(0, 1, 141, 0) == 0);
++    /* non-zero usleep and other profiled syscalls: timed as before */
++    CHECK(timed_path_taken(1, 1, 141, 1) == 1);
++    CHECK(timed_path_taken(0, 1, 141, 300) == 1);
++    CHECK(timed_path_taken(1, 0, 141, 0) == 0);  /* still usleep(0): skipped */
++    CHECK(timed_path_taken(1, 0, 141, 10) == 1);
++    CHECK(timed_path_taken(1, 0, 92, 0) == 1);
++    CHECK(timed_path_taken(0, 1, 92, 0) == 1);
++    CHECK(timed_path_taken(0, 1, 130, 0) == 1);
++    CHECK(timed_path_taken(0, 0, 92, 0) == 0);   /* profilers off: untimed */
++    CHECK(timed_path_taken(0, 0, 141, 0) == 0);
++    /* non-profiled syscall only timed when SCBLOCK is on, exactly as before */
++    CHECK(timed_path_taken(1, 1, 1234, 0) == 1);
++    CHECK(timed_path_taken(0, 1, 1234, 0) == 0);
++    if (g_fail) { fprintf(stderr, "FAIL: %d helper check(s)\n", g_fail); return 1; }
++    puts("  helpers: ps3_sc_guest_slot / ps3_sc_usleep0 mapping + timed predicate OK");
++    return 0;
++}
++'''
++
++with tempfile.TemporaryDirectory(prefix='profhot-') as td:
++    tmp = Path(td)
++    cxx = os.environ.get('CXX') or ('clang++' if os.environ.get('CC', '').endswith('clang')
++                                    else 'c++')
++    for tool in (cxx, 'clang++', 'c++', 'g++'):
++        if os.path.exists(tool) or subprocess.run(['which', tool], capture_output=True).returncode == 0:
++            cxx = tool
++            break
++    else:
++        print('SKIP: no C++ compiler reachable')
++        raise SystemExit(0)
++    hs = tmp / 'cache.cpp'
++    he = tmp / 'cache'
++    hs.write_text(HARNESS)
++    r = subprocess.run([cxx, '-std=gnu++17', '-O2', '-UNDEBUG', '-pthread',
++                        '-I', str(ROOT), str(hs), '-o', str(he)],
++                       capture_output=True, text=True)
++    if r.returncode != 0:
++        print(r.stdout, end='')
++        print(r.stderr, end='')
++        raise SystemExit('FAIL: cache harness compile failed')
++    r = subprocess.run([str(he)], capture_output=True, text=True, timeout=60)
++    print(r.stdout, end='')
++    if r.returncode != 0:
++        print(r.stderr, end='')
++        raise SystemExit('FAIL: ppu_prof_resolve_host cache checks failed')
++
++    gs = tmp / 'helpers.cpp'
++    ge = tmp / 'helpers'
++    gs.write_text(HELPER)
++    r = subprocess.run([cxx, '-std=gnu++17', '-O1', '-UNDEBUG', str(gs), '-o', str(ge)],
++                       capture_output=True, text=True)
++    if r.returncode != 0:
++        print(r.stdout, end='')
++        print(r.stderr, end='')
++        raise SystemExit('FAIL: helper harness compile failed')
++    r = subprocess.run([str(ge)], capture_output=True, text=True, timeout=20)
++    print(r.stdout, end='')
++    if r.returncode != 0:
++        print(r.stderr, end='')
++        raise SystemExit('FAIL: profhot helper checks failed')
++
++print('PASS: profhot last-RA cache equivalence + usleep(0) timed-path skip')
