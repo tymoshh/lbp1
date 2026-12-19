@@ -353,7 +353,8 @@ completed, and recycles completed images through a bounded pool.
 Since patch 49 `PS3RECOMP_VK_SNAP_POOL` / `PS3RECOMP_VK_SNAP_RETIRE` default
 to **adaptive** (unset = grow on demand up to the byte cap; explicit values
 keep the fixed counts) and `PS3RECOMP_VK_SNAP_POOL_MB` defaults to 256 MB
-capped at ~1/16 of device-local VRAM; `PS3RECOMP_VK_SNAP_IDLE_FRAMES`
+capped at ~1/16 of device-local VRAM (1/32 on unified/integrated memory);
+`PS3RECOMP_VK_SNAP_IDLE_FRAMES`
 (default 30) evicts the free list after idle presented frames.
 `PS3RECOMP_SNAP_REUSE` (engine, default ON) reuses the previous snapshot of a
 target when its write serial is unchanged (all colour writers bump it), and
@@ -394,7 +395,11 @@ With `PS3RECOMP_VK_STATS=1`:
   counterfactual full copies, mean CPU us per colour snapshot request) and to
   `[RSX vulkan][SNAP]`: `shrunk= sn_reuse_candidates= sn_reuse_hits=
   sn_partial= sn_full= sncopykb= snfullkb= cpu_us= poolmode= retiremode=
-  idlemax= vramcapmb= viewhits=`. A healthy adaptive run after the first
+  idlemax= vramcapmb= viewhits= umamode= objfail= viewevict=`. `umamode=1`
+  means the unified-memory 1/32 cap rule applied; `objfail` counts failed
+  engine object allocations (must be 0; object-table pressure evicts pooled
+  snapshot cut views first, `viewevict`) and the per-recycled-image view cap
+  is 4. A healthy adaptive run after the first
   frame shows `new` ~ working-set size, `forced_wait=0`, `recycled` high,
   `viewhits` ~ `recycled`, `poolmode=retiremode=1`; a real ultra-phase log
   should be read with `snrcand`/`snrhit` to see how many snapshots reuse

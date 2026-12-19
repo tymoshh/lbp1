@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 5db0fa8..a16530f 100644
+index 5db0fa8..072330a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -602,7 +602,15 @@ if(PS3RECOMP_BUILD_TESTS)
+@@ -602,7 +602,23 @@ if(PS3RECOMP_BUILD_TESTS)
              libs/video/tests/test_vk_snap_stream.c
              runtime/host/host_stubs.c
          )
@@ -15,18 +15,27 @@ index 5db0fa8..a16530f 100644
 +            libs/video/tests/test_vk_snap_workload.c
 +            runtime/host/host_stubs.c
 +        )
-+        foreach(_t test_vk_batch_stream test_vk_batch_stress test_vk_snap_stream test_vk_snap_workload)
++        # ps3recomp-lbp-snaprel2 round-2: committed adversarial certificate /
++        # reuse guard (B1-B4: UNNORM, FP swizzle/neg/abs, TXP/TXB/TXL/TXD,
++        # VP neg/abs/sat/cond/swizzle, mirror/border/default wrap, clear
++        # writer serial, copied-rect coverage, many-extent view eviction).
++        add_executable(test_vk_snap_cert
++            libs/video/tests/test_vk_snap_cert.c
++            runtime/host/host_stubs.c
++        )
++        foreach(_t test_vk_batch_stream test_vk_batch_stress test_vk_snap_stream test_vk_snap_workload test_vk_snap_cert)
              target_link_libraries(${_t} PRIVATE ps3recomp_runtime)
              if(NOT WIN32)
                  target_link_libraries(${_t} PRIVATE m)
-@@ -617,7 +625,9 @@ if(PS3RECOMP_BUILD_TESTS)
+@@ -617,7 +633,10 @@ if(PS3RECOMP_BUILD_TESTS)
          add_test(NAME vk_batch_stream COMMAND test_vk_batch_stream)
          add_test(NAME vk_batch_stress COMMAND test_vk_batch_stress)
          add_test(NAME vk_snap_stream COMMAND test_vk_snap_stream)
 -        set_tests_properties(vk_batch_stream vk_batch_stress vk_snap_stream PROPERTIES
 +        add_test(NAME vk_snap_workload COMMAND test_vk_snap_workload)
++        add_test(NAME vk_snap_cert COMMAND test_vk_snap_cert)
 +        set_tests_properties(vk_batch_stream vk_batch_stress vk_snap_stream
-+                             vk_snap_workload PROPERTIES
++                             vk_snap_workload vk_snap_cert PROPERTIES
              SKIP_RETURN_CODE 77 TIMEOUT 300)
      endif()
      # Windows Vulkan backend smoke: drives the same cellGcm -> RSX -> backend
@@ -735,7 +744,7 @@ index 32f7825..595e469 100644
  
  /* Force the next rsx_bisect_on() call to re-read PS3RECOMP_BISECT (unit
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index a60c513..5e521bb 100644
+index a60c513..ef8eca1 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -394,6 +394,10 @@ typedef struct {
@@ -778,7 +787,7 @@ index a60c513..5e521bb 100644
      VkDeviceSize retire_bytes, pool_bytes; /* live bytes held by the two lists */
      int  usage_alt;          /* test-only seam (PS3RECOMP_VK_SNAP_TEST_USAGE_ALT) */
      u32  colour_req_idx;     /* colour snapshot requests (test seam parity) */
-@@ -443,7 +456,10 @@ typedef struct {
+@@ -443,7 +456,12 @@ typedef struct {
      u64  done_serial;        /* successful vk_submit_and_wait count        */
      u64  stat_new, stat_recycled, stat_deferred, stat_forced_wait;
      u64  stat_destroyed, stat_live, stat_bad_reuse, stat_waits;
@@ -787,10 +796,12 @@ index a60c513..5e521bb 100644
 +    u64  stat_partial, stat_full, stat_view_hits, stat_snap_calls;
 +    double stat_snap_ms;
 +    u64  stat_copy_bytes, stat_full_bytes;
++    u64  stat_view_evict, stat_obj_fail; /* patch 49 round-2: view-table bound */
++    int  uma_mode;           /* device-local heap is unified/system memory    */
      VkDeviceSize stat_peak_bytes;   /* high-water of pool_bytes + retire_bytes */
  } vk_snap_pool_state;
  static vk_snap_pool_state s_snapp;
-@@ -547,7 +563,8 @@ static void vk_stats_maybe_print(double now)
+@@ -547,7 +565,8 @@ static void vk_stats_maybe_print(double now)
              "s=%.0f,p=%.0f,b=%.0f,f=%.0f,h=%.0f,r=%.0f,w=%.0f,z=%.0f,g=%.0f"
              " pres=%.1f rbms=%.1f fp50=%.1f fp90=%.1f fp99=%.1f "
              "eng=%.1f vrec=%.1f drain=%.1f "
@@ -800,7 +811,7 @@ index a60c513..5e521bb 100644
              (now - s_stats_t0) / 1000.0, fps, frame_avg, s_win.frame_max_ms,
              (unsigned long long)(draws_total / nf),
              (unsigned long long)(s_win.submits / nf),
-@@ -588,7 +605,19 @@ static void vk_stats_maybe_print(double now)
+@@ -588,7 +607,19 @@ static void vk_stats_maybe_print(double now)
              (unsigned long long)s_win.sn_recycled,
              (unsigned long long)s_win.sn_deferred,
              (unsigned long long)s_win.sn_forced_wait,
@@ -821,16 +832,18 @@ index a60c513..5e521bb 100644
          if (vk_draw_phases_on() && s_win.vd_draws) {
              /* [RSX vulkan][DRAW] (ps3recomp-lbp-metrics, PS3_VK_DRAW_PHASES=1,
               * requires PS3RECOMP_VK_STATS=1): per-draw recording breakdown
-@@ -1064,6 +1093,8 @@ static void vk_snap_before_destroy(VkImage img);
+@@ -1064,6 +1095,10 @@ static void vk_snap_before_destroy(VkImage img);
  static int  vk_snap_defer_enabled(void);
  static void vk_snap_retire(u32 handle);
  static void vk_snap_reap(void);
++static void vk_snap_drop_views(u32 handle);
++static int  vk_snap_evict_pooled_views(void);
 +static void vk_snap_evict_free(u32 idx);
 +static void vk_snap_idle_tick(void);
  static void vk_snap_pool_shutdown(void);
  static void vk_snap_pool_purge_colour_target(VkFormat fmt, u32 w, u32 h);
  static void vk_snap_pool_purge_depth_target(u32 w, u32 h);
-@@ -3343,6 +3374,9 @@ typedef struct vk_snap_pending {
+@@ -3343,6 +3378,9 @@ typedef struct vk_snap_pending {
      int             dst_undef;       /* transition destination from UNDEFINED  */
      int             raw;             /* D24: read exact 24-bit code points  */
      u32             w, h;
@@ -840,7 +853,38 @@ index a60c513..5e521bb 100644
  } vk_snap_pending;
  
  static struct {
-@@ -3780,6 +3814,7 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+@@ -3412,11 +3450,28 @@ static int vk_eng_rt_index(VkFormat f)
+  * device is picked, the 4096 Vulkan guarantees before. */
+ static u32 vk_max_dim(void) { return s_vk.max_dim ? s_vk.max_dim : 4096u; }
+ 
++/* Test-only seam (PS3RECOMP_VK_TEST_OBJ_LIMIT=<n>): lowers the effective
++ * engine object-table bound so a ctest can drive the overflow/view-eviction
++ * path; unset (or >= VK_ENG_MAX_OBJ) leaves production at VK_ENG_MAX_OBJ. */
++static u32 vk_eng_obj_limit(void)
++{
++    static int lim = -2;
++    if (lim == -2) {
++        const char* e = getenv("PS3RECOMP_VK_TEST_OBJ_LIMIT");
++        long v = (e && *e) ? strtol(e, NULL, 0) : 0;
++        if (v < 16) v = 0;
++        if (v > VK_ENG_MAX_OBJ) v = VK_ENG_MAX_OBJ;
++        lim = (int)v;
++    }
++    return lim > 0 ? (u32)lim : (u32)VK_ENG_MAX_OBJ;
++}
++
+ static u32 vk_eng_alloc(void)
+ {
+-    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
++    const u32 limit = vk_eng_obj_limit();
++    for (u32 i = 1; i < limit; i++)
+         if (s_eobj[i].kind == VK_ENG_FREE) return i;
+-    VK_LOG("engine: object table full (%d)\n", VK_ENG_MAX_OBJ);
++    VK_LOG("engine: object table full (%u of %d)\n", limit, VK_ENG_MAX_OBJ);
+     return 0;
+ }
+ 
+@@ -3780,6 +3835,7 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
  static void vk_eng_present(void* user, u32 surface)
  {
      vk_bat_flush(VK_FL_PRESENT);
@@ -848,7 +892,7 @@ index a60c513..5e521bb 100644
      (void)user;
      vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
      if (o && !vk_begin()) {
-@@ -3934,8 +3969,12 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
+@@ -3934,10 +3990,15 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
      if (!t) return 0;
      for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
          if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == surface &&
@@ -858,11 +902,16 @@ index a60c513..5e521bb 100644
 +             * recycle, so this hit avoids a VkImageView create per snapshot. */
 +            if (t->snap_dest) s_snapp.stat_view_hits++;
              return i;
+-    const u32 hd = vk_eng_alloc();
+-    if (!hd) return 0;
 +        }
-     const u32 hd = vk_eng_alloc();
-     if (!hd) return 0;
++    u32 hd = vk_eng_alloc();
++    if (!hd && vk_snap_evict_pooled_views()) hd = vk_eng_alloc();
++    if (!hd) { s_snapp.stat_obj_fail++; return 0; }
      vk_eng_obj* o = &s_eobj[hd];
-@@ -4041,11 +4080,18 @@ static void vk_snap_shutdown(void)
+     if (vk_eng_make_view(t->im.img, t->fmt, 1, vk_remap(remap, rsx_format), 0, &o->im.view)) {
+         memset(o, 0, sizeof *o); return 0;
+@@ -4041,11 +4102,19 @@ static void vk_snap_shutdown(void)
      /* ps3recomp-lbp-snaprelease shutdown totals: live must be 0 after the
       * engine shutdown drained the retire/free lists (pool=retire=0). */
      if (vk_stats_on() && (s_snapp.defer_env >= 0 || s_snapp.stat_new)) {
@@ -878,11 +927,12 @@ index a60c513..5e521bb 100644
 +                     "poolmbcap=%.1f shrunk=%llu sn_reuse_candidates=%llu "
 +                     "sn_reuse_hits=%llu sn_partial=%llu sn_full=%llu sncopykb=%.0f "
 +                     "snfullkb=%.0f cpu_us=%.2f poolmode=%d retiremode=%d idlemax=%d "
-+                     "vramcapmb=%.1f viewhits=%llu\n",
++                     "vramcapmb=%.1f viewhits=%llu umamode=%d objfail=%llu "
++                     "viewevict=%llu\n",
                       (unsigned long long)s_snapp.stat_new,
                       (unsigned long long)s_snapp.stat_recycled,
                       (unsigned long long)s_snapp.stat_deferred,
-@@ -4062,7 +4108,20 @@ static void vk_snap_shutdown(void)
+@@ -4062,7 +4131,23 @@ static void vk_snap_shutdown(void)
                       (unsigned long long)s_snapp.stat_waits,
                       s_snapp.defer_on ? 1 : 0,
                       s_snapp.pool_max, s_snapp.retire_max,
@@ -900,11 +950,14 @@ index a60c513..5e521bb 100644
 +                     s_snapp.pool_adaptive ? 1 : 0, s_snapp.retire_adaptive ? 1 : 0,
 +                     s_snapp.idle_limit,
 +                     (double)s_snapp.vram_budget / (1024.0 * 1024.0),
-+                     (unsigned long long)s_snapp.stat_view_hits);
++                     (unsigned long long)s_snapp.stat_view_hits,
++                     s_snapp.uma_mode ? 1 : 0,
++                     (unsigned long long)s_snapp.stat_obj_fail,
++                     (unsigned long long)s_snapp.stat_view_evict);
      }
      if (s_snap.verify_env > 0) {
          static const char* names[3] = { "depth_argb", "depth_r32f", "color_copy" };
-@@ -4296,6 +4355,36 @@ static int vk_snap_add(const vk_snap_pending* p)
+@@ -4296,6 +4381,36 @@ static int vk_snap_add(const vk_snap_pending* p)
      return 0;
  }
  
@@ -941,7 +994,7 @@ index a60c513..5e521bb 100644
  /* Called from vk_begin(): record every queued snapshot into this command
   * buffer, ahead of the operation that will consume the snapshot. */
  static void vk_snap_record_pending(void)
-@@ -4312,13 +4401,21 @@ static void vk_snap_record_pending(void)
+@@ -4312,13 +4427,21 @@ static void vk_snap_record_pending(void)
              s_eobj[p->dst_obj].snap_inflight_epoch = s_snapp.done_serial + 1;
          }
          if (p->kind == VK_SNAP_COLOR_COPY) {
@@ -967,7 +1020,7 @@ index a60c513..5e521bb 100644
                  .extent = { p->w, p->h, 1 } };
              pvkCmdCopyImage(s_vk.cmd, p->src_img, VK_IMAGE_LAYOUT_GENERAL,
                              p->dst_img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
-@@ -4520,30 +4617,39 @@ static void vk_snap_verify_depth_common(int kind, u32 depth, u32 dst, u32 w, u32
+@@ -4520,30 +4643,39 @@ static void vk_snap_verify_depth_common(int kind, u32 depth, u32 dst, u32 w, u32
      }
  }
  
@@ -1017,7 +1070,7 @@ index a60c513..5e521bb 100644
          }
      } else {
          s_snap.verify_ok[2]++;
-@@ -4564,28 +4670,73 @@ static void vk_snap_probe(void)
+@@ -4564,28 +4696,91 @@ static void vk_snap_probe(void)
      const char* v = getenv("PS3RECOMP_VK_SNAP_DEFER");
      /* Default ON; "0" (or "0...") is the byte-identical old synchronous path. */
      s_snapp.defer_on = !(v && v[0] == '0');
@@ -1058,13 +1111,31 @@ index a60c513..5e521bb 100644
 +     * card 32 MB). An explicit PS3RECOMP_VK_SNAP_POOL_MB overrides it. */
 +    {
 +        VkDeviceSize dev_local = 0;
++        int uma = 0;
 +        if (s_vk.phys && s_vk.memprops.memoryHeapCount) {
-+            for (u32 i = 0; i < s_vk.memprops.memoryHeapCount; i++)
-+                if (s_vk.memprops.memoryHeaps[i].flags &
-+                    VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-+                    dev_local += s_vk.memprops.memoryHeaps[i].size;
++            for (u32 i = 0; i < s_vk.memprops.memoryHeapCount; i++) {
++                const VkMemoryHeap* h = &s_vk.memprops.memoryHeaps[i];
++                if (h->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++                    dev_local += h->size;
++            }
++            for (u32 i = 0; i < s_vk.memprops.memoryTypeCount; i++) {
++                const VkMemoryType* t = &s_vk.memprops.memoryTypes[i];
++                const VkMemoryHeap* h = &s_vk.memprops.memoryHeaps[t->heapIndex];
++                if ((h->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
++                    (t->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++                    uma = 1;
++            }
 +        }
-+        s_snapp.vram_budget = dev_local / 16u;
++        if (s_vk.phys_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
++            s_vk.phys_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
++            uma = 1;
++        s_snapp.uma_mode = uma;
++        /* Unified memory (integrated GPU / CPU / host-visible device-local
++         * heap) exposes system RAM as the device-local heap: use 1/32 of it
++         * for the default snapshot budget instead of 1/16, so a 4 GB UMA
++         * device defaults to 128 MB rather than 256 MB (floor 8 MB below).
++         * Discrete GPUs keep 1/16. PS3RECOMP_VK_SNAP_POOL_MB still overrides. */
++        s_snapp.vram_budget = dev_local / (uma ? 32u : 16u);
      }
      v = getenv("PS3RECOMP_VK_SNAP_POOL_MB");
      {
@@ -1098,7 +1169,7 @@ index a60c513..5e521bb 100644
      s_snapp.defer_env = 1;
  }
  
-@@ -4595,6 +4746,29 @@ static int vk_snap_defer_enabled(void)
+@@ -4595,6 +4790,29 @@ static int vk_snap_defer_enabled(void)
      return s_snapp.defer_on;
  }
  
@@ -1117,7 +1188,7 @@ index a60c513..5e521bb 100644
 +    }
 +    if (!s_snapp.idle_limit) return;
 +    s_snapp.idle_frames++;
-+    if (s_snapp.idle_frames == s_snapp.idle_limit && s_snapp.nfree) {
++    if (s_snapp.idle_frames >= s_snapp.idle_limit && s_snapp.nfree) {
 +        while (s_snapp.nfree) {
 +            s_snapp.stat_shrunk++;
 +            vk_snap_evict_free(s_snapp.nfree - 1u);
@@ -1128,7 +1199,38 @@ index a60c513..5e521bb 100644
  /* A pending (not yet recorded) snapshot op still names this image? */
  static int vk_snap_pend_refs(VkImage img)
  {
-@@ -4665,6 +4839,9 @@ static void vk_snap_destroy_obj_now(u32 h)
+@@ -4652,6 +4870,30 @@ static void vk_snap_drop_views(u32 handle)
+         }
+ }
+ 
++/* Object-table exhaustion fallback (patch 49 round 2): drop cut views still
++ * attached to pooled (free-list) snapshot images. A free-list image has been
++ * uncached since it was pooled (the reap path cleared the descriptor cache
++ * before pooling), so its views are safe to destroy even while a batch is
++ * open; no view of a live/in-flight snapshot is touched. Returns 1 when at
++ * least one view object was freed. */
++static int vk_snap_evict_pooled_views(void)
++{
++    int did = 0;
++    for (u32 i = 0; i < s_snapp.nfree; i++) {
++        const u32 h = s_snapp.freeh[i];
++        if (!h || h >= VK_ENG_MAX_OBJ || s_eobj[h].kind == VK_ENG_FREE) continue;
++        int has = 0;
++        for (u32 j = 1; j < VK_ENG_MAX_OBJ; j++)
++            if (s_eobj[j].kind == VK_ENG_VIEW && s_eobj[j].surface == h) { has = 1; break; }
++        if (has) {
++            vk_snap_drop_views(h);
++            s_snapp.stat_view_evict++;
++            did = 1;
++        }
++    }
++    return did;
++}
++
+ /* Destroy a snapshot destination object and all its resources. Only for
+  * images already not in flight (retire failure edge / shutdown after quiesce
+  * / evicted pooled entry). Clears the descriptor cache BEFORE dropping the
+@@ -4665,6 +4907,9 @@ static void vk_snap_destroy_obj_now(u32 h)
          pvkDestroyFramebuffer(s_vk.device, o->snap_fb, NULL);
          o->snap_fb = VK_NULL_HANDLE;
      }
@@ -1138,7 +1240,7 @@ index a60c513..5e521bb 100644
      vk_snap_destroy_image_idle(&o->im);
      if (o->snap_dest) {
          s_snapp.stat_destroyed++;
-@@ -4744,7 +4921,11 @@ static void vk_snap_finish_retired(u32 h, u64 serial, int recycle)
+@@ -4744,7 +4989,11 @@ static void vk_snap_finish_retired(u32 h, u64 serial, int recycle)
  {
      if (!h || h >= VK_ENG_MAX_OBJ || s_eobj[h].kind == VK_ENG_FREE) return;
      vk_eng_obj* o = &s_eobj[h];
@@ -1151,7 +1253,7 @@ index a60c513..5e521bb 100644
      if (recycle && s_snapp.pool_max > 0) {
          const VkFormat kf = o->fmt;
          const u32 kw = o->w, kh = o->h;
-@@ -4837,9 +5018,17 @@ static void vk_snap_retire(u32 h)
+@@ -4837,9 +5086,17 @@ static void vk_snap_retire(u32 h)
       * the old snapshot being released (vk_snap_reap re-checks too). */
      if (vk_snap_pend_refs(s_eobj[h].im.img)) vk_snap_flush_now();
      const VkDeviceSize ob = vk_snap_obj_bytes(&s_eobj[h]);
@@ -1170,7 +1272,7 @@ index a60c513..5e521bb 100644
      if (over) {
          /* Bounded back-pressure: only when pending retired images exceed the
           * count/byte cap does the release path wait for the oldest fence. */
-@@ -4849,7 +5038,8 @@ static void vk_snap_retire(u32 h)
+@@ -4849,7 +5106,8 @@ static void vk_snap_retire(u32 h)
          else vk_snap_reap();
          while (s_snapp.nret &&
                 (s_snapp.nret >= (u32)s_snapp.retire_max ||
@@ -1180,7 +1282,7 @@ index a60c513..5e521bb 100644
              /* Failed-submit/device-lost edge: nothing can still use it. */
              const u32 oh = s_snapp.ret[0].h;
              const VkDeviceSize rb = (oh && oh < VK_ENG_MAX_OBJ)
-@@ -4931,6 +5121,7 @@ static u32 vk_snap_new_dest(VkFormat fmt, u32 bpp, u32 w, u32 h,
+@@ -4931,6 +5189,7 @@ static u32 vk_snap_new_dest(VkFormat fmt, u32 bpp, u32 w, u32 h,
                              VkFramebuffer* out_fb)
  {
      vk_snap_probe();
@@ -1188,7 +1290,36 @@ index a60c513..5e521bb 100644
      /* Test-only seam (PS3RECOMP_VK_SNAP_TEST_USAGE_ALT=1): alternate an extra
       * COLOR_ATTACHMENT bit on colour-copy destinations so the pool holds two
       * usage classes with otherwise identical keys; makes a dropped usage
-@@ -5107,12 +5298,18 @@ static u32 vk_eng_depth_argb_snapshot(void* user, u32 depth, u32 w, u32 h)
+@@ -4973,6 +5232,16 @@ static u32 vk_snap_new_dest(VkFormat fmt, u32 bpp, u32 w, u32 h,
+                 const VkDeviceSize b = vk_snap_obj_bytes(f);
+                 s_snapp.pool_bytes = s_snapp.pool_bytes >= b ? s_snapp.pool_bytes - b : 0;
+             }
++            /* Bound views kept per recycled snapshot image (remap/format
++             * variants can otherwise accumulate VK_ENG_VIEW slots until
++             * VK_ENG_MAX_OBJ): keep the common case (<=4 distinct views),
++             * drop the rest now that the image is idle and uncached. */
++            {
++                u32 nv = 0;
++                for (u32 j = 1; j < VK_ENG_MAX_OBJ; j++)
++                    if (s_eobj[j].kind == VK_ENG_VIEW && s_eobj[j].surface == fh) nv++;
++                if (nv > 4u) { vk_snap_drop_views(fh); s_snapp.stat_view_evict++; }
++            }
+             f->snap_ready = 0;
+             f->snap_pooled = 0;
+             f->snap_kind = rp ? 1 : 0;
+@@ -4983,8 +5252,9 @@ static u32 vk_snap_new_dest(VkFormat fmt, u32 bpp, u32 w, u32 h,
+             return fh;
+         }
+     }
+-    const u32 hd = vk_eng_alloc();
+-    if (!hd) return 0;
++    u32 hd = vk_eng_alloc();
++    if (!hd && vk_snap_evict_pooled_views()) hd = vk_eng_alloc();
++    if (!hd) { s_snapp.stat_obj_fail++; return 0; }
+     vk_eng_obj* o = &s_eobj[hd];
+     if (vk_create_image(&o->im, fmt, w, h, eff_usage, VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im); memset(o, 0, sizeof *o); return 0;
+@@ -5107,12 +5377,18 @@ static u32 vk_eng_depth_argb_snapshot(void* user, u32 depth, u32 w, u32 h)
      return snap;
  }
  
@@ -1210,7 +1341,7 @@ index a60c513..5e521bb 100644
                                  VK_IMAGE_USAGE_SAMPLED_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-@@ -5121,11 +5318,52 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+@@ -5121,11 +5397,52 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
      vk_eng_obj* dst = &s_eobj[copy];
      vk_snap_pending p = {
          .kind = VK_SNAP_COLOR_COPY, .src_img = src->im.img, .dst_img = dst->im.img,
@@ -1265,7 +1396,7 @@ index a60c513..5e521bb 100644
      }
      return copy;
  }
-@@ -6653,6 +6891,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
+@@ -6653,6 +6970,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
      .depth_snapshot       = vk_eng_depth_snapshot,
      .depth_argb_snapshot  = vk_eng_depth_argb_snapshot,
      .color_snapshot       = vk_eng_color_snapshot,
@@ -1273,6 +1404,817 @@ index a60c513..5e521bb 100644
      .pipeline_create      = vk_eng_pipeline_create,
      .pipeline_release     = vk_eng_pipeline_release,
      .bind_targets         = vk_eng_bind_targets,
+diff --git a/libs/video/tests/test_vk_snap_cert.c b/libs/video/tests/test_vk_snap_cert.c
+new file mode 100644
+index 0000000..32d7a34
+--- /dev/null
++++ b/libs/video/tests/test_vk_snap_cert.c
+@@ -0,0 +1,805 @@
++/*
++ * ps3recomp - Vulkan snapshot certificate / reuse adversarial test (ctest)
++ *
++ * ps3recomp-lbp-snaprel2 (patch 49 round 2). Committed guard suite for the
++ * bounded-copy certificate (PS3RECOMP_SNAP_PARTIAL) and snapshot reuse
++ * (PS3RECOMP_SNAP_REUSE) so unsound certificate relaxations and writer-serial
++ * regressions fail a committed test:
++ *   - B1: UNNORM coordinates, FP source swizzle/neg/abs, TXP/TXB/TXL/TXD and
++ *     conditional TEX, temp-source TEX, VP neg/abs/saturate/condition-code,
++ *     VP source swizzle, TC1..TC7 mapping, two-writer last-writer rule,
++ *     multi-unit union, TC0 z/w swizzle (sound);
++ *   - B2: mirror/border wrap in-range (partial) and out-of-range (full),
++ *     default clamp wrap with UV outside [0,1];
++ *   - B3: colour clear between snapshots bumps the write serial (no reuse);
++ *   - B4: partial snapshot reuse requires the copied rect to cover the new
++ *     draw's sampled rect (R1 then non-subset R2 takes a new snapshot, R2
++ *     subset R1 reuses);
++ *   - object-table bound: many distinct extents with a lowered test-only
++ *     object limit must evict pooled views (or fall back), never fail a draw.
++ *
++ * Each case runs in a fresh child under the default configuration
++ * (PARTIAL=1, REUSE=1) and the all-off baseline (PARTIAL=0, REUSE=0); the
++ * final target readback hash must be identical, and the default run must
++ * report the exact expected snapshot counters
++ * (sn_partial/sn_full/sn_reuse_candidates/sn_reuse_hits) plus all invariants 0
++ * and live=pool=retire=0.
++ *
++ * Needs Vulkan (lavapipe in lbp1:linux-vk) and guest shader translation; when
++ * either is absent the test prints SKIP and exits 77.
++ */
++#if defined(__linux__) && !defined(_GNU_SOURCE)
++#  define _GNU_SOURCE
++#endif
++#include "cellGcmSys.h"
++#include "rsx_commands.h"
++#include "rsx_draw_engine.h"
++#include "rsx_vulkan_backend.h"
++#include "rsx_test_programs.h"
++#include "rsx_texture_layout.h"
++#include "../../../runtime/memory/vm.h"
++
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#define DIM       128u
++#define VM_SIZE   (VM_HLE_INJECT_BASE + 0x10000u)
++#define IO_ADDR   0x00100000u
++#define IO_SIZE   0x00200000u
++#define CMD_SIZE  0x00010000u
++#define CTRL_ADDR (VM_HLE_INJECT_BASE + 0x2000u)
++#define HEAP_BASE 0x00400000u
++#define RT_OFF    0x40000u
++#define TVTX_OFF  0x20800u
++#define FP_OFF    0x30000u
++#define ZETA_OFF  0x60000u
++#define ARGB_FMT  (0x85u | 0x20u)
++#define UNNORM_FMT (ARGB_FMT | 0x40u)
++#define LINEAR_FILT ((2u << 16) | (2u << 24))
++
++uint8_t* vm_base = NULL;
++extern uint32_t ppu_vm_size;
++extern void cellGcm_rsx_process_fifo(void);
++
++static uint32_t g_heap = HEAP_BASE;
++static uint32_t g_fifo_len = 0;
++static unsigned g_draws = 0;
++
++static void guest_w32(uint32_t addr, uint32_t v)
++{
++    uint8_t* p = vm_base + addr;
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
++    p[2] = (uint8_t)(v >>  8); p[3] = (uint8_t)v;
++}
++static void guest_f32(uint32_t addr, float f)
++{
++    uint32_t w; memcpy(&w, &f, 4); guest_w32(addr, w);
++}
++static uint32_t host_alloc(uint32_t size, uint32_t align)
++{
++    if (align == 0) align = 4;
++    g_heap = (g_heap + align - 1u) & ~(align - 1u);
++    uint32_t r = g_heap; g_heap += size; return r;
++}
++static void host_w32(uint32_t addr, uint32_t v) { guest_w32(addr, v); }
++
++static void emit(uint32_t method, uint32_t data)
++{
++    guest_w32(IO_ADDR + g_fifo_len, (1u << 18) | (((method >> 2) & 0x7FFu) << 2));
++    g_fifo_len += 4;
++    guest_w32(IO_ADDR + g_fifo_len, data);
++    g_fifo_len += 4;
++}
++static void fifo_advance(void)
++{
++    guest_w32(CTRL_ADDR + 0, g_fifo_len);
++    cellGcm_rsx_process_fifo();
++}
++
++#define VFMT(size, stride) (2u | ((u32)(size) << 4) | ((u32)(stride) << 8))
++#define VTX_MAIN(off) (0x80000000u | (u32)(off))
++
++/* 64-byte vertex: attr0 pos @0, attr3 colour @16, attr8 tc0 @32, attr9 tc1 @48 */
++#define VS    64u
++#define A_TC0 32u
++#define A_TC1 48u
++
++static void put_tc(uint32_t slot_off, float u0, float v0, float u1, float v1)
++{
++    static const float xy[6][2] = {
++        { -1, -1 }, {  1, -1 }, {  1,  1 }, { -1, -1 }, {  1,  1 }, { -1,  1 }
++    };
++    for (int i = 0; i < 6; i++) {
++        uint32_t p = IO_ADDR + TVTX_OFF + (uint32_t)i * VS + slot_off;
++        const float fx = (xy[i][0] + 1.0f) * 0.5f, fy = (xy[i][1] + 1.0f) * 0.5f;
++        guest_f32(p + 0, u0 + fx * (u1 - u0));
++        guest_f32(p + 4, v0 + fy * (v1 - v0));
++        guest_f32(p + 8, 0.0f);
++        guest_f32(p + 12, 1.0f);          /* w = 1 for projective TXP */
++    }
++}
++
++static void init_vertices(void)
++{
++    static const float xy[6][2] = {
++        { -1, -1 }, {  1, -1 }, {  1,  1 }, { -1, -1 }, {  1,  1 }, { -1,  1 }
++    };
++    for (int i = 0; i < 6; i++) {
++        uint32_t p = IO_ADDR + TVTX_OFF + (uint32_t)i * VS;
++        guest_f32(p + 0, xy[i][0]); guest_f32(p + 4, xy[i][1]);
++        guest_f32(p + 8, 0.5f);     guest_f32(p + 12, 1.0f);
++        guest_f32(p + 16, 0.25f);   guest_f32(p + 20, 0.5f);
++        guest_f32(p + 24, 0.75f);   guest_f32(p + 28, 1.0f);
++    }
++}
++
++static void emit_tex_unit(u32 unit, uint32_t off, uint32_t w, uint32_t h,
++                          uint32_t fmt_byte, uint32_t filt, uint32_t wrap)
++{
++    const u32 b = unit * 0x20u;
++    emit(NV4097_SET_TEXTURE_OFFSET     + b, off);
++    /* location bits 2 = IO-mapped MAIN (the target's HOST_BUFFER DMA) */
++    emit(NV4097_SET_TEXTURE_FORMAT     + b, (2u & 3u) | (2u << 4) |
++                                            (fmt_byte << 8) | (1u << 16));
++    emit(NV4097_SET_TEXTURE_ADDRESS    + b, (wrap & 0xFu) | ((wrap & 0xFu) << 8));
++    emit(NV4097_SET_TEXTURE_CONTROL0   + b, 0x80000000u);
++    emit(NV4097_SET_TEXTURE_CONTROL1   + b, 0xAAE4u);
++    emit(NV4097_SET_TEXTURE_CONTROL3   + unit * 4u, w * 4u);
++    emit(NV4097_SET_TEXTURE_FILTER     + b, filt);
++    emit(NV4097_SET_TEXTURE_IMAGE_RECT + b, (w << 16) | h);
++}
++
++static void emit_target(uint32_t w, uint32_t h)
++{
++    emit(NV4097_SET_CONTEXT_DMA_COLOR_A,   CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++    emit(NV4097_SET_SURFACE_COLOR_AOFFSET, RT_OFF);
++    emit(NV4097_SET_SURFACE_PITCH_A,       w * 4u);
++    emit(NV4097_SET_CONTEXT_DMA_COLOR_B,   CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++    emit(NV4097_SET_SURFACE_COLOR_BOFFSET, RT_OFF);
++    emit(NV4097_SET_SURFACE_PITCH_B,       w * 4u);
++    emit(NV4097_SET_SURFACE_COLOR_TARGET,  CELL_GCM_SURFACE_TARGET_0);
++    emit(NV4097_SET_SURFACE_CLIP_HORIZONTAL, w << 16);
++    emit(NV4097_SET_SURFACE_CLIP_VERTICAL,   h << 16);
++    emit(NV4097_SET_SURFACE_FORMAT, 0x148u);
++    emit(NV4097_SET_CONTEXT_DMA_ZETA, CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++    emit(NV4097_SET_SURFACE_ZETA_OFFSET, ZETA_OFF);
++}
++
++static void emit_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
++{
++    emit(NV4097_SET_SCISSOR_HORIZONTAL, x | (w << 16));
++    emit(NV4097_SET_SCISSOR_VERTICAL,   y | (h << 16));
++}
++
++static void emit_attrs_all(void)
++{
++    static const u32 off[4] = { 0u, 16u, A_TC0, A_TC1 };
++    static const u32 attr[4] = { 0u, 3u, 8u, 9u };
++    for (int i = 0; i < 4; i++) {
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + attr[i] * 4u,
++             VTX_MAIN(TVTX_OFF + off[i]));
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + attr[i] * 4u, VFMT(4, VS));
++    }
++}
++
++static void emit_draw(void)
++{
++    emit(NV4097_SET_SCISSOR_HORIZONTAL, 0u | (DIM << 16));
++    emit(NV4097_SET_SCISSOR_VERTICAL,   0u | (DIM << 16));
++    emit(NV4097_SET_BLEND_ENABLE, 0u);
++    emit(NV4097_SET_DEPTH_TEST_ENABLE, 0u);
++    emit(NV4097_SET_DEPTH_MASK, 0u);
++    emit(NV4097_SET_BEGIN_END, 5u);
++    emit(NV4097_DRAW_ARRAYS, 0u | (5u << 24));
++    emit(NV4097_SET_BEGIN_END, 0u);
++    g_draws++;
++}
++
++/* ---- vertex program builder (NV40 encoding, LE words as SET_TRANSFORM_PROGRAM) */
++static void vp_put(u8* out, int idx, u32 vec_op, u32 input, u32 swz, u32 outreg,
++                   int end, int neg, int abs0, int sat, int cond_test, u32 cond)
++{
++    u32 src0 = 2u | swz | (neg ? (1u << 16) : 0u);   /* input register */
++    u32 src1 = 1u | RSX_TEST_VP_SWZ_IDENT;           /* temp r0 (unused) */
++    u32 src2 = src1;
++    u32 d0 = (0x3Fu << 15) | (1u << 30)
++           | (sat ? (1u << 26) : 0u) | (abs0 ? (1u << 21) : 0u)
++           | (cond_test ? (1u << 13) : 0u) | ((cond & 7u) << 10);
++    u32 d1 = (src0 >> 9) | ((input & 0xFu) << 8) | ((vec_op & 0x1Fu) << 22);
++    u32 d2 = (src2 >> 11) | (src1 << 6) | ((src0 & 0x1FFu) << 23);
++    u32 d3 = (end ? 1u : 0u) | ((outreg & 0x1Fu) << 2) | (0x3Fu << 7)
++           | (0xFu << 13) | ((src2 & 0x7FFu) << 21);
++    u8* p = out + idx * 16;
++    rsx_test_put_le32(p + 0, d0); rsx_test_put_le32(p + 4, d1);
++    rsx_test_put_le32(p + 8, d2); rsx_test_put_le32(p + 12, d3);
++}
++
++/* ---- fragment program builder (4 big-endian-swapped words per instruction) */
++#define FP_MASK_XYZW (0xFu << 9)
++#define FP_IN_SRC(k) ((u32)(4 + (k)) << 13)
++#define FP_TEXU(u)   ((u32)(u) << 17)
++#define FP_OUTREG(i) ((u32)(i) << 1)
++#define FP_END_BIT   1u
++#define FP_EXEC_ALL  (7u << 18)
++#define FP_SWZX(x, y, z, w) \
++    (((u32)(x) << 9) | ((u32)(y) << 11) | ((u32)(z) << 13) | ((u32)(w) << 15))
++
++static void fp_put(u8* out, int idx, u32 op, u32 insrc_k, u32 unit, u32 outreg,
++                   int end, u32 src0_type, u32 src0_idx, u32 swz, int neg,
++                   int abs0, u32 exec_bits)
++{
++    u32 w0 = (op << 24) | FP_MASK_XYZW | FP_IN_SRC(insrc_k) | FP_TEXU(unit) |
++             FP_OUTREG(outreg) | (end ? FP_END_BIT : 0u);
++    u32 w1 = (src0_type & 3u) | ((src0_idx & 0x3Fu) << 2) | swz |
++             (neg ? (1u << 17) : 0u) | (exec_bits << 18) |
++             (abs0 ? (1u << 29) : 0u);
++    u8* p = out + idx * 16;
++    rsx_test_fp_put_word(p + 0, w0);
++    rsx_test_fp_put_word(p + 4, w1);
++    rsx_test_fp_put_word(p + 8, 0);
++    rsx_test_fp_put_word(p + 12, 0);
++}
++
++static void emit_programs(const u8* vp, u32 vp_instrs, const u8* fp, u32 fp_size)
++{
++    /* upload FP to guest memory at FP_OFF */
++    memcpy(vm_base + IO_ADDR + FP_OFF, fp, fp_size);
++    /* prepend the two fixed outputs every draw needs: o0 = position from
++     * ATTR0 and o1 = colour from ATTR3 (the case VP writes TC outputs) */
++    u8 comb[8 * 16];
++    memset(comb, 0, sizeof comb);
++    if (vp_instrs > 6) vp_instrs = 6;
++    vp_put(comb, 0, 0x01u, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0, 0, 0, 0, 0, 0);
++    vp_put(comb, 1, 0x01u, 3, RSX_TEST_VP_SWZ_IDENT, 1, 0, 0, 0, 0, 0, 0);
++    memcpy(comb + 2 * 16, vp, (size_t)vp_instrs * 16u);
++    vp_instrs += 2;
++    emit(NV4097_SET_TRANSFORM_PROGRAM_LOAD, 0u);
++    for (u32 k = 0; k < vp_instrs * 4u; k++)
++        emit(NV4097_SET_TRANSFORM_PROGRAM + k * 4u,
++             (u32)comb[k * 4] | ((u32)comb[k * 4 + 1] << 8) |
++             ((u32)comb[k * 4 + 2] << 16) | ((u32)comb[k * 4 + 3] << 24));
++    emit(NV4097_SET_TRANSFORM_PROGRAM_START, 0u);
++    emit(NV4097_SET_SHADER_PROGRAM, FP_OFF | 2u);
++    emit(NV4097_SET_SHADER_CONTROL, CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS);
++}
++
++static void fill_seed(void)
++{
++    uint8_t* p = vm_base + IO_ADDR + RT_OFF;
++    for (u32 y = 0; y < DIM; y++)
++        for (u32 x = 0; x < DIM; x++)
++            for (u32 c = 0; c < 4; c++)
++                p[(y * DIM + x) * 4u + c] =
++                    (uint8_t)((x * 37u + y * 91u + (x ^ y) * 13u + c * 53u + 7u) & 0xFFu);
++}
++
++static uint64_t target_hash(void)
++{
++    rsx_draw_engine_guest_read(CELL_GCM_LOCATION_MAIN, RT_OFF, DIM * 4u, DIM, DIM);
++    const uint8_t* p = vm_base + IO_ADDR + RT_OFF;
++    uint64_t h = 1469598103934665603ull;
++    for (u32 i = 0; i < DIM * DIM * 4u; i++) { h ^= p[i]; h *= 1099511628211ull; }
++    return h;
++}
++
++/* ---- case execution ------------------------------------------------------ */
++enum {
++    C_UNNORM, C_FP_SWZ_YX, C_FP_NEG, C_FP_ABS, C_FP_TXP, C_FP_TXB, C_FP_TXL,
++    C_FP_TXD, C_FP_COND, C_FP_ZW_SWZ, C_FP_TEMP, C_FP_TC1, C_TWO_UNITS,
++    C_VP_NEG, C_VP_ABS, C_VP_SAT, C_VP_COND, C_VP_SWIZZLE, C_VP_TWO_WR,
++    C_VP_MUL, C_MIRROR_OUT, C_MIRROR_IN, C_BORDER_OUT, C_BORDER_IN,
++    C_DEFWRAP_OUT, C_REUSE_CLEAR, C_REUSE_CHAIN, C_REUSE_SUBSET, C_MANY_EXT,
++    C_VIEW_CAP
++};
++
++static int g_case_id = -1;
++
++static int run_case(const char* name, const char* ppm_unused)
++{
++    (void)ppm_unused;
++    (void)name;
++    vm_base = (uint8_t*)calloc(1, VM_SIZE);
++    if (!vm_base) { fprintf(stderr, "cert: VM alloc failed\n"); return 1; }
++    ppu_vm_size = VM_SIZE;
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 0);
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 0);
++    setenv("PS3RECOMP_VK_WINDOW", "0", 0);
++    setenv("PS3RECOMP_VK_SHADER_CACHE", "0", 0);
++    setenv("PS3RECOMP_VK_BATCH_FAST", "1", 0);
++    if (!rsx_vulkan_backend_guest_programs()) {
++        printf("SKIP: guest shaders unavailable (glslang not built)\n");
++        free(vm_base); return 77;
++    }
++    if (rsx_vulkan_backend_init(DIM, DIM, "vk_snap_cert") != 0) {
++        printf("SKIP: Vulkan backend init failed (no Vulkan device?)\n");
++        free(vm_base); return 77;
++    }
++    u32 ctx_out = host_alloc(4, 4);
++    cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
++    guest_w32(CTRL_ADDR + 4, 0);
++    init_vertices();
++    fill_seed();
++    put_tc(A_TC0, 0.5f, 0.5f, 0.75f, 0.75f);
++    put_tc(A_TC1, 0.5f, 0.5f, 0.75f, 0.75f);
++    emit_target(DIM, DIM);
++
++    u8 vp[3 * 16], fp[4 * 16];
++    u32 nvp = 0, nfp = 0;
++    const u32 ID = RSX_TEST_VP_SWZ_IDENT;
++    u32 wrap = 3, fmt = ARGB_FMT, filt = LINEAR_FILT;
++    const u32 c = (u32)g_case_id;
++    memset(vp, 0, sizeof vp); memset(fp, 0, sizeof fp);
++
++    if (c == C_MANY_EXT) {
++        /* many distinct extents, lowered object limit: pooled views must be
++         * evicted (or the path fall back) instead of failing a draw */
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0);
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7);
++        emit_programs(vp, 1, fp, 16);
++        for (u32 i = 0; i < 64; i++) {
++            const u32 w = 32u + (i % 8u) * 4u;        /* 32..60 */
++            const u32 h = 24u + (i / 8u) * 4u;        /* 24..52; 64 distinct */
++            emit_target(w, h);
++            emit(NV4097_SET_COLOR_CLEAR_VALUE, 0xFF203040u);
++            emit(NV4097_CLEAR_SURFACE, 0xF0u);
++            put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++            emit_tex_unit(0, RT_OFF, w, h, fmt, filt, 3);
++            emit_attrs_all();
++            emit(NV4097_SET_COLOR_MASK, 0x01010101u);
++            emit_draw();
++            fifo_advance();
++            rsx_draw_engine_flush();
++        }
++        emit_target(DIM, DIM);   /* final readable target is the last extent */
++        /* hash last extent (w=60,h=52): recreate by reading guest range */
++        {
++            const u32 lw = 32u + (63u % 8u) * 4u, lh = 24u + (63u / 8u) * 4u;
++            rsx_draw_engine_guest_read(CELL_GCM_LOCATION_MAIN, RT_OFF, lw * 4u, lw, lh);
++            const uint8_t* p = vm_base + IO_ADDR + RT_OFF;
++            uint64_t hsh = 1469598103934665603ull;
++            for (u32 i = 0; i < lw * lh * 4u; i++) { hsh ^= p[i]; hsh *= 1099511628211ull; }
++            printf("CASE hash=%016llx\n", (unsigned long long)hsh);
++        }
++        rsx_vulkan_backend_shutdown(); free(vm_base); return 0;
++    }
++
++    if (c == C_UNNORM) {
++        put_tc(A_TC0, 16.0f, 24.0f, 32.0f, 48.0f);
++        fmt = UNNORM_FMT;
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_FP_SWZ_YX) {
++        put_tc(A_TC0, 0.25f, 0.5f, 0.5f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(1,0,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_FP_NEG || c == C_FP_ABS) {
++        if (c == C_FP_NEG) put_tc(A_TC0, 0.5f, 0.5f, 0.75f, 0.75f);
++        else               put_tc(A_TC0, -0.75f, 0.5f, -0.5f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3),
++               c == C_FP_NEG, c == C_FP_ABS, 7); nfp = 1;
++    } else if (c == C_FP_TXP || c == C_FP_TXB || c == C_FP_TXL || c == C_FP_TXD) {
++        const u32 op = (c == C_FP_TXP) ? 0x18u : (c == C_FP_TXB) ? 0x31u
++                     : (c == C_FP_TXL) ? 0x2Fu : 0x19u;
++        put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, op, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_FP_COND) {
++        put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        /* exec bits: greater-only (not all three) -> conditional TEX */
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 4); nfp = 1;
++    } else if (c == C_FP_ZW_SWZ) {
++        put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        /* z/w lanes swapped: TEX uses .xy only, so this stays provable */
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,3,2), 0, 0, 7); nfp = 1;
++    } else if (c == C_FP_TEMP) {
++        put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x01u, 0, 0, 1, 0, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7);
++        fp_put(fp, 1, 0x17u, 0, 0, 0, 1, 0, 1, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 2;
++    } else if (c == C_FP_TC1) {
++        put_tc(A_TC0, 0.1f, 0.1f, 0.2f, 0.2f);
++        put_tc(A_TC1, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 9, ID, 8, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 1, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_TWO_UNITS) {
++        put_tc(A_TC0, 0.25f, 0.25f, 0.5f, 0.5f);
++        put_tc(A_TC1, 0.5f, 0.5f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 0, 0, 0, 0, 0, 0);
++        vp_put(vp, 1, 0x01u, 9, ID, 8, 1, 0, 0, 0, 0, 0); nvp = 2;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 0, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7);
++        fp_put(fp, 1, 0x17u, 1, 1, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 2;
++    } else if (c == C_VP_NEG || c == C_VP_ABS || c == C_VP_SAT || c == C_VP_COND) {
++        if (c == C_VP_NEG) put_tc(A_TC0, 0.5f, 0.5f, 0.75f, 0.75f);
++        else if (c == C_VP_ABS) put_tc(A_TC0, -0.75f, 0.5f, -0.5f, 0.75f);
++        else if (c == C_VP_SAT) put_tc(A_TC0, -0.5f, -0.5f, 0.5f, 0.5f);
++        else put_tc(A_TC0, 0.5f, 0.5f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1,
++               c == C_VP_NEG, c == C_VP_ABS, c == C_VP_SAT,
++               c == C_VP_COND, 2u); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_VP_SWIZZLE) {
++        put_tc(A_TC0, 0.1f, 0.1f, 0.25f, 0.25f);   /* lanes xy */
++        /* lanes zw live at +8,+12 of the vertex attr8 slot: overwrite */
++        for (int i = 0; i < 6; i++) {
++            uint32_t p = IO_ADDR + TVTX_OFF + (uint32_t)i * VS + A_TC0;
++            guest_f32(p + 8, 0.5f); guest_f32(p + 12, 0.5f);
++            guest_f32(p + 0, 0.1f); guest_f32(p + 4, 0.1f);
++        }
++        /* need xy small, zw [0.5..0.75]; adjust per-vertex */
++        {
++            static const float xy[6][2] = {
++                { -1, -1 }, {  1, -1 }, {  1,  1 }, { -1, -1 }, {  1,  1 }, { -1,  1 }
++            };
++            for (int i = 0; i < 6; i++) {
++                uint32_t p = IO_ADDR + TVTX_OFF + (uint32_t)i * VS + A_TC0;
++                const float fx = (xy[i][0] + 1.0f) * 0.5f, fy = (xy[i][1] + 1.0f) * 0.5f;
++                guest_f32(p + 0, 0.1f + fx * 0.15f);     /* x 0.10..0.25 */
++                guest_f32(p + 4, 0.1f + fy * 0.15f);     /* y 0.10..0.25 */
++                guest_f32(p + 8, 0.5f + fx * 0.25f);     /* z 0.50..0.75 */
++                guest_f32(p + 12, 0.5f + fy * 0.25f);    /* w 0.50..0.75 */
++            }
++        }
++        /* output xy = attr z,w (swizzle x=2,y=3) */
++        vp_put(vp, 0, 0x01u, 8, RSX_TEST_VP_SWZ(2,3,0,1), 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_VP_TWO_WR) {
++        put_tc(A_TC0, 0.1f, 0.1f, 0.25f, 0.25f);
++        put_tc(A_TC1, 0.5f, 0.5f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 0, 0, 0, 0, 0, 0);
++        vp_put(vp, 1, 0x01u, 9, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 2;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_VP_MUL) {
++        put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x02u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1; /* MUL */
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_MIRROR_OUT || c == C_MIRROR_IN) {
++        wrap = 2;
++        if (c == C_MIRROR_OUT) put_tc(A_TC0, -0.9f, 0.25f, 0.5f, 0.5f);
++        else                   put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_BORDER_OUT || c == C_BORDER_IN) {
++        wrap = 4;
++        if (c == C_BORDER_OUT) put_tc(A_TC0, -0.5f, 0.25f, 0.5f, 0.75f);
++        else                   put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_DEFWRAP_OUT) {
++        wrap = 0;   /* backend maps to clamp-to-edge */
++        put_tc(A_TC0, -0.5f, -0.5f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    } else if (c == C_REUSE_CLEAR) {
++        put_tc(A_TC0, 0.0f, 0.0f, 1.0f, 1.0f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++        emit_programs(vp, nvp, fp, nfp * 16u);
++        emit_tex_unit(0, RT_OFF, DIM, DIM, fmt, filt, 3);
++        emit_attrs_all();
++        /* 1: mask-0 own-target draw creates the snapshot */
++        emit(NV4097_SET_COLOR_MASK, 0u);
++        emit_draw();
++        /* 2: colour clear must bump the write serial */
++        emit(NV4097_SET_COLOR_CLEAR_VALUE, 0xFF112233u);
++        emit(NV4097_CLEAR_SURFACE, 0xF0u);
++        /* 3: own-target draw must take a fresh post-clear snapshot */
++        emit(NV4097_SET_COLOR_MASK, 0x01010101u);
++        emit_draw();
++        fifo_advance();
++        printf("CASE hash=%016llx\n", (unsigned long long)target_hash());
++        rsx_vulkan_backend_shutdown(); free(vm_base); return 0;
++    } else if (c == C_REUSE_CHAIN || c == C_REUSE_SUBSET) {
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++        emit_programs(vp, nvp, fp, nfp * 16u);
++        emit_tex_unit(0, RT_OFF, DIM, DIM, fmt, filt, 3);
++        emit_attrs_all();
++        /* 1: mask-0 own-target draw with rect R1 */
++        put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        emit(NV4097_SET_COLOR_MASK, 0u);
++        emit_draw();
++        fifo_advance();               /* draw 1 sees R1 */
++        /* 2: own-target draw (writes) with R2: chain -> R2 larger (not a
++         * subset of R1); subset -> [0.5..0.75] inside R1 */
++        if (c == C_REUSE_CHAIN) put_tc(A_TC0, 0.125f, 0.125f, 0.875f, 0.875f);
++        else                    put_tc(A_TC0, 0.5f, 0.5f, 0.75f, 0.75f);
++        emit_tex_unit(0, RT_OFF, DIM, DIM, fmt, filt, 3);
++        emit_attrs_all();
++        emit(NV4097_SET_COLOR_MASK, 0x01010101u);
++        emit_draw();
++        fifo_advance();
++        printf("CASE hash=%016llx\n", (unsigned long long)target_hash());
++        rsx_vulkan_backend_shutdown(); free(vm_base); return 0;
++    } else if (c == C_VIEW_CAP) {
++        /* fixed extent, 12 frames, a different screenshot remap per frame:
++         * the two recycled snapshot images accumulate >4 cut views and the
++         * recycle-time view cap drops them (viewevict>0), never leaking or
++         * failing the draw */
++        put_tc(A_TC0, 0.25f, 0.25f, 0.75f, 0.75f);
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++        emit_programs(vp, nvp, fp, nfp * 16u);
++        for (u32 f = 0; f < 12; f++) {
++            emit_tex_unit(0, RT_OFF, DIM, DIM, fmt, filt, 3);
++            emit(NV4097_SET_TEXTURE_CONTROL1 + 0, 0xAAE4u + f * 0x111u);
++            emit_attrs_all();
++            emit(NV4097_SET_COLOR_MASK, 0x01010101u);
++            emit_draw();
++            fifo_advance();
++            rsx_draw_engine_flush();
++        }
++        printf("CASE hash=%016llx\n", (unsigned long long)target_hash());
++        rsx_vulkan_backend_shutdown(); free(vm_base); return 0;
++    } else {
++        /* simple single draw cases */
++        vp_put(vp, 0, 0x01u, 8, ID, 7, 1, 0, 0, 0, 0, 0); nvp = 1;
++        fp_put(fp, 0, 0x17u, 0, 0, 0, 1, 1, 0, FP_SWZX(0,1,2,3), 0, 0, 7); nfp = 1;
++    }
++
++    emit_programs(vp, nvp, fp, nfp * 16u);
++    emit_tex_unit(0, RT_OFF, DIM, DIM, fmt, filt, wrap);
++    if (c == C_TWO_UNITS)
++        emit_tex_unit(1, RT_OFF, DIM, DIM, fmt, filt, wrap);
++    emit_attrs_all();
++    emit_draw();
++    fifo_advance();
++    printf("CASE hash=%016llx\n", (unsigned long long)target_hash());
++    rsx_vulkan_backend_shutdown();
++    free(vm_base);
++    return 0;
++}
++
++/* ---- driver -------------------------------------------------------------- */
++typedef struct {
++    uint64_t hash;
++    int ok, have_hash, llvmpipe;
++    int partial, full, cand, hit, deferred, recycled, new_, forced_wait;
++    int bad_reuse, bad_key, bad_double, bad_open, bad_cache, live, pool, retire;
++    int objfail, viewevict, umamode, evicted;
++    double copykb;
++} res_t;
++
++typedef struct {
++    const char* name;
++    int id;
++    int epart, efull, ecand, ehit;
++    int e_need_vevict;       /* >0: require viewevict > 0 */
++    int e_use_obj_limit;     /* set PS3RECOMP_VK_TEST_OBJ_LIMIT */
++    const char* obj_limit;
++    int e_need_evicted;      /* >0: require stale pool eviction > 0 */
++    double e_copymin_kb;     /* partial cases: copied bytes must be >= this */
++} case_t;
++
++static const case_t k_cases[] = {
++    /*  name             id               part full cand hit  vev lim  limit */
++    { "unnorm_clamp",    C_UNNORM,          1,   0,   0,   0,   0,  0, NULL, 0 , 1.5 },
++    { "fp_swizzle_yx",   C_FP_SWZ_YX,       0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "fp_neg",          C_FP_NEG,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "fp_abs",          C_FP_ABS,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "fp_txp",          C_FP_TXP,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "fp_txb",          C_FP_TXB,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "fp_txl",          C_FP_TXL,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "fp_cond_tex",     C_FP_COND,         0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "fp_tc0_zw_swz",   C_FP_ZW_SWZ,       1,   0,   0,   0,   0,  0, NULL, 0 , 15.0 },
++    { "fp_temp_src",     C_FP_TEMP,         0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "fp_tc1",          C_FP_TC1,          1,   0,   0,   0,   0,  0, NULL, 0 , 15.0 },
++    { "two_units_union", C_TWO_UNITS,       1,   0,   0,   0,   0,  0, NULL, 0 , 15.0 },
++    { "vp_neg",          C_VP_NEG,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "vp_abs",          C_VP_ABS,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "vp_sat",          C_VP_SAT,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "vp_cond",         C_VP_COND,         0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "vp_swizzle_zw",   C_VP_SWIZZLE,      1,   0,   0,   0,   0,  0, NULL, 0 , 4.0 },
++    { "vp_two_writers",  C_VP_TWO_WR,       1,   0,   0,   0,   0,  0, NULL, 0 , 4.0 },
++    { "vp_mul",          C_VP_MUL,          0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "mirror_outside",  C_MIRROR_OUT,      0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "mirror_interior", C_MIRROR_IN,       1,   0,   0,   0,   0,  0, NULL, 0 , 15.0 },
++    { "border_outside",  C_BORDER_OUT,      0,   1,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "border_interior", C_BORDER_IN,       1,   0,   0,   0,   0,  0, NULL, 0 , 15.0 },
++    { "defwrap_outside", C_DEFWRAP_OUT,     1,   0,   0,   0,   0,  0, NULL, 0 , 30.0 },
++    { "reuse_after_clear", C_REUSE_CLEAR,   0,   2,   0,   0,   0,  0, NULL, 0 , 0.0 },
++    { "reuse_chain",     C_REUSE_CHAIN,     2,   0,   1,   0,   0,  0, NULL, 0 , 45.0 },
++    { "reuse_subset",    C_REUSE_SUBSET,    1,   0,   1,   1,   0,  0, NULL, 0 , 15.0 },
++    { "view_cap",        C_VIEW_CAP,       12,   0,   0,   0,   1,  0, NULL, 0 , 180.0 },
++    { "many_extents",    C_MANY_EXT,       64,   0,   0,   0,   0,  1, "96", 1 , 100.0 },
++};
++
++static char* slurp(const char* path)
++{
++    FILE* f = fopen(path, "rb");
++    if (!f) return NULL;
++    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
++    if (n < 0) { fclose(f); return NULL; }
++    char* b = (char*)malloc((size_t)n + 1);
++    if (!b) { fclose(f); return NULL; }
++    size_t r = fread(b, 1, (size_t)n, f); b[r] = 0; fclose(f);
++    return b;
++}
++static int parse_u(const char* t, const char* k, int* o)
++{
++    const char* p = strstr(t, k);
++    if (!p) return 0;
++    *o = atoi(p + strlen(k)); return 1;
++}
++static int run_child(const char* self, const char* tag, int case_id,
++                     int partial, int reuse, const char* obj_limit, res_t* res)
++{
++    char out_path[256], err_path[256];
++    snprintf(out_path, sizeof out_path, "/tmp/vk_snap_cert_%ld_%s.out", (long)getpid(), tag);
++    snprintf(err_path, sizeof err_path, "/tmp/vk_snap_cert_%ld_%s.err", (long)getpid(), tag);
++    unlink(out_path); unlink(err_path);
++    pid_t pid = fork();
++    if (pid < 0) return -1;
++    if (pid == 0) {
++        int fo = open(out_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
++        int fe = open(err_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
++        if (fo < 0 || fe < 0) _exit(2);
++        dup2(fo, STDOUT_FILENO); dup2(fe, STDERR_FILENO); close(fo); close(fe);
++        setenv("PS3RECOMP_VK_STATS", "1", 1);
++        unsetenv("PS3RECOMP_SNAP_PARTIAL");
++        unsetenv("PS3RECOMP_SNAP_REUSE");
++        unsetenv("PS3RECOMP_VK_SNAP_POOL");
++        unsetenv("PS3RECOMP_VK_SNAP_RETIRE");
++        unsetenv("PS3RECOMP_VK_SNAP_POOL_MB");
++        unsetenv("PS3RECOMP_VK_SNAP_IDLE_FRAMES");
++        unsetenv("PS3RECOMP_VK_TEST_OBJ_LIMIT");
++        if (!partial) setenv("PS3RECOMP_SNAP_PARTIAL", "0", 1);
++        if (!reuse)   setenv("PS3RECOMP_SNAP_REUSE", "0", 1);
++        if (obj_limit) setenv("PS3RECOMP_VK_TEST_OBJ_LIMIT", obj_limit, 1);
++        char idbuf[16];
++        snprintf(idbuf, sizeof idbuf, "%d", case_id);
++        char* const av[] = { (char*)self, "--case", idbuf, NULL };
++        execv(self, av);
++        _exit(127);
++    }
++    int st = 0;
++    waitpid(pid, &st, 0);
++    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) return 77;
++    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
++        char* e = slurp(err_path);
++        fprintf(stderr, "cert(%s): child failed (status %d)\n%s\n", tag, st, e ? e : "");
++        free(e); return 1;
++    }
++    char* out = slurp(out_path);
++    char* err = slurp(err_path);
++    memset(res, 0, sizeof *res);
++    if (out) {
++        const char* q = strstr(out, "CASE hash=");
++        if (q) { res->hash = strtoull(q + 10, NULL, 16); res->have_hash = 1; res->ok = 1; }
++    }
++    if (err) {
++        res->llvmpipe = strstr(err, "llvmpipe") != NULL;
++        const char* sl = strstr(err, "[RSX vulkan][SNAP] ");
++        if (sl) {
++            parse_u(sl, "sn_partial=", &res->partial);
++            parse_u(sl, "sn_full=", &res->full);
++            parse_u(sl, "sn_reuse_candidates=", &res->cand);
++            parse_u(sl, "sn_reuse_hits=", &res->hit);
++            parse_u(sl, "deferred=", &res->deferred);
++            parse_u(sl, "recycled=", &res->recycled);
++            parse_u(sl, "new=", &res->new_);
++            parse_u(sl, "forced_wait=", &res->forced_wait);
++            parse_u(sl, "bad_reuse=", &res->bad_reuse);
++            parse_u(sl, "bad_key=", &res->bad_key);
++            parse_u(sl, "bad_double=", &res->bad_double);
++            parse_u(sl, "live=", &res->live);
++            parse_u(sl, "pool=", &res->pool);
++            parse_u(sl, "retire=", &res->retire);
++            parse_u(sl, "objfail=", &res->objfail);
++            parse_u(sl, "viewevict=", &res->viewevict);
++            parse_u(sl, "evicted=", &res->evicted);
++            {
++                const char* ck = strstr(sl, "sncopykb=");
++                if (ck) res->copykb = atof(ck + 9);
++            }
++            parse_u(sl, "umamode=", &res->umamode);
++        }
++        const char* bl = strstr(err, "[RSX vulkan][BATCH] ");
++        if (bl) {
++            parse_u(bl, "bad_open=", &res->bad_open);
++            parse_u(bl, "bad_cache=", &res->bad_cache);
++        }
++    }
++    free(out); free(err);
++    unlink(out_path); unlink(err_path);
++    return 0;
++}
++
++int main(int argc, char** argv)
++{
++    if (argc >= 3 && strcmp(argv[1], "--case") == 0) {
++        g_case_id = atoi(argv[2]);
++        return run_case("", NULL);
++    }
++    char self[4096];
++    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
++    if (sl <= 0) {
++        if (!realpath(argv[0], self)) { fprintf(stderr, "cert: cannot locate self\n"); return 2; }
++    } else self[sl] = 0;
++
++    int bad = 0;
++    for (size_t i = 0; i < sizeof k_cases / sizeof k_cases[0]; i++) {
++        const case_t* c = &k_cases[i];
++        res_t def, base;
++        char tag[96];
++        snprintf(tag, sizeof tag, "%s_def", c->name);
++        int rc = run_child(self, tag, c->id, 1, 1,
++                           c->e_use_obj_limit ? c->obj_limit : NULL, &def);
++        if (rc == 77) { printf("SKIP: no Vulkan/guest shaders here\n"); return 77; }
++        if (rc) { bad++; continue; }
++        snprintf(tag, sizeof tag, "%s_base", c->name);
++        rc = run_child(self, tag, c->id, 0, 0,
++                       c->e_use_obj_limit ? c->obj_limit : NULL, &base);
++        if (rc == 77) { printf("SKIP: no Vulkan/guest shaders here\n"); return 77; }
++        if (rc) { bad++; continue; }
++        if (!def.have_hash || !base.have_hash) {
++            printf("FAIL %-18s missing hash (def=%d base=%d)\n",
++                   c->name, def.have_hash, base.have_hash); bad++; continue;
++        }
++        if (def.bad_open || def.bad_cache || def.bad_reuse || def.bad_key ||
++            def.bad_double || def.live || def.pool || def.retire ||
++            base.bad_open || base.bad_cache || base.bad_reuse || base.bad_key ||
++            base.bad_double || base.live || base.pool || base.retire) {
++            printf("FAIL %-18s invariants def bad=%d/%d/%d/%d/%d live=%d pool=%d retire=%d"
++                   " base bad=%d/%d/%d/%d/%d live=%d pool=%d retire=%d\n", c->name,
++                   def.bad_open, def.bad_cache, def.bad_reuse, def.bad_key, def.bad_double,
++                   def.live, def.pool, def.retire,
++                   base.bad_open, base.bad_cache, base.bad_reuse, base.bad_key,
++                   base.bad_double, base.live, base.pool, base.retire);
++            bad++;
++        }
++        if (def.hash != base.hash) {
++            printf("FAIL %-18s hash differs def=%016llx base=%016llx "
++                   "(partial/reuse changed pixels)\n", c->name,
++                   (unsigned long long)def.hash, (unsigned long long)base.hash);
++            bad++;
++        }
++        if (def.partial != c->epart || def.full != c->efull ||
++            def.cand != c->ecand || def.hit != c->ehit) {
++            printf("FAIL %-18s counters def part=%d full=%d cand=%d hit=%d "
++                   "expected %d/%d/%d/%d\n", c->name,
++                   def.partial, def.full, def.cand, def.hit,
++                   c->epart, c->efull, c->ecand, c->ehit);
++            bad++;
++        }
++        if (base.partial != 0) {
++            printf("FAIL %-18s PARTIAL=0 run still partial=%d\n", c->name, base.partial);
++            bad++;
++        }
++        if (def.objfail != 0 || base.objfail != 0) {
++            printf("FAIL %-18s object table overflow (objfail=%d/%d)\n",
++                   c->name, def.objfail, base.objfail);
++            bad++;
++        }
++        if (c->e_need_vevict && def.viewevict <= 0 && base.viewevict <= 0) {
++            printf("FAIL %-18s view-eviction path not exercised (viewevict=0)\n", c->name);
++            bad++;
++        }
++        if (c->e_need_evicted && def.evicted <= 0) {
++            printf("FAIL %-18s stale pool eviction not observed (evicted=0)\n", c->name);
++            bad++;
++        }
++        if (def.copykb + 0.001 < c->e_copymin_kb) {
++            printf("FAIL %-18s copied rect too small: sncopykb=%.0f < %.1f KB "
++                   "(wrong certificate rect?)\n", c->name, def.copykb, c->e_copymin_kb);
++            bad++;
++        }
++        printf("  %-18s hash=%016llx part=%d full=%d cand=%d hit=%d "
++               "objfail=%d viewevict=%d\n", c->name,
++               (unsigned long long)def.hash, def.partial, def.full,
++               def.cand, def.hit, def.objfail, def.viewevict);
++    }
++    if (bad) return 1;
++    printf("PASS vk_snap_cert: %zu cases, PARTIAL x REUSE hashes identical, "
++           "certificate/wrap/reuse counters match\n",
++           sizeof k_cases / sizeof k_cases[0]);
++    return 0;
++}
 diff --git a/libs/video/tests/test_vk_snap_stream.c b/libs/video/tests/test_vk_snap_stream.c
 index cf22013..fb473ea 100644
 --- a/libs/video/tests/test_vk_snap_stream.c
