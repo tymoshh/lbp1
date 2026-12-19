@@ -122,6 +122,10 @@ patchstack_verify_sentinels() {
            libs/video/tests/test_vk_batch_stream.c \
            libs/video/tests/test_vk_batch_stress.c \
            libs/video/tests/test_vk_snap_stream.c \
+           libs/video/tests/test_rsx_engine_opt.c \
+           libs/video/tests/test_vk_rsxbind.c \
+           libs/video/tests/test_vk_depth_edge.c \
+           tools/test_rsx_engine_opt.py \
            runtime/diag/frametime.c \
            runtime/diag/frametime.h \
            tools/test_frametime.py \
@@ -325,7 +329,34 @@ patchstack_verify_sentinels() {
              "vblank_beat_wait:runtime/ppu/tests/boot_main.cpp" \
              "CREATE_WAITABLE_TIMER_HIGH_RESOLUTION:runtime/ppu/tests/boot_main.cpp" \
              "s_prof_last_ra:runtime/ppu/ppu_loader.cpp" \
-             "ps3_sc_usleep0:runtime/ppu/ppu_loader.cpp"; do
+             "ps3_sc_usleep0:runtime/ppu/ppu_loader.cpp" \
+             "PS3RECOMP_RSX_DEPTH_GPU:libs/video/rsx_draw_engine.c" \
+             "PS3RECOMP_RSX_MEMO:libs/video/rsx_draw_engine.c" \
+             "eng_bind_replay:libs/video/rsx_draw_engine.c" \
+             "eng_pipeline_lookup:libs/video/rsx_draw_engine.c" \
+             "eng_tex_table_insert:libs/video/rsx_draw_engine.c" \
+             "depth_argb_taken:libs/video/rsx_draw_engine.c" \
+             "depth_rej_size:libs/video/rsx_draw_engine.c" \
+             "depth_rej_current:libs/video/rsx_draw_engine.c" \
+             "eng_bind_key:libs/video/rsx_draw_engine.c" \
+             "dargb=%llu:libs/video/rsx_vulkan_backend.c" \
+             "rejoth=%llu:libs/video/rsx_vulkan_backend.c" \
+             "mhit=%llu:libs/video/rsx_vulkan_backend.c" \
+             "depth_r32f_guest:libs/video/rsx_vulkan_backend.c" \
+             "depth_argb_guest:libs/video/rsx_vulkan_backend.c" \
+             "vk_snap_guest_oracle:libs/video/rsx_vulkan_backend.c" \
+             "verify_guest:libs/video/rsx_vulkan_backend.c" \
+             "depth_sample_hint:libs/video/rsx_draw_engine.h" \
+             "eng_depth_hint:libs/video/rsx_draw_engine.c" \
+             "test_depth_r32f_cleared_reject:libs/video/tests/test_rsx_engine_opt.c" \
+             "test_vk_rsxbind:CMakeLists.txt" \
+             "vk_rsxbind:CMakeLists.txt" \
+             "test_vk_depth_edge:CMakeLists.txt" \
+             "vk_depth_edge:CMakeLists.txt" \
+             "rsxbind engine checks=%u failures=%u:libs/video/tests/test_rsx_engine_opt.c" \
+             "vk_rsxbind display=%016llx:libs/video/tests/test_vk_rsxbind.c" \
+             "vk_depth_edge display=%016llx:libs/video/tests/test_vk_depth_edge.c" \
+             "test_rsx_engine_opt.c:tools/test_rsx_engine_opt.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

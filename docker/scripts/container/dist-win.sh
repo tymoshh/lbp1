@@ -196,7 +196,7 @@ if [ "$RSX_BACKEND" = "vulkan" ]; then
   [ -f "$PATCHES/ps3recomp-lbp-vkwin.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin.patch (required for LBP_RSX_BACKEND=vulkan)"
   [ -f "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" ] || die "missing $PATCHES/ps3recomp-lbp-vkwin-m3.patch (required for LBP_RSX_BACKEND=vulkan)"
   [ -f "$PATCHES/littlebigrecomp-win-vkcond.patch" ] || die "missing $PATCHES/littlebigrecomp-win-vkcond.patch (required for LBP_RSX_BACKEND=vulkan)"
-  for _p in ps3recomp-lbp-wposfix.patch ps3recomp-lbp-vksnap.patch ps3recomp-lbp-shadercache.patch ps3recomp-lbp-vkbatch.patch ps3recomp-lbp-bisect.patch ps3recomp-lbp-bisecttestfix.patch ps3recomp-lbp-vkbatchfast.patch ps3recomp-lbp-snaprelease.patch; do
+  for _p in ps3recomp-lbp-wposfix.patch ps3recomp-lbp-vksnap.patch ps3recomp-lbp-shadercache.patch ps3recomp-lbp-vkbatch.patch ps3recomp-lbp-bisect.patch ps3recomp-lbp-bisecttestfix.patch ps3recomp-lbp-vkbatchfast.patch ps3recomp-lbp-snaprelease.patch ps3recomp-lbp-rsxbind.patch; do
     [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p (required for LBP_RSX_BACKEND=vulkan)"
   done
 fi
@@ -215,7 +215,7 @@ EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # build-info.txt instead.
 PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
 if [ "$RSX_BACKEND" = "vulkan" ]; then
-  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch" "$PATCHES/ps3recomp-lbp-vkbatchfast.patch" "$PATCHES/ps3recomp-lbp-snaprelease.patch" | sha256sum | awk '{print $1}')
+  VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch" "$PATCHES/ps3recomp-lbp-vkbatchfast.patch" "$PATCHES/ps3recomp-lbp-snaprelease.patch" "$PATCHES/ps3recomp-lbp-rsxbind.patch" | sha256sum | awk '{print $1}')
 else
   VK_PATCH_HASH=none
 fi
@@ -629,6 +629,20 @@ fi
 # image 86 entry 0x252F8 ls@0x27035 false MISMATCH (trampoline target skipped).
 # Runtime-only: NOT in PATCH_HASH or VK_PATCH_HASH, no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-lift86.patch"
+# SLOT 50 (Vulkan only, applied after 47 and before 52/53): ps3recomp-lbp-rsxbind -- GPU depth
+# sampling extension (cleared-only zeta, linear top-left crop with matching
+# row stride, Z16/format reject counters; PS3RECOMP_RSX_DEPTH_GPU default ON,
+# "0" restores the old decision rules) plus exact engine memoisation
+# (texture-slot hash index, pipeline-key hash table, bind-textures state memo
+# and pipeline result memo; PS3RECOMP_RSX_MEMO default ON, "0" disables the
+# memos, PS3RECOMP_RSX_MEMO_VERIFY=1 recomputes and asserts equality), the
+# depth rejection + memo counters on the [STATS] line, engine tests
+# (tools/test_rsx_engine_opt.py) and the lavapipe ctest vk_rsxbind. Runtime
+# and test only, no lifter or lifted-output change: NOT in PATCH_HASH, in
+# VK_PATCH_HASH; no relift. Final order ... 43 -> 44 -> 46 -> 47 -> 50 -> 52 -> 53.
+if [ "$RSX_BACKEND" = "vulkan" ]; then
+  apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-rsxbind.patch"
+fi
 # SLOT 52 (all backends, applied after 47): ps3recomp-lbp-vblankbeat --
 # PS3_VBLANK_BEAT=1 (runtime default OFF; owner A/B) moves the 60 Hz
 # cellGcmTickVBlank/TickFlip beat generation out of vblank_ticker into a
