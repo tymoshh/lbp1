@@ -1,0 +1,2016 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2e5a066..5db0fa8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -594,7 +594,15 @@ if(PS3RECOMP_BUILD_TESTS)
+             libs/video/tests/test_vk_batch_stress.c
+             runtime/host/host_stubs.c
+         )
+-        foreach(_t test_vk_batch_stream test_vk_batch_stress)
++        # ps3recomp-lbp-snaprelease (patch 46): snapshot-heavy colour-feedback
++        # stream; DEFER/FAST combos must be pixel-identical, deferred release
++        # must cut submit+wait and forced_wait, invariants bad_open/bad_cache/
++        # bad_reuse/live must be 0.
++        add_executable(test_vk_snap_stream
++            libs/video/tests/test_vk_snap_stream.c
++            runtime/host/host_stubs.c
++        )
++        foreach(_t test_vk_batch_stream test_vk_batch_stress test_vk_snap_stream)
+             target_link_libraries(${_t} PRIVATE ps3recomp_runtime)
+             if(NOT WIN32)
+                 target_link_libraries(${_t} PRIVATE m)
+@@ -608,7 +616,8 @@ if(PS3RECOMP_BUILD_TESTS)
+         endforeach()
+         add_test(NAME vk_batch_stream COMMAND test_vk_batch_stream)
+         add_test(NAME vk_batch_stress COMMAND test_vk_batch_stress)
+-        set_tests_properties(vk_batch_stream vk_batch_stress PROPERTIES
++        add_test(NAME vk_snap_stream COMMAND test_vk_snap_stream)
++        set_tests_properties(vk_batch_stream vk_batch_stress vk_snap_stream PROPERTIES
+             SKIP_RETURN_CODE 77 TIMEOUT 300)
+     endif()
+     # Windows Vulkan backend smoke: drives the same cellGcm -> RSX -> backend
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 98d1e92..a60c513 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -391,6 +391,9 @@ typedef struct {
+     /* Descriptor-cache hits/misses: zero-valued placeholders until a
+      * descriptor cache exists (the [DRAW] line keeps the column stable). */
+     u64 vd_dchit, vd_dcmiss;
++    /* ps3recomp-lbp-snaprelease (patch 46): snapshot defer/recycle counters
++     * for this window (appended at the end of the [STATS] line). */
++    u64 sn_new, sn_recycled, sn_deferred, sn_forced_wait;
+ } vk_stats_win;
+ 
+ /* Flush reasons for the batched draw path (PS3RECOMP_VK_BATCH). */
+@@ -399,6 +402,52 @@ enum {
+     VK_FL_DESTROY, VK_FL_RING, VK_FL_CAP, VK_FL_RETIRE, VK_FL_POOL, VK_FL_N
+ };
+ 
++/* ps3recomp-lbp-snaprelease (patch 46): deferred colour-feedback snapshot
++ * release + bounded recycle pool, all Vulkan-file-local.
++ *
++ * A released snapshot destination is not destroyed while the open batch may
++ * still sample it: vk_eng_release queues the handle on a retire list tagged
++ * with the next submission-epoch it must wait for, and vk_bat_after_wait()
++ * (after a real fence wait) reaps completed entries into a small bounded
++ * free list keyed by (format, extent, usage, render pass), or destroys them
++ * when the pool is full. Pending retired images are capped
++ * (PS3RECOMP_VK_SNAP_RETIRE, default 16) or the byte cap
++ * (PS3RECOMP_VK_SNAP_POOL_MB, default 96 MB across pool+retire); only beyond
++ * that cap does the
++ * release path force a submit+wait (bounded back-pressure).
++ *
++ * The engine object table (s_eobj) still owns every handle: pooled and
++ * retired handles keep kind == VK_ENG_TEXTURE and snap_pooled == 1, so
++ * vk_eng_alloc() never hands them out; only vk_snap_new_dest() pops the free
++ * list. A recycled image keeps its VkImage/VkImageView/framebuffer (no ABA
++ * handle), while views cut from it (VK_ENG_VIEW, surface == handle) die at
++ * reap time after vk_bat_desc_cache_clear() (so cached descriptor sets never
++ * name a destroyed view; the image's own view stays alive across recycle).
++ * PS3RECOMP_VK_SNAP_DEFER=0 (or unset disabled form "0") restores the old
++ * synchronous quiesce-and-destroy release path byte-for-byte. */
++#define VK_SNAP_FREE_MAX 64
++#define VK_SNAP_RET_MAX  64
++typedef struct {
++    int  defer_env;          /* -1 = not probed yet                        */
++    int  defer_on;           /* PS3RECOMP_VK_SNAP_DEFER (default ON)       */
++    int  pool_max;           /* free-list entries kept (PS3RECOMP_VK_SNAP_POOL, default 4) */
++    int  retire_max;         /* pending retires before forced wait (PS3RECOMP_VK_SNAP_RETIRE, default 16) */
++    VkDeviceSize pool_byte_cap; /* pool+retire byte cap (PS3RECOMP_VK_SNAP_POOL_MB, default 96 MB) */
++    VkDeviceSize retire_bytes, pool_bytes; /* live bytes held by the two lists */
++    int  usage_alt;          /* test-only seam (PS3RECOMP_VK_SNAP_TEST_USAGE_ALT) */
++    u32  colour_req_idx;     /* colour snapshot requests (test seam parity) */
++    u32  nfree;              /* freeh[0..nfree) holds idle recycled handles */
++    u32  nret;               /* ret[0..nret) holds retiring handles        */
++    u32  freeh[VK_SNAP_FREE_MAX];
++    struct { u32 h; u64 serial; } ret[VK_SNAP_RET_MAX];
++    u64  done_serial;        /* successful vk_submit_and_wait count        */
++    u64  stat_new, stat_recycled, stat_deferred, stat_forced_wait;
++    u64  stat_destroyed, stat_live, stat_bad_reuse, stat_waits;
++    u64  stat_evicted, stat_bad_key, stat_bad_double;
++    VkDeviceSize stat_peak_bytes;   /* high-water of pool_bytes + retire_bytes */
++} vk_snap_pool_state;
++static vk_snap_pool_state s_snapp;
++
+ static vk_stats_win s_win;
+ static double s_stats_t0, s_stats_last_print, s_stats_last_frame, s_stats_last_worst;
+ static u64 s_stats_frames_total;
+@@ -497,7 +546,8 @@ static void vk_stats_maybe_print(double now)
+             "fl=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu|"
+             "s=%.0f,p=%.0f,b=%.0f,f=%.0f,h=%.0f,r=%.0f,w=%.0f,z=%.0f,g=%.0f"
+             " pres=%.1f rbms=%.1f fp50=%.1f fp90=%.1f fp99=%.1f "
+-            "eng=%.1f vrec=%.1f drain=%.1f\n",
++            "eng=%.1f vrec=%.1f drain=%.1f "
++            "snnew=%llu snrec=%llu sndef=%llu snfw=%llu snpool=%u snret=%u\n",
+             (now - s_stats_t0) / 1000.0, fps, frame_avg, s_win.frame_max_ms,
+             (unsigned long long)(draws_total / nf),
+             (unsigned long long)(s_win.submits / nf),
+@@ -529,7 +579,16 @@ static void vk_stats_maybe_print(double now)
+             (double)s_win.present_sum_ms / frames,
+             (double)s_win.present_rb_sum_ms / frames,
+             fp50, fp90, fp99,
+-            ep.eng_total_ms, s_win.vrec_ms, drain_ms);
++            ep.eng_total_ms, s_win.vrec_ms, drain_ms,
++            /* ps3recomp-lbp-snaprelease (patch 46, appended at END):
++             * snnew/snrec/sndef/snfw = snapshot images created / recycled /
++             * releases deferred / forced back-pressure waits in the window;
++             * snpool/snret = current free-list / retire-list sizes. */
++            (unsigned long long)s_win.sn_new,
++            (unsigned long long)s_win.sn_recycled,
++            (unsigned long long)s_win.sn_deferred,
++            (unsigned long long)s_win.sn_forced_wait,
++            s_snapp.nfree, s_snapp.nret);
+         if (vk_draw_phases_on() && s_win.vd_draws) {
+             /* [RSX vulkan][DRAW] (ps3recomp-lbp-metrics, PS3_VK_DRAW_PHASES=1,
+              * requires PS3RECOMP_VK_STATS=1): per-draw recording breakdown
+@@ -1000,6 +1059,15 @@ static void vk_invalidate(vk_buffer* b)
+  * extra submit or wait. */
+ static void vk_snap_record_pending(void);
+ static void vk_snap_before_destroy(VkImage img);
++/* ps3recomp-lbp-snaprelease (patch 46): snapshot retire/recycle helpers
++ * (implemented with the snapshot code further down). */
++static int  vk_snap_defer_enabled(void);
++static void vk_snap_retire(u32 handle);
++static void vk_snap_reap(void);
++static void vk_snap_pool_shutdown(void);
++static void vk_snap_pool_purge_colour_target(VkFormat fmt, u32 w, u32 h);
++static void vk_snap_pool_purge_depth_target(u32 w, u32 h);
++static void vk_eng_release_now(void* user, u32 handle);
+ 
+ /* PS3RECOMP_VK_BATCH (default on): consecutive engine draws (and clears and
+  * region uploads) are recorded into the one open command buffer and only
+@@ -1182,6 +1250,11 @@ static int vk_submit_and_wait(void)
+         s_win.waits++;
+         s_win.wait_ms += vk_now_ms() - t0;
+     }
++    /* ps3recomp-lbp-snaprelease: the fence completed; retired snapshot
++     * images whose last use was in this (or an earlier) submission become
++     * safe to recycle/destroy in vk_bat_after_wait -> vk_snap_reap. */
++    s_snapp.stat_waits++;
++    s_snapp.done_serial++;
+     vk_gpu_resolve_after_wait();
+     vk_bat_after_wait();
+     return 0;
+@@ -1296,6 +1369,7 @@ static void vk_bat_after_wait(void)
+     s_bat.ucur = 0;
+     if (s_bat.pool) pvkResetDescriptorPool(s_vk.device, s_bat.pool, 0);
+     vk_bat_retire_drain();
++    vk_snap_reap();
+ }
+ 
+ /* Join the open batch, or start one. Only for ops that may be recorded
+@@ -3235,6 +3309,16 @@ typedef struct vk_eng_obj {
+     VkFramebuffer snap_fb;
+     u8            snap_ready;        /* image has left UNDEFINED            */
+     u32           argb_snap;         /* DEPTH: cached RGBA8 ARGB snapshot   */
++    /* ps3recomp-lbp-snaprelease (patch 46): snapshot destination tagging for
++     * the deferred release / bounded recycle path. */
++    u8               snap_dest;      /* destination created by vk_snap_new_dest */
++    u8               snap_kind;      /* 0 colour copy, 1 depth resolve         */
++    u8               snap_pooled;    /* on retire/free list (owned by s_snapp) */
++    VkImageUsageFlags snap_usage;    /* creation usage (recycle key)           */
++    VkRenderPass     snap_rp;        /* render pass of snap_fb (0 = colour)    */
++    u64              snap_serial;    /* submission epoch it retired after      */
++    u64              snap_inflight_epoch; /* epoch of the batch that recorded its copy */
++    VkDeviceSize     snap_bytes;     /* w * h * bpp allocation estimate        */
+ } vk_eng_obj;
+ 
+ static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
+@@ -3470,7 +3554,9 @@ static int vk_eng_init(void* user, u32 width, u32 height)
+     return s_vk.device ? 0 : -1;
+ }
+ 
+-static void vk_eng_release(void* user, u32 handle)
++/* Immediate release (the pre-patch-46 path): quiesce, drop the descriptor
++ * cache, destroy views/framebuffers/image and the object. */
++static void vk_eng_release_now(void* user, u32 handle)
+ {
+     vk_bat_quiesce();
+     /* idle after the wait: cached sets that name the views about to die are
+@@ -3478,6 +3564,9 @@ static void vk_eng_release(void* user, u32 handle)
+     vk_bat_desc_cache_clear(VK_BAT_CCLR_RELEASE);
+     (void)user;
+     if (!handle || handle >= VK_ENG_MAX_OBJ || s_eobj[handle].kind == VK_ENG_FREE) return;
++    const u8 was_kind = s_eobj[handle].kind;
++    const VkFormat was_fmt = s_eobj[handle].fmt;
++    const u32 was_w = s_eobj[handle].w, was_h = s_eobj[handle].h;
+     if (s_eobj[handle].im.img) vk_snap_before_destroy(s_eobj[handle].im.img);
+     /* A view cut from this object stops being valid with it (colour targets,
+      * uploaded textures, depth snapshots and colour copies alike). */
+@@ -3491,8 +3580,14 @@ static void vk_eng_release(void* user, u32 handle)
+         const u32 argb = s_eobj[handle].argb_snap;
+         s_eobj[handle].surface = 0;
+         s_eobj[handle].argb_snap = 0;
+-        if (r32 && vk_eng_get(r32, VK_ENG_TEXTURE)) vk_eng_release(user, r32);
+-        if (argb && vk_eng_get(argb, VK_ENG_TEXTURE)) vk_eng_release(user, argb);
++        /* Snapshot destinations owned by the retire/free lists (snap_pooled)
++         * must not be destroyed here: the deferred path keeps the handle on
++         * s_snapp lists; destroying it would leave a dangling list entry that
++         * could later alias a reallocated live snapshot. */
++        if (r32 && s_eobj[r32].kind == VK_ENG_TEXTURE && !s_eobj[r32].snap_pooled)
++            vk_eng_release_now(user, r32);
++        if (argb && s_eobj[argb].kind == VK_ENG_TEXTURE && !s_eobj[argb].snap_pooled)
++            vk_eng_release_now(user, argb);
+         if (s_eobj[handle].sample_view) {
+             pvkDestroyImageView(s_vk.device, s_eobj[handle].sample_view, NULL);
+             s_eobj[handle].sample_view = VK_NULL_HANDLE;
+@@ -3509,13 +3604,61 @@ static void vk_eng_release(void* user, u32 handle)
+     if (s_eobj[handle].kind == VK_ENG_COLOR || s_eobj[handle].kind == VK_ENG_DEPTH)
+         vk_eng_drop_framebuffers();
+     vk_destroy_image(&s_eobj[handle].im);      /* idle: submissions are waited on */
++    if (s_eobj[handle].snap_dest) {
++        s_snapp.stat_destroyed++;
++        if (s_snapp.stat_live) s_snapp.stat_live--;
++    }
+     memset(&s_eobj[handle], 0, sizeof s_eobj[handle]);
++    /* Stale recycle-pool entries for a released render target (resize / mode
++     * switch): pooled snapshot images that matched only the old target are
++     * evicted once no other target has the same kind/format/extent, so they
++     * do not linger across the switch. */
++    if (was_kind == VK_ENG_COLOR || was_kind == VK_ENG_DEPTH) {
++        int other = 0;
++        for (u32 i = 1; i < VK_ENG_MAX_OBJ && !other; i++) {
++            if (s_eobj[i].kind != was_kind) continue;
++            if (s_eobj[i].w != was_w || s_eobj[i].h != was_h) continue;
++            if (was_kind == VK_ENG_COLOR && s_eobj[i].fmt != was_fmt) continue;
++            other = 1;
++        }
++        if (!other) {
++            if (was_kind == VK_ENG_COLOR)
++                vk_snap_pool_purge_colour_target(was_fmt, was_w, was_h);
++            else
++                vk_snap_pool_purge_depth_target(was_w, was_h);
++        }
++    }
++}
++
++/* ps3recomp-lbp-snaprelease: a released snapshot destination is NOT flushed
++ * or destroyed here (the old path forced vk_bat_quiesce -> submit+wait per
++ * feedback draw). With PS3RECOMP_VK_SNAP_DEFER (default ON) it goes to the
++ * retire list and is destroyed/recycled only after the submission that last
++ * used it has completed. Non-snapshot objects and DEFER=0 keep the exact old
++ * synchronous path. */
++static void vk_eng_release(void* user, u32 handle)
++{
++    if (handle && handle < VK_ENG_MAX_OBJ &&
++        s_eobj[handle].kind == VK_ENG_TEXTURE && s_eobj[handle].snap_dest &&
++        !s_bat.dead && vk_snap_defer_enabled()) {
++        if (s_eobj[handle].snap_pooled) { s_snapp.stat_bad_double++; return; }
++        vk_snap_retire(handle);
++        return;
++    }
++    vk_eng_release_now(user, handle);
+ }
+ 
+ static void vk_eng_shutdown(void* user)
+ {
+     vk_eng2_shutdown(user);
+-    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) vk_eng_release(user, i);
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) {
++        /* Handles owned by the snapshot retire/free lists are drained by
++         * vk_snap_pool_shutdown; skipping them here makes a missed drain a
++         * real leak (live != 0) caught by the test. */
++        if (s_eobj[i].snap_pooled) continue;
++        vk_eng_release_now(user, i);
++    }
++    vk_snap_pool_shutdown();
+ }
+ 
+ static void vk_eng_submit_and_wait(void* user, u32 reason)
+@@ -3895,6 +4038,32 @@ static int vk_snap_make_pipeline(VkRenderPass rp, VkShaderModule fs, VkPipeline*
+ static void vk_snap_shutdown(void)
+ {
+     vk_bat_quiesce();
++    /* ps3recomp-lbp-snaprelease shutdown totals: live must be 0 after the
++     * engine shutdown drained the retire/free lists (pool=retire=0). */
++    if (vk_stats_on() && (s_snapp.defer_env >= 0 || s_snapp.stat_new)) {
++        ps3_log_errf("[RSX vulkan][SNAP] new=%llu recycled=%llu deferred=%llu "
++                     "forced_wait=%llu destroyed=%llu evicted=%llu live=%llu pool=%u "
++                     "retire=%u poolmb=%.1f peakmb=%.1f bad_reuse=%llu bad_key=%llu "
++                     "bad_double=%llu waits=%llu defer=%d poolmax=%d retiremax=%d "
++                     "poolmbcap=%.1f\n",
++                     (unsigned long long)s_snapp.stat_new,
++                     (unsigned long long)s_snapp.stat_recycled,
++                     (unsigned long long)s_snapp.stat_deferred,
++                     (unsigned long long)s_snapp.stat_forced_wait,
++                     (unsigned long long)s_snapp.stat_destroyed,
++                     (unsigned long long)s_snapp.stat_evicted,
++                     (unsigned long long)s_snapp.stat_live,
++                     s_snapp.nfree, s_snapp.nret,
++                     (double)(s_snapp.pool_bytes + s_snapp.retire_bytes) / (1024.0 * 1024.0),
++                     (double)s_snapp.stat_peak_bytes / (1024.0 * 1024.0),
++                     (unsigned long long)s_snapp.stat_bad_reuse,
++                     (unsigned long long)s_snapp.stat_bad_key,
++                     (unsigned long long)s_snapp.stat_bad_double,
++                     (unsigned long long)s_snapp.stat_waits,
++                     s_snapp.defer_on ? 1 : 0,
++                     s_snapp.pool_max, s_snapp.retire_max,
++                     (double)s_snapp.pool_byte_cap / (1024.0 * 1024.0));
++    }
+     if (s_snap.verify_env > 0) {
+         static const char* names[3] = { "depth_argb", "depth_r32f", "color_copy" };
+         for (int i = 0; i < 3; i++)
+@@ -3923,6 +4092,13 @@ static void vk_snap_shutdown(void)
+     const int verify_env = s_snap.verify_env;
+     memset(&s_snap, 0, sizeof s_snap);
+     s_snap.verify_env = verify_env;
++    /* Re-probe the snapshot knobs on a later backend init; lists are empty
++     * (drained by vk_snap_pool_shutdown in the engine shutdown). */
++    if (s_snapp.nfree || s_snapp.nret)
++        VK_LOG("snapshot pool not drained at shutdown (pool=%u retire=%u)\n",
++               s_snapp.nfree, s_snapp.nret);
++    memset(&s_snapp, 0, sizeof s_snapp);
++    s_snapp.defer_env = -1;
+ }
+ 
+ static int vk_snap_init(void)
+@@ -4130,7 +4306,11 @@ static void vk_snap_record_pending(void)
+     s_snap.npend = 0;
+     for (u32 i = 0; i < n; i++) {
+         const vk_snap_pending* p = &s_snap.pend[i];
+-        if (p->dst_obj < VK_ENG_MAX_OBJ) s_eobj[p->dst_obj].snap_ready = 1;
++        if (p->dst_obj < VK_ENG_MAX_OBJ) {
++            s_eobj[p->dst_obj].snap_ready = 1;
++            /* The batch recording this copy will complete at the next wait. */
++            s_eobj[p->dst_obj].snap_inflight_epoch = s_snapp.done_serial + 1;
++        }
+         if (p->kind == VK_SNAP_COLOR_COPY) {
+             vk_barrier_image(p->src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+             vk_barrier_image(p->dst_img, VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -4375,16 +4555,438 @@ static void vk_snap_verify_color(u32 surface, u32 copy, u32 w, u32 h, u32 bpp)
+     free(a); free(b);
+ }
+ 
+-/* Build a depth snapshot destination object for `fmt` and, for a render-pass
+- * resolve, its framebuffer. Returns the engine handle or 0. */
++/* ---- ps3recomp-lbp-snaprelease (patch 46): deferred snapshot release ----
++ * Bounded retire/recycle bookkeeping for snapshot destination images. */
++
++static void vk_snap_probe(void)
++{
++    if (s_snapp.defer_env >= 0) return;
++    const char* v = getenv("PS3RECOMP_VK_SNAP_DEFER");
++    /* Default ON; "0" (or "0...") is the byte-identical old synchronous path. */
++    s_snapp.defer_on = !(v && v[0] == '0');
++    v = getenv("PS3RECOMP_VK_SNAP_POOL");
++    {
++        unsigned long p = (v && *v) ? strtoul(v, NULL, 0) : 4ul;
++        if (p > (unsigned long)VK_SNAP_FREE_MAX) p = VK_SNAP_FREE_MAX;
++        s_snapp.pool_max = (int)p;
++    }
++    v = getenv("PS3RECOMP_VK_SNAP_RETIRE");
++    {
++        unsigned long r = (v && *v) ? strtoul(v, NULL, 0) : 16ul;
++        if (r < 1ul) r = 1ul;
++        if (r > (unsigned long)VK_SNAP_RET_MAX) r = VK_SNAP_RET_MAX;
++        s_snapp.retire_max = (int)r;
++    }
++    v = getenv("PS3RECOMP_VK_SNAP_POOL_MB");
++    {
++        unsigned long mb = (v && *v) ? strtoul(v, NULL, 0) : 96ul;
++        if (mb < 1ul) mb = 1ul;
++        if (mb > 4096ul) mb = 4096ul;
++        s_snapp.pool_byte_cap = (VkDeviceSize)mb * 1024u * 1024u;
++    }
++    v = getenv("PS3RECOMP_VK_SNAP_TEST_USAGE_ALT");
++    s_snapp.usage_alt = (v && v[0] && v[0] != '0') ? 1 : 0;
++    s_snapp.defer_env = 1;
++}
++
++static int vk_snap_defer_enabled(void)
++{
++    vk_snap_probe();
++    return s_snapp.defer_on;
++}
++
++/* A pending (not yet recorded) snapshot op still names this image? */
++static int vk_snap_pend_refs(VkImage img)
++{
++    if (!img) return 0;
++    for (u32 i = 0; i < s_snap.npend; i++)
++        if (s_snap.pend[i].src_img == img || s_snap.pend[i].dst_img == img) return 1;
++    return 0;
++}
++
++static VkDeviceSize vk_snap_obj_bytes(const vk_eng_obj* o)
++{
++    if (!o) return 0;
++    if (o->snap_bytes) return o->snap_bytes;
++    if (!o->w || !o->h || !o->bpp) return 0;
++    return (VkDeviceSize)o->w * (VkDeviceSize)o->h * (VkDeviceSize)o->bpp;
++}
++
++static void vk_snap_account_peak(void)
++{
++    const VkDeviceSize cur = s_snapp.pool_bytes + s_snapp.retire_bytes;
++    if (cur > s_snapp.stat_peak_bytes) s_snapp.stat_peak_bytes = cur;
++}
++
++/* A snapshot destination is leaving engine/live ownership: clear any DEPTH
++ * object's back-link to it so a later depth release cannot name it again. */
++static void vk_snap_detach_from_depths(u32 h)
++{
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) {
++        if (s_eobj[i].kind != VK_ENG_DEPTH) continue;
++        if (s_eobj[i].surface == h) s_eobj[i].surface = 0;
++        if (s_eobj[i].argb_snap == h) s_eobj[i].argb_snap = 0;
++    }
++}
++
++/* Destroy an image that is known idle (a pooled snapshot or a cut view): no
++ * vk_bat_quiesce flush here, unlike vk_destroy_image, because eviction and
++ * reap must never submit/wait. */
++static void vk_snap_destroy_image_idle(vk_image* im)
++{
++    if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
++    if (im->img)  pvkDestroyImage(s_vk.device, im->img, NULL);
++    if (im->mem)  pvkFreeMemory(s_vk.device, im->mem, NULL);
++    memset(im, 0, sizeof *im);
++}
++
++/* Views cut from a snapshot image (surface_view) die with it, before the
++ * cached descriptor sets that may name them are invalidated (callers clear
++ * the cache first while idle). */
++static void vk_snap_drop_views(u32 handle)
++{
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)
++        if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == handle) {
++            vk_snap_destroy_image_idle(&s_eobj[i].im);
++            memset(&s_eobj[i], 0, sizeof s_eobj[i]);
++        }
++}
++
++/* Destroy a snapshot destination object and all its resources. Only for
++ * images already not in flight (retire failure edge / shutdown after quiesce
++ * / evicted pooled entry). Clears the descriptor cache BEFORE dropping the
++ * cut views (validation hygiene; the reap path did this in the right order). */
++static void vk_snap_destroy_obj_now(u32 h)
++{
++    if (!h || h >= VK_ENG_MAX_OBJ) return;
++    vk_eng_obj* o = &s_eobj[h];
++    if (o->kind == VK_ENG_FREE) return;
++    if (o->snap_fb) {
++        pvkDestroyFramebuffer(s_vk.device, o->snap_fb, NULL);
++        o->snap_fb = VK_NULL_HANDLE;
++    }
++    vk_snap_destroy_image_idle(&o->im);
++    if (o->snap_dest) {
++        s_snapp.stat_destroyed++;
++        if (s_snapp.stat_live) s_snapp.stat_live--;
++        vk_snap_detach_from_depths(h);
++    }
++    memset(o, 0, sizeof *o);
++}
++
++static void vk_snap_force_destroy(u32 h)
++{
++    if (!h || h >= VK_ENG_MAX_OBJ || s_eobj[h].kind == VK_ENG_FREE) return;
++    /* clear cached sets naming views about to die, then drop the views */
++    vk_bat_desc_cache_clear(VK_BAT_CCLR_RELEASE);
++    vk_snap_drop_views(h);
++    s_eobj[h].snap_pooled = 0;
++    vk_snap_destroy_obj_now(h);
++}
++
++/* Evict free-list entry `idx` (pooled image, not referenced by any batch or
++ * cached set: the cache was cleared when it was pooled). */
++static void vk_snap_evict_free(u32 idx)
++{
++    if (idx >= s_snapp.nfree) return;
++    const u32 h = s_snapp.freeh[idx];
++    s_snapp.freeh[idx] = s_snapp.freeh[--s_snapp.nfree];
++    if (h && h < VK_ENG_MAX_OBJ && s_eobj[h].kind != VK_ENG_FREE) {
++        const VkDeviceSize b = s_snapp.pool_bytes >= vk_snap_obj_bytes(&s_eobj[h])
++                             ? vk_snap_obj_bytes(&s_eobj[h]) : s_snapp.pool_bytes;
++        s_snapp.pool_bytes -= b;
++        s_snapp.stat_evicted++;
++        vk_snap_destroy_obj_now(h);
++    }
++}
++
++static int vk_snap_key_match(const vk_eng_obj* f, VkFormat fmt, u32 w, u32 h,
++                             VkImageUsageFlags usage, VkRenderPass rp)
++{
++    if (f->fmt != fmt || f->w != w || f->h != h) return 0;
++    if (f->snap_usage != usage) return 0;
++    /* render-pass / framebuffer key: colour copies have neither; depth
++     * resolve destinations have both with their own render pass. */
++    if ((rp != VK_NULL_HANDLE) != (f->snap_fb != VK_NULL_HANDLE)) return 0;
++    if (rp && f->snap_rp != rp) return 0;
++    return 1;
++}
++
++/* Independent full-key verification at reuse (like patch 44's bad_cache): a
++ * mutation that drops a field from vk_snap_key_match selects a mismatched
++ * entry and trips bad_key. */
++static int vk_snap_key_full_equal(const vk_eng_obj* f, VkFormat fmt, u32 w, u32 h,
++                                  VkImageUsageFlags usage, VkRenderPass rp)
++{
++    if (f->fmt != fmt) return 0;
++    if (f->w != w || f->h != h) return 0;
++    if (f->snap_usage != usage) return 0;
++    if ((rp != VK_NULL_HANDLE) != (f->snap_fb != VK_NULL_HANDLE)) return 0;
++    if ((rp != VK_NULL_HANDLE) && f->snap_rp != rp) return 0;
++    if (f->snap_kind != (rp ? 1u : 0u)) return 0;
++    return 1;
++}
++
++/* Pooled entry `idx` is stale relative to the incoming key when its creation
++ * class differs (a resize/HDR switch leaves images nothing can reuse). */
++static int vk_snap_free_stale(const vk_eng_obj* f, VkFormat fmt, u32 w, u32 h,
++                              VkImageUsageFlags usage, VkRenderPass rp)
++{
++    return !vk_snap_key_full_equal(f, fmt, w, h, usage, rp);
++}
++
++/* Move a retired snapshot handle to the bounded recycle pool, or destroy it.
++ * Pool entries that no longer match the incoming key (stale after a resize or
++ * format switch) are evicted first when the entry count, pool byte cap or
++ * total pool+retire byte cap would be exceeded. The VkImage, its own
++ * VkImageView and framebuffer stay alive while pooled (no ABA handle). */
++static void vk_snap_finish_retired(u32 h, u64 serial, int recycle)
++{
++    if (!h || h >= VK_ENG_MAX_OBJ || s_eobj[h].kind == VK_ENG_FREE) return;
++    vk_eng_obj* o = &s_eobj[h];
++    vk_snap_drop_views(h);
++    if (recycle && s_snapp.pool_max > 0) {
++        const VkFormat kf = o->fmt;
++        const u32 kw = o->w, kh = o->h;
++        const VkImageUsageFlags ku = o->snap_usage;
++        const VkRenderPass kr = o->snap_rp;
++        const VkDeviceSize ob = vk_snap_obj_bytes(o);
++        /* Make room: prefer evicting stale entries, else oldest entries. */
++        while (s_snapp.nfree &&
++               ((int)s_snapp.nfree >= s_snapp.pool_max ||
++                s_snapp.pool_bytes + ob > s_snapp.pool_byte_cap)) {
++            u32 victim = s_snapp.nfree;
++            for (u32 i = 0; i < s_snapp.nfree; i++) {
++                vk_eng_obj* f = (s_snapp.freeh[i] < VK_ENG_MAX_OBJ)
++                              ? &s_eobj[s_snapp.freeh[i]] : NULL;
++                if (f && vk_snap_free_stale(f, kf, kw, kh, ku, kr)) { victim = i; break; }
++            }
++            if (victim == s_snapp.nfree) victim = 0;  /* no stale entry: oldest */
++            vk_snap_evict_free(victim);
++            if ((int)s_snapp.nfree < s_snapp.pool_max &&
++                s_snapp.pool_bytes + ob <= s_snapp.pool_byte_cap)
++                break;
++        }
++        if ((int)s_snapp.nfree < s_snapp.pool_max &&
++            s_snapp.pool_bytes + ob <= s_snapp.pool_byte_cap) {
++            o->snap_ready = 0;          /* next use transitions from UNDEFINED */
++            o->snap_serial = serial;
++            o->snap_pooled = 1;
++            s_snapp.pool_bytes += ob;
++            vk_snap_account_peak();
++            s_snapp.freeh[s_snapp.nfree++] = h;
++            return;
++        }
++    }
++    vk_snap_force_destroy(h);
++}
++
++/* Reap retired snapshot images whose submission epoch has completed. Called
++ * only while GPU-idle (right after a successful fence wait in
++ * vk_bat_after_wait, or from the forced back-pressure path). Never blocks by
++ * itself: entries that are still in the open batch stay on the retire list. */
++static void vk_snap_reap(void)
++{
++    if (!s_snapp.nret) return;
++    if (s_bat.open || s_bat.rp_open) return;
++    const u64 done = s_snapp.done_serial;
++    u32 kept = 0, cleared = 0;
++    VkDeviceSize kept_bytes = 0;
++    for (u32 i = 0; i < s_snapp.nret; i++) {
++        const u32 h = s_snapp.ret[i].h;
++        const u64 ser = s_snapp.ret[i].serial;
++        vk_eng_obj* o = (h && h < VK_ENG_MAX_OBJ) ? &s_eobj[h] : NULL;
++        if (ser > done || !o || o->kind == VK_ENG_FREE ||
++            vk_snap_pend_refs(o->im.img)) {
++            s_snapp.ret[kept++] = s_snapp.ret[i];
++            kept_bytes += vk_snap_obj_bytes(o);
++            continue;
++        }
++        if (!cleared) {
++            /* idle: cached sets naming the cut views about to die are dropped
++             * (the pooled image's own view stays alive across recycle) */
++            vk_bat_desc_cache_clear(VK_BAT_CCLR_RELEASE);
++            cleared = 1;
++        }
++        {
++            const VkDeviceSize b = vk_snap_obj_bytes(o);
++            s_snapp.retire_bytes = s_snapp.retire_bytes >= b
++                                 ? s_snapp.retire_bytes - b : 0;
++        }
++        vk_snap_finish_retired(h, ser, 1);
++    }
++    s_snapp.nret = kept;
++    s_snapp.retire_bytes = kept_bytes;
++    vk_snap_account_peak();
++}
++
++/* Queue a released snapshot destination for deferred destroy/recycle. */
++static void vk_snap_retire(u32 h)
++{
++    vk_snap_probe();
++    if (!h || h >= VK_ENG_MAX_OBJ || s_eobj[h].kind != VK_ENG_TEXTURE ||
++        !s_eobj[h].snap_dest || s_eobj[h].snap_pooled) {
++        s_snapp.stat_bad_double++;
++        return;
++    }
++    /* depth back-links are cleared before the snapshot leaves live ownership */
++    vk_snap_detach_from_depths(h);
++    /* Keep vk_snap_before_destroy's invariant: only if a pending (not yet
++     * recorded) snapshot op actually names THIS image do we flush it now;
++     * pending ops normally name the current target + new destination, never
++     * the old snapshot being released (vk_snap_reap re-checks too). */
++    if (vk_snap_pend_refs(s_eobj[h].im.img)) vk_snap_flush_now();
++    const VkDeviceSize ob = vk_snap_obj_bytes(&s_eobj[h]);
++    int over = (s_snapp.nret >= (u32)s_snapp.retire_max) ||
++               (s_snapp.nret > 0 &&
++                s_snapp.retire_bytes + s_snapp.pool_bytes + ob > s_snapp.pool_byte_cap);
++    if (over) {
++        /* Bounded back-pressure: only when pending retired images exceed the
++         * count/byte cap does the release path wait for the oldest fence. */
++        s_snapp.stat_forced_wait++;
++        if (vk_stats_on()) s_win.sn_forced_wait++;
++        if (s_bat.open) (void)vk_bat_flush(VK_FL_SNAP);
++        else vk_snap_reap();
++        while (s_snapp.nret &&
++               (s_snapp.nret >= (u32)s_snapp.retire_max ||
++                s_snapp.retire_bytes + s_snapp.pool_bytes + ob > s_snapp.pool_byte_cap)) {
++            /* Failed-submit/device-lost edge: nothing can still use it. */
++            const u32 oh = s_snapp.ret[0].h;
++            const VkDeviceSize rb = (oh && oh < VK_ENG_MAX_OBJ)
++                                  ? vk_snap_obj_bytes(&s_eobj[oh]) : 0;
++            memmove(&s_snapp.ret[0], &s_snapp.ret[1],
++                    (size_t)(s_snapp.nret - 1u) * sizeof s_snapp.ret[0]);
++            s_snapp.nret--;
++            s_snapp.retire_bytes = s_snapp.retire_bytes >= rb
++                                 ? s_snapp.retire_bytes - rb : 0;
++            vk_snap_force_destroy(oh);
++        }
++    }
++    const u64 ser = s_snapp.done_serial + (s_bat.open ? 1u : 0u);
++    s_eobj[h].snap_pooled = 1;
++    s_snapp.ret[s_snapp.nret].h = h;
++    s_snapp.ret[s_snapp.nret].serial = ser;
++    s_snapp.nret++;
++    s_snapp.retire_bytes += ob;
++    vk_snap_account_peak();
++    s_snapp.stat_deferred++;
++    if (vk_stats_on()) s_win.sn_deferred++;
++}
++
++/* Shutdown: flush/record any pending snapshot op, then destroy every pooled
++ * or retired snapshot image (called from vk_eng_shutdown, device still up). */
++static void vk_snap_pool_shutdown(void)
++{
++    if (!s_snapp.nret && !s_snapp.nfree) return;
++    if (s_snap.npend && vk_begin() == 0) (void)vk_submit_and_wait();
++    vk_bat_quiesce();
++    while (s_snapp.nret) {
++        const u32 h = s_snapp.ret[--s_snapp.nret].h;
++        s_snapp.retire_bytes = 0;
++        vk_snap_force_destroy(h);
++    }
++    while (s_snapp.nfree) {
++        const u32 h = s_snapp.freeh[--s_snapp.nfree];
++        s_snapp.pool_bytes = 0;
++        vk_snap_force_destroy(h);
++    }
++    s_snapp.retire_bytes = 0;
++    s_snapp.pool_bytes = 0;
++}
++
++/* Evict pooled entries that belonged to a render target that no longer
++ * exists (extent/format changed by resize or mode switch). */
++static void vk_snap_pool_purge_colour_target(VkFormat fmt, u32 w, u32 h)
++{
++    for (u32 i = s_snapp.nfree; i > 0; i--) {
++        const u32 j = i - 1u;
++        const u32 hh = s_snapp.freeh[j];
++        vk_eng_obj* f = (hh && hh < VK_ENG_MAX_OBJ) ? &s_eobj[hh] : NULL;
++        if (f && f->snap_dest && f->snap_kind == 0 && f->snap_fb == VK_NULL_HANDLE &&
++            f->fmt == fmt && f->w == w && f->h == h)
++            vk_snap_evict_free(j);
++    }
++}
++
++static void vk_snap_pool_purge_depth_target(u32 w, u32 h)
++{
++    for (u32 i = s_snapp.nfree; i > 0; i--) {
++        const u32 j = i - 1u;
++        const u32 hh = s_snapp.freeh[j];
++        vk_eng_obj* f = (hh && hh < VK_ENG_MAX_OBJ) ? &s_eobj[hh] : NULL;
++        if (f && f->snap_dest && f->snap_kind == 1 && f->snap_fb != VK_NULL_HANDLE &&
++            f->w == w && f->h == h)
++            vk_snap_evict_free(j);
++    }
++}
++
++/* Build a snapshot destination object for `fmt` (used for depth resolves and
++ * colour feedback copies). With PS3RECOMP_VK_SNAP_DEFER on, a completed
++ * retired image with the same key (format, extent, usage, render pass) is
++ * taken from the recycle pool; the pending copy records a full-image
++ * UNDEFINED -> GENERAL transition (the copy/resolve overwrites every texel).
++ * Returns the engine handle or 0. */
+ static u32 vk_snap_new_dest(VkFormat fmt, u32 bpp, u32 w, u32 h,
+                             VkImageUsageFlags usage, VkRenderPass rp,
+                             VkFramebuffer* out_fb)
+ {
++    vk_snap_probe();
++    /* Test-only seam (PS3RECOMP_VK_SNAP_TEST_USAGE_ALT=1): alternate an extra
++     * COLOR_ATTACHMENT bit on colour-copy destinations so the pool holds two
++     * usage classes with otherwise identical keys; makes a dropped usage
++     * check in the key match observable (bad_key). Off in production. */
++    VkImageUsageFlags eff_usage = usage;
++    if (rp == VK_NULL_HANDLE && s_snapp.usage_alt &&
++        (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R16G16B16A16_SFLOAT)) {
++        VkFormatProperties fp;
++        pvkGetPhysicalDeviceFormatProperties(s_vk.phys, fmt, &fp);
++        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
++            if ((s_snapp.colour_req_idx & 1u) == 0u)
++                eff_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++        }
++    }
++    if (rp == VK_NULL_HANDLE) s_snapp.colour_req_idx++;
++    if (s_snapp.defer_on) {
++        for (u32 i = 0; i < s_snapp.nfree; i++) {
++            const u32 fh = s_snapp.freeh[i];
++            vk_eng_obj* f = vk_eng_get(fh, VK_ENG_TEXTURE);
++            if (!f || !f->snap_dest || !f->snap_pooled) continue;
++            if (!vk_snap_key_match(f, fmt, w, h, eff_usage, rp)) continue;
++            /* Independent full-key verification: if a key field is dropped
++             * from the match above this fires instead of reusing a wrong
++             * image (bad_key must stay 0). */
++            if (!vk_snap_key_full_equal(f, fmt, w, h, eff_usage, rp)) {
++                s_snapp.stat_bad_key++;
++                continue;
++            }
++            /* Fence check again, independently of the reap loop: a free-list
++             * entry must have completed its retire submission AND the batch
++             * that recorded its last snapshot copy (a mutation that reuses
++             * an image before its fence completed trips this). */
++            if (f->snap_serial > s_snapp.done_serial ||
++                f->snap_inflight_epoch > s_snapp.done_serial) {
++                s_snapp.stat_bad_reuse++;
++                continue;
++            }
++            s_snapp.freeh[i] = s_snapp.freeh[--s_snapp.nfree];
++            {
++                const VkDeviceSize b = vk_snap_obj_bytes(f);
++                s_snapp.pool_bytes = s_snapp.pool_bytes >= b ? s_snapp.pool_bytes - b : 0;
++            }
++            f->snap_ready = 0;
++            f->snap_pooled = 0;
++            f->snap_kind = rp ? 1 : 0;
++            f->bpp = bpp;
++            if (out_fb) *out_fb = f->snap_fb;
++            s_snapp.stat_recycled++;
++            if (vk_stats_on()) s_win.sn_recycled++;
++            return fh;
++        }
++    }
+     const u32 hd = vk_eng_alloc();
+     if (!hd) return 0;
+     vk_eng_obj* o = &s_eobj[hd];
+-    if (vk_create_image(&o->im, fmt, w, h, usage, VK_IMAGE_ASPECT_COLOR_BIT)) {
++    if (vk_create_image(&o->im, fmt, w, h, eff_usage, VK_IMAGE_ASPECT_COLOR_BIT)) {
+         vk_destroy_image(&o->im); memset(o, 0, sizeof *o); return 0;
+     }
+     o->kind = VK_ENG_TEXTURE; o->fmt = fmt; o->bpp = bpp; o->w = w; o->h = h;
+@@ -4398,6 +5000,16 @@ static u32 vk_snap_new_dest(VkFormat fmt, u32 bpp, u32 w, u32 h,
+         }
+         if (out_fb) *out_fb = o->snap_fb;
+     }
++    o->snap_dest = 1;
++    o->snap_kind = rp ? 1 : 0;
++    o->snap_usage = eff_usage;
++    o->snap_rp = rp;
++    o->snap_serial = 0;
++    o->snap_inflight_epoch = 0;
++    o->snap_bytes = (VkDeviceSize)w * (VkDeviceSize)h * (VkDeviceSize)bpp;
++    s_snapp.stat_new++;
++    s_snapp.stat_live++;
++    if (vk_stats_on()) s_win.sn_new++;
+     return hd;
+ }
+ 
+@@ -6240,6 +6852,8 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
+     }
+     memset(&s_vk, 0, sizeof s_vk);
+     s_snap.verify_env = -1;
++    memset(&s_snapp, 0, sizeof s_snapp);
++    s_snapp.defer_env = -1;
+     (void)rsx_shader_cache_init();
+     rsx_shader_cache_set_compile_tool_hash(rsx_hlsl_to_spirv_tool_hash());
+     if (vk_init_all(width, height, title)) {
+diff --git a/libs/video/tests/test_vk_snap_stream.c b/libs/video/tests/test_vk_snap_stream.c
+new file mode 100644
+index 0000000..cf22013
+--- /dev/null
++++ b/libs/video/tests/test_vk_snap_stream.c
+@@ -0,0 +1,1202 @@
++/*
++ * ps3recomp - Vulkan snapshot release/recycle equivalence test (lavapipe/ctest)
++ *
++ * ps3recomp-lbp-snaprelease (patch 46) regression test. Renders a synthetic
++ * colour-feedback stream through the real cellGcm FIFO -> register-file draw
++ * engine -> Vulkan backend with >= 100 own-target-sampling draws (each takes a
++ * colour snapshot and releases the previous one), RT A/B/A switching, a
++ * mid-stream target resize (128 -> 64), periodic guest readbacks and a final
++ * display composite. Runs the stream in fresh child processes for the four
++ * PS3RECOMP_VK_SNAP_DEFER x PS3RECOMP_VK_BATCH_FAST combinations and requires:
++ *   - identical final display image (PPM hash), identical mid-stream readback
++ *     hashes and centre pixel across all four combinations (deferred release
++ *     and recycling must not change rendering results);
++ *   - invariants bad_open=bad_cache=bad_reuse=0 and live=0 (no leaked snapshot
++ *     image objects) on every run, pool=retire=0 at shutdown;
++ *   - DEFER=1 cuts submit+wait: the shutdown [RSX vulkan][SNAP] line's waits
++ *     is far below DEFER=0 (which waits per snapshot release) and forced_wait
++ *     (bounded back-pressure) is bounded; DEFER=1 recycles images
++ *     (recycled>0) while DEFER=0 keeps recycled=deferred=forced_wait=0;
++ *   - variants: PS3RECOMP_VK_SNAP_RETIRE=64 (no forced waits),
++ *     PS3RECOMP_VK_SNAP_RETIRE=2 (exercises forced back-pressure, hashes still
++ *     equal), PS3RECOMP_VK_SNAP_POOL=0 (no recycling, hashes equal) and
++ *     PS3RECOMP_VK_SNAP_POOL_MB=1 (byte cap; hashes equal) and
++ *     PS3RECOMP_VK_BATCH=0 (unbatched path; hashes equal).  Mixed
++ *     colour RGBA8/RGBA16F, depth R32F/RGBA8 destinations and a display
++ *     resize exercise every pool-key field (bad_key asserted 0).
++ *
++ * Needs Vulkan (lavapipe in lbp1:linux-vk) and guest shader translation; when
++ * either is absent the test prints SKIP and exits 77.
++ */
++#if defined(__linux__) && !defined(_GNU_SOURCE)
++#  define _GNU_SOURCE
++#endif
++#include "cellGcmSys.h"
++#include "rsx_commands.h"
++#include "rsx_draw_engine.h"
++#include "rsx_vulkan_backend.h"
++#include "rsx_test_programs.h"
++#include "rsx_texture_layout.h"
++#include "../../../runtime/memory/vm.h"
++
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#define STREAM_W 1280u
++#define STREAM_H 720u
++#define RT_DIM   128u
++#define RT_SMALL 64u
++
++#define VM_SIZE     (VM_HLE_INJECT_BASE + 0x10000u)
++#define IO_ADDR     0x00100000u
++#define IO_SIZE     0x00200000u
++#define CMD_SIZE    0x00010000u
++#define CTRL_ADDR   (VM_HLE_INJECT_BASE + 0x2000u)
++#define HEAP_BASE   0x00400000u
++
++#define VQ0_OFF     0x20000u
++#define VQ1_OFF     0x20200u
++#define VQD_OFF     0x20400u
++#define TVTX_OFF    0x20800u
++#define TEX0_OFF    0x22000u
++#define FP_MOV_OFF  0x30000u
++#define FP_TEX_OFF  0x31000u
++#define RT_A_OFF    0x40000u
++#define RT_B_OFF    0x50000u
++#define ZETA_OFF    0x60000u
++#define Z2_OFF      0x64000u
++#define DZETA_OFF   0x70000u
++#define RT_HDR_OFF  0x90000u
++#define RT_C_OFF    0xB0000u
++#define RT_C2_OFF   0xB8000u
++#define RT_C_DIM    96u
++#define RT_C2_DIM   48u
++#define RT_W_OFF    0x100000u
++#define RT_W_DIM    1408u
++#define HDR_FMT_0X14B 0x14Bu     /* color_format 0xB (RGBA16F), depth 24, raster */
++#define HDR_TEX_FMT   (0x9au | 0x20u)
++
++#define ARGB_TEX_FMT (0x85u | 0x20u)
++#define LINEAR_FILT ((2u << 16) | (2u << 24))
++
++/* Golden hashes recorded from the DEFER=0 FAST=0 path on lavapipe
++ * (llvmpipe); 0 disables the golden comparison. */
++#define GOLDEN_DISPLAY 0x010923d3c9874383ull
++#define GOLDEN_MID     0x7382e832ed99ca03ull
++#define GOLDEN_CENTER  0xff305070u
++
++uint8_t* vm_base = NULL;
++extern uint32_t ppu_vm_size;
++extern void cellGcm_rsx_process_fifo(void);
++
++static uint32_t g_heap = HEAP_BASE;
++static uint32_t g_fifo_len = 0;
++static unsigned g_draws = 0;
++static uint64_t g_mid = 1469598103934665603ull;
++static unsigned g_midn = 0;
++
++static void guest_w32(uint32_t addr, uint32_t v)
++{
++    uint8_t* p = vm_base + addr;
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
++    p[2] = (uint8_t)(v >>  8); p[3] = (uint8_t)v;
++}
++
++static void guest_f32(uint32_t addr, float f)
++{
++    uint32_t w;
++    memcpy(&w, &f, 4);
++    guest_w32(addr, w);
++}
++
++static uint32_t host_alloc(uint32_t size, uint32_t align)
++{
++    if (align == 0) align = 4;
++    g_heap = (g_heap + align - 1u) & ~(align - 1u);
++    uint32_t r = g_heap;
++    g_heap += size;
++    return r;
++}
++
++static void host_w32(uint32_t addr, uint32_t v) { guest_w32(addr, v); }
++
++static void emit(uint32_t method, uint32_t data)
++{
++    guest_w32(IO_ADDR + g_fifo_len, (1u << 18) | (((method >> 2) & 0x7FFu) << 2));
++    g_fifo_len += 4;
++    guest_w32(IO_ADDR + g_fifo_len, data);
++    g_fifo_len += 4;
++}
++
++static void fifo_advance(void)
++{
++    guest_w32(CTRL_ADDR + 0, g_fifo_len);
++    cellGcm_rsx_process_fifo();
++}
++
++#define VFMT(size, stride) (2u | ((u32)(size) << 4) | ((u32)(stride) << 8))
++#define VTX_MAIN(off) (0x80000000u | (u32)(off))
++
++static void put_quad(uint32_t off, uint32_t stride, float r, float g, float b, float a,
++                     float z)
++{
++    static const float xy[6][2] = {
++        { -1, -1 }, {  1, -1 }, {  1,  1 }, { -1, -1 }, {  1,  1 }, { -1,  1 }
++    };
++    for (int i = 0; i < 6; i++) {
++        uint32_t p = IO_ADDR + off + (uint32_t)i * stride;
++        guest_f32(p + 0, xy[i][0]); guest_f32(p + 4, xy[i][1]);
++        guest_f32(p + 8, z);        guest_f32(p + 12, 1.0f);
++        guest_f32(p + 16, r);       guest_f32(p + 20, g);
++        guest_f32(p + 24, b);       guest_f32(p + 28, a);
++        if (stride == 48) {
++            guest_f32(p + 32, (xy[i][0] + 1.0f) * 0.5f);
++            guest_f32(p + 36, (xy[i][1] + 1.0f) * 0.5f);
++            guest_f32(p + 40, 0.0f); guest_f32(p + 44, 0.0f);
++        }
++    }
++}
++
++static void fill_texture(uint32_t off, uint32_t argb)
++{
++    for (uint32_t i = 0; i < 4 * 4; i++) guest_w32(IO_ADDR + off + i * 4u, argb);
++}
++
++static int g_prog = -1;
++static void select_program(int kind)
++{
++    if (g_prog == kind) return;
++    g_prog = kind;
++    u8 vp[48];
++    if (kind == 1) {
++        rsx_test_vp_mov_out(vp +  0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++        rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 0);
++        rsx_test_vp_mov_out(vp + 32, 8, RSX_TEST_VP_SWZ_IDENT, 7, 1);
++        emit(NV4097_SET_TRANSFORM_PROGRAM_LOAD, 0u);
++        for (u32 k = 0; k < sizeof vp / 4u; k++)
++            emit(NV4097_SET_TRANSFORM_PROGRAM + k * 4u,
++                 (u32)vp[k * 4] | ((u32)vp[k * 4 + 1] << 8) |
++                 ((u32)vp[k * 4 + 2] << 16) | ((u32)vp[k * 4 + 3] << 24));
++        emit(NV4097_SET_TRANSFORM_PROGRAM_START, 0u);
++        emit(NV4097_SET_SHADER_PROGRAM, FP_TEX_OFF | 2u);
++    } else {
++        rsx_test_vp_mov_out(vp +  0, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
++        rsx_test_vp_mov_out(vp + 16, 3, RSX_TEST_VP_SWZ_IDENT, 1, 1);
++        emit(NV4097_SET_TRANSFORM_PROGRAM_LOAD, 0u);
++        for (u32 k = 0; k < 32u / 4u; k++)
++            emit(NV4097_SET_TRANSFORM_PROGRAM + k * 4u,
++                 (u32)vp[k * 4] | ((u32)vp[k * 4 + 1] << 8) |
++                 ((u32)vp[k * 4 + 2] << 16) | ((u32)vp[k * 4 + 3] << 24));
++        emit(NV4097_SET_TRANSFORM_PROGRAM_START, 0u);
++        emit(NV4097_SET_SHADER_PROGRAM, FP_MOV_OFF | 2u);
++    }
++    emit(NV4097_SET_SHADER_CONTROL, CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS);
++}
++
++static void emit_tex_unit_gen(uint32_t off, uint32_t w, uint32_t h, uint32_t fmt_byte,
++                              uint32_t filt, uint32_t bpp, uint32_t loc_bits)
++{
++    emit(NV4097_SET_TEXTURE_OFFSET     + 0, off);
++    emit(NV4097_SET_TEXTURE_FORMAT     + 0, (loc_bits & 3u) | (2u << 4) |
++                                            (fmt_byte << 8) | (1u << 16));
++    emit(NV4097_SET_TEXTURE_CONTROL0   + 0, 0x80000000u);
++    emit(NV4097_SET_TEXTURE_CONTROL1   + 0, 0xAAE4u);
++    emit(NV4097_SET_TEXTURE_CONTROL3   + 0, w * bpp);
++    emit(NV4097_SET_TEXTURE_FILTER     + 0, filt);
++    emit(NV4097_SET_TEXTURE_IMAGE_RECT + 0, (w << 16) | h);
++}
++
++static void emit_tex_unit_f(uint32_t off, uint32_t w, uint32_t h, uint32_t fmt_byte,
++                            uint32_t filt)
++{
++    emit_tex_unit_gen(off, w, h, fmt_byte, filt, 4u, 2u);
++}
++
++static void emit_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
++{
++    emit(NV4097_SET_SCISSOR_HORIZONTAL, x | (w << 16));
++    emit(NV4097_SET_SCISSOR_VERTICAL,   y | (h << 16));
++}
++
++static void emit_blend(int on)
++{
++    if (!on) { emit(NV4097_SET_BLEND_ENABLE, 0u); return; }
++    emit(NV4097_SET_BLEND_ENABLE, 1u);
++    emit(NV4097_SET_BLEND_FUNC_SFACTOR, 0x0302u | (0x0302u << 16));
++    emit(NV4097_SET_BLEND_FUNC_DFACTOR, 0x0303u | (0x0303u << 16));
++    emit(NV4097_SET_BLEND_EQUATION,     0x8006u | (0x8006u << 16));
++}
++
++static void emit_depth(int on)
++{
++    emit(NV4097_SET_DEPTH_TEST_ENABLE, on ? 1u : 0u);
++    if (on) {
++        emit(NV4097_SET_DEPTH_FUNC, 0x0201u);
++        emit(NV4097_SET_DEPTH_MASK, 1u);
++    } else {
++        emit(NV4097_SET_DEPTH_MASK, 0u);
++    }
++}
++
++static void emit_attrs(uint32_t vtx_off, uint32_t stride, int textured)
++{
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 0 * 4, VTX_MAIN(vtx_off + 0));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 0 * 4, VFMT(4, stride));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 3 * 4, VTX_MAIN(vtx_off + 16));
++    emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 3 * 4, VFMT(4, stride));
++    if (textured) {
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8 * 4, VTX_MAIN(vtx_off + 32));
++        emit(NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 8 * 4, VFMT(4, stride));
++    }
++}
++
++static void emit_draw(uint32_t first, uint32_t count)
++{
++    emit(NV4097_SET_BEGIN_END, 5u);
++    emit(NV4097_DRAW_ARRAYS, first | ((count - 1u) << 24));
++    emit(NV4097_SET_BEGIN_END, 0u);
++    g_draws++;
++}
++
++static void emit_target_ex(u32 sel, u32 a_off, u32 b_off, u32 wa, u32 wb,
++                           u32 dma_a, u32 dma_b, u32 w, u32 h, u32 sfmt,
++                           u32 bpp_a, u32 bpp_b)
++{
++    emit(NV4097_SET_CONTEXT_DMA_COLOR_A,   dma_a);
++    emit(NV4097_SET_SURFACE_COLOR_AOFFSET, a_off);
++    emit(NV4097_SET_SURFACE_PITCH_A,       wa * bpp_a);
++    emit(NV4097_SET_CONTEXT_DMA_COLOR_B,   dma_b);
++    emit(NV4097_SET_SURFACE_COLOR_BOFFSET, b_off);
++    emit(NV4097_SET_SURFACE_PITCH_B,       wb * bpp_b);
++    emit(NV4097_SET_SURFACE_COLOR_TARGET,  sel);
++    emit(NV4097_SET_SURFACE_CLIP_HORIZONTAL, w << 16);
++    emit(NV4097_SET_SURFACE_CLIP_VERTICAL,   h << 16);
++    emit(NV4097_SET_SURFACE_FORMAT, sfmt);
++}
++
++static void emit_target(u32 sel, u32 a_off, u32 b_off, u32 wa, u32 wb, u32 dma_a, u32 dma_b,
++                        u32 w, u32 h)
++{
++    emit_target_ex(sel, a_off, b_off, wa, wb, dma_a, dma_b, w, h, 0x148u, 4u, 4u);
++}
++
++static void emit_clear_color(uint32_t argb)
++{
++    emit(NV4097_SET_COLOR_CLEAR_VALUE, argb);
++    emit(NV4097_CLEAR_SURFACE, 0xF0u);
++}
++
++static void emit_clear_depth(void)
++{
++    emit(NV4097_SET_ZSTENCIL_CLEAR_VALUE, 0xFFFFFF00u);
++    emit(NV4097_CLEAR_SURFACE, 0x3u);
++}
++
++static void emit_zeta(u32 off)
++{
++    emit(NV4097_SET_CONTEXT_DMA_ZETA, CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
++    emit(NV4097_SET_SURFACE_ZETA_OFFSET, off);
++}
++
++/* An own-target-sampling draw: target at `off`, texture unit 0 names the same
++ * offset/size, so sink_bind_textures calls color_snapshot on every draw and
++ * releases the previous copy. Blending/scissor make each snapshot's content
++ * differ (a stale or wrongly-recycled snapshot changes the final image). */
++static void feedback_draw_ex(unsigned i, uint32_t off, uint32_t w, uint32_t h,
++                             uint32_t fmt_byte, uint32_t bpp)
++{
++    const uint32_t sw = w / 2u + (i % 5u) * (w / 16u);
++    const uint32_t sh = h / 2u + (i % 3u) * (h / 16u);
++    const uint32_t sx = (i % 4u) * (w / 8u);
++    const uint32_t sy = (i % 3u) * (h / 8u);
++    emit_scissor(sx, sy, sx + sw <= w ? sw : w - sx, sy + sh <= h ? sh : h - sy);
++    emit_blend((i % 3u) != 0u);
++    emit_depth(0);
++    select_program(1);
++    emit_tex_unit_gen(off, w, h, fmt_byte, (i & 1u) ? LINEAR_FILT : 0u, bpp, 2u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_draw(0, 6);
++}
++
++static void feedback_draw(unsigned i, uint32_t off, uint32_t w, uint32_t h)
++{
++    feedback_draw_ex(i, off, w, h, ARGB_TEX_FMT, 4u);
++}
++
++static void plain_draw(unsigned i, uint32_t w, uint32_t h)
++{
++    emit_scissor(0, 0, w, h);
++    emit_blend((i & 1u) != 0u);
++    emit_depth(0);
++    select_program(0);
++    emit_attrs((i & 1u) ? VQ1_OFF : VQ0_OFF, 32u, 0);
++    emit_draw(0, 6);
++}
++
++static void fold_mid(uint32_t off, uint32_t w, uint32_t h)
++{
++    rsx_draw_engine_guest_read(CELL_GCM_LOCATION_MAIN, off, w * 4u, w, h);
++    const uint8_t* p = vm_base + IO_ADDR + off;
++    for (u32 i = 3072u; i < w * h * 4u; i++) {
++        g_mid ^= p[i];
++        g_mid *= 1099511628211ull;
++    }
++    g_midn++;
++}
++
++static int run_stream(const char* ppm_path)
++{
++    vm_base = (uint8_t*)calloc(1, VM_SIZE);
++    if (!vm_base) { fprintf(stderr, "snap: VM alloc failed\n"); return 1; }
++    ppu_vm_size = VM_SIZE;
++
++    setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 0);
++    setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 0);
++    setenv("PS3RECOMP_VK_PRESENT_READBACK", "1", 0);
++    setenv("PS3RECOMP_VK_WINDOW", "0", 0);
++    setenv("PS3RECOMP_VK_SHADER_CACHE", "0", 0);
++    if (ppm_path && *ppm_path) setenv("PS3RECOMP_VK_DUMP", ppm_path, 1);
++
++    if (!rsx_vulkan_backend_guest_programs()) {
++        printf("SKIP: guest shaders unavailable (glslang not built)\n");
++        free(vm_base);
++        return 77;
++    }
++    if (rsx_vulkan_backend_init(STREAM_W, STREAM_H, "vk_snap_stream") != 0) {
++        printf("SKIP: Vulkan backend init failed (no Vulkan device?)\n");
++        free(vm_base);
++        return 77;
++    }
++
++    u32 ctx_out = host_alloc(4, 4);
++    cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
++    cellGcmSetDisplayBuffer(0, 0, STREAM_W * 4u, STREAM_W, STREAM_H);
++    guest_w32(CTRL_ADDR + 4, 0);
++
++    put_quad(VQ0_OFF, 32, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f);
++    put_quad(VQ1_OFF, 32, 0.0f, 1.0f, 0.0f, 0.5f, 0.5f);
++    put_quad(VQD_OFF, 32, 1.0f, 1.0f, 0.0f, 1.0f, 0.25f);
++    {
++        uint32_t p = IO_ADDR + VQD_OFF + 3u * 32u;
++        for (int i = 0; i < 3; i++) {
++            guest_f32(p + i * 32 + 8, 0.75f);
++            guest_f32(p + i * 32 + 16, 0.0f);
++            guest_f32(p + i * 32 + 20, 1.0f);
++        }
++    }
++    put_quad(TVTX_OFF, 48, 0.0f, 1.0f, 0.0f, 1.0f, 0.5f);
++    fill_texture(TEX0_OFF, 0xFFC02010u);
++    fill_texture(TEX0_OFF + 0x100u, 0xFF10C020u);
++    fill_texture(TEX0_OFF + 0x200u, 0xFF1020C0u);
++    rsx_test_fp_mov_r0_col0(vm_base + IO_ADDR + FP_MOV_OFF, RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_tex_r0_tc0(vm_base + IO_ADDR + FP_TEX_OFF, 0);
++
++    /* --- phase 1: 44 own-target draws into RT A ------------------------- */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_A_OFF, RT_B_OFF, RT_DIM, RT_DIM,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_DIM, RT_DIM);
++    emit_zeta(ZETA_OFF);
++    emit_clear_color(0xFF204060u);
++    emit_clear_depth();
++    emit_scissor(0, 0, RT_DIM, RT_DIM);
++    emit_blend(0);
++    emit_depth(0);
++    g_prog = -1;
++    for (unsigned i = 0; i < 44; i++) {
++        if (i == 10u || i == 30u) {
++            /* A colour-mask-0 own-target draw still snapshots without writing
++             * the target; output must stay identical in every mode. */
++            emit(NV4097_SET_COLOR_MASK, 0u);
++            feedback_draw(i + 50u, RT_A_OFF, RT_DIM, RT_DIM);
++            emit(NV4097_SET_COLOR_MASK, 0x01010101u);
++        }
++        feedback_draw(i, RT_A_OFF, RT_DIM, RT_DIM);
++        if (i == 21u) plain_draw(i, RT_DIM, RT_DIM);
++        if ((i % 13u) == 12u) fifo_advance();
++    }
++    fifo_advance();
++    fold_mid(RT_A_OFF, RT_DIM, RT_DIM);
++
++    /* --- phase 2: RT B (20 own-target) then RT A (20 own-target) --------- */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_B_OFF, RT_A_OFF, RT_DIM, RT_DIM,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_DIM, RT_DIM);
++    emit_zeta(ZETA_OFF);
++    emit_clear_color(0xFF305070u);
++    emit_clear_depth();
++    emit_scissor(0, 0, RT_DIM, RT_DIM);
++    for (unsigned i = 0; i < 20; i++) {
++        feedback_draw(i + 5u, RT_B_OFF, RT_DIM, RT_DIM);
++        if ((i % 13u) == 12u) fifo_advance();
++    }
++    fifo_advance();
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_A_OFF, RT_B_OFF, RT_DIM, RT_DIM,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_DIM, RT_DIM);
++    emit_zeta(ZETA_OFF);
++    emit_clear_color(0xFF405080u);
++    emit_clear_depth();
++    emit_scissor(0, 0, RT_DIM, RT_DIM);
++    for (unsigned i = 0; i < 20; i++) {
++        feedback_draw(i + 9u, RT_A_OFF, RT_DIM, RT_DIM);
++        if ((i % 13u) == 12u) fifo_advance();
++    }
++    fifo_advance();
++    fold_mid(RT_A_OFF, RT_DIM, RT_DIM);
++    fold_mid(RT_B_OFF, RT_DIM, RT_DIM);
++
++    /* --- phase 3: resize RT A 128 -> 64 and 20 own-target draws ---------- */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_A_OFF, RT_B_OFF, RT_SMALL, RT_SMALL,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_SMALL, RT_SMALL);
++    emit_zeta(ZETA_OFF);
++    emit_clear_color(0xFF506070u);
++    emit_clear_depth();
++    emit_scissor(0, 0, RT_SMALL, RT_SMALL);
++    for (unsigned i = 0; i < 20; i++) {
++        feedback_draw(i + 13u, RT_A_OFF, RT_SMALL, RT_SMALL);
++        if ((i % 13u) == 12u) fifo_advance();
++    }
++    fifo_advance();
++    fold_mid(RT_A_OFF, RT_SMALL, RT_SMALL);
++
++    /* --- phase 4: cross-sample B while writing A, then display composite - */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_A_OFF, RT_B_OFF, RT_SMALL, RT_SMALL,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_SMALL, RT_SMALL);
++    emit_zeta(ZETA_OFF);
++    emit_scissor(0, 0, RT_SMALL, RT_SMALL);
++    for (unsigned i = 0; i < 4; i++) {
++        emit_blend((i & 1u) != 0u);
++        emit_depth(0);
++        select_program(1);
++        emit_tex_unit_f(RT_B_OFF, RT_DIM, RT_DIM, ARGB_TEX_FMT, 0u);
++        emit_attrs(TVTX_OFF, 48u, 1);
++        emit_draw(0, 6);
++    }
++    fifo_advance();
++
++    /* --- phase 5: RGBA16F (HDR) colour target feedback snapshots --------- */
++    emit_target_ex(CELL_GCM_SURFACE_TARGET_0, RT_HDR_OFF, RT_HDR_OFF,
++                   RT_DIM, RT_DIM, CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                   CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_DIM, RT_DIM,
++                   HDR_FMT_0X14B, 8u, 8u);
++    emit_zeta(DZETA_OFF);
++    emit_clear_color(0xFF203040u);
++    emit_scissor(0, 0, RT_DIM, RT_DIM);
++    emit_blend(0);
++    emit_depth(0);
++    for (unsigned i = 0; i < 6; i++) {
++        feedback_draw_ex(i + 3u, RT_HDR_OFF, RT_DIM, RT_DIM, HDR_TEX_FMT, 8u);
++        if (i == 2u) fifo_advance();
++    }
++    fifo_advance();
++    /* composite HDR into RT A (64x64) so the final display depends on it */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_A_OFF, RT_B_OFF, RT_SMALL, RT_SMALL,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_SMALL, RT_SMALL);
++    emit_zeta(DZETA_OFF);
++    emit_scissor(0, 0, RT_SMALL, RT_SMALL);
++    emit_blend(0);
++    emit_depth(0);
++    select_program(1);
++    emit_tex_unit_gen(RT_HDR_OFF, RT_DIM, RT_DIM, HDR_TEX_FMT, 0u, 8u, 2u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_draw(0, 6);
++    fifo_advance();
++    fold_mid(RT_A_OFF, RT_SMALL, RT_SMALL);
++
++    /* --- phase 6: depth snapshot destinations (R32F and RGBA8) ---------- */
++    /* A depth-writing draw makes ZETA writable-sampled (had_write, zfmt 2). */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_A_OFF, RT_B_OFF, RT_SMALL, RT_SMALL,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_SMALL, RT_SMALL);
++    emit_zeta(ZETA_OFF);
++    emit_scissor(0, 0, RT_SMALL, RT_SMALL);
++    emit_blend(0);
++    emit_depth(1);
++    select_program(0);
++    emit_attrs(VQD_OFF, 32u, 0);
++    emit_draw(0, 3);
++    emit_depth(0);
++    /* switch zeta so ZETA is not the current depth; sample it as DEPTH24_D8
++     * (R32F resolve destination) and as A8R8G8B8 (RGBA8 resolve destination) */
++    emit_zeta(DZETA_OFF);
++    emit_scissor(0, 0, RT_SMALL, RT_SMALL);
++    emit_blend(0);
++    emit_depth(0);
++    select_program(1);
++    emit_tex_unit_f(ZETA_OFF, RT_DIM, RT_DIM, 0x90u | 0x20u, 0u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_draw(0, 6);
++    emit_tex_unit_gen(ZETA_OFF, STREAM_W, STREAM_H, ARGB_TEX_FMT, 0u, 4u, 2u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_draw(0, 6);
++    fifo_advance();
++    fold_mid(RT_A_OFF, RT_SMALL, RT_SMALL);
++
++    /* --- phase 6b: depth-target recreate with outstanding depth snapshot
++     * destinations: ZETA grows 1280 -> 1408, so eng_zdepth_get releases the
++     * old z->snapshot / z->argb_snap (deferred release -> retire list) and the
++     * old depth target (whose release must not recursively destroy those
++     * snap_pooled handles). Later waits/reaps and new snapshots reuse the
++     * handle; a stale retire-list entry must never hit a reallocated live
++     * destination. ------------------------------------------------------- */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_W_OFF, RT_W_OFF, RT_W_DIM, RT_W_DIM,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_W_DIM, RT_W_DIM);
++    emit_zeta(ZETA_OFF);
++    emit_clear_color(0xFF607080u);
++    emit_scissor(0, 0, RT_W_DIM, RT_W_DIM);
++    emit_blend(0);
++    emit_depth(1);
++    select_program(0);
++    emit_attrs(VQD_OFF, 32u, 0);
++    emit_draw(0, 3);
++    emit_depth(0);
++    fifo_advance();
++    fold_mid(RT_A_OFF, RT_SMALL, RT_SMALL);
++
++    /* --- phase 7: pool key coverage (usage / format classes) ------------ */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_C_OFF, RT_C_OFF, RT_C_DIM, RT_C_DIM,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_C_DIM, RT_C_DIM);
++    emit_zeta(DZETA_OFF);
++    emit_clear_color(0xFF305070u);
++    emit_scissor(0, 0, RT_C_DIM, RT_C_DIM);
++    emit_blend(0);
++    emit_depth(0);
++    /* C0: snapshot on RT_C, then wait/reap so C0 sits in the free list */
++    feedback_draw(1u, RT_C_OFF, RT_C_DIM, RT_C_DIM);
++    fifo_advance();
++    fold_mid(RT_C_OFF, RT_C_DIM, RT_C_DIM);
++    /* C1: opposite usage parity (seam) created, then wait/reap: pool holds
++     * two same-fmt/size/rp classes that differ only in usage */
++    feedback_draw(2u, RT_C_OFF, RT_C_DIM, RT_C_DIM);
++    fifo_advance();
++    fold_mid(RT_C_OFF, RT_C_DIM, RT_C_DIM);
++    /* dummy colour snapshot request (other target: advances usage parity) */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_B_OFF, RT_A_OFF, RT_DIM, RT_DIM,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_DIM, RT_DIM);
++    emit_zeta(DZETA_OFF);
++    emit_scissor(0, 0, RT_DIM, RT_DIM);
++    select_program(1);
++    emit_tex_unit_f(RT_B_OFF, RT_DIM, RT_DIM, ARGB_TEX_FMT, 0u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_blend(0);
++    emit_depth(0);
++    emit_draw(0, 6);
++    /* C2 on RT_C: usage parity differs from the first free-list entry C0;
++     * dropping the usage check reuses C0 (bad_key). */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_C_OFF, RT_C_OFF, RT_C_DIM, RT_C_DIM,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_C_DIM, RT_C_DIM);
++    emit_zeta(DZETA_OFF);
++    emit_scissor(0, 0, RT_C_DIM, RT_C_DIM);
++    select_program(1);
++    emit_tex_unit_f(RT_C_OFF, RT_C_DIM, RT_C_DIM, ARGB_TEX_FMT, 0u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_blend(1);
++    emit_depth(0);
++    emit_draw(0, 6);
++    fifo_advance();
++    fold_mid(RT_C_OFF, RT_C_DIM, RT_C_DIM);
++    /* format class: HDR (RGBA16F) request while an RGBA8 entry with the same
++     * extent/usage/rp sits in the pool; dropping the fmt check reuses it */
++    emit_target_ex(CELL_GCM_SURFACE_TARGET_0, RT_HDR_OFF, RT_HDR_OFF,
++                   RT_C_DIM, RT_C_DIM, CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                   CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_C_DIM, RT_C_DIM,
++                   HDR_FMT_0X14B, 8u, 8u);
++    emit_zeta(DZETA_OFF);
++    emit_clear_color(0xFF405060u);
++    emit_scissor(0, 0, RT_C_DIM, RT_C_DIM);
++    feedback_draw_ex(7u, RT_HDR_OFF, RT_C_DIM, RT_C_DIM, HDR_TEX_FMT, 8u);
++    fifo_advance();
++
++    /* --- phase 8: full-res display feedback (rp/fb class) --------------- */
++    emit_target_ex(CELL_GCM_SURFACE_TARGET_0, 0u, 0u, STREAM_W, STREAM_W,
++                   CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER,
++                   CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER, STREAM_W, STREAM_H,
++                   0x148u, 4u, 4u);
++    emit_zeta(DZETA_OFF);
++    emit_clear_color(0xFF102030u);
++    emit_scissor(0, 0, STREAM_W, STREAM_H);
++    emit_blend(0);
++    emit_depth(0);
++    select_program(1);
++    /* LOCATION_LOCAL (display framebuffer) offset 0, self-sampling 1280x720 */
++    emit_tex_unit_gen(0u, STREAM_W, STREAM_H, ARGB_TEX_FMT, 0u, 4u, 0u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    for (int di = 0; di < 3; di++) {
++        emit_draw(0, 6);
++        fifo_advance();
++        fold_mid(RT_A_OFF, RT_SMALL, RT_SMALL);
++    }
++    /* fresh RGBA8 depth-argb destination at 1280x720 (Z2 never snapshotted):
++     * a colour 1280x720 pool entry matches fmt/extent/usage; dropping the
++     * rp/fb check reuses it (bad_key) */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_A_OFF, RT_B_OFF, RT_SMALL, RT_SMALL,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_SMALL, RT_SMALL);
++    emit_zeta(Z2_OFF);
++    emit_scissor(0, 0, RT_SMALL, RT_SMALL);
++    emit_blend(0);
++    emit_depth(1);
++    select_program(0);
++    emit_attrs(VQD_OFF, 32u, 0);
++    emit_draw(0, 3);
++    emit_depth(0);
++    emit_zeta(DZETA_OFF);
++    select_program(1);
++    emit_tex_unit_gen(Z2_OFF, STREAM_W, STREAM_H, ARGB_TEX_FMT, 0u, 4u, 2u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_draw(0, 6);
++    fifo_advance();
++    fold_mid(RT_A_OFF, RT_SMALL, RT_SMALL);
++
++    /* --- phase 9: resize RT_C 96 -> 48 (stale pool eviction) ------------ */
++    emit_target(CELL_GCM_SURFACE_TARGET_0, RT_C_OFF, RT_C_OFF, RT_C2_DIM, RT_C2_DIM,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER, RT_C2_DIM, RT_C2_DIM);
++    emit_zeta(DZETA_OFF);
++    emit_clear_color(0xFF506070u);
++    emit_scissor(0, 0, RT_C2_DIM, RT_C2_DIM);
++    emit_blend(0);
++    emit_depth(0);
++    feedback_draw(5u, RT_C_OFF, RT_C2_DIM, RT_C2_DIM);
++    fifo_advance();
++    fold_mid(RT_C_OFF, RT_C2_DIM, RT_C2_DIM);
++
++    emit_target(CELL_GCM_SURFACE_TARGET_0, 0u, 0u, STREAM_W, STREAM_W,
++                CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER,
++                CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER, STREAM_W, STREAM_H);
++    emit_zeta(DZETA_OFF);
++    emit_clear_color(0xFF0A0B0Cu);
++    emit_clear_depth();
++    emit_scissor(0, 0, STREAM_W, STREAM_H);
++    emit_blend(0);
++    emit_depth(0);
++    plain_draw(0, STREAM_W, STREAM_H);
++    select_program(1);
++    emit_tex_unit_f(RT_A_OFF, RT_SMALL, RT_SMALL, ARGB_TEX_FMT, 0u);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_draw(0, 6);
++    emit_tex_unit_f(RT_B_OFF, RT_DIM, RT_DIM, ARGB_TEX_FMT, LINEAR_FILT);
++    emit_attrs(TVTX_OFF, 48u, 1);
++    emit_draw(0, 6);
++    fifo_advance();
++    if (g_fifo_len > 0x1E000u) {
++        fprintf(stderr, "snap: FIFO too long (%u)\n", g_fifo_len);
++        rsx_vulkan_backend_shutdown(); free(vm_base); return 1;
++    }
++
++    rsx_draw_engine_present_buffer(0);
++
++    uint64_t display_hash = 0;
++    if (ppm_path && *ppm_path) {
++        FILE* f = fopen(ppm_path, "rb");
++        if (f) {
++            char hdr[64];
++            if (fgets(hdr, sizeof hdr, f) && hdr[0] == 'P' &&
++                fgets(hdr, sizeof hdr, f) && fgets(hdr, sizeof hdr, f)) {
++                uint64_t h = 1469598103934665603ull;
++                int c;
++                while ((c = fgetc(f)) != EOF) { h ^= (uint8_t)c; h *= 1099511628211ull; }
++                display_hash = h;
++            }
++            fclose(f);
++        }
++    }
++    printf("STREAM draws=%u display=%016llx center=%08x\n", g_draws,
++           (unsigned long long)display_hash, rsx_vulkan_backend_readback_center());
++    printf("MIDHASH %016llx\n", (unsigned long long)g_mid);
++
++    rsx_vulkan_backend_shutdown();
++    free(vm_base);
++    return 0;
++}
++
++/* ---- driver: run DEFER x FAST combos in fresh children, compare --------- */
++
++typedef struct {
++    unsigned draws;
++    uint64_t display, mid;
++    uint32_t center;
++    int have_stream, have_mid, have_snap, have_batch;
++    int llvmpipe;
++    /* [SNAP] shutdown totals */
++    int new, recycled, deferred, forced_wait, destroyed, evicted, live, pool, retire;
++    int bad_reuse, bad_key, bad_double, waits, defer, poolmax, retiremax;
++    double poolmb, peakmb, poolmbcap;
++    /* [BATCH] invariants */
++    int bad_open, bad_cache, fl_destroy, bat_draws;
++} snap_result;
++
++static int parse_uint(const char* text, const char* key, int* out)
++{
++    const char* p = strstr(text, key);
++    if (!p) return 0;
++    p += strlen(key);
++    *out = atoi(p);
++    return 1;
++}
++
++static int parse_dbl(const char* text, const char* key, double* out)
++{
++    const char* p = strstr(text, key);
++    if (!p) return 0;
++    p += strlen(key);
++    *out = atof(p);
++    return 1;
++}
++
++static char* read_file_all(const char* path)
++{
++    FILE* f = fopen(path, "rb");
++    if (!f) return NULL;
++    fseek(f, 0, SEEK_END);
++    long n = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    if (n < 0) { fclose(f); return NULL; }
++    char* b = (char*)malloc((size_t)n + 1);
++    if (!b) { fclose(f); return NULL; }
++    size_t r = fread(b, 1, (size_t)n, f);
++    b[r] = 0;
++    fclose(f);
++    return b;
++}
++
++typedef struct {
++    const char* defer;
++    const char* fast;
++    const char* batch;
++    const char* e1n, *e1v;
++    const char* e2n, *e2v;
++    const char* e3n, *e3v;
++} run_cfg;
++
++static int run_child(const char* self, const char* tag, const run_cfg* c, snap_result* res)
++{
++    char out_path[256], err_path[256], ppm_path[256];
++    snprintf(out_path, sizeof out_path, "/tmp/vk_snap_stream_%ld_%s.out", (long)getpid(), tag);
++    snprintf(err_path, sizeof err_path, "/tmp/vk_snap_stream_%ld_%s.err", (long)getpid(), tag);
++    snprintf(ppm_path, sizeof ppm_path, "/tmp/vk_snap_stream_%ld_%s.ppm", (long)getpid(), tag);
++    unlink(out_path); unlink(err_path); unlink(ppm_path);
++    pid_t pid = fork();
++    if (pid < 0) return -1;
++    if (pid == 0) {
++        int fo = open(out_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
++        int fe = open(err_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
++        if (fo < 0 || fe < 0) _exit(2);
++        dup2(fo, STDOUT_FILENO);
++        dup2(fe, STDERR_FILENO);
++        close(fo); close(fe);
++        setenv("PS3RECOMP_VK_BATCH_FAST", c->fast, 1);
++        setenv("PS3RECOMP_VK_BATCH", c->batch ? c->batch : "1", 1);
++        setenv("PS3RECOMP_VK_SNAP_DEFER", c->defer, 1);
++        setenv("PS3RECOMP_VK_SHADER_CACHE", "0", 1);
++        setenv("PS3RECOMP_VK_STATS", "1", 1);
++        /* Test-only seam: alternates an extra COLOR_ATTACHMENT usage bit on
++         * colour-copy snapshot destinations so the pool holds two usage
++         * classes with otherwise identical keys (usage key-drop coverage). */
++        setenv("PS3RECOMP_VK_SNAP_TEST_USAGE_ALT", "1", 1);
++        unsetenv("PS3_VK_DRAW_PHASES");
++        unsetenv("PS3RECOMP_VK_SNAP_POOL");
++        unsetenv("PS3RECOMP_VK_SNAP_RETIRE");
++        unsetenv("PS3RECOMP_VK_SNAP_POOL_MB");
++        unsetenv("PS3RECOMP_VK_BATCH_RING_KB");
++        unsetenv("PS3RECOMP_VK_BATCH_MAX_DRAWS");
++        unsetenv("PS3RECOMP_VK_BATCH_POOL_SETS");
++        unsetenv("PS3RECOMP_VK_BATCH_CACHE_SETS");
++        if (c->e1n && c->e1v) setenv(c->e1n, c->e1v, 1);
++        if (c->e2n && c->e2v) setenv(c->e2n, c->e2v, 1);
++        if (c->e3n && c->e3v) setenv(c->e3n, c->e3v, 1);
++        char* const av[] = { (char*)self, "--run", (char*)ppm_path, NULL };
++        execv(self, av);
++        _exit(127);
++    }
++    int st = 0;
++    waitpid(pid, &st, 0);
++    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) return 77;
++    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
++        char* e = read_file_all(err_path);
++        fprintf(stderr, "snap(%s): child failed (status %d)\n%s\n", tag, st, e ? e : "");
++        free(e);
++        return 1;
++    }
++    char* out = read_file_all(out_path);
++    char* err = read_file_all(err_path);
++    memset(res, 0, sizeof *res);
++    if (out) {
++        const char* p = strstr(out, "STREAM ");
++        if (p) {
++            res->have_stream = 1;
++            const char* q;
++            q = strstr(p, "draws=");  if (q) res->draws = (unsigned)atoi(q + 6);
++            q = strstr(p, "display="); if (q) res->display = strtoull(q + 8, NULL, 16);
++            q = strstr(p, "center="); if (q) res->center = (uint32_t)strtoul(q + 7, NULL, 16);
++        }
++        const char* m = strstr(out, "MIDHASH ");
++        if (m) { res->mid = strtoull(m + 8, NULL, 16); res->have_mid = 1; }
++    }
++    if (err) {
++        res->llvmpipe = strstr(err, "llvmpipe") != NULL;
++        const char* sl = strstr(err, "[RSX vulkan][SNAP] ");
++        if (sl) {
++            res->have_snap = 1;
++            parse_uint(sl, "new=", &res->new);
++            parse_uint(sl, "recycled=", &res->recycled);
++            parse_uint(sl, "deferred=", &res->deferred);
++            parse_uint(sl, "forced_wait=", &res->forced_wait);
++            parse_uint(sl, "destroyed=", &res->destroyed);
++            parse_uint(sl, "evicted=", &res->evicted);
++            parse_uint(sl, "live=", &res->live);
++            parse_uint(sl, "pool=", &res->pool);
++            parse_uint(sl, "retire=", &res->retire);
++            parse_dbl(sl, "poolmb=", &res->poolmb);
++            parse_dbl(sl, "peakmb=", &res->peakmb);
++            parse_uint(sl, "bad_reuse=", &res->bad_reuse);
++            parse_uint(sl, "bad_key=", &res->bad_key);
++            parse_uint(sl, "bad_double=", &res->bad_double);
++            parse_dbl(sl, "poolmbcap=", &res->poolmbcap);
++            parse_uint(sl, "waits=", &res->waits);
++            parse_uint(sl, "defer=", &res->defer);
++            parse_uint(sl, "poolmax=", &res->poolmax);
++            parse_uint(sl, "retiremax=", &res->retiremax);
++        }
++        const char* bl = strstr(err, "[RSX vulkan][BATCH] ");
++        if (bl) {
++            res->have_batch = 1;
++            parse_uint(bl, "bad_open=", &res->bad_open);
++            parse_uint(bl, "bad_cache=", &res->bad_cache);
++            parse_uint(bl, "draws=", &res->bat_draws);
++            {
++                const char* fl = strstr(bl, "fl=");
++                int vals[10] = {0};
++                if (fl && sscanf(fl + 3, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
++                                 &vals[0], &vals[1], &vals[2], &vals[3], &vals[4],
++                                 &vals[5], &vals[6], &vals[7], &vals[8], &vals[9]) == 10)
++                    res->fl_destroy = vals[5];   /* VK_FL_DESTROY */
++            }
++        }
++    }
++    free(out); free(err);
++    unlink(out_path); unlink(err_path); unlink(ppm_path);
++    return 0;
++}
++
++static int check_common(const char* what, const snap_result* r, int require_batch)
++{
++    int bad = 0;
++    if (!r->have_stream || !r->have_mid || !r->have_snap ||
++        (require_batch && !r->have_batch)) {
++        printf("FAIL %s: missing result/counters (stream=%d mid=%d snap=%d batch=%d)\n",
++               what, r->have_stream, r->have_mid, r->have_snap, r->have_batch);
++        return 1;
++    }
++    if (r->bad_open != 0) {
++        printf("FAIL %s: bad_open=%d (missed pass close before snapshot copy?)\n",
++               what, r->bad_open);
++        bad++;
++    }
++    if (r->bad_cache != 0) {
++        printf("FAIL %s: bad_cache=%d (descriptor cache key mismatch)\n", what, r->bad_cache);
++        bad++;
++    }
++    if (r->bad_reuse != 0) {
++        printf("FAIL %s: bad_reuse=%d (recycled image before its fence completed)\n",
++               what, r->bad_reuse);
++        bad++;
++    }
++    if (r->bad_key != 0) {
++        printf("FAIL %s: bad_key=%d (pool key field dropped from the match?)\n",
++               what, r->bad_key);
++        bad++;
++    }
++    if (r->bad_double != 0) {
++        printf("FAIL %s: bad_double=%d (snapshot handle retired/released twice)\n",
++               what, r->bad_double);
++        bad++;
++    }
++    if (r->poolmb > 0.01) {
++        printf("FAIL %s: %g MB held by snapshot pool/retire after shutdown\n",
++               what, r->poolmb);
++        bad++;
++    }
++    if (r->defer == 1) {
++        if (r->peakmb <= 0.0 || r->peakmb > r->poolmbcap + 3.8) {
++            printf("FAIL %s: peak pool+retire %.2f MB not in (0, cap %.2f + "
++                   "one image 3.69 MB]\n", what, r->peakmb, r->poolmbcap);
++            bad++;
++        }
++    } else if (r->peakmb != 0.0) {
++        printf("FAIL %s: OFF path accounted pooled bytes (peakmb=%.2f)\n",
++               what, r->peakmb);
++        bad++;
++    }
++    if (r->live != 0 || r->pool != 0 || r->retire != 0) {
++        printf("FAIL %s: snapshot objects leaked at shutdown (live=%d pool=%d retire=%d)\n",
++               what, r->live, r->pool, r->retire);
++        bad++;
++    }
++    if (r->draws < 100 || r->display == 0) {
++        printf("FAIL %s: stream too small/zero hash (draws=%u display=%016llx)\n",
++               what, r->draws, (unsigned long long)r->display);
++        bad++;
++    }
++    if (r->new + r->recycled + r->destroyed == 0) {
++        printf("FAIL %s: no snapshot counters (new=%d recycled=%d destroyed=%d)\n",
++               what, r->new, r->recycled, r->destroyed);
++        bad++;
++    }
++    if (r->new + r->recycled < 100) {
++        printf("FAIL %s: fewer than 100 snapshot destinations (new=%d recycled=%d)\n",
++               what, r->new, r->recycled);
++        bad++;
++    }
++    return bad;
++}
++
++static void print_snap(const char* what, const snap_result* r)
++{
++    printf("  %-14s d=%u disp=%016llx mid=%016llx c=%08x | new=%d rec=%d def=%d "
++           "fw=%d dest=%d ev=%d live=%d waits=%d fl_d=%d bad=%d/%d/%d/%d/%d "
++           "defer=%d peak=%.2f/%.1f\n",
++           what, r->draws, (unsigned long long)r->display,
++           (unsigned long long)r->mid, r->center,
++           r->new, r->recycled, r->deferred, r->forced_wait, r->destroyed,
++           r->evicted, r->live, r->waits, r->fl_destroy, r->bad_open,
++           r->bad_cache, r->bad_reuse, r->bad_key, r->bad_double,
++           r->defer, r->peakmb, r->poolmbcap);
++}
++
++int main(int argc, char** argv)
++{
++    if (argc >= 2 && strcmp(argv[1], "--run") == 0)
++        return run_stream(argc >= 3 ? argv[2] : NULL);
++
++    char self[4096];
++    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
++    if (sl <= 0) {
++        if (!realpath(argv[0], self)) {
++            fprintf(stderr, "snap: cannot locate self\n");
++            return 2;
++        }
++    } else {
++        self[sl] = 0;
++    }
++
++    run_cfg c_def0_fast0 = { "0", "0", "1", NULL, NULL, NULL, NULL, NULL, NULL };
++    run_cfg c_def1_fast0 = { "1", "0", "1", NULL, NULL, NULL, NULL, NULL, NULL };
++    run_cfg c_def0_fast1 = { "0", "1", "1", NULL, NULL, NULL, NULL, NULL, NULL };
++    run_cfg c_def1_fast1 = { "1", "1", "1", NULL, NULL, NULL, NULL, NULL, NULL };
++    snap_result r00, r10, r01, r11;
++    int rc;
++    rc = run_child(self, "d0f0", &c_def0_fast0, &r00);
++    if (rc == 77) { printf("SKIP: no Vulkan/guest shaders here\n"); return 77; }
++    if (rc) return 1;
++    rc = run_child(self, "d1f0", &c_def1_fast0, &r10);
++    if (rc == 77) { printf("SKIP: no Vulkan/guest shaders here\n"); return 77; }
++    if (rc) return 1;
++    rc = run_child(self, "d0f1", &c_def0_fast1, &r01);
++    if (rc == 77) { printf("SKIP: no Vulkan/guest shaders here\n"); return 77; }
++    if (rc) return 1;
++    rc = run_child(self, "d1f1", &c_def1_fast1, &r11);
++    if (rc == 77) { printf("SKIP: no Vulkan/guest shaders here\n"); return 77; }
++    if (rc) return 1;
++
++    int bad = 0;
++    bad += check_common("defer0_fast0", &r00, 1);
++    bad += check_common("defer1_fast0", &r10, 1);
++    bad += check_common("defer0_fast1", &r01, 1);
++    bad += check_common("defer1_fast1", &r11, 1);
++
++    /* DEFER=0 FAST=0 is the old byte-for-byte path: no recycle/defer/wait. */
++    if (r00.recycled != 0 || r00.deferred != 0 || r00.forced_wait != 0 ||
++        r00.defer != 0) {
++        printf("FAIL defer0_fast0: old path touched defer/recycle counters "
++               "(defer=%d recycled=%d deferred=%d forced_wait=%d)\n",
++               r00.defer, r00.recycled, r00.deferred, r00.forced_wait);
++        bad++;
++    }
++    if (r01.recycled != 0 || r01.deferred != 0 || r01.forced_wait != 0 ||
++        r01.defer != 0) {
++        printf("FAIL defer0_fast1: old path touched defer/recycle counters "
++               "(defer=%d recycled=%d deferred=%d forced_wait=%d)\n",
++               r01.defer, r01.recycled, r01.deferred, r01.forced_wait);
++        bad++;
++    }
++
++    /* All four combos must render identical images and mid readbacks. */
++    struct { const char* name; const snap_result* r; } combos[] = {
++        { "defer1_fast0", &r10 }, { "defer0_fast1", &r01 }, { "defer1_fast1", &r11 },
++    };
++    for (size_t i = 0; i < sizeof combos / sizeof combos[0]; i++) {
++        const snap_result* r = combos[i].r;
++        if (r->display != r00.display || r->mid != r00.mid || r->center != r00.center) {
++            printf("FAIL %s: result differs from defer0_fast0 "
++                   "(disp %016llx vs %016llx, mid %016llx vs %016llx, c %08x vs %08x)\n",
++                   combos[i].name, (unsigned long long)r->display,
++                   (unsigned long long)r00.display, (unsigned long long)r->mid,
++                   (unsigned long long)r00.mid, r->center, r00.center);
++            bad++;
++        }
++    }
++
++    /* Deferred release must recycle images and cut waits; forced_wait must be
++     * bounded (and far below the number of snapshot releases). */
++    const snap_result* ons[] = { &r10, &r11 };
++    for (size_t i = 0; i < 2; i++) {
++        const snap_result* r = ons[i];
++        const char* nm = i ? "defer1_fast1" : "defer1_fast0";
++        if (r->defer != 1) {
++            printf("FAIL %s: [SNAP] defer=%d\n", nm, r->defer);
++            bad++;
++        }
++        if (r->recycled <= 0) {
++            printf("FAIL %s: no images recycled (recycled=%d)\n", nm, r->recycled);
++            bad++;
++        }
++        if (r->deferred < 100) {
++            printf("FAIL %s: too few deferred releases (deferred=%d)\n", nm, r->deferred);
++            bad++;
++        }
++        if (r->waits >= r00.waits / 2) {
++            printf("FAIL %s: waits=%d did not drop vs defer0 waits=%d (sync release "
++                   "path still forcing submit+wait?)\n", nm, r->waits, r00.waits);
++            bad++;
++        }
++        if (r->fl_destroy >= r00.fl_destroy / 2) {
++            printf("FAIL %s: VK_FL_DESTROY flushes=%d did not drop vs defer0=%d\n",
++                   nm, r->fl_destroy, r00.fl_destroy);
++            bad++;
++        }
++        if (r->forced_wait <= 0 || r->forced_wait > 24 || r->forced_wait * 8 >= r->deferred) {
++            printf("FAIL %s: forced_wait=%d not bounded (deferred=%d)\n",
++                   nm, r->forced_wait, r->deferred);
++            bad++;
++        }
++        if (r->waits > 80) {
++            printf("FAIL %s: waits=%d unbounded per stream (back-pressure too eager?)\n",
++                   nm, r->waits);
++            bad++;
++        }
++        if (r->evicted <= 0) {
++            printf("FAIL %s: no stale pool entry evicted on resize (evicted=%d)\n",
++                   nm, r->evicted);
++            bad++;
++        }
++        if (r->peakmb < 5.0) {
++            printf("FAIL %s: peak pool+retire %.2f MB looks unmeasured\n",
++                   nm, r->peakmb);
++            bad++;
++        }
++    }
++
++    /* --- variants (all must match the baseline image hashes) ------------- */
++    struct { const char* name; run_cfg cfg; int want_recycle, want_forced, want_no_forced;
++             int want_evicted; double cap_mb; } vars[] = {
++        { "retire64", { "1", "1", "1", "PS3RECOMP_VK_SNAP_RETIRE", "64", NULL, NULL, NULL, NULL },
++          1, 0, 1, -1, 96.0 },
++        { "retire2", { "1", "1", "1", "PS3RECOMP_VK_SNAP_RETIRE", "2", NULL, NULL, NULL, NULL },
++          1, 1, 0, -1, 96.0 },
++        { "pool0", { "1", "1", "1", "PS3RECOMP_VK_SNAP_POOL", "0", NULL, NULL, NULL, NULL },
++          0, 0, 0, -1, 96.0 },
++        { "poolmb1", { "1", "1", "1", "PS3RECOMP_VK_SNAP_POOL_MB", "1", NULL, NULL, NULL, NULL },
++          1, 0, 0, 1, 1.0 },
++        { "batch0", { "1", "0", "0", NULL, NULL, NULL, NULL, NULL, NULL },
++          1, 0, 0, -1, 96.0 },
++    };
++    snap_result vres[5];
++    for (size_t vi = 0; vi < sizeof vars / sizeof vars[0]; vi++) {
++        rc = run_child(self, vars[vi].name, &vars[vi].cfg, &vres[vi]);
++        if (rc == 77) { printf("SKIP: no Vulkan/guest shaders here\n"); return 77; }
++        if (rc) { bad++; continue; }
++        const snap_result* r = &vres[vi];
++        bad += check_common(vars[vi].name, r, strcmp(vars[vi].name, "batch0") != 0);
++        if (r->display != r00.display || r->mid != r00.mid || r->center != r00.center) {
++            printf("FAIL %s: result differs from defer0_fast0\n", vars[vi].name);
++            bad++;
++        }
++        if (vars[vi].want_recycle && r->recycled <= 0) {
++            printf("FAIL %s: recycled=%d (expected > 0)\n", vars[vi].name, r->recycled);
++            bad++;
++        }
++        if (vars[vi].want_forced && r->forced_wait <= 0) {
++            printf("FAIL %s: forced_wait=%d (expected > 0 for RETIRE=2)\n",
++                   vars[vi].name, r->forced_wait);
++            bad++;
++        }
++        if (vars[vi].want_no_forced && r->forced_wait != 0) {
++            printf("FAIL %s: forced_wait=%d (expected 0)\n", vars[vi].name, r->forced_wait);
++            bad++;
++        }
++        if (!vars[vi].want_recycle && r->recycled != 0) {
++            printf("FAIL %s: recycled=%d (expected 0 with POOL=0)\n",
++                   vars[vi].name, r->recycled);
++            bad++;
++        }
++        if (vars[vi].want_evicted > 0 && r->evicted <= 0) {
++            printf("FAIL %s: evicted=%d (expected > 0)\n",
++                   vars[vi].name, r->evicted);
++            bad++;
++        }
++        /* real peak = cap + at most one over-cap in-flight image (3.69 MB) */
++        if (r->peakmb > vars[vi].cap_mb + 3.8 || r->peakmb <= 0.0) {
++            printf("FAIL %s: peak pool+retire %.2f MB > cap %.1f + one image\n",
++                   vars[vi].name, r->peakmb, vars[vi].cap_mb);
++            bad++;
++        }
++        if (vars[vi].cap_mb < 90.0 && r->peakmb <= vars[vi].cap_mb) {
++            printf("FAIL %s: peak %.2f MB did not exceed the %.1f MB cap by the "
++                   "over-cap in-flight image\n",
++                   vars[vi].name, r->peakmb, vars[vi].cap_mb);
++            bad++;
++        }
++    }
++
++    print_snap("d0f0", &r00);
++    print_snap("d1f0", &r10);
++    print_snap("d0f1", &r01);
++    print_snap("d1f1", &r11);
++    for (size_t vi = 0; vi < sizeof vars / sizeof vars[0]; vi++)
++        print_snap(vars[vi].name, &vres[vi]);
++
++    if (!bad && r00.llvmpipe) {
++        if (GOLDEN_DISPLAY != 0ull && r00.display != GOLDEN_DISPLAY) {
++            printf("FAIL: OFF display hash %016llx != golden %016llx\n",
++                   (unsigned long long)r00.display, (unsigned long long)GOLDEN_DISPLAY);
++            bad++;
++        }
++        if (GOLDEN_MID != 0ull && r00.mid != GOLDEN_MID) {
++            printf("FAIL: OFF mid hash %016llx != golden %016llx\n",
++                   (unsigned long long)r00.mid, (unsigned long long)GOLDEN_MID);
++            bad++;
++        }
++        if (GOLDEN_CENTER != 0u && r00.center != GOLDEN_CENTER) {
++            printf("FAIL: OFF center %08x != golden %08x\n", r00.center, GOLDEN_CENTER);
++            bad++;
++        }
++    } else if (!bad && GOLDEN_DISPLAY != 0ull) {
++        printf("note: non-llvmpipe driver; DEFER/FAST equality checked, lavapipe golden skipped\n");
++    }
++    if (bad) return 1;
++    printf("PASS vk_snap_stream: draws=%u display=%016llx mid=%016llx "
++           "d0f0[new=%d def=%d waits=%d fl_d=%d] d1f0[new=%d rec=%d def=%d fw=%d "
++           "ev=%d waits=%d] d1f1[new=%d rec=%d def=%d fw=%d ev=%d waits=%d] "
++           "bad=0/0/0/0/0 live=0 peak=%.1f/%.1f\n",
++           r00.draws, (unsigned long long)r00.display, (unsigned long long)r00.mid,
++           r00.new, r00.deferred, r00.waits, r00.fl_destroy,
++           r10.new, r10.recycled, r10.deferred, r10.forced_wait, r10.evicted, r10.waits,
++           r11.new, r11.recycled, r11.deferred, r11.forced_wait, r11.evicted, r11.waits,
++           r11.peakmb, r11.poolmbcap);
++    return 0;
++}
