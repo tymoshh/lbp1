@@ -132,10 +132,10 @@ index 1bfa609..6742d5f 100644
              SPU_DRAIN_POP_IRQ();
 diff --git a/runtime/spu/spu_fmod_kernels.c b/runtime/spu/spu_fmod_kernels.c
 new file mode 100644
-index 0000000..8882a73
+index 0000000..e015b3c
 --- /dev/null
 +++ b/runtime/spu/spu_fmod_kernels.c
-@@ -0,0 +1,1265 @@
+@@ -0,0 +1,1275 @@
 +/* ps3recomp-lbp-audiokern2 (patch 59): native audio kernels.
 + *
 + * Consolidates the parked patch-48 (audiokern: FMOD lowpass/compressor) and
@@ -1007,10 +1007,16 @@ index 0000000..8882a73
 +}
 +
 +/* Cheap pre-filter: is pc positioned at one of the enabled plugin kernel
-+ * natural entries inside a current context instance?  Non-kernel plugin hops
-+ * return 0 here without the full fmod_find_hit/eval_gate/fn lookup. */
++ * natural entries inside a current context instance?  Returns:
++ *   0 = no matching kernel entry (argument-independent: safe to negative-cache)
++ *   1 = a matching entry is eligible for this call (run full resolve/cache)
++ *   2 = a matching entry exists but is ineligible for this call (e.g. ADPCM
++ *       a7 < FK_ADPCM_MIN_A7): skip resolve, but NEVER negative-cache it -
++ *       eligibility depends on caller arguments, so a later eligible call at
++ *       the same PC/context must still be able to run the kernel. */
 +static int fk_plugin_candidate(const spu_context* ctx, uint32_t pc)
 +{
++    int ineligible = 0;
 +    uint32_t im = __atomic_load_n(&ctx->fmod_inst_mask, __ATOMIC_RELAXED);
 +    for (; im; im &= im - 1u) {
 +        unsigned i = (unsigned)__builtin_ctz(im);
@@ -1021,12 +1027,12 @@ index 0000000..8882a73
 +        uint32_t nat = (pc - in->base) & SPU_LS_MASK;
 +        for (int k = 0; k < FK_COUNT; k++) {
 +            const fk_entry* e = &s_kernels[k];
-+            if (!e->base_image && e->enabled && e->entry == nat &&
-+                fk_kernel_eligible(ctx, e))
-+                return 1;
++            if (e->base_image || !e->enabled || e->entry != nat) continue;
++            if (fk_kernel_eligible(ctx, e)) return 1;
++            ineligible = 1;
 +        }
 +    }
-+    return 0;
++    return ineligible ? 2 : 0;
 +}
 +
 +/* Fast path: a cached kernel resolve is reusable iff the context LS identity
@@ -1155,10 +1161,14 @@ index 0000000..8882a73
 +    if (fk_neg_hit(ctx, pc, tok, gen, imask, lgen)) return NULL;
 +    const fk_entry* e = fk_plugin_cache_lookup(ctx, pc, lifted_fn, &base);
 +    if (e) { if (base_out) *base_out = base; return e; }
-+    if (!fk_plugin_candidate(ctx, pc)) {
++    int cand = fk_plugin_candidate(ctx, pc);
++    if (!cand) {
++        /* Structural non-kernel hop only: safe to remember until the
++         * context/instance/gate/registration state changes. */
 +        fk_neg_put(ctx, pc, tok, gen, imask, lgen);
 +        return NULL;
 +    }
++    if (cand == 2) return NULL;   /* matched entry, ineligible for this call */
 +    e = fk_plugin_resolve(ctx, pc, lifted_fn, &base);
 +    if (e && base_out) *base_out = base;
 +    return e;
@@ -1673,10 +1683,10 @@ index 0839833..0d9e1e2 100644
  unsigned long long spu_fmod_counter(int which); /* 0 lifted,1 interp,2 mismatch,3 verified */
 diff --git a/runtime/spu/tests/test_fmod_adpcm_kernels.c b/runtime/spu/tests/test_fmod_adpcm_kernels.c
 new file mode 100644
-index 0000000..5296b4e
+index 0000000..0e0be15
 --- /dev/null
 +++ b/runtime/spu/tests/test_fmod_adpcm_kernels.c
-@@ -0,0 +1,553 @@
+@@ -0,0 +1,618 @@
 +/* Host test for ps3recomp-lbp-adpcm (native IMA-ADPCM kernels, no game data).
 + *
 + * Part 1 checks the two exported kernels (image 69 spu_0005 stereo entry
@@ -2126,10 +2136,75 @@ index 0000000..5296b4e
 +    spu_fmod_note_get(c, ADPCM_BASE + ADPCM_CODE_VA, ADPCM_CODE_SIZE);
 +}
 +
++static void reset_adpcm_args(spu_context* c, int stereo, uint32_t a7)
++{
++    c->gpr[3]._u32[0] = 0x4000u; c->gpr[4]._u32[0] = 0x8000u;
++    c->gpr[5]._u32[0] = 1u; c->gpr[6]._u32[0] = 0u;
++    c->gpr[7]._u32[0] = a7; c->gpr[8]._u32[0] = 1u;
++    c->gpr[0]._u32[0] = 0x3000u; c->gpr[1]._u32[0] = 0x3FFF0u;
++    for (int r = 80; r < 128; r++) c->gpr[r]._u32[0] = 0x80000000u + (uint32_t)r;
++    c->pc = ADPCM_BASE + (stereo ? 0x3270u : 0x3888u);
++    c->status = SPU_STATUS_RUNNING; c->host_depth = 1;
++    g_spu_trampoline_fn = 0;
++    c->ls[0x4002] = 20; if (stereo) c->ls[0x4006] = 30;
++}
++
 +static int run_equiv(void)
 +{
 +    CHECK(g_spu_fmod_kernels_on == 1);
 +    test_kernels_direct();
++
++    /* R3-B1: eligibility (ADPCM a7 >= 4) is per-call and must never be
++     * negative-cached.  Sequence A (same ctx): a7=4 -> 2 -> 4; B (fresh ctx,
++     * mono): a7=2 -> 4; C (same ctx): a7=2 -> gate-generation bump -> a7=4. */
++    {
++        static spu_context seq, seq2;
++        unsigned long long k;
++        setup_ctx(&seq, 1);   /* stereo 0x3270 */
++        s_stub_base = ADPCM_BASE; s_stub_mode = 0;
++
++        reset_adpcm_args(&seq, 1, 4);
++        s_stub_calls = 0; k = spu_fmod_kernel_counter(0);
++        spu_fmod_kernel_dispatch(&seq, seq.pc & SPU_LS_MASK, stub_lifted);
++        CHECK(s_stub_calls == 0);
++        CHECK(spu_fmod_kernel_counter(0) == k + 1);
++        reset_adpcm_args(&seq, 1, 2);
++        s_stub_calls = 0; k = spu_fmod_kernel_counter(0);
++        spu_fmod_kernel_dispatch(&seq, seq.pc & SPU_LS_MASK, stub_lifted);
++        CHECK(s_stub_calls == 1);
++        CHECK(spu_fmod_kernel_counter(0) == k);
++        reset_adpcm_args(&seq, 1, 4);
++        s_stub_calls = 0; k = spu_fmod_kernel_counter(0);
++        spu_fmod_kernel_dispatch(&seq, seq.pc & SPU_LS_MASK, stub_lifted);
++        CHECK(s_stub_calls == 0);
++        CHECK(spu_fmod_kernel_counter(0) == k + 1);
++
++        /* B: fresh context, mono entry 0x3888, small first -> large */
++        setup_ctx(&seq2, 0);
++        reset_adpcm_args(&seq2, 0, 2);
++        s_stub_calls = 0; k = spu_fmod_kernel_counter(0);
++        spu_fmod_kernel_dispatch(&seq2, seq2.pc & SPU_LS_MASK, stub_lifted);
++        CHECK(s_stub_calls == 1);
++        CHECK(spu_fmod_kernel_counter(0) == k);
++        reset_adpcm_args(&seq2, 0, 4);
++        s_stub_calls = 0; k = spu_fmod_kernel_counter(0);
++        spu_fmod_kernel_dispatch(&seq2, seq2.pc & SPU_LS_MASK, stub_lifted);
++        CHECK(s_stub_calls == 0);
++        CHECK(spu_fmod_kernel_counter(0) == k + 1);
++
++        /* C: small call then matching gate-generation bump must still run */
++        reset_adpcm_args(&seq, 1, 2);
++        s_stub_calls = 0; k = spu_fmod_kernel_counter(0);
++        spu_fmod_kernel_dispatch(&seq, seq.pc & SPU_LS_MASK, stub_lifted);
++        CHECK(s_stub_calls == 1);
++        CHECK(spu_fmod_kernel_counter(0) == k);
++        spu_fmod_note_ls_write(&seq, (ADPCM_BASE + ADPCM_CODE_VA) & SPU_LS_MASK, 1u);
++        reset_adpcm_args(&seq, 1, 4);
++        s_stub_calls = 0; k = spu_fmod_kernel_counter(0);
++        spu_fmod_kernel_dispatch(&seq, seq.pc & SPU_LS_MASK, stub_lifted);
++        CHECK(s_stub_calls == 0);
++        CHECK(spu_fmod_kernel_counter(0) == k + 1);
++    }
 +
 +    /* normal kernel-only dispatch: stub must not run */
 +    static spu_context c;
@@ -2232,10 +2307,10 @@ index 0000000..5296b4e
 +}
 diff --git a/runtime/spu/tests/test_fmod_kernels.c b/runtime/spu/tests/test_fmod_kernels.c
 new file mode 100644
-index 0000000..e01da61
+index 0000000..41b6ea0
 --- /dev/null
 +++ b/runtime/spu/tests/test_fmod_kernels.c
-@@ -0,0 +1,991 @@
+@@ -0,0 +1,1007 @@
 +/* Host test for ps3recomp-lbp-audiokern2 (no game data).
 + *
 + * Part 1 checks the two native kernels against independent scalar/vector
@@ -2592,6 +2667,18 @@ index 0000000..e01da61
 + * write, indirect-branch lifted_fn rejection, image-id table isolation,
 + * ONLY allowlist, MAX cap and disabled plugin.  Each must fall back to the
 + * lifted fn, never run a kernel, and never "verify" stale code. */
++static void reset_lp_args(spu_context* c)
++{
++    c->gpr[81]._u32[0] = 0x2000u; c->gpr[82]._u32[0] = 0x8000u;
++    c->gpr[83]._u32[0] = 0x10000u; c->gpr[84]._u32[0] = 4u;
++    c->gpr[32]._u32[0] = 0x1e3ce508u;
++    c->gpr[31]._u32[0] = 0x3F000000u; c->gpr[31]._u32[1] = 0x3E800000u;
++    c->gpr[0]._u32[0] = 0x3F800u;
++    c->pc = (c->ls_base + 0x800u) & SPU_LS_MASK;
++    c->status = SPU_STATUS_RUNNING;
++    g_spu_trampoline_fn = 0;
++}
++
 +static int run_gate_equiv(void)
 +{
 +    static spu_context c;
@@ -2618,6 +2705,7 @@ index 0000000..e01da61
 +    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
 +    CHECK(s_stub_calls == 0);
 +    CHECK(spu_fmod_kernel_counter(0) == c0 + 1);
++    reset_lp_args(&c);
 +    c.ls[(0x24800u + 0x100u) & SPU_LS_MASK] ^= 0xFFu;
 +    spu_fmod_note_ls_write(&c, 0x24800u + 0x100u, 1u);
 +    c0 = spu_fmod_kernel_counter(0);
@@ -2699,6 +2787,7 @@ index 0000000..e01da61
 +    s_stub_calls = 0;
 +    spu_fmod_kernel_dispatch(&c, 0x24800u, stub_lifted);
 +    CHECK(s_stub_calls == 0);
++    reset_lp_args(&c);
 +    c0 = spu_fmod_kernel_counter(0);
 +    s_indirect_calls = 0;
 +    spu_fmod_kernel_dispatch(&c, 0x24800u, spu_indirect_branch);
@@ -2731,6 +2820,7 @@ index 0000000..e01da61
 +    CHECK(s_stub_calls == 0);
 +    CHECK(spu_fmod_kernel_counter(0) == c0 + 1);
 +    spu_fmod_lift_disable_all("test disable");
++    reset_lp_args(&c);
 +    c0 = spu_fmod_kernel_counter(0);
 +    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x9D4u;
 +    s_stub_calls = 0;
@@ -2770,6 +2860,7 @@ index 0000000..e01da61
 +    CHECK(spu_fmod_dispatch(&c, 0x24800u, &fn) == 1);
 +    CHECK(fn == stub_lifted);
 +    CHECK(spu_fmod_cap_hit() == 1);
++    reset_lp_args(&c);
 +    c0 = spu_fmod_kernel_counter(0);
 +    s_stub_base = 0x24000u; s_stub_mode = 0; s_stub_exit_nat = 0x9D4u;
 +    s_stub_calls = 0;
