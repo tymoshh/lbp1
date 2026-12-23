@@ -189,6 +189,8 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
       PS3_VBLANK_HZ=60              exact 60 Hz beat, so the cap is exactly 30
       PS3_PRESENT_ONCE=1            show each game frame once, so FPS counters
                                     give the real rate (patch 79); 0 opts out
+      PS3RECOMP_VK_OVERLAY=1        display-only FPS/draws overlay on the game
+                                    frame (patch 81); default on, 0 disables
       PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row
                                     instead of 8 (patch 42/59; symbolise
                                     with tools/gprof_symbolize.py)

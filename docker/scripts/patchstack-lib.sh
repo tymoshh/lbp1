@@ -154,6 +154,16 @@ patchstack_verify_sentinels() {
            tools/test_fmod_adpcm_kernels.py \
            libs/audio/audio_stretch.h \
            tools/test_audio_stretch.py \
+           libs/video/rsx_fps_stats.c \
+           libs/video/rsx_fps_stats.h \
+           libs/video/rsx_vulkan_imgui.cpp \
+           libs/video/rsx_vulkan_imgui.h \
+           libs/video/imgui/imgui.cpp \
+           libs/video/imgui/imgui_draw.cpp \
+           libs/video/imgui/imgui_tables.cpp \
+           libs/video/imgui/imgui_widgets.cpp \
+           libs/video/imgui/backends/imgui_impl_vulkan.cpp \
+           libs/video/imgui/backends/imgui_impl_vulkan.h \
            tools/test_ppu_vmx_simd.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
@@ -528,6 +538,16 @@ patchstack_verify_sentinels() {
              "cellGcm_pace_cap_beats:runtime/ppu/tests/boot_main.cpp" \
              "PS3_PRESENT_ONCE:runtime/ppu/tests/boot_main.cpp" \
              "PIPELINE TABLE FULL:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_OVERLAY:libs/video/rsx_vulkan_backend.c" \
+             "overlay_ready:libs/video/rsx_vulkan_backend.c" \
+             "vk_overlay_init_lazy:libs/video/rsx_vulkan_backend.c" \
+             "vk_overlay_present_stats:libs/video/rsx_vulkan_backend.c" \
+             "rsx_imgui_render:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_IMGUI_SOURCES:CMakeLists.txt" \
+             "IMGUI_IMPL_VULKAN_NO_PROTOTYPES:CMakeLists.txt" \
+             "rsx_fps_stats_push:libs/video/rsx_fps_stats.c" \
+             "rsx_imgui_init:libs/video/rsx_vulkan_imgui.cpp" \
+             "rsx_imgui_vk_loader:libs/video/rsx_vulkan_imgui.cpp" \
              "SURFACE TABLE FULL:libs/video/rsx_draw_engine.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
