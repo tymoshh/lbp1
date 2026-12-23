@@ -1,0 +1,58 @@
+diff --git a/tools/find_spu_functions.py b/tools/find_spu_functions.py
+index 1af4fad..c8ca21e 100644
+--- a/tools/find_spu_functions.py
++++ b/tools/find_spu_functions.py
+@@ -167,9 +167,14 @@ def collect_branch_targets(insns):
+         for t in ops:
+             if t.startswith("0x"):
+                 try:
+-                    targets.add(int(t, 16))
++                    tgt = int(t, 16)
+                 except ValueError:
+-                    pass
++                    continue
++                # PC-getter idiom `brsl $rX, .+4` (position-independent base
++                # probe): the target is the next instruction, not a function.
++                if ins.mnemonic in ("brsl", "brasl") and tgt == ins.addr + 4:
++                    continue
++                targets.add(tgt)
+     return targets
+ 
+ 
+@@ -449,6 +454,7 @@ def collect_duff_targets(insns, code_start, code_end, window=12, span=64):
+         reg = ops[0]
+         link = None
+         imm = 0
++        variable = False
+         for j in range(idx - 1, max(-1, idx - 1 - window), -1):
+             w = insns[j]
+             wops = [t.strip() for t in w.operands.split(",") if t.strip()]
+@@ -459,6 +465,10 @@ def collect_duff_targets(insns, code_start, code_end, window=12, span=64):
+                 except ValueError:
+                     break
+                 continue
++            if (w.mnemonic in ("a", "addx") and len(wops) == 3
++                    and wops[0] == reg and reg in (wops[1], wops[2])):
++                variable = True
++                continue
+             if w.mnemonic in ("brsl", "brasl") and wops and wops[0] == reg:
+                 try:
+                     tgt = int(wops[-1], 0)
+@@ -470,6 +480,17 @@ def collect_duff_targets(insns, code_start, code_end, window=12, span=64):
+         if link is None or imm <= 0:
+             continue
+         base = link + imm
++        # Constant-displacement PC-getter (`brsl $rX,.+4; ai $rX,$rX,K; bi $rX`,
++        # used by position-independent job modules as a long branch): only the
++        # actual jump target base is a valid entry. Scanning the 64 bytes after
++        # it (`span`) is for a real Duff's-device ladder, whose entry selection
++        # adds a VARIABLE register (`a $rX,$rX,$rY`); without that add the
++        # 17 addresses are mid-function instruction boundaries and split real
++        # straight-line code into one-instruction trampoline chunks.
++        if not variable:
++            if code_start <= base < code_end:
++                targets.add(base)
++            continue
+         for o in range(0, span + 4, 4):
+             t = base + o
+             if code_start <= t < code_end:

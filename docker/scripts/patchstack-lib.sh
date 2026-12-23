@@ -482,7 +482,11 @@ patchstack_verify_sentinels() {
              "spu_fmod_kernels.c:tools/test_spu_sdcrz.py" \
              "spu_fmod_kernels.c:tools/test_spu_ls_writers.py" \
              "Single pass over the table:runtime/diag/hostprof.c" \
-             "brute-force reference top-64:tools/test_hostprof.py"; do
+             "brute-force reference top-64:tools/test_hostprof.py" \
+             "PS3RECOMP_VK_ASYNC_PRESENT:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_TEX_DEFER:libs/video/rsx_vulkan_backend.c" \
+             "vk_eng_sync_ubo:libs/video/rsx_vulkan_backend.c" \
+             "PC-getter idiom:tools/find_spu_functions.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
