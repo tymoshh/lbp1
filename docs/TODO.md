@@ -94,3 +94,8 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - First run: read `[AUDIO-STRETCH] speed=` (1.00 or no line = mixer keeps up) and `[FMODGATE] plugin_loads= hash_kb=` in a heavy scene. The last owner log with audio numbers is win-v25, before patches 58-68.
 - If `speed` is still well below 1: the next lever is the mixer image itself (spu_0003) and its plugins, which `--inline-hops` (patch 64) does not cover yet. It needs a relift, a `keep_hop` list for the native kernel entries, support for `--plugin-base-rel`, and a bit-exact differential.
 - Ruled out: thread priority on a 16-thread PC. `[PMWAIT]` shows the SPU workers get 99% of their core; the 5-25% in `[THREADS]` for `spu-task img=4` is `GetThreadTimes` undercounting. Still open for 4-core machines.
+
+## Main-thread CPU, patches 72 + 73 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 72 `ppuvmx`: PPU vector float helpers four lanes at a time (SSE2, FMA3 by CPUID). 73 `hlefast`: firmware import calls no longer scan about 1,300 table entries each. No knobs, no relift, but every lifted PPU file recompiles.
+- First build: `make patch-check`, then `tools/test_ppu_vmx_simd.py`, `tools/test_ppu_vmx_lanes.py`, `tools/test_profhot.py`, and `runtime/ppu/tests/test_hle.cpp`.
+- Reading `[GPROF2]` for PPU threads: the address is the last HLE call or syscall site, not a sampled PC. "`0x522DB0` 17%" is the game code that runs after `sys_ppu_thread_get_id`, not that function. About a third of the main thread sits in such stretches; which functions they are is unknown. Next step: sample the real RIP of the main thread (the sampler in `ppu_loader.cpp` around `samp_lookup` already does SuspendThread + GetThreadContext) and optimise what it names.

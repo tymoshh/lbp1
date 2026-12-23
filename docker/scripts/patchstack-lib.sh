@@ -153,7 +153,8 @@ patchstack_verify_sentinels() {
            tools/test_fmod_kernels.py \
            tools/test_fmod_adpcm_kernels.py \
            libs/audio/audio_stretch.h \
-           tools/test_audio_stretch.py; do
+           tools/test_audio_stretch.py \
+           tools/test_ppu_vmx_simd.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -508,7 +509,11 @@ patchstack_verify_sentinels() {
              "AUDIO-STRETCH:runtime/ppu/tests/boot_main.cpp" \
              "PS3_FMOD_GATE_COPY:runtime/spu/spu_fmod_lift.c" \
              "fmod_gate_matches:runtime/spu/spu_fmod_lift.c" \
-             "PS3_FMOD_GATE_COPY:tools/test_spu_dma_fast.py"; do
+             "PS3_FMOD_GATE_COPY:tools/test_spu_dma_fast.py" \
+             "VMX_X86_SIMD:runtime/ppu/ppu_vmx.h" \
+             "vmx_vmaddfp_ref:runtime/ppu/ppu_vmx.h" \
+             "HLE_AT_SLOTS:runtime/ppu/ppu_hle.cpp" \
+             "s_prof_ra:runtime/ppu/ppu_loader.cpp"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
