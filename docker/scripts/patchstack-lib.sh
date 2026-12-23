@@ -548,7 +548,10 @@ patchstack_verify_sentinels() {
              "rsx_fps_stats_push:libs/video/rsx_fps_stats.c" \
              "rsx_imgui_init:libs/video/rsx_vulkan_imgui.cpp" \
              "rsx_imgui_vk_loader:libs/video/rsx_vulkan_imgui.cpp" \
-             "SURFACE TABLE FULL:libs/video/rsx_draw_engine.c"; do
+             "SURFACE TABLE FULL:libs/video/rsx_draw_engine.c" \
+             "eng_guest_scissor:libs/video/rsx_draw_engine.c" \
+             "clear_color_rect:libs/video/rsx_draw_engine.h" \
+             "vk_eng_clear_color_rect:libs/video/rsx_vulkan_backend.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
