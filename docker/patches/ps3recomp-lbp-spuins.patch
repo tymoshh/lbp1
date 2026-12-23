@@ -1,0 +1,283 @@
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 324ff12..d1a9346 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -11,6 +11,7 @@
+ #define SPU_CONTEXT_H
+ 
+ #include "../../include/ps3emu/ps3types.h"
++#include <stddef.h>
+ #include <stdint.h>
+ #include <string.h>
+ #include <stdio.h>
+@@ -570,7 +571,13 @@ static inline uint32_t spu_ls_read32(const spu_context* ctx, uint32_t lsa)
+  * opened a partial-load tracker can be affected: test that first. */
+ static inline void spu_fmod_ls_dirty_store(const spu_context* ctx, uint32_t lsa, uint32_t len)
+ {
+-    if (__builtin_expect((ctx->fmod_inst_mask | ctx->fmod_partial_open) != 0, 0))
++    uint64_t both;      /* the two adjacent words, as one compare per store */
++#ifndef __cplusplus
++    _Static_assert(offsetof(spu_context, fmod_partial_open) == offsetof(spu_context, fmod_inst_mask) + 4 &&
++                   offsetof(spu_context, fmod_inst_mask) % 8 == 0, "tested as one 64-bit word");
++#endif
++    memcpy(&both, &ctx->fmod_inst_mask, 8);
++    if (__builtin_expect(both != 0, 0))
+         spu_fmod_ls_dirty(ctx, lsa, len);
+ }
+ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -672,7 +679,9 @@ static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context*
+ }
+ #endif /* !SPU_LS_NO_PROBES */
+ 
+-static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
++/* `ls` is ctx->ls, which merged job functions read once on entry (ps3recomp-lbp-spuins):
++ * any store may alias the context, so the compiler reloads it for every access. */
++static inline u128 spu_ls_read128_at(const spu_context* ctx, const uint8_t* ls, uint32_t lsa)
+ {
+     u128 v;
+ #ifndef SPU_LS_NO_PROBES
+@@ -680,7 +689,7 @@ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+         spu_ls_read_probe(ctx, lsa);
+ #endif
+     lsa &= SPU_LS_MASK & ~0xFu;
+-    const uint8_t* p = &ctx->ls[lsa];
++    const uint8_t* p = &ls[lsa];
+ #ifndef SPU_LS_NO_PROBES
+     spu_ls_watch_hit2(ctx, lsa, 0, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+                       ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+@@ -701,6 +710,10 @@ static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
+ #endif
+     return v;
+ }
++static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
++{
++    return spu_ls_read128_at(ctx, ctx->ls, lsa);
++}
+ 
+ #ifndef SPU_LS_NO_PROBES
+ static __attribute__((noinline, cold)) void spu_ls_write_probe_pre(spu_context* ctx, uint32_t lsa, u128 val)
+@@ -759,10 +772,10 @@ static __attribute__((noinline, cold)) void spu_ls_write_probe_smc(spu_context*
+ }
+ #endif /* !SPU_LS_NO_PROBES */
+ 
+-static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
++static inline void spu_ls_write128_at(spu_context* ctx, uint8_t* ls, uint32_t lsa, u128 val)
+ {
+     lsa &= SPU_LS_MASK & ~0xFu;
+-    uint8_t* p = &ctx->ls[lsa];
++    uint8_t* p = &ls[lsa];
+     /* WWS code-buffer probe: LBP's ChangeLoadToRunJob dispatches to LS[0x1320]
+      * (= lsaJobCodeBuffer in LBP's layout) + entryOffset. When TecRunJob writes
+      * that code-buffer LS address, dump the RunJob decision inputs so we can see
+@@ -797,6 +810,10 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+         spu_ls_write_probe_smc(ctx, lsa, p);
+ #endif
+ }
++static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
++{
++    spu_ls_write128_at(ctx, ctx->ls, lsa, val);
++}
+ 
+ /* ---------------------------------------------------------------------------
+  * Preferred slot extraction
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index 1a55c56..c9a074c 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -2249,6 +2249,20 @@ static inline u128 spu_ilh(uint16_t imm) { return spu_splat_u16(imm); }
+ static inline u128 spu_ilhu(uint16_t imm){ return spu_splat_u32((uint32_t)imm << 16); }
+ static inline u128 spu_iohl(u128 a, uint16_t imm){ u128 r; for(int i=0;i<4;i++) r._u32[i]=a._u32[i]|(uint32_t)imm; return r; }
+ 
++/* ps3recomp-lbp-spuins: shufb by a c[bhwd][dx] mask. Selector 0x10+t at byte t
++ * keeps b's own byte and the others (bit4 clear) take a byte of a, so one lookup
++ * and a blend do it. Emitted by spu_lifter.py only where the mask is known. */
++static inline u128 spu_shufb_ins(u128 a, u128 b, u128 c) {
++#if defined(__SSE4_1__) && !defined(SPU_NO_X86_SIMD)
++    __m128i A, B, C; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
++    A = _mm_blendv_epi8(_mm_shuffle_epi8(A, _mm_xor_si128(C, _mm_set1_epi8(3))),
++                        B, _mm_slli_epi16(C, 3));        /* bit4 -> bit7 per byte */
++    memcpy(&a, &A, 16); return a;
++#else
++    return spu_shufb(a, b, c);
++#endif
++}
++
+ /* ps3recomp-lbp-spucall: the two calls behind every lifted brsl/bisl, with their
+  * common case inline. When the callee has simply returned (no pending transfer,
+  * pc at the return address) spu_drain_call only publishes the pc sample and
+diff --git a/runtime/spu/tests/test_spu_shufb.c b/runtime/spu/tests/test_spu_shufb.c
+index 195c75e..02c0218 100644
+--- a/runtime/spu/tests/test_spu_shufb.c
++++ b/runtime/spu/tests/test_spu_shufb.c
+@@ -24,6 +24,17 @@ int main(void)
+             printf("test_spu_shufb: MISMATCH at iteration %d\n", it);
+             return 1;
+         }
++        /* insertion masks: the short form spu_lifter.py uses for them */
++        u128 p = c, z = spu_il(0);
++        const u128 m[8] = { spu_cbd(p, 0), spu_chd(p, 0), spu_cwd(p, 0), spu_cdd(p, 0),
++                            spu_cbx(p, z), spu_chx(p, z), spu_cwx(p, z), spu_cdx(p, z) };
++        for (int k = 0; k < 8; k++) {
++            x = spu_shufb_ins(a, b, m[k]); y = spu_shufb_ref(a, b, m[k]);
++            if (memcmp(&x, &y, 16)) {
++                printf("test_spu_shufb: insertion mask %d MISMATCH at iteration %d\n", k, it);
++                return 1;
++            }
++        }
+     }
+     puts("test_spu_shufb: ok (200000 random cases)");
+     return 0;
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 6861e5f..6843036 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -236,6 +236,31 @@ def _bi_target_reg(insn):
+ 
+ # RRR (4-operand) SPU ops write their destination in bits 21-27; the low 7 bits
+ # (raw & 0x7F) are the RC *source* for these. Every other format writes bits 0-6.
++# Insertion masks: every byte keeps rb's own byte or takes one of ra's, so a
++# shufb by one of them needs no second lookup and has no special selectors.
++_INS_MASK = re.compile(r"^ctx->gpr\[(\d+)\] = spu_c[bhwd][dx]\(")
++_SHUFB = re.compile(r"^(ctx->gpr\[\d+\] = )spu_shufb\((.*, ctx->gpr\[(\d+)\]\);)$")
++_ASSIGN = re.compile(r"^ctx->gpr\[(\d+)\] = spu_\w+\([^;{}]*\);$")
++_NO_REG_WRITE = re.compile(r"^(?:spu_ls_write128\([^;{}]*\);|/\*[^*]*\*/;?)$")
++
++
++def insertion_shufb(c: str, masks: set) -> str:
++    """Use spu_shufb_ins when the control register was made by c[bhwd][dx]
++    earlier in the same basic block. `masks` holds those registers; anything
++    but a plain helper assignment or a store empties it."""
++    m = _SHUFB.match(c)
++    if m and m[3] in masks:
++        c = f"{m[1]}spu_shufb_ins({m[2]}"
++    m = _ASSIGN.match(c)
++    if m:
++        masks.discard(m[1])
++        if _INS_MASK.match(c):
++            masks.add(m[1])
++    elif not _NO_REG_WRITE.match(c):
++        masks.clear()
++    return c
++
++
+ _RRR_DEST_OPS = {"selb", "shufb", "mpya", "fnms", "fma", "fms"}
+ 
+ def _dest_reg(insn) -> int:
+@@ -574,13 +599,16 @@ class SPULifter:
+                 internal.add(tgt)
+ 
+         last_insn = None
++        ins_masks: set[str] = set()
+         for insn in insns:
+             if insn.addr < start or insn.addr >= end:
+                 continue
+             if insn.addr in internal:
+                 func.body_lines.append(f"loc_{insn.addr:08X}:")
++                ins_masks.clear()
+             c = self._translate(insn, func)
+             if c:
++                c = insertion_shufb(c, ins_masks)
+                 if self.trace:
+                     func.body_lines.append(f"    spu_trace_pc(ctx, 0x{insn.addr:X});")
+                 func.body_lines.append(f"    {c}")
+@@ -1132,6 +1160,8 @@ class SPULifter:
+         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
+         for f in self.functions:
+             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
++            if merged and any("spu_ls_" in b for b in f.body_lines):
++                lines.append("    SPU_LS_BASE(ctx);")
+             for b in f.body_lines:
+                 lines.append(b if b.endswith(":") else f"    {b}")
+             lines.append("}")
+diff --git a/tools/spu_merge.py b/tools/spu_merge.py
+index f631eab..c1159fb 100644
+--- a/tools/spu_merge.py
++++ b/tools/spu_merge.py
+@@ -38,6 +38,10 @@ MACROS = """
+ #define spu_drain_call(ctx, return_pc)  spu_drain_call_inline((ctx), (return_pc))
+ #define spu_img_restore(ctx, saved_img) spu_img_restore_inline((ctx), (saved_img))
+ #endif
++/* A job's ctx->ls never changes while its code runs: read it once per function. */
++#define SPU_LS_BASE(ctx) uint8_t* const _ls = (ctx)->ls; (void)_ls
++#define spu_ls_read128(ctx, lsa)       spu_ls_read128_at((ctx), _ls, (lsa))
++#define spu_ls_write128(ctx, lsa, val) spu_ls_write128_at((ctx), _ls, (lsa), (val))
+ /* The recursion guard sits in the drain loop, which merged code no longer passes. */
+ #define SPU_GRP_ENTER(ctx) do { \\
+         if (__builtin_expect((ctx)->host_depth >= g_spu_depth_limit, 0)) spu_depth_guard(ctx); \\
+@@ -247,7 +251,7 @@ def merge(functions, call_targets, prefix, keep_hop=(), max_insns=4000):
+         name = f"{prefix}spu_grp_{g[0].start_addr:08X}"
+         entries = [f.start_addr for f in g if f.start_addr not in lost_addr]
+         body = [f"static __attribute__((noinline)) void {name}(spu_context* ctx, uint32_t _entry) {{",
+-                "    SPU_GRP_ENTER(ctx);"]
++                "    SPU_LS_BASE(ctx);", "    SPU_GRP_ENTER(ctx);"]
+         if len(entries) > 1:
+             body.append("    switch (_entry) {")
+             body += [f"    case 0x{a:X}: goto blk_{a:08X};" for a in entries[1:]]
+diff --git a/tools/test_spu_ls_writers.py b/tools/test_spu_ls_writers.py
+index a4cbb0c..a0740d4 100755
+--- a/tools/test_spu_ls_writers.py
++++ b/tools/test_spu_ls_writers.py
+@@ -166,7 +166,9 @@ def main():
+         ("runtime/spu/spu_context.h", "spu_fmod_ls_dirty_store(ctx, lsa, 4u)"),
+         # spuint: the per-store form may skip only contexts that own no
+         # instance and never opened a partial-load tracker, and must forward.
+-        ("runtime/spu/spu_context.h", "(ctx->fmod_inst_mask | ctx->fmod_partial_open) != 0, 0))\n        spu_fmod_ls_dirty(ctx, lsa, len);"),
++        # spuins: both words are read as one, so their layout is asserted too.
++        ("runtime/spu/spu_context.h", "offsetof(spu_context, fmod_partial_open) == offsetof(spu_context, fmod_inst_mask) + 4"),
++        ("runtime/spu/spu_context.h", "memcpy(&both, &ctx->fmod_inst_mask, 8);\n    if (__builtin_expect(both != 0, 0))\n        spu_fmod_ls_dirty(ctx, lsa, len);"),
+         ("runtime/spu/spu_fmod_lift.c", "pt->plugin = (uint32_t)(open_p + 1);\n    mc->fmod_partial_open = 1;"),
+         ("runtime/spu/spu_interp.c", "spu_fmod_ls_dirty(ctx, a, 16u)"),
+         ("runtime/spu/spu_dma.h", "spu_fmod_ls_dirty(spu, lsa, size)"),
+diff --git a/tools/test_spu_merge.py b/tools/test_spu_merge.py
+index 6f5cfc0..b9be5c0 100644
+--- a/tools/test_spu_merge.py
++++ b/tools/test_spu_merge.py
+@@ -13,7 +13,7 @@ import os, random, re, shutil, struct, subprocess, sys, tempfile
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ sys.path.insert(0, os.path.join(ROOT, "tools"))
+-import lift_jobmods
++import lift_jobmods, spu_lifter
+ 
+ CC = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
+ BASE = 0x3000
+@@ -151,7 +151,25 @@ def out(exe, *args):
+     return p.stdout.split()
+ 
+ 
++def test_insertion_shufb():
++    """spu_shufb_ins only while the control register still holds a c?d/c?x mask."""
++    mask = "ctx->gpr[6] = spu_cwd(ctx->gpr[3], 4);"
++    shuf = "ctx->gpr[4] = spu_shufb(ctx->gpr[7], ctx->gpr[8], ctx->gpr[6]);"
++    keep = ["ctx->gpr[9] = spu_a(ctx->gpr[6], ctx->gpr[6]);", "/* nop */;",
++            "spu_ls_write128(ctx, ctx->gpr[3]._u32[0] + 0x40, ctx->gpr[2]);"]
++    drop = ["ctx->gpr[6] = spu_il(0);", "ctx->gpr[6] = spu_shufb(ctx->gpr[1], ctx->gpr[2], ctx->gpr[6]);",
++            "{ ctx->host_depth++; f(ctx); spu_drain_call(ctx, 0x40); }", "ctx->gpr[6]._u32[0] = 1;",
++            "ctx->gpr[5] = spu_rdch(ctx, 3); ctx->gpr[6] = ctx->gpr[5];"]
++    for between, short in [([], True), (keep, True)] + [([d], False) for d in drop]:
++        masks = set()
++        for c in [mask] + between:
++            spu_lifter.insertion_shufb(c, masks)
++        assert ("spu_shufb_ins(" in spu_lifter.insertion_shufb(shuf, masks)) == short, between
++    assert spu_lifter.insertion_shufb(shuf, set()) == shuf
++
++
+ def main():
++    test_insertion_shufb()
+     rng = random.Random(64)
+     with tempfile.TemporaryDirectory() as tmp:
+         saved = loops = 0
+diff --git a/tools/test_spu_pm_native.py b/tools/test_spu_pm_native.py
+index 98371ad..ab6cff1 100644
+--- a/tools/test_spu_pm_native.py
++++ b/tools/test_spu_pm_native.py
+@@ -142,7 +142,8 @@ def extract_func(lifted_c, name):
+                 j += 1
+                 break
+         j += 1
+-    return src[i:j]
++    # merged modules cache ctx->ls through a macro of their own file
++    return src[i:j].replace('    SPU_LS_BASE(ctx);\n', '')
+ 
+ 
+ def main():

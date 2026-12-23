@@ -498,7 +498,9 @@ patchstack_verify_sentinels() {
              "spu_dma_repeat_hit:runtime/spu/spu_dma.h" \
              "No blend. Where bit7 is set:runtime/spu/spu_helpers.h" \
              "spu_drain_call_inline:runtime/spu/spu_helpers.h" \
-             "SPU_GRP_ENTER:tools/spu_merge.py"; do
+             "SPU_GRP_ENTER:tools/spu_merge.py" \
+             "insertion_shufb:tools/spu_lifter.py" \
+             "spu_ls_read128_at:runtime/spu/spu_context.h"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
