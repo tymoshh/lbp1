@@ -1,0 +1,672 @@
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 3eae337..324ff12 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -502,7 +502,7 @@ struct spu_context {
+     uint32_t fmod_token;
+     uint32_t fmod_ls_gen;
+     uint32_t fmod_inst_mask;    /* bit i set = fmod_inst[i].plugin != 0 */
+-    uint32_t fmod_pad;
++    uint32_t fmod_partial_open; /* sticky: a fmod_partial[] tracker was opened */
+     uint64_t fmod_page_mask;
+     spu_fmod_inst fmod_inst[SPU_FMOD_INST_MAX];
+     spu_fmod_partial fmod_partial[SPU_FMOD_PARTIAL_MAX];
+@@ -563,6 +563,16 @@ static inline uint32_t spu_ls_read32(const spu_context* ctx, uint32_t lsa)
+            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+ }
+ 
++/* ps3recomp-lbp-lsdirty: per-store form of spu_fmod_ls_dirty. The global range
++ * guard spans every FMOD plugin segment (LS 0x25200..0x38000 in LBP), so the
++ * other SPUs' stores into those addresses each paid an out-of-line call that
++ * then found nothing to invalidate. Only a context that owns an instance or
++ * opened a partial-load tracker can be affected: test that first. */
++static inline void spu_fmod_ls_dirty_store(const spu_context* ctx, uint32_t lsa, uint32_t len)
++{
++    if (__builtin_expect((ctx->fmod_inst_mask | ctx->fmod_partial_open) != 0, 0))
++        spu_fmod_ls_dirty(ctx, lsa, len);
++}
+ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+ {
+     lsa &= SPU_LS_MASK;
+@@ -571,7 +581,7 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+     p[1] = (uint8_t)(val >> 16);
+     p[2] = (uint8_t)(val >> 8);
+     p[3] = (uint8_t)(val);
+-    spu_fmod_ls_dirty(ctx, lsa, 4u);
++    spu_fmod_ls_dirty_store(ctx, lsa, 4u);
+ }
+ 
+ /* Local-store quadword access.
+@@ -779,7 +789,7 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+ #endif
+     /* ps3recomp-lbp-fmodlift2: functional gate invalidation, unconditional
+      * (not under SPU_LS_NO_PROBES). The watch probe stays diagnostic-only. */
+-    spu_fmod_ls_dirty(ctx, lsa, 16u);
++    spu_fmod_ls_dirty_store(ctx, lsa, 16u);
+ #ifndef SPU_LS_NO_PROBES
+     spu_ls_watch_hit2(ctx, lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
+                       ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
+index 8ad3af6..d1f73ae 100644
+--- a/runtime/spu/spu_fmod_lift.c
++++ b/runtime/spu/spu_fmod_lift.c
+@@ -2606,6 +2606,7 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+     spu_fmod_partial* pt = &mc->fmod_partial[slot];
+     memset(pt, 0, sizeof *pt);
+     pt->plugin = (uint32_t)(open_p + 1);
++    mc->fmod_partial_open = 1;
+     pt->code_start = lsa;
+     pt->code_size = p->code_size;
+     fmod_partial_mark(pt, 0, size, p->code_size);
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index 9227524..50ca92f 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -84,6 +84,170 @@ static inline __m128i spu__x86_shl_idx(int sh) {
+     __m128i ge = _mm_cmpgt_epi8(i, _mm_set1_epi8(15));
+     return _mm_or_si128(_mm_xor_si128(i, _mm_set1_epi8(3)), ge);
+ }
++
++/* ps3recomp-lbp-spuint: vector forms of the integer helpers whose scalar loops
++ * clang does not vectorise for x86-64 Windows (or vectorises badly). The loops
++ * wrote their result in 1/2/4/8-byte pieces; the next vector helper then loads
++ * all 16 bytes, which cannot be store-forwarded and stalls. Bit-identical to
++ * the spu_X_ref definitions (tools/test_spu_int_simd.py); compile with
++ * -DSPU_NO_X86_INT_SIMD to force those. */
++#ifndef SPU_NO_X86_INT_SIMD
++#define SPU_X86_INT_SIMD 1
++#include <smmintrin.h>
++static inline __m128i spu__xi_ld(u128 a) { __m128i v; memcpy(&v, &a, 16); return v; }
++static inline u128 spu__xi_st(__m128i v) { u128 r; memcpy(&r, &v, 16); return r; }
++/* host-order pshufb index of a left byte rotate by [count] */
++static const uint8_t spu__xi_rot[16][16] __attribute__((aligned(16), unused)) = {
++    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15},
++    { 7, 0, 1, 2,11, 4, 5, 6,15, 8, 9,10, 3,12,13,14},
++    { 6, 7, 0, 1,10,11, 4, 5,14,15, 8, 9, 2, 3,12,13},
++    { 5, 6, 7, 0, 9,10,11, 4,13,14,15, 8, 1, 2, 3,12},
++    { 4, 5, 6, 7, 8, 9,10,11,12,13,14,15, 0, 1, 2, 3},
++    {11, 4, 5, 6,15, 8, 9,10, 3,12,13,14, 7, 0, 1, 2},
++    {10,11, 4, 5,14,15, 8, 9, 2, 3,12,13, 6, 7, 0, 1},
++    { 9,10,11, 4,13,14,15, 8, 1, 2, 3,12, 5, 6, 7, 0},
++    { 8, 9,10,11,12,13,14,15, 0, 1, 2, 3, 4, 5, 6, 7},
++    {15, 8, 9,10, 3,12,13,14, 7, 0, 1, 2,11, 4, 5, 6},
++    {14,15, 8, 9, 2, 3,12,13, 6, 7, 0, 1,10,11, 4, 5},
++    {13,14,15, 8, 1, 2, 3,12, 5, 6, 7, 0, 9,10,11, 4},
++    {12,13,14,15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11},
++    { 3,12,13,14, 7, 0, 1, 2,11, 4, 5, 6,15, 8, 9,10},
++    { 2, 3,12,13, 6, 7, 0, 1,10,11, 4, 5,14,15, 8, 9},
++    { 1, 2, 3,12, 5, 6, 7, 0, 9,10,11, 4,13,14,15, 8},
++};
++/* insertion controls (cbd/chd/cwd/cdd) by position, host byte order */
++static const uint8_t spu__xi_cb[16][16] __attribute__((aligned(16), unused)) = {
++    {19,18,17, 3,23,22,21,20,27,26,25,24,31,30,29,28},
++    {19,18, 3,16,23,22,21,20,27,26,25,24,31,30,29,28},
++    {19, 3,17,16,23,22,21,20,27,26,25,24,31,30,29,28},
++    { 3,18,17,16,23,22,21,20,27,26,25,24,31,30,29,28},
++    {19,18,17,16,23,22,21, 3,27,26,25,24,31,30,29,28},
++    {19,18,17,16,23,22, 3,20,27,26,25,24,31,30,29,28},
++    {19,18,17,16,23, 3,21,20,27,26,25,24,31,30,29,28},
++    {19,18,17,16, 3,22,21,20,27,26,25,24,31,30,29,28},
++    {19,18,17,16,23,22,21,20,27,26,25, 3,31,30,29,28},
++    {19,18,17,16,23,22,21,20,27,26, 3,24,31,30,29,28},
++    {19,18,17,16,23,22,21,20,27, 3,25,24,31,30,29,28},
++    {19,18,17,16,23,22,21,20, 3,26,25,24,31,30,29,28},
++    {19,18,17,16,23,22,21,20,27,26,25,24,31,30,29, 3},
++    {19,18,17,16,23,22,21,20,27,26,25,24,31,30, 3,28},
++    {19,18,17,16,23,22,21,20,27,26,25,24,31, 3,29,28},
++    {19,18,17,16,23,22,21,20,27,26,25,24, 3,30,29,28},
++};
++static const uint8_t spu__xi_ch[8][16] __attribute__((aligned(16), unused)) = {
++    {19,18, 3, 2,23,22,21,20,27,26,25,24,31,30,29,28},
++    { 3, 2,17,16,23,22,21,20,27,26,25,24,31,30,29,28},
++    {19,18,17,16,23,22, 3, 2,27,26,25,24,31,30,29,28},
++    {19,18,17,16, 3, 2,21,20,27,26,25,24,31,30,29,28},
++    {19,18,17,16,23,22,21,20,27,26, 3, 2,31,30,29,28},
++    {19,18,17,16,23,22,21,20, 3, 2,25,24,31,30,29,28},
++    {19,18,17,16,23,22,21,20,27,26,25,24,31,30, 3, 2},
++    {19,18,17,16,23,22,21,20,27,26,25,24, 3, 2,29,28},
++};
++static const uint8_t spu__xi_cw[4][16] __attribute__((aligned(16), unused)) = {
++    { 3, 2, 1, 0,23,22,21,20,27,26,25,24,31,30,29,28},
++    {19,18,17,16, 3, 2, 1, 0,27,26,25,24,31,30,29,28},
++    {19,18,17,16,23,22,21,20, 3, 2, 1, 0,31,30,29,28},
++    {19,18,17,16,23,22,21,20,27,26,25,24, 3, 2, 1, 0},
++};
++static const uint8_t spu__xi_cd[2][16] __attribute__((aligned(16), unused)) = {
++    { 3, 2, 1, 0, 7, 6, 5, 4,27,26,25,24,31,30,29,28},
++    {19,18,17,16,23,22,21,20, 3, 2, 1, 0, 7, 6, 5, 4},
++};
++static inline u128 spu__xi_tab(const uint8_t* t) { return spu__xi_st(_mm_load_si128((const __m128i*)t)); }
++static inline u128 spu__xi_cbd_pos(int pos) { return spu__xi_tab(spu__xi_cb[pos & 15]); }
++static inline u128 spu__xi_chd_pos(int pos) { return spu__xi_tab(spu__xi_ch[(pos >> 1) & 7]); }
++static inline u128 spu__xi_cwd_pos(int pos) { return spu__xi_tab(spu__xi_cw[(pos >> 2) & 3]); }
++static inline u128 spu__xi_cdd_pos(int pos) { return spu__xi_tab(spu__xi_cd[(pos >> 3) & 1]); }
++static inline __m128i spu__xi_lo16(__m128i v) { return _mm_and_si128(v, _mm_set1_epi32(0xFFFF)); }
++static inline __m128i spu__xi_mulu(__m128i a, __m128i b) {   /* low halves, unsigned */
++    return _mm_blend_epi16(_mm_mullo_epi16(a, b), _mm_slli_epi32(_mm_mulhi_epu16(a, b), 16), 0xAA);
++}
++static inline u128 spu__xi_mpy(u128 a, u128 b) {
++    return spu__xi_st(_mm_madd_epi16(spu__xi_lo16(spu__xi_ld(a)), spu__xi_ld(b)));
++}
++static inline u128 spu__xi_mpya(u128 a, u128 b, u128 c) {
++    return spu__xi_st(_mm_add_epi32(_mm_madd_epi16(spu__xi_lo16(spu__xi_ld(a)), spu__xi_ld(b)), spu__xi_ld(c)));
++}
++static inline u128 spu__xi_mpys(u128 a, u128 b) {
++    return spu__xi_st(_mm_srai_epi32(_mm_madd_epi16(spu__xi_lo16(spu__xi_ld(a)), spu__xi_ld(b)), 16));
++}
++static inline u128 spu__xi_mpyi(u128 a, int32_t imm) {
++    return spu__xi_st(_mm_madd_epi16(spu__xi_ld(a), _mm_set1_epi32(imm & 0xFFFF)));
++}
++static inline u128 spu__xi_mpyu(u128 a, u128 b) { return spu__xi_st(spu__xi_mulu(spu__xi_ld(a), spu__xi_ld(b))); }
++static inline u128 spu__xi_mpyui(u128 a, int32_t imm) {
++    return spu__xi_st(spu__xi_mulu(spu__xi_ld(a), _mm_set1_epi32(imm & 0xFFFF)));
++}
++static inline u128 spu__xi_mpyh(u128 a, u128 b) {
++    return spu__xi_st(_mm_slli_epi32(_mm_mullo_epi16(_mm_srli_epi32(spu__xi_ld(a), 16), spu__xi_ld(b)), 16));
++}
++static inline u128 spu__xi_mpyhh(u128 a, u128 b) {
++    return spu__xi_st(_mm_madd_epi16(_mm_srli_epi32(spu__xi_ld(a), 16), _mm_srli_epi32(spu__xi_ld(b), 16)));
++}
++static inline u128 spu__xi_mpyhhu(u128 a, u128 b) {
++    return spu__xi_st(spu__xi_mulu(_mm_srli_epi32(spu__xi_ld(a), 16), _mm_srli_epi32(spu__xi_ld(b), 16)));
++}
++static inline u128 spu__xi_xsbh(u128 a) { return spu__xi_st(_mm_srai_epi16(_mm_slli_epi16(spu__xi_ld(a), 8), 8)); }
++static inline u128 spu__xi_xshw(u128 a) { return spu__xi_st(_mm_srai_epi32(_mm_slli_epi32(spu__xi_ld(a), 16), 16)); }
++static inline u128 spu__xi_roti(u128 a, int sh) {
++    const __m128i x = spu__xi_ld(a); sh &= 31;
++    return spu__xi_st(_mm_or_si128(_mm_slli_epi32(x, sh), _mm_srli_epi32(x, 32 - sh)));
++}
++static inline u128 spu__xi_rothi(u128 a, int sh) {
++    const __m128i x = spu__xi_ld(a); sh &= 15;
++    return spu__xi_st(_mm_or_si128(_mm_slli_epi16(x, sh), _mm_srli_epi16(x, 16 - sh)));
++}
++/* quadword right shift by bytes: a negative index selects zero */
++static inline u128 spu__xi_shr(u128 a, int sh) {
++    const __m128i i = _mm_sub_epi8(spu__x86_hmap(), _mm_set1_epi8((char)(sh & 0x1F)));
++    return spu__x86_perm(a, _mm_xor_si128(i, _mm_set1_epi8(3)));
++}
++static inline u128 spu__xi_rotqmby(u128 a, u128 b)   { return spu__xi_shr(a, 0 - (int)b._u32[0]); }
++static inline u128 spu__xi_rotqmbybi(u128 a, u128 b) { return spu__xi_shr(a, 0 - ((int)b._u32[0] >> 3)); }
++static inline u128 spu__xi_rotqmbyi(u128 a, int i7)  { return spu__xi_shr(a, 0 - i7); }
++static inline u128 spu__xi_rotqby(u128 a, u128 b) {
++    return spu__x86_perm(a, _mm_load_si128((const __m128i*)spu__xi_rot[b._u32[0] & 15]));
++}
++static inline u128 spu__xi_rotqbybi(u128 a, u128 b) {
++    return spu__x86_perm(a, _mm_load_si128((const __m128i*)spu__xi_rot[(b._u32[0] >> 3) & 15]));
++}
++/* quadword shifts/rotates by 0-7 bits: word-reversed, the quadword is one
++ * little-endian 128-bit integer. A 64-bit shift count of 64 gives zero. */
++static inline __m128i spu__xi_rev(__m128i v) { return _mm_shuffle_epi32(v, _MM_SHUFFLE(0, 1, 2, 3)); }
++static inline u128 spu__xi_shlqbii(u128 a, int sh) {
++    const __m128i v = spu__xi_rev(spu__xi_ld(a)); sh &= 7;
++    return spu__xi_st(spu__xi_rev(_mm_or_si128(_mm_sll_epi64(v, _mm_cvtsi32_si128(sh)),
++        _mm_srl_epi64(_mm_slli_si128(v, 8), _mm_cvtsi32_si128(64 - sh)))));
++}
++static inline u128 spu__xi_rotqbii(u128 a, int sh) {
++    const __m128i v = spu__xi_rev(spu__xi_ld(a)); sh &= 7;
++    return spu__xi_st(spu__xi_rev(_mm_or_si128(_mm_sll_epi64(v, _mm_cvtsi32_si128(sh)),
++        _mm_srl_epi64(_mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 3, 2)), _mm_cvtsi32_si128(64 - sh)))));
++}
++static inline u128 spu__xi_rotqmbii(u128 a, int i7) {
++    const __m128i v = spu__xi_rev(spu__xi_ld(a)); const int sh = (0 - i7) & 7;
++    return spu__xi_st(spu__xi_rev(_mm_or_si128(_mm_srl_epi64(v, _mm_cvtsi32_si128(sh)),
++        _mm_sll_epi64(_mm_srli_si128(v, 8), _mm_cvtsi32_si128(64 - sh)))));
++}
++static inline u128 spu__xi_shlqbi(u128 a, u128 b)  { return spu__xi_shlqbii(a, (int)b._u32[0]); }
++static inline u128 spu__xi_rotqbi(u128 a, u128 b)  { return spu__xi_rotqbii(a, (int)b._u32[0]); }
++static inline u128 spu__xi_rotqmbi(u128 a, u128 b) { return spu__xi_rotqmbii(a, (int)b._u32[0]); }
++/* 4 mask bits (SPU bytes P..P+3, first byte = MSB) -> word of 00/FF bytes */
++static inline int spu__xi_m4(uint32_t n) {
++    return (int)((((n >> 3) & 1u) * 0xFF000000u) | (((n >> 2) & 1u) * 0x00FF0000u) |
++                 (((n >> 1) & 1u) * 0x0000FF00u) | ((n & 1u) * 0x000000FFu));
++}
++static inline u128 spu__xi_fsmbi(int32_t imm) {
++    const uint32_t v = (uint32_t)imm;
++    return spu__xi_st(_mm_setr_epi32(spu__xi_m4(v >> 12), spu__xi_m4(v >> 8), spu__xi_m4(v >> 4), spu__xi_m4(v)));
++}
++#endif
++#endif
++#if defined(SPU_X86_INT_SIMD)
++#define SPU__XI(op) spu__xi_##op
++#else
++#define SPU__XI(op) spu_##op##_ref
+ #endif
+ 
+ #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+@@ -534,14 +698,16 @@ static inline u128 spu_rotqbyi(u128 a, int sh) { return spu_rotqbyi_ref(a, sh);
+  * word1<<32, but SPU's MS half is word0<<32 | word1), so native shifts on them
+  * corrupt any bits crossing a 32-bit boundary. Assemble the logical hi/lo halves
+  * with _u32[0] as most-significant, shift, then disassemble. */
+-static inline u128 spu_shlqbii(u128 a, int sh) { sh&=7; if(!sh) return a;
++static inline u128 spu_shlqbii_ref(u128 a, int sh) { sh&=7; if(!sh) return a;
+     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
+     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh);
+     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
+-static inline u128 spu_rotqbii(u128 a, int sh) { sh&=7; if(!sh) return a;
++static inline u128 spu_shlqbii(u128 a, int sh) { return SPU__XI(shlqbii)(a, sh); }
++static inline u128 spu_rotqbii_ref(u128 a, int sh) { sh&=7; if(!sh) return a;
+     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
+     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh)|(hi>>(64-sh));
+     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
++static inline u128 spu_rotqbii(u128 a, int sh) { return SPU__XI(rotqbii)(a, sh); }
+ 
+ /* x86 SSE4.1/SSE2 vector fast paths for the single-precision helpers
+  * (ps3recomp-lbp-spufp). Guarded by __SSE4_1__ (the lifted SPU TUs are built
+@@ -1287,12 +1453,8 @@ SPU__SF_V2(spu_fcmgt_ref, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
+  * exponent is 0) fits a 32-bit signed integer, so pcmpgtd is the scalar '>'
+  * test; the magnitude compare is unsigned but <= 0x7FFFFFFF. */
+ SPU__X86_INLINE __m128i spu__x86_fkey(__m128i x) {
+-    const __m128i nz = _mm_cmpgt_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)),
+-                                       _mm_setzero_si128());
+-    const __m128i m = _mm_and_si128(_mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF)), nz);
+-    const __m128i neg = _mm_srai_epi32(x, 31);
+-    return _mm_or_si128(_mm_andnot_si128(neg, m),
+-                        _mm_and_si128(neg, _mm_sub_epi32(_mm_setzero_si128(), m)));
++    const __m128i v = spu__x86_daz(x);
++    return _mm_xor_si128(v, _mm_srli_epi32(_mm_srai_epi32(v, 31), 1));
+ }
+ SPU__X86_INLINE __m128i spu__x86_fmag(__m128i x) {
+     const __m128i nz = _mm_cmpgt_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)),
+@@ -1430,6 +1592,16 @@ SPU__X86_INLINE __m128i spu__x86_spu_single_pack(__m128d d) {
+ }
+ static inline u128 spu_csflt(u128 a, int i8) {
+     const int s = i8 & 0xFF;
++    if (s >= 29 && s <= 252) {
++        /* No result can leave the exponent range: round to nearest, take the
++         * magnitude back down 1 ulp where that rounded up, scale by exponent. */
++        const __m128i v = spu__x86_ld(a);
++        const __m128i f = _mm_castps_si128(_mm_cvtepi32_ps(v));
++        const __m128i d = _mm_sub_epi32(v, _mm_cvttps_epi32(_mm_castsi128_ps(f)));
++        const __m128i up = _mm_srai_epi32(_mm_sign_epi32(d, v), 31);
++        const __m128i q = _mm_add_epi32(_mm_add_epi32(f, up), _mm_set1_epi32((int)((uint32_t)(s - 155) << 23)));
++        return spu__x86_st(_mm_andnot_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), q));
++    }
+     uint64_t pb = (uint64_t)(868 + s) << 52;
+     double pw; memcpy(&pw, &pb, 8);
+     const __m128d p2 = _mm_set1_pd(pw);
+@@ -1499,36 +1671,25 @@ static inline u128 spu_fi_ref(u128 a, u128 b) {
+     return r;
+ }
+ #if defined(SPU_X86_FP_SIMD)
+-/* fi four lanes at once, two 64-bit lanes per half: the exact fixed-point
+- * subtraction ((2^13|base)<<19 - step*y) fits 33 bits, so 64-bit integer lanes
+- * with pmuludq hold it; normalisation and packing are lane-wise. */
+-SPU__X86_INLINE __m128i spu__x86_fi_pair(__m128i est, __m128i yv) {
+-    const __m128i z = _mm_setzero_si128();
+-    const __m128i exp = _mm_and_si128(_mm_srli_epi32(est, 23), _mm_set1_epi32(0xFF));
+-    const __m128i base13 = _mm_or_si128(_mm_and_si128(_mm_srli_epi32(est, 10), _mm_set1_epi32(0x1FFF)),
+-                                        _mm_set1_epi32(0x2000));
+-    const __m128i step = _mm_and_si128(est, _mm_set1_epi32(0x3FF));
+-    const __m128i y = _mm_and_si128(yv, _mm_set1_epi32(0x7FFFF));
+-    const __m128i A = _mm_slli_epi64(_mm_unpacklo_epi32(base13, z), 19);
+-    const __m128i B = _mm_mul_epu32(_mm_unpacklo_epi32(step, z), _mm_unpacklo_epi32(y, z));
+-    __m128i m = _mm_sub_epi64(A, B);
+-    const __m128i hi = _mm_shuffle_epi32(m, _MM_SHUFFLE(3, 1, 3, 1));
+-    const __m128i lt = _mm_cmpeq_epi32(hi, z);
+-    const __m128i mask64 = _mm_unpacklo_epi32(lt, lt);
+-    m = _mm_blendv_epi8(m, _mm_slli_epi64(m, 1), mask64);
+-    const __m128i exp2 = _mm_sub_epi32(exp, _mm_and_si128(lt, _mm_set1_epi32(1)));
+-    const __m128i mlow = _mm_shuffle_epi32(_mm_srli_epi64(m, 9), _MM_SHUFFLE(2, 0, 2, 0));
+-    const __m128i frac = _mm_and_si128(mlow, _mm_set1_epi32(0x7FFFFF));
+-    const __m128i sign = _mm_and_si128(est, _mm_set1_epi32((int)0x80000000u));
+-    const __m128i out = _mm_or_si128(_mm_or_si128(sign, _mm_slli_epi32(exp2, 23)), frac);
+-    const __m128i zero_m = _mm_or_si128(_mm_cmpeq_epi32(exp, z), _mm_cmpeq_epi32(exp2, z));
+-    return _mm_andnot_si128(zero_m, out);
+-}
++/* fi in 32-bit lanes. With p = step*y (< 2^29), m = 2^32 + (base << 19) - p and
++ * L = its low word: no borrow means m >= 2^32 and the fraction is L >> 9; a
++ * borrow means m = L < 2^32 (and L >= 2^31), so normalising drops the top bit:
++ * (L << 1) >> 9, exponent one lower. Both exponent-0 cases give +0. */
+ static inline u128 spu_fi(u128 a, u128 b) {
+-    const __m128i yv = spu__x86_ld(a), est = spu__x86_ld(b);
+-    const __m128i lo = spu__x86_fi_pair(est, yv);
+-    const __m128i hi = spu__x86_fi_pair(_mm_srli_si128(est, 8), _mm_srli_si128(yv, 8));
+-    return spu__x86_st(_mm_unpacklo_epi64(lo, hi));
++    const __m128i est = spu__x86_ld(b), z = _mm_setzero_si128();
++    const __m128i p = _mm_mullo_epi32(_mm_and_si128(est, _mm_set1_epi32(0x3FF)),
++                                      _mm_and_si128(spu__x86_ld(a), _mm_set1_epi32(0x7FFFF)));
++    const __m128i base = _mm_slli_epi32(_mm_srli_epi32(est, 10), 19);
++    const __m128i L = _mm_sub_epi32(base, p);
++    /* p > base: p < 2^29, so compare base as unsigned through max */
++    const __m128i ok = _mm_cmpeq_epi32(_mm_max_epu32(base, p), base);          /* no borrow */
++    const __m128i frac = _mm_srli_epi32(_mm_blendv_epi8(_mm_add_epi32(L, L), L, ok), 9);
++    const __m128i se = _mm_and_si128(est, _mm_set1_epi32((int)0xFF800000u));
++    const __m128i e1 = _mm_sub_epi32(se, _mm_andnot_si128(ok, _mm_set1_epi32(0x00800000)));
++    const __m128i em = _mm_set1_epi32(0x7F800000);
++    const __m128i zero = _mm_or_si128(_mm_cmpeq_epi32(_mm_and_si128(se, em), z),
++                                      _mm_cmpeq_epi32(_mm_and_si128(e1, em), z));
++    return spu__x86_st(_mm_andnot_si128(zero, _mm_or_si128(e1, frac)));
+ }
+ #else
+ static inline u128 spu_fi(u128 a, u128 b) { return spu_fi_ref(a, b); }
+@@ -1655,14 +1816,16 @@ static inline u128 spu_shl_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){
+ static inline u128 spu_shlh_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=b._u16[i]&0x1F; r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]<<sh); } return r; }
+ static inline u128 spu_rot_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=b._u32[i]&31; r._u32[i]= sh ? ((a._u32[i]<<sh)|(a._u32[i]>>(32-sh))) : a._u32[i]; } return r; }
+ static inline u128 spu_roth_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=b._u16[i]&15; r._u16[i]= sh ? (uint16_t)((a._u16[i]<<sh)|(a._u16[i]>>(16-sh))) : a._u16[i]; } return r; }
+-static inline u128 spu_shlqbi(u128 a, u128 b){ int sh=b._u32[0]&7; if(!sh) return a;
++static inline u128 spu_shlqbi_ref(u128 a, u128 b){ int sh=b._u32[0]&7; if(!sh) return a;
+     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
+     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh);
+     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
+-static inline u128 spu_rotqbi(u128 a, u128 b){ int sh=b._u32[0]&7; if(!sh) return a;
++static inline u128 spu_shlqbi(u128 a, u128 b) { return SPU__XI(shlqbi)(a, b); }
++static inline u128 spu_rotqbi_ref(u128 a, u128 b){ int sh=b._u32[0]&7; if(!sh) return a;
+     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
+     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh)|(hi>>(64-sh));
+     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
++static inline u128 spu_rotqbi(u128 a, u128 b) { return SPU__XI(rotqbi)(a, b); }
+ static inline u128 spu_shlqby_ref(u128 a, u128 b){ int sh=b._u32[0]&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i+sh; if(s<16) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
+ #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+ static inline u128 spu_shlqby(u128 a, u128 b) {
+@@ -1680,6 +1843,8 @@ static inline u128 spu_rotqby_ref(u128 a, u128 b){ int sh=b._u32[0]&0x0F; u128 r
+ static inline u128 spu_rotqby(u128 a, u128 b) {
+     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)b._u32[0])), vdupq_n_u8(15)));
+ }
++#elif defined(SPU_X86_INT_SIMD)
++static inline u128 spu_rotqby(u128 a, u128 b) { return spu__xi_rotqby(a, b); }
+ #elif defined(SPU_X86_SIMD)
+ static inline u128 spu_rotqby(u128 a, u128 b) {
+     return spu__x86_perm(a, spu__x86_rot_idx(b._u32[0] & 0x0F));
+@@ -1704,6 +1869,8 @@ static inline u128 spu_rotqbybi_ref(u128 a, u128 b){ int sh=(b._u32[0]>>3)&0x0F;
+ static inline u128 spu_rotqbybi(u128 a, u128 b) {
+     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)(b._u32[0] >> 3))), vdupq_n_u8(15)));
+ }
++#elif defined(SPU_X86_INT_SIMD)
++static inline u128 spu_rotqbybi(u128 a, u128 b) { return spu__xi_rotqbybi(a, b); }
+ #elif defined(SPU_X86_SIMD)
+ static inline u128 spu_rotqbybi(u128 a, u128 b) {
+     return spu__x86_perm(a, spu__x86_rot_idx((b._u32[0] >> 3) & 0x0F));
+@@ -1953,11 +2120,12 @@ static inline u128 spu_fsmb_ref(u128 a) {
+     for(int i=0;i<16;i++) r._u8[SPU_W(i)] = ((v>>(15-i))&1) ? 0xFFu : 0;
+     return r;
+ }
+-static inline u128 spu_fsmbi(int32_t imm) {
++static inline u128 spu_fsmbi_ref(int32_t imm) {
+     u128 r; uint32_t v = imm & 0xFFFF;
+     for(int i=0;i<16;i++) r._u8[SPU_W(i)] = ((v>>(15-i))&1) ? 0xFFu : 0;
+     return r;
+ }
++static inline u128 spu_fsmbi(int32_t imm) { return SPU__XI(fsmbi)(imm); }
+ 
+ /* ---- Phase 3: constant generators (insertion shuffle patterns) ---- */
+ /* Generate-controls (cbd/chd/cwd/cdd) — insertion selectors for the (now
+@@ -1968,30 +2136,34 @@ static inline u128 spu_fsmbi(int32_t imm) {
+  * a word, 0..7 for a doubleword. Every store is mapped through SPU_W to land at
+  * the right host index. Verified to compose correctly with the fixed shufb for
+  * both cbd-generated and immediate/LS-constant controls. */
+-static inline u128 spu_cbd_pos(int pos) {
++static inline u128 spu_cbd_pos_ref(int pos) {
+     u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
+     r._u8[SPU_W(pos & 0xF)] = 0x03;                 /* a's preferred byte = SPU byte 3 */
+     return r;
+ }
+-static inline u128 spu_chd_pos(int pos) {
++static inline u128 spu_cbd_pos(int pos) { return SPU__XI(cbd_pos)(pos); }
++static inline u128 spu_chd_pos_ref(int pos) {
+     u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
+     int p = (pos & 0xF) & ~1;                       /* SPU halfword byte positions p, p+1 */
+     r._u8[SPU_W(p)]   = 0x02;                        /* a SPU byte 2 (hi byte of preferred hw) */
+     r._u8[SPU_W(p+1)] = 0x03;                        /* a SPU byte 3 (lo byte) */
+     return r;
+ }
+-static inline u128 spu_cwd_pos(int pos) {
++static inline u128 spu_chd_pos(int pos) { return SPU__XI(chd_pos)(pos); }
++static inline u128 spu_cwd_pos_ref(int pos) {
+     u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
+     int p = (pos & 0xF) & ~3;
+     for(int k=0;k<4;k++) r._u8[SPU_W(p+k)] = (uint8_t)k;   /* a SPU bytes 0..3 (preferred word) */
+     return r;
+ }
+-static inline u128 spu_cdd_pos(int pos) {
++static inline u128 spu_cwd_pos(int pos) { return SPU__XI(cwd_pos)(pos); }
++static inline u128 spu_cdd_pos_ref(int pos) {
+     u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
+     int p = (pos & 0xF) & ~7;
+     for(int k=0;k<8;k++) r._u8[SPU_W(p+k)] = (uint8_t)k;   /* a SPU bytes 0..7 (preferred dword) */
+     return r;
+ }
++static inline u128 spu_cdd_pos(int pos) { return SPU__XI(cdd_pos)(pos); }
+ static inline u128 spu_cbd(u128 a, int i7){ return spu_cbd_pos((int)a._u32[0]+i7); }
+ static inline u128 spu_chd(u128 a, int i7){ return spu_chd_pos((int)a._u32[0]+i7); }
+ static inline u128 spu_cwd_ref(u128 a, int i7){ return spu_cwd_pos((int)a._u32[0]+i7); }
+@@ -2016,17 +2188,18 @@ static inline u128 spu_rotma_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<4;i++)
+ static inline u128 spu_rothm_ref(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=(0-b._u16[i])&0x1F; r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]>>sh); } return r; }
+ static inline u128 spu_rothma_ref(u128 a, u128 b) { u128 r; for(int i=0;i<8;i++){ uint32_t sh=(0-b._u16[i])&0x1F; r._s16[i]=(sh>15)?(a._s16[i]>>15):(a._s16[i]>>sh); } return r; }
+ static inline u128 spu_rothmi(u128 a, int i7) { u128 r; int sh=(0-i7)&0x1F; for(int i=0;i<8;i++) r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]>>sh); return r; }
+-static inline u128 spu_rotqmbi(u128 a, u128 b)   { int sh=(0-(int)b._u32[0])&7; if(!sh) return a;
++static inline u128 spu_rotqmbi_ref(u128 a, u128 b)   { int sh=(0-(int)b._u32[0])&7; if(!sh) return a;
+     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
+     uint64_t nlo=(lo>>sh)|(hi<<(64-sh)), nhi=(hi>>sh);
+     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
++static inline u128 spu_rotqmbi(u128 a, u128 b) { return SPU__XI(rotqmbi)(a, b); }
+ static inline u128 spu_rotqmby_ref(u128 a, u128 b)   { int sh=(0-(int)b._u32[0])&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
+ #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+ static inline u128 spu_rotqmby(u128 a, u128 b) {
+     return spu__perm(a, vsubq_u8(spu__iota(), vdupq_n_u8((uint8_t)((0 - (int)b._u32[0]) & 0x1F))));
+ }
+ #else
+-static inline u128 spu_rotqmby(u128 a, u128 b) { return spu_rotqmby_ref(a, b); }
++static inline u128 spu_rotqmby(u128 a, u128 b) { return SPU__XI(rotqmby)(a, b); }
+ #endif
+ static inline u128 spu_rotqmbybi_ref(u128 a, u128 b) { int sh=(0-((int)b._u32[0]>>3))&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
+ #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+@@ -2034,19 +2207,20 @@ static inline u128 spu_rotqmbybi(u128 a, u128 b) {
+     return spu__perm(a, vsubq_u8(spu__iota(), vdupq_n_u8((uint8_t)((0 - ((int)b._u32[0] >> 3)) & 0x1F))));
+ }
+ #else
+-static inline u128 spu_rotqmbybi(u128 a, u128 b) { return spu_rotqmbybi_ref(a, b); }
++static inline u128 spu_rotqmbybi(u128 a, u128 b) { return SPU__XI(rotqmbybi)(a, b); }
+ #endif
+-static inline u128 spu_rotqmbii(u128 a, int i7)  { int sh=(0-i7)&7; if(!sh) return a;
++static inline u128 spu_rotqmbii_ref(u128 a, int i7)  { int sh=(0-i7)&7; if(!sh) return a;
+     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
+     uint64_t nlo=(lo>>sh)|(hi<<(64-sh)), nhi=(hi>>sh);
+     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
++static inline u128 spu_rotqmbii(u128 a, int i7) { return SPU__XI(rotqmbii)(a, i7); }
+ static inline u128 spu_rotqmbyi_ref(u128 a, int i7)  { int sh=(0-i7)&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
+ #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+ static inline u128 spu_rotqmbyi(u128 a, int i7) {
+     return spu__perm(a, vsubq_u8(spu__iota(), vdupq_n_u8((uint8_t)((0 - i7) & 0x1F))));
+ }
+ #else
+-static inline u128 spu_rotqmbyi(u128 a, int i7) { return spu_rotqmbyi_ref(a, i7); }
++static inline u128 spu_rotqmbyi(u128 a, int i7) { return SPU__XI(rotqmbyi)(a, i7); }
+ #endif
+ 
+ /* ---- Phase 3: halfword/byte immediate logic ---- */
+@@ -2316,12 +2490,12 @@ static inline u128 spu_rotm(u128 a, u128 b) { return spu_rotm_ref(a, b); }
+ static inline u128 spu_rotma(u128 a, u128 b) { return spu_rotma_ref(a, b); }
+ static inline u128 spu_cg(u128 a, u128 b) { return spu_cg_ref(a, b); }
+ static inline u128 spu_bg(u128 a, u128 b) { return spu_bg_ref(a, b); }
+-static inline u128 spu_mpy(u128 a, u128 b) { return spu_mpy_ref(a, b); }
+-static inline u128 spu_mpyu(u128 a, u128 b) { return spu_mpyu_ref(a, b); }
+-static inline u128 spu_mpyh(u128 a, u128 b) { return spu_mpyh_ref(a, b); }
+-static inline u128 spu_mpyhh(u128 a, u128 b) { return spu_mpyhh_ref(a, b); }
+-static inline u128 spu_mpyhhu(u128 a, u128 b) { return spu_mpyhhu_ref(a, b); }
+-static inline u128 spu_mpys(u128 a, u128 b) { return spu_mpys_ref(a, b); }
++static inline u128 spu_mpy(u128 a, u128 b) { return SPU__XI(mpy)(a, b); }
++static inline u128 spu_mpyu(u128 a, u128 b) { return SPU__XI(mpyu)(a, b); }
++static inline u128 spu_mpyh(u128 a, u128 b) { return SPU__XI(mpyh)(a, b); }
++static inline u128 spu_mpyhh(u128 a, u128 b) { return SPU__XI(mpyhh)(a, b); }
++static inline u128 spu_mpyhhu(u128 a, u128 b) { return SPU__XI(mpyhhu)(a, b); }
++static inline u128 spu_mpys(u128 a, u128 b) { return SPU__XI(mpys)(a, b); }
+ static inline u128 spu_sumb(u128 a, u128 b) { return spu_sumb_ref(a, b); }
+ static inline u128 spu_ceqbi(u128 a, int32_t imm) { return spu_ceqbi_ref(a, imm); }
+ static inline u128 spu_cgtbi(u128 a, int32_t imm) { return spu_cgtbi_ref(a, imm); }
+@@ -2331,13 +2505,13 @@ static inline u128 spu_cgthi(u128 a, int32_t imm) { return spu_cgthi_ref(a, imm)
+ static inline u128 spu_clgthi(u128 a, int32_t imm) { return spu_clgthi_ref(a, imm); }
+ static inline u128 spu_ahi(u128 a, int32_t imm) { return spu_ahi_ref(a, imm); }
+ static inline u128 spu_sfhi(u128 a, int32_t imm) { return spu_sfhi_ref(a, imm); }
+-static inline u128 spu_mpyi(u128 a, int32_t imm) { return spu_mpyi_ref(a, imm); }
+-static inline u128 spu_mpyui(u128 a, int32_t imm) { return spu_mpyui_ref(a, imm); }
+-static inline u128 spu_rothi(u128 a, int sh) { return spu_rothi_ref(a, sh); }
+-static inline u128 spu_roti(u128 a, int sh) { return spu_roti_ref(a, sh); }
++static inline u128 spu_mpyi(u128 a, int32_t imm) { return SPU__XI(mpyi)(a, imm); }
++static inline u128 spu_mpyui(u128 a, int32_t imm) { return SPU__XI(mpyui)(a, imm); }
++static inline u128 spu_rothi(u128 a, int sh) { return SPU__XI(rothi)(a, sh); }
++static inline u128 spu_roti(u128 a, int sh) { return SPU__XI(roti)(a, sh); }
+ static inline u128 spu_rotmahi(u128 a, int i7) { return spu_rotmahi_ref(a, i7); }
+ static inline u128 spu_rotmai(u128 a, int i7) { return spu_rotmai_ref(a, i7); }
+-static inline u128 spu_mpya(u128 a, u128 b, u128 c) { return spu_mpya_ref(a, b, c); }
++static inline u128 spu_mpya(u128 a, u128 b, u128 c) { return SPU__XI(mpya)(a, b, c); }
+ static inline u128 spu_mpyhha(u128 a, u128 b, u128 t) { return spu_mpyhha_ref(a, b, t); }
+ static inline u128 spu_mpyhhau(u128 a, u128 b, u128 t) { return spu_mpyhhau_ref(a, b, t); }
+ static inline u128 spu_addx(u128 a, u128 b, u128 t) { return spu_addx_ref(a, b, t); }
+@@ -2345,8 +2519,8 @@ static inline u128 spu_sfx(u128 a, u128 b, u128 t) { return spu_sfx_ref(a, b, t)
+ static inline u128 spu_cgx(u128 a, u128 b, u128 t) { return spu_cgx_ref(a, b, t); }
+ static inline u128 spu_bgx(u128 a, u128 b, u128 t) { return spu_bgx_ref(a, b, t); }
+ static inline u128 spu_cntb(u128 a) { return spu_cntb_ref(a); }
+-static inline u128 spu_xsbh(u128 a) { return spu_xsbh_ref(a); }
+-static inline u128 spu_xshw(u128 a) { return spu_xshw_ref(a); }
++static inline u128 spu_xsbh(u128 a) { return SPU__XI(xsbh)(a); }
++static inline u128 spu_xshw(u128 a) { return SPU__XI(xshw)(a); }
+ static inline u128 spu_clz(u128 a) { return spu_clz_ref(a); }
+ static inline u128 spu_xswd(u128 a) { return spu_xswd_ref(a); }
+ static inline u128 spu_orx(u128 a) { return spu_orx_ref(a); }
+diff --git a/runtime/spu/spu_pm_native.c b/runtime/spu/spu_pm_native.c
+index 987c5c6..1874ea0 100644
+--- a/runtime/spu/spu_pm_native.c
++++ b/runtime/spu/spu_pm_native.c
+@@ -1005,7 +1005,7 @@ SPU_PMI __m128i pm_ld_db(const uint8_t* ls, uint32_t a) {
+ SPU_PMI void pm_st_sse(spu_context* ctx, uint32_t a, __m128i v) {
+     uint32_t al = a & (SPU_LS_MASK & ~15u);
+     _mm_storeu_si128((__m128i*)(ctx->ls + al), _mm_shuffle_epi8(v, pm_bs()));
+-    spu_fmod_ls_dirty(ctx, al, 16u);
++    spu_fmod_ls_dirty_store(ctx, al, 16u);
+ }
+ typedef struct { __m128i idxA, idxB, fill; } pm_shuf;
+ SPU_PMI pm_shuf pm_shuf_make(__m128i C) {
+diff --git a/tools/test_spu_ls_writers.py b/tools/test_spu_ls_writers.py
+index 60707e5..a4cbb0c 100755
+--- a/tools/test_spu_ls_writers.py
++++ b/tools/test_spu_ls_writers.py
+@@ -162,8 +162,12 @@ def main():
+     ctx = (ROOT / "runtime/spu/spu_context.h").read_text()
+     required = [
+         ("runtime/spu/spu_context.h", "static inline void spu_fmod_ls_dirty"),
+-        ("runtime/spu/spu_context.h", "spu_fmod_ls_dirty(ctx, lsa, 16u)"),
+-        ("runtime/spu/spu_context.h", "spu_fmod_ls_dirty(ctx, lsa, 4u)"),
++        ("runtime/spu/spu_context.h", "spu_fmod_ls_dirty_store(ctx, lsa, 16u)"),
++        ("runtime/spu/spu_context.h", "spu_fmod_ls_dirty_store(ctx, lsa, 4u)"),
++        # spuint: the per-store form may skip only contexts that own no
++        # instance and never opened a partial-load tracker, and must forward.
++        ("runtime/spu/spu_context.h", "(ctx->fmod_inst_mask | ctx->fmod_partial_open) != 0, 0))\n        spu_fmod_ls_dirty(ctx, lsa, len);"),
++        ("runtime/spu/spu_fmod_lift.c", "pt->plugin = (uint32_t)(open_p + 1);\n    mc->fmod_partial_open = 1;"),
+         ("runtime/spu/spu_interp.c", "spu_fmod_ls_dirty(ctx, a, 16u)"),
+         ("runtime/spu/spu_dma.h", "spu_fmod_ls_dirty(spu, lsa, size)"),
+         ("runtime/spu/spu_channels.c", "spu_fmod_ls_dirty(ctx, lsa, MFC_ATOMIC_LINE)"),
+diff --git a/tools/test_spu_int_simd.py b/tools/test_spu_int_simd.py
+new file mode 100644
+index 0000000..5610d83
+--- /dev/null
++++ b/tools/test_spu_int_simd.py
+@@ -0,0 +1,109 @@
++#!/usr/bin/env python3
++"""Bit-exactness of the x86 vector forms added by ps3recomp-lbp-spuint
++(runtime/spu/spu_helpers.h) against the scalar spu_X_ref definitions.
++
++Every helper gets random and edge operands and every immediate / count its
++field can hold. spu_fi sweeps every (BaseFraction class, StepFraction, Y edge)
++combination on top of random operands; spu_csflt runs all 256 scales. The
++-DSPU_NO_X86_INT_SIMD and -mno-sse4.1 builds must take the scalar forms.
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic spu_helpers fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++cc = os.environ.get('CC') or shutil.which('clang') or shutil.which('cc') or shutil.which('gcc')
++if not cc:
++    print('SKIP: no C compiler')
++    raise SystemExit(0)
++ROOT = Path(__file__).resolve().parents[1]
++INC = ['-I', str(ROOT / 'runtime/spu'), '-I', str(ROOT / 'include')]
++
++HARNESS = r'''
++#include "spu_context.h"
++#include "spu_helpers.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#if defined(EXPECT_SIMD) && !defined(SPU_X86_INT_SIMD)
++#error "expected the vector path"
++#endif
++#if defined(EXPECT_SCALAR) && defined(SPU_X86_INT_SIMD)
++#error "expected the scalar path"
++#endif
++static uint64_t s = 0x9E3779B97F4A7C15ull;
++static uint32_t rnd(void) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return (uint32_t)(s >> 16); }
++static const uint32_t edge[] = {0,1,2,0x7F,0x80,0xFF,0x100,0x7FFF,0x8000,0xFFFF,0x10000,0x7FFFFF,0x800000,
++    0xFFFFFF,0x1000000,0x1000001,0x3F800000,0x7F7FFFFF,0x7F800000,0x7FFFFFBF,0x7FFFFFC0,0x7FFFFFFF,0x80000000,
++    0x80000001,0x807FFFFF,0x80800000,0xBF800000,0xFF7FFFFF,0xFF800000,0xFFFF0000,0xFFFF8000,0xFFFFFFFF};
++static u128 v(void) { u128 r; uint32_t m = rnd(); for (int i = 0; i < 4; i++) {
++    uint32_t x = rnd(); if ((m >> i) & 1) x = edge[x % (sizeof edge / 4)];
++    else if ((m >> (4 + i)) & 1) x >>= (m >> (8 + i)) & 31; r._u32[i] = x; } return r; }
++static long bad;
++static void ck(const char* n, u128 g, u128 w, u128 a, u128 b, int imm) {
++    if (!memcmp(&g, &w, 16)) return;
++    if (bad++ < 20) printf("MISMATCH %s a=%08X.%08X.%08X.%08X b=%08X.%08X.%08X.%08X imm=%d got %08X.%08X.%08X.%08X want %08X.%08X.%08X.%08X\n",
++        n, a._u32[0], a._u32[1], a._u32[2], a._u32[3], b._u32[0], b._u32[1], b._u32[2], b._u32[3], imm,
++        g._u32[0], g._u32[1], g._u32[2], g._u32[3], w._u32[0], w._u32[1], w._u32[2], w._u32[3]);
++}
++#define B2(op) ck(#op, spu_##op(a, b), spu_##op##_ref(a, b), a, b, 0);
++#define U1(op) ck(#op, spu_##op(a), spu_##op##_ref(a), a, a, 0);
++#define I1(op) ck(#op, spu_##op(a, imm), spu_##op##_ref(a, imm), a, a, imm);
++int main(int argc, char** argv) {
++    long n = argc > 1 ? atol(argv[1]) : 300000;
++    for (long k = 0; k < n; k++) {
++        const u128 a = v(), b = v(), c = v();
++        const int imm = (int)(rnd() & 1023) - 512, w16 = (int)(int16_t)rnd();
++        B2(mpy) B2(mpyu) B2(mpyh) B2(mpyhh) B2(mpyhhu) B2(mpys) U1(xsbh) U1(xshw)
++        ck("mpya", spu_mpya(a, b, c), spu_mpya_ref(a, b, c), a, b, 0);
++        I1(mpyi) I1(mpyui) I1(roti) I1(rothi) I1(rotqmbyi) I1(shlqbii) I1(rotqbii) I1(rotqmbii)
++        B2(rotqmby) B2(rotqmbybi) B2(rotqby) B2(rotqbybi) B2(shlqbi) B2(rotqbi) B2(rotqmbi)
++        ck("fsmbi", spu_fsmbi(w16), spu_fsmbi_ref(w16), a, a, w16);
++        const int pos = (int)a._u32[0] + imm;
++        ck("cbd", spu_cbd(a, imm), spu_cbd_pos_ref(pos), a, a, imm);
++        ck("chd", spu_chd(a, imm), spu_chd_pos_ref(pos), a, a, imm);
++        ck("cwd", spu_cwd(a, imm), spu_cwd_pos_ref(pos), a, a, imm);
++        ck("cdd", spu_cdd(a, imm), spu_cdd_pos_ref(pos), a, a, imm);
++        B2(fi) B2(fcgt) B2(fceq) I1(csflt)
++    }
++    for (int i = 0; i < 65536; i++) { const u128 a = spu_zero(); ck("fsmbi", spu_fsmbi(i), spu_fsmbi_ref(i), a, a, i); }
++    for (int sc = 0; sc < 256; sc++) for (int k = 0; k < 400; k++) { const u128 a = v(); ck("csflt", spu_csflt(a, sc), spu_csflt_ref(a, sc), a, a, sc); }
++    /* spu_fi: every StepFraction x every 13-bit base step of 37 x Y edges x exponents */
++    static const uint32_t ye[4] = {0, 1, 0x40000, 0x7FFFF}, ex[4] = {0, 0x00800000u, 0x01000000u, 0xFF800000u};
++    for (uint32_t st = 0; st < 1024; st++) for (uint32_t ba = 0; ba < 8192; ba += (ba < 64 || ba > 8100) ? 1 : 37) for (int e = 0; e < 4; e++) {
++        u128 a, b; for (int i = 0; i < 4; i++) { a._u32[i] = ye[i] | (rnd() & 0xFFF80000u); b._u32[i] = ex[e] | (ba << 10) | st; }
++        B2(fi)
++    }
++    printf("%ld vectors, %ld mismatches\n", n, bad);
++    return bad != 0;
++}
++'''
++VARIANTS = [('simd', ['-msse4.1', '-DEXPECT_SIMD']),
++            ('simd-O0', ['-O0', '-msse4.1', '-DEXPECT_SIMD']),
++            ('kill', ['-msse4.1', '-DSPU_NO_X86_INT_SIMD', '-DEXPECT_SCALAR']),
++            ('nosse', ['-mno-sse4.1', '-DEXPECT_SCALAR'])]
++
++def main():
++    count = sys.argv[1] if len(sys.argv) > 1 else '300000'
++    if subprocess.run([cc, '-msse4.1', '-E', '-x', 'c', '/dev/null'], capture_output=True).returncode:
++        print('SKIP: compiler has no -msse4.1'); return 0
++    rc = 0
++    with tempfile.TemporaryDirectory() as td:
++        src = Path(td) / 't.c'; src.write_text(HARNESS)
++        for name, flags in VARIANTS:
++            exe = Path(td) / name
++            r = subprocess.run([cc, '-std=gnu17', '-O2', '-w', '-DSPU_LS_NO_PROBES', '-ffp-contract=off', '-fno-strict-aliasing', '-fwrapv',
++                                *flags, *INC, str(src), '-o', str(exe), '-lm'], capture_output=True, text=True)
++            if r.returncode:
++                print('FAIL', name, 'build\n', r.stderr[:3000]); rc = 1; continue
++            r = subprocess.run([str(exe), count if name == 'simd' else '50000'], capture_output=True, text=True)
++            print('PASS' if r.returncode == 0 else 'FAIL', name, r.stdout.strip()); rc |= r.returncode
++    return rc
++
++if __name__ == '__main__':
++    raise SystemExit(main())

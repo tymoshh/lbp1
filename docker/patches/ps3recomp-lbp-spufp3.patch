@@ -1,0 +1,167 @@
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index aeab9de..9227524 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -1080,21 +1080,139 @@ static const spu__v4i spu__x86_signv = {
+ };
+ SPU__X86_INLINE spu__v4i spu__x86_ldv(u128 a) { spu__v4i v; memcpy(&v, &a, 16); return v; }
+ SPU__X86_INLINE u128 spu__x86_stv(spu__v4i v) { u128 r; memcpy(&r, &v, 16); return r; }
+-__attribute__((noinline, unused)) SPU__X86_VCALL
+-static spu__v4i spu__x86_fa_v(spu__v4i xa, spu__v4i yb) {
+-    __m128i x, y; memcpy(&x, &xa, 16); memcpy(&y, &yb, 16);
+-    spu__v4i o; __m128i r = spu__x86_fa(x, y, 0); memcpy(&o, &r, 16); return o;
++/* ps3recomp-lbp-spufp3: cheaper exact bodies for the three wrappers.
++ *
++ * fa works directly in single precision: s = RN(x + y), and Knuth's TwoSum
++ * gives the exact error e = (x + y) - s. Truncation differs from
++ * round-to-nearest only when |s| was rounded up, i.e. e and s have opposite
++ * signs, and then by one unit in the last place, which is -1 on the bit
++ * pattern of the magnitude. fm does the same with e = x*y - s from a fused
++ * multiply-subtract; fma forms the sum in double (as spu__x86_fma does) and
++ * corrects it to 53-bit truncation the same way before cutting to 24 bits, so
++ * a sum landing on a 24-bit boundary needs no slow path. The fused operation
++ * only ever computes an exact error term: no result is contracted.
++ * All of this requires MXCSR round-to-nearest without FTZ/DAZ, the default.
++ *
++ * Denormal operands are flushed to zero first, as the SPU reads them (junk
++ * integers in unused lanes are common). A lane is redone by the exact path when
++ * the candidate is outside the bounds given to spu__x86_fin3. A candidate
++ * magnitude below 2^-126 is a true underflow or zero: +0. */
++#include <immintrin.h>
++#if !defined(SPU_NO_X86_FMA3)
++#  define SPU__X86_FMA3 __attribute__((target("avx2,fma")))
++#endif
++/* Operand as the SPU reads it: biased exponent 0 is zero (sign kept). */
++SPU__X86_INLINE __m128i spu__x86_daz(__m128i x) {
++    return _mm_andnot_si128(_mm_cmpeq_epi32(
++        _mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128()), x);
++}
++SPU__X86_INLINE __m128i spu__x86_leu(__m128i t, uint32_t k) {       /* t <= k, unsigned */
++    return _mm_cmpeq_epi32(_mm_min_epu32(t, _mm_set1_epi32((int)k)), t);
++}
++/* cand: bit pattern whose magnitude must lie in [lo, hi] (or below 2^-126) for
++ * r to be the exact result. */
++SPU__X86_INLINE __m128i spu__x86_fin3(__m128i r, __m128i cand,
++                                      uint32_t lo, uint32_t hi, __m128i* bad) {
++    const __m128i m = _mm_and_si128(cand, _mm_set1_epi32(0x7FFFFFFF));
++    const __m128i z = _mm_cmpgt_epi32(_mm_set1_epi32(0x00800000), m);
++    const __m128i in = spu__x86_leu(_mm_sub_epi32(m, _mm_set1_epi32((int)lo)), hi - lo);
++    *bad = _mm_xor_si128(_mm_or_si128(z, in), _mm_set1_epi32(-1));
++    return _mm_andnot_si128(z, r);
++}
++SPU__X86_INLINE __m128i spu__x86_not(__m128i m) { return _mm_xor_si128(m, _mm_set1_epi32(-1)); }
++SPU__X86_INLINE int spu__x86_any(__m128i m) { return _mm_movemask_ps(_mm_castsi128_ps(m)) != 0; }
++
++SPU__X86_INLINE spu__v4i spu__x86_fa_v(spu__v4i xa, spu__v4i yb) {
++    const __m128i x = spu__x86_daz((__m128i)xa), y = spu__x86_daz((__m128i)yb);
++    const __m128 a = _mm_castsi128_ps(x), b = _mm_castsi128_ps(y);
++    const __m128 s = _mm_add_ps(a, b), bb = _mm_sub_ps(s, a);
++    const __m128 e = _mm_add_ps(_mm_sub_ps(a, _mm_sub_ps(s, bb)), _mm_sub_ps(b, bb));
++    const __m128i up = _mm_castps_si128(_mm_cmplt_ps(
++        _mm_xor_ps(e, _mm_and_ps(s, _mm_set1_ps(-0.0f))), _mm_setzero_ps()));
++    const __m128i si = _mm_castps_si128(s);
++    __m128i bad;
++    /* hi stops well below the overflow of TwoSum's intermediate terms */
++    __m128i r = spu__x86_fin3(_mm_add_epi32(si, up), si,
++                              0x00800000u, 0x7EFFFFFFu, &bad);
++    if (__builtin_expect(spu__x86_any(bad), 0))
++        r = spu__x86_fa_fix(r, spu__x86_not(bad), x, y, 0);
++    return (spu__v4i)r;
+ }
+ __attribute__((noinline, unused)) SPU__X86_VCALL
+-static spu__v4i spu__x86_fm_v(spu__v4i x, spu__v4i y) {
+-    __m128i a, b; memcpy(&a, &x, 16); memcpy(&b, &y, 16);
+-    spu__v4i o; __m128i r = spu__x86_fm(a, b); memcpy(&o, &r, 16); return o;
++static spu__v4i spu__x86_fm_sse(spu__v4i xa, spu__v4i yb) {
++    const __m128i x = spu__x86_daz((__m128i)xa), y = spu__x86_daz((__m128i)yb);
++    const __m128d m = _mm_castsi128_pd(_mm_set1_epi64x(~0x1FFFFFFFll));
++    const __m128d lo = _mm_and_pd(m, _mm_mul_pd(spu__x86_lo_d(x), spu__x86_lo_d(y)));
++    const __m128d hi = _mm_and_pd(m, _mm_mul_pd(spu__x86_hi_d(x), spu__x86_hi_d(y)));
++    __m128i r = _mm_castps_si128(_mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi)));
++    __m128i bad;
++    /* exactly 2^-126 may be a smaller value rounded by the conversion */
++    r = spu__x86_fin3(r, r, 0x00800001u, 0x7F7FFFFFu, &bad);
++    if (__builtin_expect(spu__x86_any(bad), 0))
++        r = spu__x86_fm_fix(r, spu__x86_not(bad), x, y);
++    return (spu__v4i)r;
+ }
+ __attribute__((noinline, unused)) SPU__X86_VCALL
+-static spu__v4i spu__x86_fma_v(spu__v4i x, spu__v4i y, spu__v4i z) {
+-    __m128i a, b, c; memcpy(&a, &x, 16); memcpy(&b, &y, 16); memcpy(&c, &z, 16);
+-    spu__v4i o; __m128i r = spu__x86_fma(a, b, c, 0, 0); memcpy(&o, &r, 16); return o;
++static spu__v4i spu__x86_fma_sse(spu__v4i x, spu__v4i y, spu__v4i z) {
++    return (spu__v4i)spu__x86_fma((__m128i)x, (__m128i)y, (__m128i)z, 0, 0);
++}
++/* One indirect call per op instead of a feature test inside the body; the
++ * constructor below only ever switches these to a CPU-supported version. */
++static spu__v4i (SPU__X86_VCALL *spu__x86_fm_v)(spu__v4i, spu__v4i) = spu__x86_fm_sse;
++static spu__v4i (SPU__X86_VCALL *spu__x86_fma_v)(spu__v4i, spu__v4i, spu__v4i) = spu__x86_fma_sse;
++#if defined(SPU__X86_FMA3)
++__attribute__((noinline, unused)) SPU__X86_FMA3 SPU__X86_VCALL
++static spu__v4i spu__x86_fm_fma3(spu__v4i xa, spu__v4i yb) {
++    const __m128i x = spu__x86_daz((__m128i)xa), y = spu__x86_daz((__m128i)yb);
++    const __m128 a = _mm_castsi128_ps(x), b = _mm_castsi128_ps(y);
++    const __m128 s = _mm_mul_ps(a, b), e = _mm_fmsub_ps(a, b, s);
++    const __m128i up = _mm_castps_si128(_mm_cmplt_ps(
++        _mm_xor_ps(e, _mm_and_ps(s, _mm_set1_ps(-0.0f))), _mm_setzero_ps()));
++    const __m128i si = _mm_castps_si128(s);
++    __m128i bad;
++    /* e is exact only while it stays above the denormal grid: |s| >= 2^-100 */
++    const __m128i r = spu__x86_fin3(_mm_add_epi32(si, up), si,
++                                    27u << 23, 0x7F7FFFFFu, &bad);
++    if (__builtin_expect(spu__x86_any(bad), 0)) return spu__x86_fm_sse(xa, yb);
++    return (spu__v4i)r;
++}
++__attribute__((noinline, unused)) SPU__X86_FMA3 SPU__X86_VCALL
++static spu__v4i spu__x86_fma_avx2(spu__v4i xa, spu__v4i yb, spu__v4i zc) {
++    const __m128i x = spu__x86_daz((__m128i)xa), y = spu__x86_daz((__m128i)yb),
++                  z = spu__x86_daz((__m128i)zc);
++    const __m256d p = _mm256_mul_pd(_mm256_cvtps_pd(_mm_castsi128_ps(x)),
++                                    _mm256_cvtps_pd(_mm_castsi128_ps(y)));
++    const __m256d c = _mm256_cvtps_pd(_mm_castsi128_ps(z));
++    const __m256d s = _mm256_add_pd(p, c), bb = _mm256_sub_pd(s, p);
++    const __m256d e = _mm256_add_pd(_mm256_sub_pd(p, _mm256_sub_pd(s, bb)), _mm256_sub_pd(c, bb));
++    const __m256d up = _mm256_cmp_pd(_mm256_xor_pd(e, _mm256_and_pd(s, _mm256_set1_pd(-0.0))),
++                                     _mm256_setzero_pd(), _CMP_LT_OQ);
++    const __m256i t = _mm256_and_si256(
++        _mm256_add_epi64(_mm256_castpd_si256(s), _mm256_castpd_si256(up)),
++        _mm256_set1_epi64x(~0x1FFFFFFFll));
++    __m128i r = _mm_castps_si128(_mm256_cvtpd_ps(_mm256_castsi256_pd(t)));
++    __m128i bad;
++    r = spu__x86_fin3(r, r, 0x00800001u, 0x7F7FFFFFu, &bad);
++    if (__builtin_expect(spu__x86_any(bad), 0))
++        r = spu__x86_fma_fix(r, spu__x86_not(bad), x, y, z, 0, 0);
++    return (spu__v4i)r;
++}
++/* CPUID leaf 1 ECX: FMA(12) OSXSAVE(27) AVX(28); XCR0 bits 1-2: the OS saves
++ * XMM/YMM; leaf 7 EBX: AVX2(5). Plain asm: no compiler-rt/libgcc dependency. */
++__attribute__((constructor, unused)) static void spu__x86_fp_select(void) {
++    uint32_t a, b, c, d;
++    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0u), "c"(0u));
++    if (a < 7) return;
++    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u), "c"(0u));
++    if ((c & ((1u << 12) | (1u << 27) | (1u << 28))) != ((1u << 12) | (1u << 27) | (1u << 28))) return;
++    __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0u));
++    if ((a & 6u) != 6u) return;
++    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7u), "c"(0u));
++    if (!(b & (1u << 5))) return;
++    spu__x86_fm_v = spu__x86_fm_fma3;
++    spu__x86_fma_v = spu__x86_fma_avx2;
+ }
++#endif
+ static inline u128 spu_fa(u128 a, u128 b) {
+     return spu__x86_stv(spu__x86_fa_v(spu__x86_ldv(a), spu__x86_ldv(b)));
+ }
+diff --git a/tools/test_spu_fp_diff.py b/tools/test_spu_fp_diff.py
+index 1a09644..7b2c114 100644
+--- a/tools/test_spu_fp_diff.py
++++ b/tools/test_spu_fp_diff.py
+@@ -85,6 +85,8 @@ def main():
+         run_variant(tmp, 'simd', ['-msse4.1', '-DEXPECT_X86_SIMD'], ITERS)
+         # 2) FP kill switch and non-SSE4.1 scalar fallback.
+         small = min(ITERS, 10000)
++        # spufp3: the SSE4.1 bodies a CPU without AVX2/FMA3 uses
++        run_variant(tmp, 'nofma3', ['-msse4.1', '-DSPU_NO_X86_FMA3', '-DEXPECT_X86_SIMD'], ITERS)
+         run_variant(tmp, 'kill', ['-msse4.1', '-DSPU_NO_X86_FP_SIMD', '-DEXPECT_SCALAR'], small)
+         run_variant(tmp, 'nosse41', ['-mno-sse4.1', '-DEXPECT_SCALAR'], small)
+         # 3) Integer kill switch (spusimd) must not disturb the FP path.
