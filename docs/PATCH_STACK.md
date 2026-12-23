@@ -81,6 +81,7 @@ so it is part of the base for the runtime patches below.
 | 66 (applied after 65, all backends) | `ps3recomp-lbp-spushufb.patch` | both | x86 `shufb`: OR in the constant selectors instead of compare + blend. Not lift-hashed |
 | 67 (applied after 66, all backends) | `ps3recomp-lbp-spucall.patch` | both | Return half of lifted SPU calls inline in merged job modules; recursion guard on merged functions; 16 MB worker stack reservation. Lift-hashed |
 | 68 (applied last, all backends) | `ps3recomp-lbp-spuins.patch` | both | Short `shufb` for insertion masks (`spu_lifter.py`); `ctx->ls` cached per merged function; one compare for the per-store FMOD gate. Lift-hashed |
+| 69 (applied after 68, all backends) | `ps3recomp-lbp-audiostretch.patch` | both | `PS3_AUDIO_STRETCH=1` (default OFF, ON in EXPERIMENTAL): cellAudio pump that never laps a late guest mixer; missing time is filled by pitch-preserving expansion instead of silence. `[AUDIO-STRETCH]` line. Not lift-hashed |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3409,4 +3410,18 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Also tried and dropped (same benchmark, both run orders):** `restrict` parameters for the context and the local-store base of merged functions, 0.5-0.8% and 3% more code, with correctness resting on how the compiler treats escaped pointers; building the job modules for AVX2, 0.3-2.4%, which would exclude older CPUs.
 - **Patches 64-68 together:** 18% and 27% less total job-module time in the two run orders against the unmerged lift (which already had patch 66's `shufb`). The entries that got slower add up to 0.4% of the total.
 - **Rollback:** drop the `apply_patch`, preflight, `PATCH_HASH` and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-audiostretch (patch 69; output pump for a late guest mixer)
+
+- **Files:** `docker/patches/ps3recomp-lbp-audiostretch.patch` (new `libs/audio/audio_stretch.h`, new `tools/test_audio_stretch.py`, `libs/audio/cellAudio.c`, `runtime/diag/hostprof.h`, `runtime/ppu/tests/boot_main.cpp`). All backends, not lift-hashed, no relift. Knob `PS3_AUDIO_STRETCH=1`; default OFF, ON in `LittleBigRecomp-EXPERIMENTAL.bat`.
+- **Why:** in the owner's win-v25 log the host output is healthy (188 blocks/s, no underruns) but FMOD delivers only 32-81% of the blocks in the level. Each missing block was played as 5.3 ms of silence between good blocks.
+- **How FMOD behaves when late (read from the EBOOT):** `func_004812BC` turns `readIndex` changes modulo 8 into a cursor; `func_0047EC58` mixes until its fill counter equals the cursor it captured; the write slot is FMOD's own block counter modulo 8. A mixer that is 8 blocks behind therefore sees cursor == fill, does nothing, and 43 ms of audio is lost for good. Simply waiting on an unwritten slot would deadlock for the same reason.
+- **What:** consumed slots carry a mark (guest bytes `80 00 00 01` in the last frame, a denormal the SPU cannot compute), so "not written" differs from "silent". Once a port has kept a lead of 3 blocks for 4 reads it is armed: the index step that would land on an unwritten slot is published only when that slot is written, so FMOD always has a block due and is never lapped. The output is stretched 1.13x / 1.3x / 1.6x when 3 / 2 / 1 blocks are left, and extended by repeated, waveform-matched periods (256-768 frames, cross-faded) when none is.
+- **Limits:** a port that delivers nothing for 80 ms (21 ms if another port still delivers) is disarmed and gets the old behaviour. Ports that write just in time, or never, are never armed. All ports share the pump, so movie audio slows with the FMOD port if that one is late.
+- **What it does not do:** it does not make the mixer faster. At 60% of real time music plays at 60% speed, at the right pitch and without holes.
+- **When the mixer keeps up:** nothing is inserted and no latency is added; the samples are those of the knob-off path.
+- **Diagnostics:** `[AUDIO-STRETCH] inserted_frames/s speed holds/s giveups/s`, printed after `[AUDIO]` (`PS3_HOSTPROF=1`) only in seconds with activity. `speed` is the share of real time the mixer delivered. With the knob on, `guest_zero/s` no longer counts late blocks of an armed port.
+- **Verified:** by reading only. `git apply` on top of patch 68 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, `tools/test_audio_stretch.py` (written, never run), any real run.
+- **Rollback:** `PS3_AUDIO_STRETCH=0`, or drop the `apply_patch`, preflight and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.

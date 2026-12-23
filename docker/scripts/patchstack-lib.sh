@@ -151,7 +151,9 @@ patchstack_verify_sentinels() {
            runtime/spu/tests/test_fmod_kernels.c \
            runtime/spu/tests/test_fmod_adpcm_kernels.c \
            tools/test_fmod_kernels.py \
-           tools/test_fmod_adpcm_kernels.py; do
+           tools/test_fmod_adpcm_kernels.py \
+           libs/audio/audio_stretch.h \
+           tools/test_audio_stretch.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -500,7 +502,10 @@ patchstack_verify_sentinels() {
              "spu_drain_call_inline:runtime/spu/spu_helpers.h" \
              "SPU_GRP_ENTER:tools/spu_merge.py" \
              "insertion_shufb:tools/spu_lifter.py" \
-             "spu_ls_read128_at:runtime/spu/spu_context.h"; do
+             "spu_ls_read128_at:runtime/spu/spu_context.h" \
+             "PS3_AUDIO_STRETCH:libs/audio/cellAudio.c" \
+             "audio_pump_block:libs/audio/cellAudio.c" \
+             "AUDIO-STRETCH:runtime/ppu/tests/boot_main.cpp"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
