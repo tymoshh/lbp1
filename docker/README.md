@@ -89,7 +89,7 @@ owner's consent.
 |---|---|---|
 | `LBP_TMPFS` | `1` | Build in a tmpfs mounted at `/tmp` inside the container (`WORK=/tmp/lbp-build`): the ps3recomp snapshot, the LittleBigRecomp copy, the lifted tree, the CMake build dir and all objects live in RAM; only the package and logs are written back to `out/`. `LBP_TMPFS=0` is the explicit opt-out (old on-disk behaviour under `/out/dist-win-work`). There is **no silent fallback** to disk. |
 | `LBP_TMPFS_SIZE` | `4g` | Size of that tmpfs (docker size suffix `k`/`m`/`g`). Must hold the work tree; the compilers also run inside it. |
-| `BUILD_JOBS` | `8` | Parallel compile jobs (unchanged default). |
+| `BUILD_JOBS` | `6` | Parallel compile jobs. |
 | `LBP_DIST_REUSE` | `0` | `1` opts into reusing the previous lift in `out/dist-win-work/lifted` (written only when `REUSE=1`, validated by the `lift-info.txt` marker). **Not reproducible** — a developer convenience; the default is a fresh lift every build. |
 | `LBP_SPU_PROBES` | `0` | `0` compiles the per-LS-access diagnostic probes/watchpoints (`SPU_LS_WATCH`, `SPU_LS_LOWREAD`, `SPU_SMC_WATCH`, WWS policy buffer probes) out of the lifted SPU TUs only (patch 33). Runtime interpreter/channels/DMA keep the full diagnostics; the runtime prints one `[SPU] <KNOB> requested but probes are compiled out (build with LBP_SPU_PROBES=1)` startup line when a compiled-out knob is set. `1` keeps the probes in lifted code (debugging builds). |
 | `LBP_FN_PROBES` | `0` | `1` keeps the `FN_PROBE`/`FN_DUMP_AT` hooks in every lifted PPU function (slot 75). They cost time on each call, so normal builds leave them out and print one line when `FN_PROBE` is set. Changing it recompiles the lifted PPU files, no relift. |
