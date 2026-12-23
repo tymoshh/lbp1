@@ -89,16 +89,6 @@ rem PS3RECOMP_VK_OVERLAY (patch 81): display-only ImGui FPS/draws overlay on
 rem the game frame. On by default; set PS3RECOMP_VK_OVERLAY=0 before launching
 rem to disable it.
 if not defined PS3RECOMP_VK_OVERLAY set "PS3RECOMP_VK_OVERLAY=1"
-rem PS3RECOMP_VK_RING_SPILL (patch 84): when a draw buffer fills up in the middle
-rem of a frame, switch to a bigger one instead of waiting about 8 ms for the GPU.
-rem Set PS3RECOMP_VK_RING_SPILL=0 before launching to opt out.
-if not defined PS3RECOMP_VK_RING_SPILL set "PS3RECOMP_VK_RING_SPILL=1"
-rem PS3_VBLANK_BEAT (patch 52) / PS3_FLIP_ON_DRAIN (patch 85): steadier frame
-rem times. The 60 Hz beat gets its own thread, and a late frame is finished at
-rem once instead of at the next beat. Use them together: the second one keeps the
-rem game from reusing data that is still being drawn. Set both to 0 to opt out.
-if not defined PS3_VBLANK_BEAT set "PS3_VBLANK_BEAT=1"
-if not defined PS3_FLIP_ON_DRAIN set "PS3_FLIP_ON_DRAIN=1"
 rem PS3_GPROF_TOP (patch 42/59): print 64 [GPROF2] PC buckets per row
 rem instead of 8 so the scattered lifted mixer PCs are named; the top-N
 rem selection is single-pass now. Symbolise with tools/gprof_symbolize.py.
@@ -106,7 +96,7 @@ if not defined PS3_GPROF_TOP set "PS3_GPROF_TOP=64"
 
 rem Effective knob list shown in the banner and written as the first line of
 rem logs\errors-*.log in the default quiet mode.
-set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY% PS3_FMOD_KERNELS=%PS3_FMOD_KERNELS% PS3RECOMP_VK_TEX_DEFER=%PS3RECOMP_VK_TEX_DEFER% PS3RECOMP_VK_ASYNC_PRESENT=%PS3RECOMP_VK_ASYNC_PRESENT% PS3_AUDIO_STRETCH=%PS3_AUDIO_STRETCH% PS3_FMOD_GATE_COPY=%PS3_FMOD_GATE_COPY% PS3RECOMP_RSX_SAMPLE_MASK=%PS3RECOMP_RSX_SAMPLE_MASK% PS3_FPS_CAP=%PS3_FPS_CAP% PS3_VBLANK_HZ=%PS3_VBLANK_HZ% PS3_PRESENT_ONCE=%PS3_PRESENT_ONCE% PS3RECOMP_VK_OVERLAY=%PS3RECOMP_VK_OVERLAY% PS3RECOMP_VK_RING_SPILL=%PS3RECOMP_VK_RING_SPILL% PS3_VBLANK_BEAT=%PS3_VBLANK_BEAT% PS3_FLIP_ON_DRAIN=%PS3_FLIP_ON_DRAIN% PS3_GPROF_TOP=%PS3_GPROF_TOP%"
+set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY% PS3_FMOD_KERNELS=%PS3_FMOD_KERNELS% PS3RECOMP_VK_TEX_DEFER=%PS3RECOMP_VK_TEX_DEFER% PS3RECOMP_VK_ASYNC_PRESENT=%PS3RECOMP_VK_ASYNC_PRESENT% PS3_AUDIO_STRETCH=%PS3_AUDIO_STRETCH% PS3_FMOD_GATE_COPY=%PS3_FMOD_GATE_COPY% PS3RECOMP_RSX_SAMPLE_MASK=%PS3RECOMP_RSX_SAMPLE_MASK% PS3_FPS_CAP=%PS3_FPS_CAP% PS3_VBLANK_HZ=%PS3_VBLANK_HZ% PS3_PRESENT_ONCE=%PS3_PRESENT_ONCE% PS3RECOMP_VK_OVERLAY=%PS3RECOMP_VK_OVERLAY% PS3_GPROF_TOP=%PS3_GPROF_TOP%"
 
 echo [launcher] LittleBigRecomp: all fast-path and experimental knobs are ON by default
 echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
@@ -414,7 +404,7 @@ rem   the 50 us usleep(0) streak nap (only with PS3_USLEEP0_YIELD=1; default 50)
 rem   PS3_VBLANK_BEAT=1 (ps3recomp-lbp-vblankbeat, runtime default OFF): move
 rem   the 60 Hz vblank/flip ticks into a dedicated sleeping beat thread so a
 rem   long FIFO drain no longer postpones the guest flip; the ticker keeps
-rem   present + drain. On by default above; 0 restores the old beat.
+rem   present + drain. A/B experiment: unset vs 1.
 rem   The active settings are printed once at startup in a "[PACE] knobs ..."
 rem   line only when a knob is non-default or PS3_PACE_STATS is on.
 rem   Examples (one per run; remove "rem " or type them before launching):

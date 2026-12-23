@@ -165,12 +165,6 @@ in cmd before launching overrides it, e.g. set "PS3_FPS_CAP=0".
                                 the real rate (patch 79); 0 opts out
   PS3RECOMP_VK_OVERLAY=1        display-only FPS/draws overlay on the game frame
                                 (patch 81); default on, 0 disables
-  PS3RECOMP_VK_RING_SPILL=1     no GPU wait when a draw buffer fills up in the
-                                middle of a frame (patch 84); 0 opts out
-  PS3_VBLANK_BEAT=1             exact 60 Hz beat on its own thread (patch 52)
-  PS3_FLIP_ON_DRAIN=1           a late frame finishes at once, and the game waits
-                                until its last frame is drawn (patch 85); use
-                                both together, set both to 0 to opt out
   PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row instead of
                                 8 (patch 42/59; symbolise with
                                 tools/gprof_symbolize.py)

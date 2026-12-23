@@ -137,9 +137,3 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 ## Quarter-size TV video, patch 83 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
 - 83 `texwindow`: a texture smaller than the render target at its address now samples only its own part. No relift.
 - First run: the tutorial movie should fill the TV, and the log should have `[rsx engine] texture window WxH of surface ...`. No such line and still a quarter: the TV texture is not a same-pitch window; log its size, format and pitch next.
-
-## Better 1% lows, patches 84 and 85 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
-- 84 `ringspill`: no mid-frame GPU wait when a batch ring fills up. 85 `flipdrain`: beat thread on, a flip completes when it is drawn, late frames complete at once. No relift.
-- First build: `tools/test_launchers.py`, `tools/test_vblank_beat.py`, ctest `vk_batch_stream`.
-- First run, heavy level: the 7th `fl=` value 0, `wm` well under 240, `pend_overwrite/s` near 0, `fp99` under about 40. Flicker or broken objects: set `PS3_VBLANK_BEAT=0` and `PS3_FLIP_ON_DRAIN=0` first, then `PS3RECOMP_VK_RING_SPILL=0`.
-- OPEN: isolated 55-65 ms frames in lighter scenes; shader preparation at startup (new shaders in 24 of the 36 worst seconds).
