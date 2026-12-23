@@ -554,7 +554,11 @@ patchstack_verify_sentinels() {
              "vk_eng_clear_color_rect:libs/video/rsx_vulkan_backend.c" \
              "eng_texture_is_window:libs/video/rsx_draw_engine.c" \
              "color_window:libs/video/rsx_draw_engine.h" \
-             "vk_eng_color_window:libs/video/rsx_vulkan_backend.c"; do
+             "vk_eng_color_window:libs/video/rsx_vulkan_backend.c" \
+             "PS3RECOMP_VK_RING_SPILL:libs/video/rsx_vulkan_backend.c" \
+             "PS3_FLIP_ON_DRAIN:libs/video/cellGcmSys.c" \
+             "gcm_flip_complete_late:libs/video/cellGcmSys.c" \
+             "THREAD_PRIORITY_HIGHEST:runtime/ppu/tests/boot_main.cpp"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

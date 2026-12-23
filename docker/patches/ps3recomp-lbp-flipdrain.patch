@@ -1,0 +1,202 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 004d710..a5eadee 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -142,6 +142,52 @@ u32 cellGcm_pace_cap_beats(void)
+ /* Vblank count when the guest last reset the flip status, i.e. began a frame. */
+ static u32 s_cap_frame_start = 0;
+ 
++/* ps3recomp-lbp-flipdrain: PS3_FLIP_ON_DRAIN=1 (default off). On hardware a flip
++ * queued in the FIFO is done only once the RSX has executed everything in front
++ * of it. Here the 60 Hz beat reported it done whatever the walker had reached.
++ * That was mostly hidden while the beat ran on the walker's own thread, and is
++ * not with PS3_VBLANK_BEAT=1, where the guest could reuse vertex and command
++ * memory the walker still reads. With the knob on:
++ *   - a flip completes only when every queued flip has been executed;
++ *   - with PS3_FPS_CAP, a frame that finished late completes right then, not at
++ *     the next beat (which turned a 1 ms miss into a 16 ms one);
++ *   - a guest polling for a flip the walker has not reached wakes the walker.
++ * Counts are flips written to / executed from the FIFO since start. */
++static u32 s_flipq_queued = 0;    /* guest thread, before the marker is written */
++static u32 s_flipq_drained = 0;   /* walker */
++static u32 s_flipq_force = 0;     /* one completion let through by the timeout */
++static int s_flipq_fresh = 0;     /* walker thread only: ran a flip in this pass */
++
++static u32 s_flipq_off = 0;       /* the FIFO kept running dry with a flip unseen */
++
++static int gcm_flip_on_drain(void)
++{
++    static int on = -1;
++    if (__atomic_load_n(&s_flipq_off, __ATOMIC_ACQUIRE)) return 0;
++    if (on < 0) {
++        on = ps3_env_flag_on("PS3_FLIP_ON_DRAIN") ? 1 : 0;
++        if (on) ps3_log_errf("[PACE] flip_on_drain=1\n");
++    }
++    return on;
++}
++
++/* Flips queued in the FIFO and not executed yet. */
++static int gcm_flips_undrained(void)
++{
++    const u32 d = __atomic_load_n(&s_flipq_drained, __ATOMIC_ACQUIRE);
++    return (int)(__atomic_load_n(&s_flipq_queued, __ATOMIC_ACQUIRE) - d) > 0;
++}
++
++/* The walker executed a queued flip. Never ahead of the queue count: a timeout
++ * may have written a flip off that turns up after all. */
++static void gcm_flip_note_drained(void)
++{
++    const u32 d = __atomic_load_n(&s_flipq_drained, __ATOMIC_ACQUIRE);
++    if (d != __atomic_load_n(&s_flipq_queued, __ATOMIC_ACQUIRE))
++        __atomic_store_n(&s_flipq_drained, d + 1u, __ATOMIC_RELEASE);
++    s_flipq_fresh = 1;
++}
++
+ /* Atomic accessors for s_flip_status: the flip status is read and written by
+  * several guest/host threads and paired with the block-mode event. Release on
+  * store (before SetEvent) and acquire on load (after ResetEvent) keep the
+@@ -796,6 +842,8 @@ void cellGcmResetFlipStatus(void)
+     gcm_flip_status_store(CELL_GCM_FLIP_STATUS_WAITING);
+ }
+ 
++static void gcm_fifo_kick(void);
++
+ /* NID: 0xE315A0B2 */
+ u32 cellGcmGetFlipStatus(void)
+ {
+@@ -812,6 +860,8 @@ u32 cellGcmGetFlipStatus(void)
+         pace_stats_add(st == CELL_GCM_FLIP_STATUS_DONE ? PACE_FLIPSTATUS_DONE
+                                                        : PACE_FLIPSTATUS_WAIT, 1);
+     }
++    if (st == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_on_drain() && gcm_flips_undrained())
++        gcm_fifo_kick();
+     { static int n = 0;
+       if (getenv("FLIP_DBG") && n++ < 24)
+           fprintf(stderr, "[FLIP] GetFlipStatus -> %u (0=DONE 1=WAITING)%c",
+@@ -901,6 +951,11 @@ void ppu_gcm_pump(void)
+     if (!GCM_PUMP_TRY_ENTER()) return;
+     long p = (long)GCM_PENDING_TAKE();
+     u64 user = GCM_USER_PENDING_TAKE();
++    /* flipdrain: the guest queued another flip after this completion was
++     * marked. Drop it; the walker or a later beat marks it again. */
++    if ((p & 2) && gcm_flip_on_drain() &&
++        !__atomic_exchange_n(&s_flipq_force, 0u, __ATOMIC_ACQ_REL) && gcm_flips_undrained())
++        p &= ~2L;
+     if (pace_stats_enabled()) {
+         pace_stats_add(PACE_PUMP, 1);
+         if (p & 1) pace_stats_add(PACE_PUMP_VBL, 1);
+@@ -954,6 +1009,36 @@ void cellGcmTickVBlank(void)
+  * and its handler runs code that puts the status back to WAITING, so the
+  * poll never saw DONE and the game never rendered another frame. On hardware
+  * the callback IS the flip interrupt -- no flip, no callback. */
++/* Beat thread: 1 = a queued flip is still ahead of the walker, keep waiting.
++ * Bounded, so a flip word lost to a FIFO reset cannot hang the guest: about a
++ * quarter second once the FIFO is empty (the word is gone), two seconds while
++ * it is still being worked through (one completion is let through). */
++static int gcm_flip_hold_beat(void)
++{
++    static u32 held = 0;
++    if (!gcm_flips_undrained()) { held = 0; return 0; }
++    held++;
++    const int empty = s_fifo_getoff == vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
++    if (held < (empty ? 15u : 120u)) return 1;
++    held = 0;
++    { static int n = 0;
++      if (n++ < 16)
++          ps3_log_errf("[PACE] flip_on_drain: timeout (fifo %s), flip completed\n",
++                       empty ? "empty" : "busy"); }
++    /* A lost word is rare. This often means the title waits for a flip before
++     * it submits it: go back to the plain beat rather than crawl at 4 fps. */
++    { static u32 dry = 0;
++      if (empty && ++dry == 8u) {
++          ps3_log_errf("[PACE] flip_on_drain: off, the FIFO ran dry 8 times with a flip queued\n");
++          __atomic_store_n(&s_flipq_off, 1u, __ATOMIC_RELEASE);
++      } }
++    if (empty)
++        __atomic_store_n(&s_flipq_drained,
++                         __atomic_load_n(&s_flipq_queued, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++    __atomic_store_n(&s_flipq_force, 1u, __ATOMIC_RELEASE);
++    return 0;
++}
++
+ void cellGcmTickFlip(void)
+ {
+     if (pace_stats_enabled()) pace_stats_add(PACE_TICKFLIP, 1);
+@@ -964,10 +1049,25 @@ void cellGcmTickFlip(void)
+         const u32 cap = cellGcm_pace_cap_beats();
+         if (cap && s_vblank_count - __atomic_load_n(&s_cap_frame_start, __ATOMIC_ACQUIRE) < cap)
+             return;
++        if (gcm_flip_on_drain() && gcm_flip_hold_beat())
++            return;
+         GCM_PENDING_SET(2);
+     }
+ }
+ 
++/* Walker thread, after a pass: complete a flip that was late for its beat. A
++ * flip that is early waits for the beat, and without a cap the beat paces. */
++static void gcm_flip_complete_late(void)
++{
++    if (!s_flipq_fresh) return;
++    s_flipq_fresh = 0;
++    const u32 cap = cellGcm_pace_cap_beats();
++    if (!cap || !gcm_flip_on_drain() || gcm_flips_undrained()) return;
++    if (gcm_flip_status_load() != CELL_GCM_FLIP_STATUS_WAITING) return;
++    if (s_vblank_count - __atomic_load_n(&s_cap_frame_start, __ATOMIC_ACQUIRE) < cap) return;
++    GCM_PENDING_SET(2);
++}
++
+ /* Drain the game's GCM FIFO into the RSX backend. Called from the present thread
+  * (boot_main vblank_ticker). Not yet active: s_control.put stays 0 because
+  * cellGcmGetControlRegister returns a HOST pointer, so the title's put writes
+@@ -1689,6 +1789,11 @@ void* cellGcm_fifo_kick_event(void)
+     return (void*)s_gcm_kick_ev;
+ }
+ 
++static void gcm_fifo_kick(void)
++{
++    if (s_gcm_kick_ev) SetEvent(s_gcm_kick_ev);
++}
++
+ /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
+  * the kick above was created, signalled -- and waited on by nobody, so a
+  * starved guest still paid the full tick. Waiting here instead costs nothing
+@@ -1783,6 +1888,7 @@ void cellGcm_rsx_process_fifo(void)
+     if (perf) t0 = gcm_now_ms();
+     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+     gcm_rsx_process_fifo_unlocked();
++    gcm_flip_complete_late();
+     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
+     if (perf) { s_drain_ms += gcm_now_ms() - t0; s_drain_calls++; }
+ }
+@@ -1965,6 +2071,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                 gcm_set_current_display_buffer(w & 7u);
+                 s_flip_pending = 1;
+                 s_flip_request_count++;
++                gcm_flip_note_drained();
+             } else {
+                 gcm_flip_request(w & 0xFFu, 0);
+             }
+@@ -2695,6 +2802,7 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+     /* Never near the end: those bytes are the title's reserve before its
+      * ring wraps, and the recycle above keys on them. */
+     if (cur + 8 + GCM_RECYCLE_SLACK > end || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
++    __atomic_fetch_add(&s_flipq_queued, 1u, __ATOMIC_ACQ_REL);
+     vm_write32(cur, GCM_FLIP_MARKER | bufferId);
+     /* Wrap here, on the guest thread, once the ring is nearly used -- what the
+      * SDK's buffer-full callback does. Otherwise the drain thread recycles it
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 8437bae..4ae8806 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -1863,6 +1863,11 @@ static void vblank_beat_wait(int qpc, ULONGLONG next_t, unsigned long long next_
+ static DWORD WINAPI vblank_beater(LPVOID)
+ {
+     ps3_thread_claim("vblank/beat", 0);
++#ifdef _WIN32
++    /* Asleep nearly all the time; with every core busy it must still wake on
++     * time or the frame it paces is late. */
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
++#endif
+     const int hz = pace_vblank_hz();
+     const int qpc = (hz > 0);
+     const unsigned long long interval_us = pace_vblank_interval_us(hz);

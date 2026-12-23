@@ -94,7 +94,9 @@ so it is part of the base for the runtime patches below.
 | 80 (applied after 79, Vulkan; one log line in the shared engine) | `ps3recomp-lbp-pipecap.patch` | both | Vulkan pipeline table 512 -> 8192, sampler table 64 -> 512, full tables logged. A full pipeline table silently dropped every new material: missing objects, empty Pod. No knob, not lift-hashed, no relift |
 | 81 (applied after 80, Vulkan) | `ps3recomp-lbp-vkfpsui.patch` | both | Display-only Dear ImGui v1.90.9 overlay on the offscreen RGBA8 frame (top-right box: FPS, draws, 1% low / 95% / 99% FPS, 1 Hz FPS graph), drawn inside `vk_present_window()` before the swapchain blit; present-to-present stats ring (`libs/video/rsx_fps_stats.*`); Win32 titlebar FPS/draws/size suffix removed (static title kept). Default ON, `PS3RECOMP_VK_OVERLAY=0/false/no/off` disables with no ImGui calls; lazy init after the windowed/swapchain checks, fails safely to disabled; headless/`PS3RECOMP_VK_WINDOW=0` never inits. ImGui v1.90.9 vendored bit-identical under `libs/video/imgui/`, Vulkan loaded at run time (`IMGUI_IMPL_VULKAN_NO_PROTOTYPES` + shim loader; no `vulkan-1.dll` import). Not in `PATCH_HASH`/`VK_PATCH_HASH`, not lift-hashed, no relift |
 | 82 (applied after 81, shared engine and Vulkan) | `ps3recomp-lbp-clearscissor.patch` | both | A colour `CLEAR_SURFACE` obeys the guest scissor (new optional backend call `clear_color_rect`). The full clear erased the whole 2048x2048 sticker atlas each time LBP cleared one 128x128 tile: vanishing stickers. Depth/stencil clears unchanged. No knob, not lift-hashed, no relift |
-| 83 (applied last after 82, shared engine and Vulkan) | `ps3recomp-lbp-texwindow.patch` | both | A linear 32-bit texture that is smaller than the render target at its address and has the same pitch samples a GPU copy of its own size (new optional backend call `color_window`) instead of the whole target. Tutorial video on the in-level TV filled only a quarter of the screen. No knob, not lift-hashed, no relift |
+| 83 (applied after 82, shared engine and Vulkan) | `ps3recomp-lbp-texwindow.patch` | both | A linear 32-bit texture that is smaller than the render target at its address and has the same pitch samples a GPU copy of its own size (new optional backend call `color_window`) instead of the whole target. Tutorial video on the in-level TV filled only a quarter of the screen. No knob, not lift-hashed, no relift |
+| 84 (applied after 83, Vulkan) | `ps3recomp-lbp-ringspill.patch` | Vulkan only | `PS3RECOMP_VK_RING_SPILL=1`: a full batch ring is replaced by one twice the size (up to 64 MiB) instead of a mid-frame submit and wait (default OFF, ON in Launcher.bat). Not lift-hashed, no relift |
+| 85 (applied last after 84, all backends) | `ps3recomp-lbp-flipdrain.patch` | both | `PS3_FLIP_ON_DRAIN=1`: a flip queued in the FIFO completes only once the walker executed it, a frame late for its beat completes at once (with `PS3_FPS_CAP`), and a waiting guest wakes the walker (default OFF; ON in Launcher.bat together with `PS3_VBLANK_BEAT=1`). Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3584,4 +3586,28 @@ documents the single launcher and all knobs. Rollback: restore the three old
 - **Tests:** new `test_texture_window` (size, reuse, refresh, equal size, other pitch, release).
 - **Verified:** `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
 - **Rollback:** drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-ringspill (patch 84; no GPU wait when a batch ring fills up)
+
+- **Files:** `docker/patches/ps3recomp-lbp-ringspill.patch` (`libs/video/rsx_vulkan_backend.c`), Launcher.bat, README. Not in `PATCH_HASH`, no relift.
+- **Evidence:** `errors-17182950-24225.log`, heavy level (about 385 draws a frame): `fl=` shows one `VK_FL_RING` flush every frame, `wm` about 243 ms/s and `res` about 240 ms/s, so about 8 ms a frame waiting for the fence inside one draw. `drain` is about 713 ms/s there against about 279 ms/s in scenes that do not fill a ring.
+- **Change:** the full ring goes to the batch's retire list (freed after the batch's fence) and recording goes on in a new ring twice the size. The bigger ring stays. Limits: 64 MiB per ring and the retire list; past them it flushes as before. Cached descriptor sets that name a retired constant ring are dropped after the fence.
+- **Log:** `[RSX vulkan] ring spill: <vertex|index|constant> ring grown to N KiB`, a few lines per run. The 7th `fl=` column (ring) should be 0.
+- **Verified:** `git apply` reproduces the edited tree; `bash -n` on both scripts. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
+- **Rollback:** `PS3RECOMP_VK_RING_SPILL=0`.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-flipdrain (patch 85; frame pacing for better 1% lows)
+
+- **Files:** `docker/patches/ps3recomp-lbp-flipdrain.patch` (`libs/video/cellGcmSys.c`, `runtime/ppu/tests/boot_main.cpp`), Launcher.bat, README. Not in `PATCH_HASH`, no relift.
+- **Evidence:** `errors-17182950-24225.log`: with one draw a frame, p95 is still about 36.7 ms at a 33.3 ms cap. The ticker looks for a due beat only after `cellGcm_fifo_kick_wait(4)`, so a beat can be up to 4 ms late. In the heavy level about 14 of 60 beats/s are lost (`pend_overwrite`) because the drain holds the same thread.
+- **Why not `PS3_VBLANK_BEAT=1` alone:** the beat could then report a flip done while the walker is still reading that frame (residual risk noted under patch 52).
+- **Change:** counts of queued and executed FIFO flips; the beat and the pump hold a completion while they differ. After a drain pass that ran a flip, a frame past its cap completes at once. `cellGcmGetFlipStatus` signals the kick event while the guest waits for an undrained flip. The beat thread runs at `THREAD_PRIORITY_HIGHEST`.
+- **Game order (disassembly, 0x0037B9D0..0x0037BA04):** LBP waits for the previous flip, then queues the next one, so frame building still overlaps the drain.
+- **Limits:** a held flip is let through after 15 beats with an empty FIFO or 120 beats with a busy one; after 8 empty ones the check turns itself off (`[PACE] flip_on_drain: off`).
+- **Log:** `[PACE] flip_on_drain=1` once; `pend_overwrite/s` near 0 in heavy scenes.
+- **Not explained:** isolated 55-65 ms frames in lighter scenes with no lost beats.
+- **Verified:** `git apply` reproduces the edited tree; `bash -n` on both scripts. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
+- **Rollback:** `PS3_VBLANK_BEAT=0` and `PS3_FLIP_ON_DRAIN=0`.
 - **Review state:** self-reviewed only; no independent review.
