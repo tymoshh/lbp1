@@ -89,3 +89,62 @@ index c9d118b..f631eab 100644
          if len(entries) > 1:
              body.append("    switch (_entry) {")
              body += [f"    case 0x{a:X}: goto blk_{a:08X};" for a in entries[1:]]
+diff --git a/tools/test_spu_merge.py b/tools/test_spu_merge.py
+index 5c78d90..6f5cfc0 100644
+--- a/tools/test_spu_merge.py
++++ b/tools/test_spu_merge.py
+@@ -31,6 +31,8 @@ def stqd(rt, ra, q):  return ri10(0x24, rt, ra, q)
+ def br(off):  return ri16(0x064, 0, off)
+ def brz(rt, off):  return ri16(0x040, rt, off)
+ def brnz(rt, off):  return ri16(0x042, rt, off)
++def brsl(rt, off):  return ri16(0x066, rt, off)
++def bi(ra):  return rr(0x1A8, 0, ra, 0)
+ STOP = 0x00000000
+ 
+ 
+@@ -64,7 +66,20 @@ HARNESS = r'''
+ SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+ unsigned long long g_spu_fmod_ls_range;
+ void spu_fmod_note_ls_write(const spu_context* c, uint32_t a, uint32_t n) {}
+-static jmp_buf done; static int hops, interrupts;
++static jmp_buf done; static int hops, interrupts, drains, guarded;
++uint32_t g_spu_depth_limit = 50;
++int g_spu_fmod_verify_active, g_spu_drain_flags_ready = 1, g_hostprof_on;
++void hostprof_spu_set_pc(uint32_t pc) {}
++void spu_halt(spu_context* c) { longjmp(done, 3); }
++void spu_depth_guard(spu_context* c) { guarded = c->host_depth; longjmp(done, 4); }
++#undef spu_drain_call
++#undef spu_img_restore
++void spu_img_restore(spu_context* c, int32_t img) { c->image_id = img; }
++void spu_drain_call(spu_context* c, uint32_t ret) {
++    void (*f)(spu_context*); drains++;
++    while ((f = g_spu_trampoline_fn)) { g_spu_trampoline_fn = 0; f(c); }
++    if (((uint32_t)c->pc ^ ret) & SPU_LS_MASK) longjmp(done, 5);
++}
+ void spu_indirect_branch(spu_context* c) { longjmp(done, 2); }
+ void spu_register_function(uint32_t a, void (*f)(spu_context*)) {}
+ void spu_stop(spu_context* c) { longjmp(done, 1); }
+@@ -97,7 +112,7 @@ int main(int argc, char** argv) {
+     unsigned long long h = 14695981039346656037ull; int i;
+     for (i = 0; i < 128 * 16; i++) h = (h ^ ((unsigned char*)c->gpr)[i]) * 1099511628211ull;
+     for (i = 0; i < SPU_LS_SIZE; i++) h = (h ^ c->ls[i]) * 1099511628211ull;
+-    printf("%llx %d %d\n", h, interrupts, hops);
++    printf("%llx %d %d %d %d\n", h, interrupts, hops, drains, guarded);
+     return 0;
+ }
+ '''
+@@ -162,6 +177,14 @@ def main():
+                 exe, text = build(tmp, name, code, merged, oneshot)
+                 assert ("_in:;" in text) == merged
+                 assert out(exe, *args)[1] == ("1" if oneshot == 1 else "0")
++        # A leaf called in a loop: same state, and a plain return skips the drain.
++        call = [il(20, 9), ai(3, 3, 5), brsl(0, 5), xor(4, 3, 20), ai(20, 20, -1), brnz(20, -4), STOP,
++                ai(3, 3, 7), brz(4, 2), ai(5, 5, 1), bi(0)]
++        o, n = (out(build(tmp, "call", call, merged)[0]) for merged in (False, True))
++        assert o[0] == n[0] and int(o[3]) == 9 and int(n[3]) == 0, ("call", o, n)
++        # Endless recursion inside one merged function must reach the depth guard.
++        deep = [ai(3, 3, 1), brz(4, 2), ai(5, 5, 0), ai(6, 6, 0), brsl(0, -4), STOP]
++        assert out(build(tmp, "deep", deep, True)[0])[4] == "50"
+     with open(os.path.join(ROOT, "runtime", "spu", "spu_pm_native.c")) as f:
+         native = {int(x, 16) for x in re.findall(r"#define SPU_PM_\w+_CODE_ADDR\s+(0x[0-9A-Fa-f]+)u", f.read())}
+     assert native and native <= set(lift_jobmods.KEEP_HOP), native - set(lift_jobmods.KEEP_HOP)
