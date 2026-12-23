@@ -1,0 +1,504 @@
+diff --git a/runtime/diag/hostprof.c b/runtime/diag/hostprof.c
+index 8b60237..0753943 100644
+--- a/runtime/diag/hostprof.c
++++ b/runtime/diag/hostprof.c
+@@ -109,6 +109,22 @@ int hostprof_gprof_hz(void)
+     return hz;
+ }
+ 
++/* PS3_PPU_RIP=<0|1|2>: see hostprof.h. */
++int hostprof_ppu_rip(void)
++{
++    static int mode = -1;
++    if (mode < 0) {
++        int v = 0;
++        const char* e = getenv("PS3_PPU_RIP");
++        if (e && *e) {
++            if (e[0] >= '0' && e[0] <= '2' && !e[1]) v = e[0] - '0';
++            else fprintf(stderr, "[PPURIP] PS3_PPU_RIP='%s' is not 0, 1 or 2; off\n", e);
++        }
++        mode = v;
++    }
++    return mode;
++}
++
+ /* ---- clock / thread identity ---------------------------------------------- */
+ 
+ uint64_t hostprof_now_ns(void)
+diff --git a/runtime/diag/hostprof.h b/runtime/diag/hostprof.h
+index 66b781a..d82169a 100644
+--- a/runtime/diag/hostprof.h
++++ b/runtime/diag/hostprof.h
+@@ -75,6 +75,10 @@ int hostprof_gprof_hz(void);
+  * The SPU threads' lifted code is spread over many small PCs, so the default
+  * top-8 hides the bulk of it; PS3_GPROF_TOP=64 names it in one run. */
+ int hostprof_gprof_top(void);
++/* PS3_PPU_RIP: sampled instruction pointers of guest PPU threads ([PPURIP]).
++ * 0/unset = off, 1 = the main thread, 2 = every PPU thread [GPROF2] watches.
++ * Garbage warns once and is off. Windows x64 only; needs PS3_HOSTPROF. Cached. */
++int hostprof_ppu_rip(void);
+ /* Portable monotonic nanoseconds (QPC on Windows, CLOCK_MONOTONIC on POSIX). */
+ uint64_t hostprof_now_ns(void);
+ /* Current host thread id in the same namespace as the [THREADS] registry
+@@ -101,6 +105,13 @@ uint32_t hostprof_hist_last_lr(uint32_t thread_key);
+ /* Number of live histogram buckets (window), for tests/diagnostics. */
+ unsigned hostprof_hist_buckets(void);
+ 
++/* ---- [PPURIP] (runtime/ppu/ppu_loader.cpp; reporter thread only) ---------
++ * Stops the thread briefly, names the lifted function under its RIP or, inside
++ * runtime/system code, the nearest lifted caller. No-ops off Windows x64. */
++void ppu_rip_sample(uint32_t tid, void* thread_handle);
++void ppu_rip_report(double t_sec, const char* name, uint32_t tid, unsigned top);
++void ppu_rip_clear(void);
++
+ /* ---- SPU host-thread stamp for [GPROF2] ----------------------------------
+  * A host thread running SPU code publishes its current pc/image_id as VALUES
+  * (not pointers, so the reporter can never dereference a retired stack ctx);
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 397b5e6..5fe299b 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -758,6 +758,370 @@ void ps3_sampler_start(void) {}
+ 
+ #endif
+ 
++/* ---------------------------------------------------------------------------
++ * [PPURIP] -- PS3_PPU_RIP=1 (with PS3_HOSTPROF=1): where guest PPU threads
++ * really are, from the sampled instruction pointer.
++ *
++ * [GPROF2] shows a PPU thread's last syscall/HLE call site, so guest code
++ * between two calls is invisible there. This stops the thread for a few
++ * microseconds, takes RIP and a copy of the top of its stack, lets it go, and
++ * only then does the work: name the function under RIP, and when that is
++ * runtime or system code, unwind the copy to the nearest lifted caller.
++ *
++ * While the thread is stopped nothing here may take a lock it could own: no
++ * printing, no allocation, no loader calls.
++ *
++ * Functions are named through .pdata, whose bounds are exact. Unlike the build
++ * the PS3_SAMPLE notes above describe, clang-cl does emit it for lifted code. A
++ * lifted leaf without a frame has no entry; it is matched by the function
++ * table, and only inside the gap between two .pdata entries.
++ *
++ * Called from the reporter thread only: no locking, plain statics. */
++#include "../diag/hostprof.h"
++#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
++
++#define RIP_SNAP_BYTES (32u * 1024u)
++#define RIP_TIDS       256u
++#define RIP_SLOTS      4096u          /* power of two */
++#define RIP_DLLS       32u
++
++enum { RIP_RUN = 1, RIP_WAIT = 2, RIP_HOST = 3 };
++
++struct RipFn   { uint32_t rva, guest; };
++struct RipPd   { uint32_t begin, end, unwind; };      /* RUNTIME_FUNCTION */
++struct RipHit  { uint32_t tid, kind, val, hits; };    /* hits 0 = empty */
++struct RipStat { uint32_t n, guest, host, sys, unnamed; uint64_t stop_sum, stop_max; };
++struct RipDll  { uintptr_t base; char name[32]; };
++struct RipStack { uint64_t lo; const uint8_t* mem; uint32_t len; };
++
++static RipFn*        s_rip_fn;
++static uint32_t      s_rip_nfn;
++static const RipPd*  s_rip_pd;
++static uint32_t      s_rip_npd;
++static uintptr_t     s_rip_exe;
++static uint32_t      s_rip_exe_size;
++static int           s_rip_state;     /* 0 = not set up, 1 = ready, -1 = off */
++static LARGE_INTEGER s_rip_freq;
++static RipHit        s_rip_hit[RIP_SLOTS];
++static RipStat       s_rip_stat[RIP_TIDS];
++static RipDll        s_rip_dll[RIP_DLLS];
++static uint32_t      s_rip_ndll;
++static uint32_t      s_rip_dropped;
++
++static int rip_init(void)
++{
++    if (s_rip_state) return s_rip_state > 0;
++    s_rip_state = -1;
++    s_rip_exe = (uintptr_t)GetModuleHandleA(NULL);
++    if (!s_rip_exe || !function_table_count) return 0;
++    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)s_rip_exe;
++    const IMAGE_NT_HEADERS64* nt = (const IMAGE_NT_HEADERS64*)(s_rip_exe + (uintptr_t)dos->e_lfanew);
++    const IMAGE_DATA_DIRECTORY* dir =
++        &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
++    s_rip_exe_size = nt->OptionalHeader.SizeOfImage;
++    if (!dir->VirtualAddress || dir->Size < sizeof(RipPd)) {
++        fprintf(stderr, "[PPURIP] off: this build has no unwind table\n");
++        return 0;
++    }
++    s_rip_pd  = (const RipPd*)(s_rip_exe + dir->VirtualAddress);
++    s_rip_npd = (uint32_t)(dir->Size / sizeof(RipPd));
++    s_rip_fn  = (RipFn*)malloc((size_t)function_table_count * sizeof(RipFn));
++    if (!s_rip_fn) return 0;
++    for (uint64_t k = 0; k < function_table_count; k++) {
++        const uintptr_t off = (uintptr_t)function_table[k].func - s_rip_exe;
++        if (off >= s_rip_exe_size) continue;
++        s_rip_fn[s_rip_nfn].rva   = (uint32_t)off;
++        s_rip_fn[s_rip_nfn].guest = (uint32_t)function_table[k].addr;
++        s_rip_nfn++;
++    }
++    qsort(s_rip_fn, s_rip_nfn, sizeof(RipFn), [](const void* a, const void* b) -> int {
++        const uint32_t x = ((const RipFn*)a)->rva, y = ((const RipFn*)b)->rva;
++        return x < y ? -1 : (x > y ? 1 : 0); });
++    QueryPerformanceFrequency(&s_rip_freq);
++    fprintf(stderr, "[PPURIP] on: %u guest functions, %u unwind entries\n",
++            s_rip_nfn, s_rip_npd);
++    s_rip_state = 1;
++    return 1;
++}
++
++/* Start of the exe function containing `rva`; *pd = its unwind entry, or NULL
++ * for a leaf without one (then the start may be only approximate). */
++static uint32_t rip_fn_start(uint32_t rva, const RipPd** pd)
++{
++    uint32_t lo = 0, hi = s_rip_npd, gap = 0;
++    while (lo < hi) {
++        const uint32_t mid = lo + (hi - lo) / 2;
++        if (s_rip_pd[mid].begin <= rva) lo = mid + 1; else hi = mid;
++    }
++    *pd = NULL;
++    if (lo) {
++        const RipPd* p = &s_rip_pd[lo - 1];
++        if (rva < p->end) { *pd = p; return p->begin; }
++        gap = p->end;
++    }
++    lo = 0; hi = s_rip_nfn;
++    while (lo < hi) {
++        const uint32_t mid = lo + (hi - lo) / 2;
++        if (s_rip_fn[mid].rva <= rva) lo = mid + 1; else hi = mid;
++    }
++    if (lo && s_rip_fn[lo - 1].rva >= gap && rva - s_rip_fn[lo - 1].rva < 0x1000u)
++        return s_rip_fn[lo - 1].rva;
++    return rva & ~15u;
++}
++
++/* Guest address of the lifted function starting exactly at `rva`, or 0. */
++static uint32_t rip_guest_at(uint32_t rva)
++{
++    uint32_t lo = 0, hi = s_rip_nfn;
++    while (lo < hi) {
++        const uint32_t mid = lo + (hi - lo) / 2;
++        if (s_rip_fn[mid].rva < rva) lo = mid + 1; else hi = mid;
++    }
++    return (lo < s_rip_nfn && s_rip_fn[lo].rva == rva) ? s_rip_fn[lo].guest : 0;
++}
++
++static int rip_rd(const RipStack* s, uint64_t addr, uint64_t* out)
++{
++    if (addr < s->lo) return 0;
++    const uint64_t off = addr - s->lo;
++    if (off + 8u > s->len) return 0;
++    memcpy(out, s->mem + off, 8);
++    return 1;
++}
++
++/* Undo one frame using its x64 unwind codes. RtlVirtualUnwind is not used: it
++ * would follow saved frame pointers into the live stack of a thread that is
++ * running again. `leaf` = rip is where the thread stopped, possibly in the
++ * middle of a prologue. A stop inside an epilogue is not recognised; that chain
++ * then normally ends as "unnamed". */
++static int rip_step(uint64_t base, const RipPd* f, int leaf, uint64_t* r,
++                    const RipStack* s, uint64_t* rip)
++{
++    for (int chain = 0; chain < 8; chain++) {
++        if (f->unwind & 1u) {                     /* entry refers to another one */
++            f = (const RipPd*)(uintptr_t)(base + (f->unwind & ~1u));
++            continue;
++        }
++        const uint8_t* ui = (const uint8_t*)(uintptr_t)(base + f->unwind);
++        const unsigned ver = ui[0] & 7u, flags = ui[0] >> 3, nc = ui[2];
++        const unsigned fr = ui[3] & 15u, fo = (unsigned)(ui[3] >> 4) * 16u;
++        const uint8_t* cd = ui + 4;
++        if (ver != 1u && ver != 2u) return 0;
++        const uint64_t done = (leaf && chain == 0) ? *rip - (base + f->begin) : ~0ull;
++        const uint64_t frame = (fr && done >= ui[1]) ? r[fr] - fo : r[4];
++        for (unsigned i = 0; i < nc; ) {
++            const unsigned at = cd[2u * i], op = cd[2u * i + 1u] & 15u, inf = cd[2u * i + 1u] >> 4;
++            unsigned slots = 1;
++            if (op == 1u) slots = inf ? 3u : 2u;
++            else if (op == 4u || op == 6u || op == 8u) slots = 2;
++            else if (op == 5u || op == 9u) slots = 3;
++            if (i + slots > nc) return 0;
++            uint16_t v16 = 0; uint32_t v32 = 0;
++            if (slots == 2u) memcpy(&v16, cd + 2u * i + 2u, 2);
++            if (slots == 3u) memcpy(&v32, cd + 2u * i + 2u, 4);
++            if (at <= done) switch (op) {
++            case 0:  if (!rip_rd(s, r[4], &r[inf])) return 0; /* push reg */
++                     r[4] += 8; break;
++            case 1:  r[4] += inf ? (uint64_t)v32 : (uint64_t)v16 * 8u; break;
++            case 2:  r[4] += (uint64_t)inf * 8u + 8u; break;
++            case 3:  r[4] = r[fr] - fo; break;                /* rsp from frame reg */
++            case 4:  if (!rip_rd(s, frame + (uint64_t)v16 * 8u, &r[inf])) return 0; break;
++            case 5:  if (!rip_rd(s, frame + v32, &r[inf])) return 0; break;
++            case 6: case 8: case 9: break;                    /* epilogue info, xmm */
++            default: return 0;                                /* machine frame */
++            }
++            i += slots;
++        }
++        if (flags & 4u) { f = (const RipPd*)(cd + 2u * ((nc + 1u) & ~1u)); continue; }
++        if (!rip_rd(s, r[4], rip) || !*rip) return 0;
++        r[4] += 8;
++        return 1;
++    }
++    return 0;
++}
++
++/* Nearest lifted function among the callers, or 0. */
++static uint32_t rip_guest_caller(const CONTEXT* c, const RipStack* s)
++{
++    uint64_t r[16] = { c->Rax, c->Rcx, c->Rdx, c->Rbx, c->Rsp, c->Rbp, c->Rsi, c->Rdi,
++                       c->R8,  c->R9,  c->R10, c->R11, c->R12, c->R13, c->R14, c->R15 };
++    uint64_t rip = c->Rip;
++    for (int d = 0; d < 64; d++) {
++        const uint64_t at = d ? rip - 1 : rip;    /* a return address may be past the end */
++        const RipPd* pd = NULL;
++        uint64_t base = s_rip_exe;
++        if (at - s_rip_exe < s_rip_exe_size) {
++            const uint32_t fn = rip_fn_start((uint32_t)(at - s_rip_exe), &pd);
++            const uint32_t g = d ? rip_guest_at(fn) : 0;
++            if (g) return g;
++        } else {
++            DWORD64 b = 0;
++            pd = (const RipPd*)RtlLookupFunctionEntry((DWORD64)at, &b, NULL);
++            base = (uint64_t)b;
++        }
++        if (!pd) {                                /* leaf: [rsp] is the return address */
++            if (d || !rip_rd(s, r[4], &rip) || !rip) return 0;
++            r[4] += 8;
++            continue;
++        }
++        if (!rip_step(base, pd, d == 0, r, s, &rip)) return 0;
++    }
++    return 0;
++}
++
++static void rip_add(uint32_t tid, uint32_t kind, uint32_t val)
++{
++    uint32_t h = (val ^ (tid << 20) ^ (kind << 29)) * 2654435761u;
++    h ^= h >> 15;
++    for (uint32_t n = 0; n < RIP_SLOTS; n++) {
++        RipHit* e = &s_rip_hit[(h + n) & (RIP_SLOTS - 1u)];
++        if (!e->hits) { e->tid = tid; e->kind = kind; e->val = val; e->hits = 1; return; }
++        if (e->tid == tid && e->kind == kind && e->val == val) { e->hits++; return; }
++    }
++    s_rip_dropped++;
++}
++
++/* 0x80000000 | index of the DLL holding `rip`; 0xFFFFFFFF when unknown. */
++static uint32_t rip_dll(uintptr_t rip)
++{
++    PVOID b = NULL;
++    if (!RtlPcToFileHeader((PVOID)rip, &b) || !b) return 0xFFFFFFFFu;
++    for (uint32_t i = 0; i < s_rip_ndll; i++)
++        if (s_rip_dll[i].base == (uintptr_t)b) return 0x80000000u | i;
++    if (s_rip_ndll >= RIP_DLLS) return 0xFFFFFFFFu;
++    char path[MAX_PATH] = "?";
++    if (!GetModuleFileNameA((HMODULE)b, path, sizeof path)) snprintf(path, sizeof path, "?");
++    path[sizeof path - 1] = '\0';
++    const char* nm = strrchr(path, 92);
++    RipDll* e = &s_rip_dll[s_rip_ndll];
++    e->base = (uintptr_t)b;
++    snprintf(e->name, sizeof e->name, "%.31s", nm ? nm + 1 : path);
++    return 0x80000000u | s_rip_ndll++;
++}
++
++extern "C" void ppu_rip_sample(uint32_t tid, void* thread_handle)
++{
++    static uint8_t snap[RIP_SNAP_BYTES];
++    HANDLE h = (HANDLE)thread_handle;
++    if (!h || !tid || tid >= RIP_TIDS || !rip_init()) return;
++    CONTEXT c;
++    memset(&c, 0, sizeof c);
++    c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
++    uint32_t got = 0;
++    int sys = 0;
++    LARGE_INTEGER t0, t1;
++    QueryPerformanceCounter(&t0);
++    if (SuspendThread(h) == (DWORD)-1) return;
++    const BOOL ok = GetThreadContext(h, &c);
++    if (ok) {
++        /* rsp can already point into the guard page, before the first touch.
++         * Reading that page from here would break the stack's growth, so ask
++         * first. The answer also says where the stack ends. */
++        MEMORY_BASIC_INFORMATION mbi;
++        if (VirtualQuery((LPCVOID)c.Rsp, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
++            mbi.Protect == PAGE_READWRITE) {
++            const uint64_t end = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
++            const uint64_t avail = end - c.Rsp;
++            got = avail < RIP_SNAP_BYTES ? (uint32_t)avail : RIP_SNAP_BYTES;
++            memcpy(snap, (const void*)c.Rsp, got);
++        }
++        /* In the kernel, rip is just behind a `syscall` instruction. */
++        if ((c.Rip & 0xFFFu) >= 2u && c.Rip - s_rip_exe >= s_rip_exe_size) {
++            const uint8_t* p = (const uint8_t*)c.Rip;
++            sys = p[-2] == 0x0F && p[-1] == 0x05;
++        }
++    }
++    ResumeThread(h);
++    QueryPerformanceCounter(&t1);
++    if (!ok) return;
++
++    RipStat* st = &s_rip_stat[tid];
++    const uint64_t ns = (uint64_t)(t1.QuadPart - t0.QuadPart) * 1000000000ull
++                      / (uint64_t)s_rip_freq.QuadPart;
++    st->n++;
++    st->stop_sum += ns;
++    if (ns > st->stop_max) st->stop_max = ns;
++
++    uint32_t guest = 0, leaf = 0xFFFFFFFFu;
++    if (c.Rip - s_rip_exe < s_rip_exe_size) {
++        const RipPd* pd = NULL;
++        leaf = rip_fn_start((uint32_t)(c.Rip - s_rip_exe), &pd);
++        guest = rip_guest_at(leaf);
++    }
++    if (guest) {
++        st->guest++;
++    } else {
++        const RipStack s = { c.Rsp, snap, got };
++        guest = rip_guest_caller(&c, &s);
++        if (sys) {
++            st->sys++;
++        } else {
++            st->host++;
++            rip_add(tid, RIP_HOST, leaf != 0xFFFFFFFFu ? leaf : rip_dll((uintptr_t)c.Rip));
++        }
++    }
++    if (guest) rip_add(tid, sys ? RIP_WAIT : RIP_RUN, guest);
++    else st->unnamed++;
++}
++
++static void rip_print_top(const char* label, uint32_t tid, uint32_t kind, unsigned max)
++{
++    static RipHit v[RIP_SLOTS];
++    const double n = (double)s_rip_stat[tid].n;
++    unsigned nv = 0;
++    for (uint32_t i = 0; i < RIP_SLOTS; i++)
++        if (s_rip_hit[i].hits && s_rip_hit[i].tid == tid && s_rip_hit[i].kind == kind)
++            v[nv++] = s_rip_hit[i];
++    qsort(v, nv, sizeof v[0], [](const void* a, const void* b) -> int {
++        const RipHit* x = (const RipHit*)a; const RipHit* y = (const RipHit*)b;
++        if (x->hits != y->hits) return x->hits > y->hits ? -1 : 1;
++        return x->val < y->val ? -1 : (x->val > y->val ? 1 : 0); });
++    fprintf(stderr, " %s=", label);
++    if (!nv) fprintf(stderr, "-");
++    for (unsigned k = 0; k < nv && k < max; k++) {
++        const double pct = 100.0 * (double)v[k].hits / n;
++        const char* sep = k ? "," : "";
++        if (kind != RIP_HOST)
++            fprintf(stderr, "%s0x%08X:%.1f%%", sep, v[k].val, pct);
++        else if (v[k].val == 0xFFFFFFFFu)
++            fprintf(stderr, "%s?:%.1f%%", sep, pct);
++        else if (v[k].val & 0x80000000u)
++            fprintf(stderr, "%s%s:%.1f%%", sep, s_rip_dll[v[k].val & 0x7FFFFFFFu].name, pct);
++        else
++            fprintf(stderr, "%sexe+0x%X:%.1f%%", sep, v[k].val, pct);
++    }
++}
++
++extern "C" void ppu_rip_report(double t_sec, const char* name, uint32_t tid, unsigned top)
++{
++    if (!tid || tid >= RIP_TIDS || !s_rip_stat[tid].n) return;
++    const RipStat* st = &s_rip_stat[tid];
++    const double n = (double)st->n;
++    fprintf(stderr, "[PPURIP] t=%.0fs th=%s tid=%u n=%u guest=%.1f%% host=%.1f%% sys=%.1f%%"
++                    " unnamed=%.1f%% stop_us=%.1f/%.1f",
++            t_sec, name ? name : "?", tid, st->n, 100.0 * st->guest / n, 100.0 * st->host / n,
++            100.0 * st->sys / n, 100.0 * st->unnamed / n,
++            (double)st->stop_sum / n / 1000.0, (double)st->stop_max / 1000.0);
++    rip_print_top("run", tid, RIP_RUN, top);
++    rip_print_top("wait", tid, RIP_WAIT, 8);
++    rip_print_top("hostfn", tid, RIP_HOST, 12);
++    fprintf(stderr, "\n");
++}
++
++extern "C" void ppu_rip_clear(void)
++{
++    if (s_rip_dropped)
++        fprintf(stderr, "[PPURIP] table full: %u samples dropped\n", s_rip_dropped);
++    s_rip_dropped = 0;
++    memset(s_rip_hit, 0, sizeof s_rip_hit);
++    memset(s_rip_stat, 0, sizeof s_rip_stat);
++}
++#else   /* needs SuspendThread and the x64 PE unwind tables */
++extern "C" void ppu_rip_sample(uint32_t, void*) {}
++extern "C" void ppu_rip_report(double, const char*, uint32_t, unsigned) {}
++extern "C" void ppu_rip_clear(void) {}
++#endif
++
+ extern "C" uint8_t* vm_base;   /* defined by the host */
+ extern "C" void ppu_log_host_chain(const char* tag);  /* fwd decl (defined below) */
+ 
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 8437bae..bb9432b 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -820,6 +820,7 @@ struct HpWatch {
+     uint32_t guest_tid;
+     unsigned long htid;
+     uint32_t key;
++    void* handle;            /* registry handle, never closed ([PPURIP]) */
+ };
+ static HpWatch s_hp_watch[PS3_THREAD_PROF_MAX];
+ static unsigned s_hp_nwatch;
+@@ -866,6 +867,7 @@ static void hp_refresh_watch(void)
+         snprintf(w->name, sizeof w->name, "%s", v.name);
+         w->guest_tid = v.guest_tid;
+         w->htid = v.htid;
++        w->handle = v.handle;
+         w->key = v.guest_tid ? v.guest_tid
+                              : (0x80000000u | (uint32_t)v.htid);
+     }
+@@ -891,6 +893,20 @@ static void hp_sample_tick(uint64_t* main_hle_samples, uint64_t* ticks)
+     }
+     (*ticks)++;
+ }
++/* [PPURIP]: at most about 250 samples a second per thread, whatever
++ * PS3_GPROF_HZ is; every sample stops the thread for a moment. */
++static void hp_rip_tick(int mode, int hz)
++{
++    static unsigned skip;
++    const unsigned every = hz > 250 ? (unsigned)(hz + 249) / 250u : 1u;
++    if (++skip < every) return;
++    skip = 0;
++    for (unsigned i = 0; i < s_hp_nwatch; i++) {
++        const HpWatch* w = &s_hp_watch[i];
++        if (w->guest_tid && (w->guest_tid == 1 || mode > 1))
++            ppu_rip_sample(w->guest_tid, w->handle);
++    }
++}
+ #ifdef _WIN32
+ #ifndef HP_WAITABLE_TIMER_HIGH_RESOLUTION
+ #define HP_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+@@ -939,6 +955,7 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+     const int spuj_on = ps3_env_flag_on("PS3_SPUJOB_PROF");
+     const int hp_on   = hostprof_enabled();
+     const int hp_hz   = hp_on ? hostprof_gprof_hz() : 0;
++    const int rip_on  = hp_on ? hostprof_ppu_rip() : 0;
+     const int ft_on   = frametime_enabled();   /* ps3recomp-lbp-metrics */
+     struct Site { uint32_t tid, cia; uint32_t hits; };
+     static Site sites[256];
+@@ -1004,6 +1021,7 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+             const ULONGLONG hms = GetTickCount64();
+             if (gp_on && hms - hp_last_gp_ms >= 5) { hp_last_gp_ms = hms; gp_sample_all(); }
+             hp_sample_tick(&hp_main_hle, &hp_ticks);
++            if (rip_on) hp_rip_tick(rip_on, hp_hz);
+             const ULONGLONG hnow = GetTickCount64();
+             if (hnow - g_t0 < 1000 && !(gp_on && hnow - t0 >= 5000)) continue;
+         } else if (gp_on) {
+@@ -1325,6 +1343,15 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       fprintf(stderr, "\n");
+                   }
+               }
++              /* [PPURIP]: where the PPU threads really were (sampled RIP).
++               * Shares are of all samples; guest + host + sys = 100%. */
++              if (rip_on) {
++                  for (unsigned wi = 0; wi < s_hp_nwatch; wi++)
++                      if (s_hp_watch[wi].guest_tid)
++                          ppu_rip_report(t_sec, s_hp_watch[wi].name, s_hp_watch[wi].guest_tid,
++                                         (unsigned)hostprof_gprof_top());
++                  ppu_rip_clear();
++              }
+               /* [FRAMEBRK]: per guest frame mean ms split from existing rows
+                * only. sys141_ms = main trow slot 3 (syscall 141 usleep wait),
+                * other_sys_ms = main trow slots 0-2 (syscalls 92/102/130);
