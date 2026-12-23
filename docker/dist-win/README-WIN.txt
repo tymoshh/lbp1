@@ -27,9 +27,8 @@ WHAT YOU NEED
 
 FOLDER LAYOUT (drop this package into the game root)
 -----------------------------------------------------
-Put LittleBigRecomp.exe, Launcher.bat, README-WIN.txt and EBOOT.elf.sha256
-directly in the folder that already contains PS3_GAME\, PS3_UPDATE\ and
-PS3_DISC.SFB:
+Put LittleBigRecomp.exe and Launcher.bat directly in the folder that
+already contains PS3_GAME\, PS3_UPDATE\ and PS3_DISC.SFB:
 
   <game root>\
     PS3_DISC.SFB
@@ -38,15 +37,13 @@ PS3_DISC.SFB:
       PARAM.SFO
       USRDIR\
         EBOOT.BIN
-        EBOOT.elf              <- must be DECRYPTED and match EBOOT.elf.sha256
+        EBOOT.elf              <- must be DECRYPTED and match Launcher.bat's hash
         data.farc
         data.sdat
         output\blurayguids.map
         gamedata\...
     LittleBigRecomp.exe        <- this build (game-derived, do not redistribute)
     Launcher.bat               <- the launcher (double-click this; all knobs on by default)
-    README-WIN.txt
-    EBOOT.elf.sha256           <- SHA-256 of the EBOOT.elf this build was lifted from
     hdd\                       <- created by the launcher on first run
       PS3_GAME\  (junction -> ..\PS3_GAME)
       home\00000001\savedata\  <- game saves land here
@@ -91,10 +88,10 @@ now lives in hdd\cache\sdat\ and is never written into PS3_GAME\.
 
 FIRST RUN
 ---------
-1. Make sure PS3_GAME\USRDIR\EBOOT.elf is the decrypted ELF (not EBOOT.BIN) and
-   that its SHA-256 matches EBOOT.elf.sha256 (the launcher checks this with
-   certutil and refuses to start on a mismatch, because the lifted code only
-   matches that exact binary).
+1. Make sure PS3_GAME\USRDIR\EBOOT.elf is the decrypted ELF (not EBOOT.BIN)
+   and that its SHA-256 matches the hash built into Launcher.bat (the launcher
+   checks this with certutil and refuses to start on a mismatch, because the
+   lifted code only matches that exact binary).
 2. Double-click Launcher.bat (see "WHICH LAUNCHER TO USE" below). Do not run
    the exe directly without the launcher: it sets the required environment
    variables.

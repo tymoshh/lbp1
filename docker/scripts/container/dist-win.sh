@@ -17,7 +17,7 @@
 #      against it), EBOOT from /disc.
 #   3. Cross-compile LittleBigRecomp.exe (Release, Ninja, static CRT /MT).
 #   4. Package /out/dist-win with ONLY the exe, required DLLs, launcher,
-#      README-WIN.txt and EBOOT.elf.sha256 (never game files).
+#      Launcher.bat only (never game files).
 #
 # Environment overrides:
 #   LBP_PS3RECOMP_REF  ps3recomp ref to archive (default: origin/lbp)
@@ -210,7 +210,6 @@ if [ "$RSX_BACKEND" = "vulkan" ]; then
   done
 fi
 [ -f "$DIST_SRC/Launcher.bat" ] || die "missing $DIST_SRC/Launcher.bat"
-[ -f "$DIST_SRC/README-WIN.txt" ] || die "missing $DIST_SRC/README-WIN.txt"
 
 EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # Lift cache key: the base patch list, identical for both RSX backends, so
@@ -1180,13 +1179,10 @@ assert b"\r\n" in d and b"\n" not in d.replace(b"\r\n", b""), "CRLF not preserve
 open(p, "wb").write(d)
 PYEOF
 fi
-cp "$DIST_SRC/README-WIN.txt" "$PKG/README-WIN.txt"
-printf '%s  EBOOT.elf\n' "$EBOOT_SHA" > "$PKG/EBOOT.elf.sha256"
 
-# Every shipped Windows text file must be CRLF-only with no bare LF/CR
-# (the launcher is shipped verbatim; the Vulkan post-processing above asserts
-# the same for Launcher.bat).
-python3 - "$PKG/Launcher.bat" "$PKG/README-WIN.txt" <<'PYEOF'
+# The shipped launcher must be CRLF-only with no bare LF/CR (it is shipped
+# verbatim apart from the Vulkan post-processing above).
+python3 - "$PKG/Launcher.bat" <<'PYEOF'
 import sys
 for p in sys.argv[1:]:
     d = open(p, "rb").read()

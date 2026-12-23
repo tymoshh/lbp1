@@ -138,16 +138,15 @@ rem --- 1. Check the game files are where we expect them ----------------------
 if not exist "PS3_GAME\USRDIR\EBOOT.elf" goto :no_eboot
 if not exist "PS3_GAME\PARAM.SFO" goto :no_disc
 if not exist "LittleBigRecomp.exe" goto :no_exe
-if not exist "EBOOT.elf.sha256" goto :no_sha
 
 rem --- 2. Verify the decrypted EBOOT.elf matches the lift -------------------
-set "EXPECTED="
-for /f "tokens=1" %%H in (EBOOT.elf.sha256) do set "EXPECTED=%%H"
+rem Hard-coded expected SHA-256 of the decrypted EBOOT.elf this build was lifted from
+set "EXPECTED=71735b56261f58d5bb38c71e44fb51191d5a8356b4c2affc75cc71e6ebb639ab"
 set "ACTUAL="
 for /f "delims=" %%H in ('certutil -hashfile "PS3_GAME\USRDIR\EBOOT.elf" SHA256 2^>nul ^| findstr /r /c:"^[0-9a-fA-F][0-9a-fA-F]*$"') do if not defined ACTUAL set "ACTUAL=%%H"
 if not defined ACTUAL goto :hash_unknown
 if /i not "%ACTUAL%"=="%EXPECTED%" goto :hash_mismatch
-echo [ok] EBOOT.elf SHA-256 matches EBOOT.elf.sha256.
+echo [ok] EBOOT.elf SHA-256 matches the hash built into Launcher.bat.
 echo [info] Build target: LittleBigPlanet (PS3) TITLE_ID BCES00611, APP_VER 01.25, VERSION 01.01.
 findstr /m /i /c:"BCES00611" "PS3_GAME\PARAM.SFO" >nul 2>&1
 if errorlevel 1 echo [warn] PS3_GAME\PARAM.SFO does not mention BCES00611 - check your disc revision.
@@ -632,9 +631,6 @@ echo [error] PS3_GAME\PARAM.SFO not found - this does not look like the game roo
 goto :fail
 :no_exe
 echo [error] LittleBigRecomp.exe not found next to this .bat.
-goto :fail
-:no_sha
-echo [error] EBOOT.elf.sha256 not found next to this .bat.
 goto :fail
 :hash_unknown
 echo [error] Could not compute the SHA-256 of PS3_GAME\USRDIR\EBOOT.elf.

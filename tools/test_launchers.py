@@ -305,9 +305,15 @@ def main():
           "[launcher]-only log is deleted like an empty log")
 
     # ---- README ------------------------------------------------------------
+    check('set "EXPECTED=71735b56261f58d5bb38c71e44fb51191d5a8356b4c2affc75cc71e6ebb639ab"' in text
+          and "EBOOT.elf.sha256" not in text,
+          "Launcher.bat checks EBOOT.elf against the hard-coded SHA-256 (no sha file)")
     readme_text = readme_b.decode("ascii", errors="replace")
     check("WHICH LAUNCHER TO USE" in readme_text,
           "README-WIN.txt has the WHICH LAUNCHER TO USE section")
+    check("EBOOT.elf.sha256" not in readme_text
+          and "hash built into Launcher.bat" in readme_text,
+          "README-WIN.txt documents the built-in hash (no EBOOT.elf.sha256 file)")
     check("Launcher.bat" in readme_text, "README-WIN.txt names Launcher.bat")
     for old in ("LittleBigRecomp.bat", "LittleBigRecomp-FAST.bat", "LittleBigRecomp-EXPERIMENTAL.bat"):
         check(old not in readme_text, "README-WIN.txt does not mention old %s" % old)
@@ -323,12 +329,18 @@ def main():
           "dist-win.sh copies Launcher.bat into the package")
     check('[ -f "$DIST_SRC/Launcher.bat" ]' in dist_win,
           "dist-win.sh preflight requires Launcher.bat")
-    check('python3 - "$PKG/Launcher.bat" "$PKG/README-WIN.txt"' in dist_win,
-          "dist-win.sh CRLF check covers Launcher.bat + README-WIN.txt")
+    check('python3 - "$PKG/Launcher.bat" <<' in dist_win,
+          "dist-win.sh CRLF check covers Launcher.bat")
+    check('cp "$DIST_SRC/README-WIN.txt"' not in dist_win
+          and "EBOOT.elf.sha256" not in dist_win,
+          "dist-win.sh does not ship README-WIN.txt or EBOOT.elf.sha256")
+    pkg_sh = (ROOT / "docker" / "scripts" / "pkg.sh").read_text()
+    check('for f in LittleBigRecomp.exe Launcher.bat; do' in pkg_sh
+          and 'for f in Launcher.bat; do' in pkg_sh,
+          "pkg.sh verifies only LittleBigRecomp.exe + Launcher.bat")
     for old in ("LittleBigRecomp-FAST.bat", "LittleBigRecomp-EXPERIMENTAL.bat"):
         check(old not in dist_win, "dist-win.sh no longer references %s" % old)
     check("LittleBigRecomp.bat" not in dist_win, "dist-win.sh no longer references LittleBigRecomp.bat")
-    pkg_sh = (ROOT / "docker" / "scripts" / "pkg.sh").read_text()
     check("Launcher.bat" in pkg_sh, "pkg.sh verifies Launcher.bat in the package")
     for old in ("LittleBigRecomp.bat", "LittleBigRecomp-FAST.bat", "LittleBigRecomp-EXPERIMENTAL.bat"):
         check(old not in pkg_sh, "pkg.sh no longer references %s" % old)

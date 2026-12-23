@@ -52,7 +52,7 @@ The user's disc is BCES00611, APP_VER 01.25, VERSION 01.01, PS3_SYSTEM_VER 03.15
 | `docker/patches/` | Patch series applied to the `origin/lbp` snapshot of ps3recomp; no submodule edits | Transitional build glue, patches applied in order per `docker/scripts/container/dist-win.sh` |
 | `docs/` | Project documentation (see section 5) | Git-ignored outputs: `dist/`, `logs/` |
 | `tools/lbp_recover_spu_blobs.py` | SPU blob recovery for BCES00611 disc variant | High confidence, unproven; see `docs/SPU_BLOB_RECOVERY_BCES00611.md` |
-| `dist/` | Git-ignored Windows build output | Contains Vulkan/D3D12 binaries, launcher, packages (no game data except EBOOT.elf sha256) |
+| `dist/` | Git-ignored Windows build output | Contains Vulkan/D3D12 binaries, launcher, packages (no game data; EBOOT sha256 is hardcoded in Launcher.bat) |
 | `logs/` | Git-ignored user logs | Debug traces, error logs from builds/runs |
 
 LittleBigRecomp status per its `LittleBigRecomp/README.md`: boots on Apple silicon through first-boot save creation, logos, Bink intro (decoded by recompiled SPU code), loads first level "Introduction", live and answers pad at ~30 fps. Known limits: occasional bright wedge frame; depth/stencil clears ignore scissor; FMOD runtime-relocated DSP plugins run through the SPU interpreter.
@@ -109,7 +109,7 @@ How `make dist-win` works:
 4. Lift marker/reuse via `LBP_DIST_REUSE=1` (reuses previous lift output if present).
 5. Launcher `docker/dist-win/Launcher.bat` (single .bat; former FAST + EXPERIMENTAL knobs are the defaults, guarded by `if not defined`): LBP_LOG=0 default (stdout->NUL, stderr->logs\errors-*.log); LBP_LOG=1 full tee.
 6. Env knobs: `PS3RECOMP_LOG`, `PS3RECOMP_VK_STATS`.
-7. Packages contain no game data except the EBOOT.elf sha256.
+7. Packages contain only `LittleBigRecomp.exe` and `Launcher.bat` (no game data, README or sha file; the EBOOT sha256 is built into `Launcher.bat`).
 
 ## 5. README / docs index (read before touching the area)
 

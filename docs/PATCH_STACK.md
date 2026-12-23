@@ -3154,7 +3154,7 @@ old empty baseline log. The single launcher keeps the path/junction setup,
 EBOOT SHA-256 check, logging switch `LBP_LOG=0|1`, and exit-code propagation.
 `docker/scripts/container/dist-win.sh` copies `docker/dist-win/Launcher.bat` to
 `<pkg>/Launcher.bat` (Vulkan post-processing and CRLF check updated);
-`docker/scripts/pkg.sh` verifies `Launcher.bat` in the package;
+`docker/scripts/pkg.sh` verifies `Launcher.bat` in the package; the package ships only `LittleBigRecomp.exe` and `Launcher.bat` (no README-WIN.txt or EBOOT.elf.sha256; the expected EBOOT SHA-256 is hard-coded in `Launcher.bat`);
 `tools/test_launchers.py` checks the merged launcher, knob values, guards,
 cmd syntax, log wiring, README and packaging references. `README-WIN.txt`
 documents the single launcher and all knobs. Rollback: restore the three old
