@@ -165,6 +165,9 @@ in cmd before launching overrides it, e.g. set "PS3_FPS_CAP=0".
                                 the real rate (patch 79); 0 opts out
   PS3RECOMP_VK_OVERLAY=1        display-only FPS/draws overlay on the game frame
                                 (patch 81); default on, 0 disables
+  PS3_PPU_RIP=1                 [PPURIP] rows: which game functions the main
+                                thread really spends time in (patch 84);
+                                2 = other PPU threads too, 0 = off
   PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row instead of
                                 8 (patch 42/59; symbolise with
                                 tools/gprof_symbolize.py)

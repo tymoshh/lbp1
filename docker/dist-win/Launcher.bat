@@ -89,6 +89,11 @@ rem PS3RECOMP_VK_OVERLAY (patch 81): display-only ImGui FPS/draws overlay on
 rem the game frame. On by default; set PS3RECOMP_VK_OVERLAY=0 before launching
 rem to disable it.
 if not defined PS3RECOMP_VK_OVERLAY set "PS3RECOMP_VK_OVERLAY=1"
+rem PS3_PPU_RIP (patch 84): [PPURIP] log rows name the game functions the main
+rem thread really spends time in. It stops that thread for a few microseconds, up
+rem to 250 times a second. 2 = the other PPU threads as well, 0 = off. Needs
+rem PS3_HOSTPROF=1. Add the rows up with tools/ppurip_top.py.
+if not defined PS3_PPU_RIP set "PS3_PPU_RIP=1"
 rem PS3_GPROF_TOP (patch 42/59): print 64 [GPROF2] PC buckets per row
 rem instead of 8 so the scattered lifted mixer PCs are named; the top-N
 rem selection is single-pass now. Symbolise with tools/gprof_symbolize.py.
@@ -96,7 +101,7 @@ if not defined PS3_GPROF_TOP set "PS3_GPROF_TOP=64"
 
 rem Effective knob list shown in the banner and written as the first line of
 rem logs\errors-*.log in the default quiet mode.
-set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY% PS3_FMOD_KERNELS=%PS3_FMOD_KERNELS% PS3RECOMP_VK_TEX_DEFER=%PS3RECOMP_VK_TEX_DEFER% PS3RECOMP_VK_ASYNC_PRESENT=%PS3RECOMP_VK_ASYNC_PRESENT% PS3_AUDIO_STRETCH=%PS3_AUDIO_STRETCH% PS3_FMOD_GATE_COPY=%PS3_FMOD_GATE_COPY% PS3RECOMP_RSX_SAMPLE_MASK=%PS3RECOMP_RSX_SAMPLE_MASK% PS3_FPS_CAP=%PS3_FPS_CAP% PS3_VBLANK_HZ=%PS3_VBLANK_HZ% PS3_PRESENT_ONCE=%PS3_PRESENT_ONCE% PS3RECOMP_VK_OVERLAY=%PS3RECOMP_VK_OVERLAY% PS3_GPROF_TOP=%PS3_GPROF_TOP%"
+set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY% PS3_FMOD_KERNELS=%PS3_FMOD_KERNELS% PS3RECOMP_VK_TEX_DEFER=%PS3RECOMP_VK_TEX_DEFER% PS3RECOMP_VK_ASYNC_PRESENT=%PS3RECOMP_VK_ASYNC_PRESENT% PS3_AUDIO_STRETCH=%PS3_AUDIO_STRETCH% PS3_FMOD_GATE_COPY=%PS3_FMOD_GATE_COPY% PS3RECOMP_RSX_SAMPLE_MASK=%PS3RECOMP_RSX_SAMPLE_MASK% PS3_FPS_CAP=%PS3_FPS_CAP% PS3_VBLANK_HZ=%PS3_VBLANK_HZ% PS3_PRESENT_ONCE=%PS3_PRESENT_ONCE% PS3RECOMP_VK_OVERLAY=%PS3RECOMP_VK_OVERLAY% PS3_PPU_RIP=%PS3_PPU_RIP% PS3_GPROF_TOP=%PS3_GPROF_TOP%"
 
 echo [launcher] LittleBigRecomp: all fast-path and experimental knobs are ON by default
 echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
@@ -529,7 +534,7 @@ rem report it as stats/diagnostics instead of an error log. findstr /v prints li
 rem containing the literal prefix; errorlevel 1 = none = stats-only.
 set "STATS_ONLY="
 if exist "%ERRLOG%" (
-  findstr /v /c:"[RSX vulkan][STATS]" /c:"[FRAMETIME]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" /c:"[PMWAIT]" /c:"[SPUTASK]" /c:"[launcher]" "%ERRLOG%" >nul 2>&1
+  findstr /v /c:"[RSX vulkan][STATS]" /c:"[FRAMETIME]" /c:"[gprof]" /c:"[BLOCK]" /c:"[BLOCKSUM]" /c:"[GPROF2]" /c:"[PPURIP]" /c:"[AUDIO]" /c:"[FRAMEBRK]" /c:"[HOSTINFO]" /c:"[SPUJOBS]" /c:"[PMWAIT]" /c:"[SPUTASK]" /c:"[launcher]" "%ERRLOG%" >nul 2>&1
   if errorlevel 1 set "STATS_ONLY=1"
 )
 

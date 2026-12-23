@@ -137,3 +137,8 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 ## Quarter-size TV video, patch 83 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
 - 83 `texwindow`: a texture smaller than the render target at its address now samples only its own part. No relift.
 - First run: the tutorial movie should fill the TV, and the log should have `[rsx engine] texture window WxH of surface ...`. No such line and still a quarter: the TV texture is not a same-pitch window; log its size, format and pitch next.
+
+## Real-RIP PPU sampler, patch 84 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 84 `ppurip` (A14): `[PPURIP]` rows name the guest functions the main thread really runs. `PS3_PPU_RIP=1` in Launcher.bat. No relift.
+- First run: play a heavy scene, then `python3 -I tools/ppurip_top.py logs/errors-*.log`. Check `[PPURIP] on: 33212 guest functions` at startup, `unnamed` of a few percent at most, and `stop_us` of some tens of microseconds at most.
+- Then pick the next override from the top of `run`. If the 1% lows get worse, compare with `PS3_PPU_RIP=0`.
