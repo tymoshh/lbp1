@@ -19,7 +19,7 @@ tools; host data is bind-mounted at run time.
 | Disc mounts | `../lbp1disc:/disc:ro`, `../lbp1.iso:/iso/lbp1.iso:ro` |
 | Output mount | `../out:/out` (created by the wrapper scripts on the host) |
 | Compiler cache | **none** — no ccache, no `lbp1-ccache` volume; every build container gets `CCACHE_DISABLE=1` and images are always built with `--no-cache` (see "Build policy") |
-| RAM work tree | compiling services mount a tmpfs at `/tmp` (`LBP_TMPFS_SIZE`, default `10g`); the build scripts pass `docker run --tmpfs /tmp:exec,mode=1777,size=...` themselves and honour `LBP_TMPFS=0` |
+| RAM work tree | compiling services mount a tmpfs at `/tmp` (`LBP_TMPFS_SIZE`, default `4g`); the build scripts pass `docker run --tmpfs /tmp:exec,mode=1777,size=...` themselves and honour `LBP_TMPFS=0` |
 | RPCS3/firmware volume | named volume `lbp1-rpcs3-config` at `/config` (`XDG_CONFIG_HOME=/config`, so config, `dev_flash`, `dev_hdd0` live in `/config/rpcs3/`); shared by `rpcs3`, `wine-runner` and `linux-vk` |
 | Working dir | `/work` |
 | User | `"${UID:-1000}:${GID:-1000}"` (the scripts export the real host UID/GID; files written to `/out` or `/work` are owned by you) |
@@ -88,7 +88,7 @@ owner's consent.
 | Knob | Default | Meaning |
 |---|---|---|
 | `LBP_TMPFS` | `1` | Build in a tmpfs mounted at `/tmp` inside the container (`WORK=/tmp/lbp-build`): the ps3recomp snapshot, the LittleBigRecomp copy, the lifted tree, the CMake build dir and all objects live in RAM; only the package and logs are written back to `out/`. `LBP_TMPFS=0` is the explicit opt-out (old on-disk behaviour under `/out/dist-win-work`). There is **no silent fallback** to disk. |
-| `LBP_TMPFS_SIZE` | `10g` | Size of that tmpfs (docker size suffix `k`/`m`/`g`). Must hold the work tree; the compilers also run inside it. |
+| `LBP_TMPFS_SIZE` | `4g` | Size of that tmpfs (docker size suffix `k`/`m`/`g`). Must hold the work tree; the compilers also run inside it. |
 | `BUILD_JOBS` | `8` | Parallel compile jobs (unchanged default). |
 | `LBP_DIST_REUSE` | `0` | `1` opts into reusing the previous lift in `out/dist-win-work/lifted` (written only when `REUSE=1`, validated by the `lift-info.txt` marker). **Not reproducible** — a developer convenience; the default is a fresh lift every build. |
 | `LBP_SPU_PROBES` | `0` | `0` compiles the per-LS-access diagnostic probes/watchpoints (`SPU_LS_WATCH`, `SPU_LS_LOWREAD`, `SPU_SMC_WATCH`, WWS policy buffer probes) out of the lifted SPU TUs only (patch 33). Runtime interpreter/channels/DMA keep the full diagnostics; the runtime prints one `[SPU] <KNOB> requested but probes are compiled out (build with LBP_SPU_PROBES=1)` startup line when a compiled-out knob is set. `1` keeps the probes in lifted code (debugging builds). |
@@ -110,12 +110,12 @@ formula sets the container's `--memory` limit, because tmpfs pages are charged
 to the container cgroup. The guard is per service/workload: the Wine test
 runner (`lbp1:wine-runner`) compiles nothing, so it is charged a fixed 3 GB
 instead of a per-job term and its default tmpfs is `4g` (compile services keep
-10g + `BUILD_JOBS` x 2.2 GB); an explicit `LBP_TMPFS_SIZE` overrides either
+4g + `BUILD_JOBS` x 2.2 GB); an explicit `LBP_TMPFS_SIZE` overrides either
 default. `LBP_DRY_RUN=1` still evaluates the guard, so a dry run reports what a
 real run would do.
 
-On a 30 GB shared host the default 10g tmpfs + 8 jobs needs ~27.6 GB, so the
-guard will usually ask you to pick e.g. `BUILD_JOBS=4 LBP_TMPFS_SIZE=6g` (or
+On a 30 GB shared host the default 4g tmpfs + 6 jobs needs ~17.2 GB, so the
+guard will usually ask you to pick e.g. `BUILD_JOBS=4` (or
 `LBP_TMPFS=0`). That is intended: RAM builds are fast but budgeted.
 
 **No cache, ever.** ccache is removed from the build flow: no `CCACHE_DIR`, no
@@ -326,7 +326,7 @@ lifted trees, dumps).
    `build: { context: ./<name>, no_cache: true }`, the standard mounts, env
    (`CCACHE_DISABLE: "1"`, no ccache) and any named volume, plus
    `cpus`/`mem_limit` with `${<NAME>_CPUS:-N}` / `${<NAME>_MEM:-...}`. If the
-   image compiles, add the `tmpfs: ["/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"]` entry.
+   image compiles, add the `tmpfs: ["/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"]` entry.
 3. Add `<name>` to `known_services` and `service_profile` in
    `docker/scripts/_common.sh`, to `IMAGES` in the root `Makefile`, and to the
    table/help in this README + `docker/scripts/help.sh`. Add it to the `all`
