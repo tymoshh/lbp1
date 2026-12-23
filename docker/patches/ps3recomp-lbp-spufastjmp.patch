@@ -1,0 +1,177 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 975e600..1023ab3 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -24,6 +24,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <setjmp.h>
++#include "spu_fastjmp.h"  /* PS3_SPU_FASTJMP=1: run exits without RtlUnwind */
+ #ifndef _WIN32
+ #include <sched.h>   /* sched_yield */
+ #endif
+@@ -356,6 +357,11 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+          * returns; the drain loop re-enters each queued target until the SPU
+          * halts (stop -> longjmp) or the trampoline empties. Nested brsl/bisl
+          * calls drain inside their own call brackets (see the lifter). */
++        spu_fastjmp_arm(s_spu_halt_env);
++        { static int s_said = 0;
++          if (spu_fastjmp_enabled() && !__atomic_exchange_n(&s_said, 1, __ATOMIC_RELAXED))
++              fprintf(stderr, "[HOSTINFO] spufastjmp %s\n", spu_fastjmp_shadow_stack()
++                      ? "off: shadow stack active" : "on: SPU exits skip the unwinder"); }
+         entry(ctx);
+         { static int _e = 0;
+           if (getenv("SPU_ARGWATCH") && _e < 8) { _e++;
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+index 6742d5f..0845943 100644
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -13,6 +13,7 @@
+ #include "spu_pm_native.h"  /* ps3recomp-lbp-pmnfix: verify shadow suppression */
+ #include "../diag/hostprof.h"  /* PS3_HOSTPROF=1 SPU PC sampling (spumon) */
+ #include <setjmp.h>
++#include "spu_fastjmp.h"  /* PS3_SPU_FASTJMP=1: interrupt returns without RtlUnwind */
+ 
+ /* See spu_context.h `irq_frame`. */
+ typedef struct spu_irq_frame {
+@@ -510,6 +511,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+                         ctx->irq_frame = &f;
+                     }
+                     if (setjmp(f.env) == 0) {
++                        spu_fastjmp_arm(f.env);
+                         vf(ctx);
+                     } else {
+                         /* iret fired deeper: registers restored, pc = srr0 */
+diff --git a/runtime/spu/spu_fastjmp.h b/runtime/spu/spu_fastjmp.h
+new file mode 100644
+index 0000000..b2a78e2
+--- /dev/null
++++ b/runtime/spu/spu_fastjmp.h
+@@ -0,0 +1,64 @@
++/* spu_fastjmp.h -- leave an SPU run without the Windows stack unwinder
++ * (ps3recomp-lbp-spufastjmp).
++ *
++ * spu_halt, spu_restart_dispatch and the interrupt return leave lifted code
++ * with longjmp. The x64 Windows CRT looks at the first field of the jump
++ * buffer, Frame: if it is not 0, longjmp calls RtlUnwind, which looks up and
++ * unwinds every host frame on the way out; if it is 0, longjmp just reloads
++ * the saved registers, as it does on every other platform. (Read in the
++ * shipped exe: `cmp [rcx], 0 / jne unwind`.) The compiler always fills Frame.
++ *
++ * The unwinder's only extra service is running __finally blocks and C++
++ * destructors in the frames it passes. The frames between an SPU run and its
++ * exits are C code without either, so nothing is lost by skipping it.
++ *
++ * With hardware shadow stacks active longjmp must unwind, and a zero Frame
++ * would then end the process, so the buffer is left alone in that case.
++ *
++ * PS3_SPU_FASTJMP=1 turns it on (default OFF). No effect outside x64 Windows. */
++#ifndef SPU_FASTJMP_H
++#define SPU_FASTJMP_H
++
++#include <setjmp.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
++#define SPU_FASTJMP_SUPPORTED 1
++/* 1 = this thread runs with a shadow stack. RDSSPQ leaves the register alone
++ * (it is a NOP) when the CPU or the process does not use one. */
++static inline int spu_fastjmp_shadow_stack(void)
++{
++    unsigned long long ssp = 0;
++    __asm__ __volatile__(".byte 0xf3, 0x48, 0x0f, 0x1e, 0xc8" : "+a"(ssp)); /* rdsspq rax */
++    return ssp != 0;
++}
++#else
++#define SPU_FASTJMP_SUPPORTED 0
++static inline int spu_fastjmp_shadow_stack(void) { return 0; }
++#endif
++
++static inline int spu_fastjmp_enabled(void)
++{
++    static int cached = -1;
++    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++    if (__builtin_expect(v < 0, 0)) {
++        const char* e = getenv("PS3_SPU_FASTJMP");
++        v = (SPU_FASTJMP_SUPPORTED && e && *e && *e != '0') ? 1 : 0;
++        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);  /* same value from every thread */
++    }
++    return v;
++}
++
++/* Call on the first (zero) return of setjmp(env), before anything can jump. */
++static inline void spu_fastjmp_arm(jmp_buf env)
++{
++#if SPU_FASTJMP_SUPPORTED
++    if (spu_fastjmp_enabled() && !spu_fastjmp_shadow_stack())
++        memset(env, 0, 8);               /* _JUMP_BUFFER.Frame = 0 */
++#else
++    (void)env;
++#endif
++}
++
++#endif /* SPU_FASTJMP_H */
+diff --git a/tools/test_spu_fastjmp.py b/tools/test_spu_fastjmp.py
+new file mode 100644
+index 0000000..f82745b
+--- /dev/null
++++ b/tools/test_spu_fastjmp.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++"""Checks for runtime/spu/spu_fastjmp.h (ps3recomp-lbp-spufastjmp).
++
++Source checks: every setjmp on the SPU side arms the fast exit first thing on
++its zero return, and no __finally or C++ code sits in those files. On a POSIX
++host a small program also checks that arming a buffer leaves longjmp working
++(there it must not touch the buffer at all)."""
++import os
++import re
++import subprocess
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++SPU = ROOT / 'runtime/spu'
++
++calls = 0
++for path in sorted(SPU.glob('*.[ch]')):
++    text = path.read_text(encoding='utf-8')
++    code = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
++    assert '__finally' not in code, f'{path.name}: __finally needs the unwinder'
++    if path.name == 'spu_fastjmp.h':
++        continue
++    n = len(re.findall(r'\bsetjmp\s*\(', code))
++    assert len(re.findall(r'\bspu_fastjmp_arm\s*\(', code)) == n, f'{path.name}: unarmed setjmp'
++    calls += n
++assert calls == 2, f'expected 2 setjmp sites, found {calls}'
++drain = re.sub(r'/\*.*?\*/', '', (SPU / 'spu_drain.c').read_text(encoding='utf-8'), flags=re.S)
++assert re.search(r'setjmp\(f\.env\) == 0\) \{\s*spu_fastjmp_arm\(f\.env\);\s*vf\(ctx\);', drain)
++
++if os.name != 'nt':
++    src = r'''
++#include <stdio.h>
++#include "spu_fastjmp.h"
++static jmp_buf env;
++static void deep(int n) { if (n) deep(n - 1); else longjmp(env, 7); }
++int main(void)
++{
++    volatile int first = 1;
++    int r = setjmp(env);
++    if (r == 0) {
++        jmp_buf copy; memcpy(copy, env, sizeof copy);
++        spu_fastjmp_arm(env);
++        if (memcmp(copy, env, sizeof copy)) return 1;
++        first = 0; deep(20);
++        return 2;
++    }
++    return (r == 7 && !first && !spu_fastjmp_enabled()) ? 0 : 3;
++}
++'''
++    with tempfile.TemporaryDirectory() as d:
++        c, exe = Path(d) / 't.c', Path(d) / 't'
++        c.write_text(src)
++        subprocess.run([os.environ.get('CC', 'cc'), '-O1', '-Wall', '-I' + str(SPU),
++                        str(c), '-o', str(exe)], check=True)
++        subprocess.run([str(exe)], env={**os.environ, 'PS3_SPU_FASTJMP': '1'}, check=True)
++print('PASS: spu fastjmp')

@@ -155,3 +155,10 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - First run: `[HOSTINFO] corebudget ... plan_cpus=4 spin=256 lanes=3 timer_sleep=1 usleep0_streak=256`. If the 1% lows get worse, compare with `PS3_CORE_BUDGET=0`.
 - 4-core test on the same PC: `set "PS3_CORE_BUDGET=0"` against `4`, both started with `start /affinity F Launcher.bat`; compare `[FRAMETIME]` and `maxcont_ms` in `[SPURSLANES]`. If the lane cap costs frames, set `PS3_SPURS_PM_MAXCONT=5`.
 - `SPU_CH_BLOCK` left off: the logs show no read it would park.
+
+## SPU exits without the unwinder, patch 87 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 87 `spufastjmp`: `PS3_SPU_FASTJMP=1`. No relift.
+- First build: `tools/test_spu_fastjmp.py`, `tools/test_spufast.py`, `tools/test_launchers.py`.
+- First run: `[HOSTINFO] spufastjmp on` must appear. In `[GPROF2]` the shares of `0x9C0`, `0x4540`, `0x4970` and `0x5848` on the spurs-pm threads should drop sharply. If they do not, the unwinder was not the cause and `0x4540` needs a new look.
+- A crash or hang in SPU jobs right after start: try `PS3_SPU_FASTJMP=0`.
+- Only then pick the next SPU kernel, from the new profile.

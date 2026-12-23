@@ -175,6 +175,9 @@ in cmd before launching overrides it, e.g. set "PS3_FPS_CAP=0".
                                 0 = off
   PS3_PM_NOWAKE_GUARD=1         SPU job workers skip needless wake-up calls
                                 (patch 30); 0 = off
+  PS3_SPU_FASTJMP=1             SPU jobs exit and return from interrupts
+                                without the slow Windows stack unwinder
+                                (patch 87); 0 = off
   PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row instead of
                                 8 (patch 42/59; symbolise with
                                 tools/gprof_symbolize.py)
