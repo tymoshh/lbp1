@@ -40,7 +40,7 @@
 #   LBP_TMPFS          1 (default) build in the tmpfs work tree, 0 = on disk;
 #                      auto (unset) uses /tmp only when it is a real tmpfs
 #   LBP_BUILD_ROOT     tmpfs work root (default /tmp/lbp-build)
-#   BUILD_JOBS         parallel compile jobs (default 8; fits the 8-core/16 GB service)
+#   BUILD_JOBS         parallel compile jobs (default 6)
 #   LBP_RSX_BACKEND    vulkan (default; the project builds Vulkan only) or d3d12 (legacy): which single RSX backend the
 #                      exe is compiled with. d3d12 keeps the existing patch list
 #                      and build untouched; vulkan applies the vkwin patches and
@@ -86,7 +86,7 @@ PKG=${LBP_DIST_PKG:-$PKG_DEFAULT}
 PATCHES=${LBP_PATCHES:-$WORK/docker/patches}
 DIST_SRC=${LBP_DIST_SRC:-$WORK/docker/dist-win}
 EBOOT="$DISC/PS3_GAME/USRDIR/EBOOT.elf"
-JOBS=${BUILD_JOBS:-8}
+JOBS=${BUILD_JOBS:-6}
 TOOLCHAIN=${LBP_WIN_TOOLCHAIN:-/opt/toolchains/win64-clangcl.cmake}
 REUSE=${LBP_DIST_REUSE:-0}
 

@@ -20,11 +20,10 @@ export GID="$(id -g)"
 #   mounted at /tmp inside the container and copy only the package and logs
 #   back to /out. LBP_TMPFS=0 is the explicit opt-out (old on-disk behaviour);
 #   there is no silent fallback.
-# LBP_TMPFS_SIZE: size of that tmpfs. Default 10g for compile services, 4g for
-#   the Wine test runner (it stages only a per-run game cache); an explicit
+# LBP_TMPFS_SIZE: size of that tmpfs. Default 4g for all services; an explicit
 #   LBP_TMPFS_SIZE always wins over the per-service default. Must hold the work
 #   tree; BUILD_JOBS compilers run inside it.
-# BUILD_JOBS: parallel compile jobs (default 8, unchanged). The RAM guard
+# BUILD_JOBS: parallel compile jobs (default 6). The RAM guard
 #   reserves 2.2 GB per job on top of the tmpfs size for COMPILE services; the
 #   Wine test runner compiles nothing, so it is charged a fixed 3 GB instead.
 # LBP_DIST_REUSE=1: opt-in reuse of a previous lift (not reproducible; see
@@ -34,9 +33,9 @@ export GID="$(id -g)"
 # so the per-service default in service_tmpfs_size() can tell the two apart.
 LBP_TMPFS_SIZE_SET="${LBP_TMPFS_SIZE:-}"
 export LBP_TMPFS="${LBP_TMPFS:-1}"
-export LBP_TMPFS_SIZE="${LBP_TMPFS_SIZE_SET:-10g}"
+export LBP_TMPFS_SIZE="${LBP_TMPFS_SIZE_SET:-4g}"
 export LBP_TMPFS_SIZE_SET
-export BUILD_JOBS="${BUILD_JOBS:-8}"
+export BUILD_JOBS="${BUILD_JOBS:-6}"
 
 # Fixed RAM allowance for the Wine test runner: it compiles nothing, it only
 # runs the exe plus its Wine prefix and per-run game cache on the tmpfs.
@@ -130,8 +129,8 @@ mem_available_bytes() {
   printf '%s\n' "$avail"
 }
 
-# Default tmpfs size for a service: the compile services keep 10g, the Wine
-# test runner gets 4g; an explicit LBP_TMPFS_SIZE overrides both.
+# Default tmpfs size for a service: 4g for all services; an explicit
+# LBP_TMPFS_SIZE overrides the default.
 service_tmpfs_size() {
   if [ -n "${LBP_TMPFS_SIZE_SET:-}" ]; then
     printf '%s\n' "$LBP_TMPFS_SIZE_SET"
@@ -139,7 +138,7 @@ service_tmpfs_size() {
   fi
   case "${1:-}" in
     wine-runner) printf '4g\n' ;;
-    *) printf '10g\n' ;;
+    *) printf '4g\n' ;;
   esac
 }
 
@@ -149,7 +148,7 @@ workload_term() {
   case "$service" in
     wine-runner) printf '%s MB runner allowance (no compile jobs)\n' "$WINE_RUNNER_MEM_MB" ;;
     *)
-      jobs="${BUILD_JOBS:-8}"
+      jobs="${BUILD_JOBS:-6}"
       case "$jobs" in ''|*[!0-9]*) jobs=8 ;; esac
       printf '%s job(s) x 2200 MB\n' "$jobs"
       ;;
@@ -165,7 +164,7 @@ build_memory_limit_bytes() {
   case "$service" in
     wine-runner) echo $((tmpfs + WINE_RUNNER_MEM_MB * 1024 * 1024)); return 0 ;;
   esac
-  jobs="${BUILD_JOBS:-8}"
+  jobs="${BUILD_JOBS:-6}"
   case "$jobs" in ''|*[!0-9]*) jobs=8 ;; esac
   echo $((tmpfs + jobs * 2200 * 1024 * 1024))
 }

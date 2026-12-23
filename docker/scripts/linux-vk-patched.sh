@@ -3,13 +3,14 @@
 # PATCHED ps3recomp tree from `make patch-check` with the Vulkan RSX backend
 # inside lbp1:linux-vk (Mesa lavapipe, headless).
 #
-# Usage: make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=3] [LBP_TMPFS=1]
+# Usage: make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=6] [LBP_TMPFS=1]
 #   MODE=full     (default) build the patched tree (runtime + tests) and run
 #                 its ctest suite on lavapipe.
 #   MODE=compile  compile-only gate: configure + build target ps3recomp_runtime
 #                 from the patched tree (rsx_vulkan_backend.c, rsx_draw_engine.c
 #                 and the rest of the Vulkan library); no tests, no ctest.
-# Helper-container rules (PROJECT.md): at most 3 cpus, BUILD_JOBS defaults to 3,
+# Helper-container rules (PROJECT.md; updated by owner 2026-12-23): up to 6 cpus,
+# BUILD_JOBS defaults to 10,
 # builds run under `nice -n 19` inside, and the RAM guard from _common.sh
 # applies. The patched tree is mounted read-only at /work/ps3recomp.
 # Patched-tree overrides (same as `make patch-check`): LBP_PS3RECOMP_SRC,
@@ -17,11 +18,10 @@
 # LBP_DRY_RUN=1 prints the exact docker command and runs nothing.
 set -euo pipefail
 
-# Defaults for this helper container: 3 cpus (PROJECT.md helper limit) and
-# BUILD_JOBS=3. Set BEFORE _common.sh, which only defaults BUILD_JOBS to 8
-# when unset.
-export LINUX_VK_CPUS="${LINUX_VK_CPUS:-3}"
-export BUILD_JOBS="${BUILD_JOBS:-3}"
+# Defaults for this helper container: 6 cpus and BUILD_JOBS=6. Set BEFORE
+# _common.sh, which only defaults BUILD_JOBS to 10 when unset.
+export LINUX_VK_CPUS="${LINUX_VK_CPUS:-6}"
+export BUILD_JOBS="${BUILD_JOBS:-6}"
 
 # shellcheck source=docker/scripts/_common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
@@ -31,12 +31,12 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patchstack-lib.sh"
 # Helper containers are limited to 3 cpus or less (PROJECT.md). Lower is fine.
 case "$LINUX_VK_CPUS" in
   ''|*[!0-9]*|0)
-    echo "ERROR: LINUX_VK_CPUS must be an integer between 1 and 3 (got '$LINUX_VK_CPUS')." >&2
+    echo "ERROR: LINUX_VK_CPUS must be an integer between 1 and 6 (got '$LINUX_VK_CPUS')." >&2
     exit 1 ;;
 esac
-if [ "$LINUX_VK_CPUS" -gt 3 ]; then
-  echo "ERROR: LINUX_VK_CPUS=$LINUX_VK_CPUS exceeds the helper-container limit of 3 cpus (PROJECT.md)." >&2
-  echo "       Use LINUX_VK_CPUS=1..3 (default 3)." >&2
+if [ "$LINUX_VK_CPUS" -gt 6 ]; then
+  echo "ERROR: LINUX_VK_CPUS=$LINUX_VK_CPUS exceeds the helper-container limit of 6 cpus." >&2
+  echo "       Use LINUX_VK_CPUS=1..10 (default 6)." >&2
   exit 1
 fi
 

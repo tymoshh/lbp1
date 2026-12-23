@@ -7,9 +7,9 @@
 #   LBP_TMPFS=1 (default)  compile in a tmpfs work tree at /tmp inside the
 #                          container, copy only outputs back to out/.
 #   LBP_TMPFS=0            explicit opt-out: build on disk (old behaviour).
-#   LBP_TMPFS_SIZE=10g     tmpfs size; the host wrapper aborts if MemAvailable
+#   LBP_TMPFS_SIZE=4g     tmpfs size; the host wrapper aborts if MemAvailable
 #                          is less than tmpfs size + BUILD_JOBS * 2.2 GB.
-#   BUILD_JOBS=8           parallel compile jobs (default unchanged).
+#   BUILD_JOBS=6          parallel compile jobs (default).
 #   LBP_DIST_REUSE=1       opt-in reuse of the previous lift (NOT reproducible;
 #                          default 0 = fresh lift every build).
 #   LBP_DRY_RUN=1          print the exact docker command, run nothing.
@@ -70,7 +70,7 @@ linux-vk-test:
 # Compile (and, MODE=full default, ctest) the PATCHED ps3recomp tree from
 # `make patch-check` with the Vulkan RSX backend in lbp1:linux-vk (lavapipe).
 # MODE=compile is the fast compile-only gate (ps3recomp_runtime only).
-# Helper container: 3 cpus, BUILD_JOBS=3 default, nice -n 19 inside.
+# Helper container: 6 cpus, BUILD_JOBS=6 default, nice -n 19 inside.
 linux-vk-patched:
 	@LBP_VK_PATCHED_MODE="$(or $(MODE),full)" bash docker/scripts/linux-vk-patched.sh
 
@@ -119,9 +119,9 @@ doctor:
 # shape here (the exact line is printed by `LBP_DRY_RUN=1 make <target>`).
 ifeq ($(filter n,$(MAKEFLAGS)),n)
 $(info [make -n] image builds:  docker compose -f docker/compose.yml --profile <profile> build --no-cache <service>)
-$(info [make -n] dist-win:      docker run --rm -T --pull never --user UID:GID --workdir /work --security-opt label=disable --init --cpus <n> --tmpfs /tmp:exec,mode=1777,size=$${LBP_TMPFS_SIZE:-10g} --memory <tmpfs+BUILD_JOBS*2.2GB> -e HOME=/tmp -e CCACHE_DISABLE=1 -v <repo>:/work -v <repo>/lbp1disc:/disc:ro -v <repo>/lbp1.iso:/iso/lbp1.iso:ro -v <repo>/out:/out lbp1:win-builder-vk bash /work/docker/scripts/container/dist-win.sh)
+$(info [make -n] dist-win:      docker run --rm -T --pull never --user UID:GID --workdir /work --security-opt label=disable --init --cpus <n> --tmpfs /tmp:exec,mode=1777,size=$${LBP_TMPFS_SIZE:-4g} --memory <tmpfs+BUILD_JOBS*2.2GB> -e HOME=/tmp -e CCACHE_DISABLE=1 -v <repo>:/work -v <repo>/lbp1disc:/disc:ro -v <repo>/lbp1.iso:/iso/lbp1.iso:ro -v <repo>/out:/out lbp1:win-builder-vk bash /work/docker/scripts/container/dist-win.sh)
 $(info [make -n] win-build:     same docker run with lbp1:win-builder (win-build.sh))
 $(info [make -n] linux-vk-test: same docker run with lbp1:linux-vk (linux-vk-test.sh))
-$(info [make -n] linux-vk-patched: same docker run with lbp1:linux-vk (linux-vk-patched.sh), patched tree mounted ro at /work/ps3recomp, --cpus 3, MODE=full|compile)
+$(info [make -n] linux-vk-patched: same docker run with lbp1:linux-vk (linux-vk-patched.sh), patched tree mounted ro at /work/ps3recomp, --cpus 6, MODE=full|compile)
 $(info [make -n] exact command: run `LBP_DRY_RUN=1 make <target>`)
 endif

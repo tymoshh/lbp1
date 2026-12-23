@@ -12,7 +12,7 @@
 #     dev_flash + dev_hdd0). There is NO ccache volume: builds never use a
 #     compiler cache (CCACHE_DISABLE=1 everywhere).
 #   * compiling services mount a sized tmpfs at /tmp (LBP_TMPFS_SIZE, default
-#     10g) for RAM work trees; the build scripts pass --tmpfs themselves and
+#     4g) for RAM work trees; the build scripts pass --tmpfs themselves and
 #     honour LBP_TMPFS=0 (see docker/README.md).
 #   * every build sets no_cache: true (and build-images.sh passes --no-cache):
 #     images are always built fresh.
@@ -44,7 +44,7 @@ services:
     cpus: ${TOOLS_CPUS:-4}
     mem_limit: ${TOOLS_MEM:-8g}
     tmpfs:
-      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
@@ -89,7 +89,7 @@ services:
     cpus: ${WIN_BUILDER_CPUS:-8}
     mem_limit: ${WIN_BUILDER_MEM:-16g}
     tmpfs:
-      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
@@ -120,7 +120,7 @@ services:
     cpus: ${WIN_BUILDER_VK_CPUS:-8}
     mem_limit: ${WIN_BUILDER_VK_MEM:-16g}
     tmpfs:
-      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
@@ -146,7 +146,7 @@ services:
     cpus: ${WIN_BUILDER_MINGW_CPUS:-8}
     mem_limit: ${WIN_BUILDER_MINGW_MEM:-16g}
     tmpfs:
-      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"
@@ -169,7 +169,7 @@ services:
     cpus: ${LINUX_VK_CPUS:-4}
     mem_limit: ${LINUX_VK_MEM:-8g}
     tmpfs:
-      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-10g}"
+      - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"
     environment:
       HOME: /tmp
       PYTHONUNBUFFERED: "1"

@@ -25,7 +25,7 @@ lbp1 Docker orchestration -- make targets
   make dist-win-d3d12       Legacy D3D12 package (opt-in, unmaintained).
   make linux-vk-test        Build + ctest the UNPATCHED ps3recomp submodule's
                             Vulkan backend in lbp1:linux-vk.
-  make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=3]
+  make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=6]
                             Compile (and, MODE=full default, ctest) the PATCHED
                             ps3recomp tree from `make patch-check` with the
                             Vulkan RSX backend in lbp1:linux-vk (lavapipe,
@@ -47,7 +47,7 @@ lbp1 Docker orchestration -- make targets
 Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
   make doctor               Environment checklist: docker reachable, images,
                             free disk, RAM, disc present. Run this first.
-  make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=8]
+  make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=6]
                             Build the Windows Vulkan package into
                             OUT/pkg (6 files: exe, baseline + FAST +
                             EXPERIMENTAL launchers, README-WIN.txt,
@@ -64,7 +64,7 @@ Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
   make host-tests           ps3recomp Vulkan build + ctest + the 14 host
                             Vulkan modes (lavapipe, lbp1:linux-vk) in the
                             RAM build tree; compact pass/fail table.
-  make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=3]
+  make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=6]
                             Compile the PATCHED tree (from make patch-check,
                             patches applied + verified) with the Vulkan RSX
                             backend in lbp1:linux-vk; MODE=full (default) also
@@ -97,9 +97,9 @@ Build knobs (see docker/README.md):
   LBP_TMPFS=1               (default) build in a tmpfs work tree at /tmp
                             inside the container; only outputs go to out/.
   LBP_TMPFS=0               explicit opt-out: build on disk (old behaviour).
-  LBP_TMPFS_SIZE=10g        tmpfs size (must hold sources + lifted tree +
+  LBP_TMPFS_SIZE=4g        tmpfs size (must hold sources + lifted tree +
                             build objects).
-  BUILD_JOBS=8              parallel compile jobs; the RAM guard reserves
+  BUILD_JOBS=6              parallel compile jobs; the RAM guard reserves
                             2.2 GB per job on top of LBP_TMPFS_SIZE.
   LBP_DIST_REUSE=1          reuse the previous lift from out/dist-win-work
                             (opt-in, NOT reproducible; for developers).
@@ -123,7 +123,7 @@ Image / service names (image = lbp1:<name>, build context = docker/<name>):
 Examples:
   docker compose -f docker/compose.yml --profile windows build --no-cache
   docker compose -f docker/compose.yml --profile static build --no-cache tools
-  BUILD_JOBS=4 LBP_TMPFS_SIZE=6g make dist-win
+  BUILD_JOBS=4 LBP_TMPFS_SIZE=4g make dist-win
   LBP_RPCS3_TARGET=/disc make rpcs3-run
   make doctor && make pkg && make wine-test
   make patch-check && make ci-tests

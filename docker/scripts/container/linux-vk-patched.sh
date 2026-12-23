@@ -17,7 +17,7 @@ case "$MODE" in
 esac
 SRC=${LBP_VK_PATCHED_SRC:-/work/ps3recomp}
 OUT=${LBP_VK_PATCHED_OUT:-/out/vk-patched}
-JOBS=${BUILD_JOBS:-3}
+JOBS=${BUILD_JOBS:-6}
 case "$JOBS" in
   ''|*[!0-9]*|0) echo "ERROR: BUILD_JOBS must be a positive integer (got '$JOBS')" >&2; exit 2 ;;
 esac
