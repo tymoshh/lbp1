@@ -1,0 +1,255 @@
+diff --git a/runtime/spu/spu_fmod_lift.c b/runtime/spu/spu_fmod_lift.c
+index d1f73ae..2cfcbd8 100644
+--- a/runtime/spu/spu_fmod_lift.c
++++ b/runtime/spu/spu_fmod_lift.c
+@@ -140,6 +140,11 @@ typedef struct {
+     int        prefix_state; /* 0 unknown, 1 recording, 2 valid (atomic) */
+     uint8_t    prefix_len;
+     uint8_t    prefix[16];
++    /* ps3recomp-lbp-fmodgate (PS3_FMOD_GATE_COPY=1): private copy of the
++     * executable segment, published only after the copy itself hashed to
++     * gate_fp. Later gate checks compare against it instead of hashing. */
++    int        golden_state; /* 0 unknown, 1 recording, 2 valid, 3 no memory (atomic) */
++    uint8_t*   golden;
+ } fmod_plugin;
+ 
+ typedef struct {
+@@ -229,6 +234,9 @@ static uint32_t      s_next_token = 1;
+ /* Mixer-death safety net (patch 56 liftfreeze): see spu_fmod_mixer_exit_note. */
+ static uint32_t      s_mixer_dead_pc;
+ static int           s_mixer_dead;
++/* ps3recomp-lbp-fmodgate: gate checks answered by compare / by hash. */
++static unsigned long long s_gate_cmp, s_gate_hash, s_gate_hash_bytes, s_gate_loads;
++static unsigned long long s_pr_gate_cmp, s_pr_gate_hash, s_pr_gate_hash_bytes, s_pr_gate_loads;
+ 
+ /* One per-thread verify state. Two mixer threads can verify concurrently:
+  * their shadow contexts, channel/MFC shims and command logs are thread-local,
+@@ -361,6 +369,39 @@ static unsigned long long mono_ns(void)
+ #endif
+ }
+ 
++static int fmod_gate_copy_on(void)
++{
++    static int s = -1;
++    int v = __atomic_load_n(&s, __ATOMIC_RELAXED);
++    if (v < 0) {
++        v = ps3_env_flag_on("PS3_FMOD_GATE_COPY") ? 1 : 0;
++        __atomic_store_n(&s, v, __ATOMIC_RELAXED);
++    }
++    return v;
++}
++
++static unsigned long long fmod_take_delta(const unsigned long long* now,
++                                          unsigned long long* printed)
++{
++    unsigned long long v = __atomic_load_n(now, __ATOMIC_RELAXED);
++    return v - __atomic_exchange_n(printed, v, __ATOMIC_RELAXED);
++}
++
++/* Once per print_window() period: how often FMOD (re)loads plugin code and how
++ * the content gate answered. hash_kb is what the byte-wise hash still read. */
++static void fmod_gate_print(void)
++{
++    if (!fmod_gate_copy_on()) return;
++    unsigned long long l = fmod_take_delta(&s_gate_loads, &s_pr_gate_loads);
++    unsigned long long c = fmod_take_delta(&s_gate_cmp, &s_pr_gate_cmp);
++    unsigned long long h = fmod_take_delta(&s_gate_hash, &s_pr_gate_hash);
++    unsigned long long b = fmod_take_delta(&s_gate_hash_bytes, &s_pr_gate_hash_bytes);
++    if (!l && !c && !h) return;
++    fprintf(stderr, "[FMODGATE] plugin_loads=%llu compared=%llu hashed=%llu hash_kb=%llu\n",
++            l, c, h, b >> 10);
++    fflush(stderr);
++}
++
+ static void print_window(void)
+ {
+     unsigned long long now = mono_ns();
+@@ -375,6 +416,7 @@ static void print_window(void)
+     unsigned long long di = interp - __atomic_load_n(&s_printed_interp, __ATOMIC_RELAXED);
+     unsigned long long dm = mism - __atomic_load_n(&s_printed_mismatch, __ATOMIC_RELAXED);
+     unsigned long long dv = ver - __atomic_load_n(&s_printed_verified, __ATOMIC_RELAXED);
++    fmod_gate_print();
+     if (dl || di || dm || dv) {
+         fprintf(stderr, "[FMODLIFT] lifted=%llu interp=%llu mismatch=%llu verified=%llu",
+                 dl, di, dm, dv);
+@@ -481,12 +523,65 @@ static void fmod_prefix_record(fmod_plugin* p, const uint8_t* code)
+     __atomic_store_n(&p->prefix_state, 2, __ATOMIC_RELEASE);
+ }
+ 
++/* The private copy when it can be used, else NULL. Callers compare code_size
++ * bytes: equal means the bytes are the ones that hashed to gate_fp, different
++ * means they are not (the hash would agree but for a 64-bit collision, where
++ * the compare is the stricter answer). */
++static inline const uint8_t* fmod_golden(const fmod_plugin* p)
++{
++    if (__atomic_load_n(&p->golden_state, __ATOMIC_ACQUIRE) != 2) return NULL;
++    return p->golden;
++}
++
++static void fmod_golden_record(fmod_plugin* p, const uint8_t* code)
++{
++    int exp = 0;
++    if (!fmod_gate_copy_on() || !p->code_size) return;
++    if (!__atomic_compare_exchange_n(&p->golden_state, &exp, 1, 0,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
++        return;
++    uint8_t* g = (uint8_t*)malloc(p->code_size);
++    if (!g) { __atomic_store_n(&p->golden_state, 3, __ATOMIC_RELEASE); return; }
++    memcpy(g, code, p->code_size);
++    /* Local store can be written by another thread's DMA while it is copied:
++     * prove the copy, not the source. */
++    if (spu_workload_fingerprint(g, p->code_size) != p->gate_fp) {
++        free(g);
++        __atomic_store_n(&p->golden_state, 0, __ATOMIC_RELEASE);
++        return;
++    }
++    p->golden = g;
++    __atomic_store_n(&p->golden_state, 2, __ATOMIC_RELEASE);
++}
++
++/* The full-segment content gate. FMOD keeps several plugins in one overlay
++ * area, so this runs on every plugin load and, because a load advances the
++ * context's gate generation, once more for each other resident plugin.
++ * spu_workload_fingerprint() is one multiply per byte. */
++static int fmod_gate_matches(fmod_plugin* p, const uint8_t* code)
++{
++    const uint8_t* g = fmod_golden(p);
++    if (g) {
++        __atomic_fetch_add(&s_gate_cmp, 1ull, __ATOMIC_RELAXED);
++        return memcmp(code, g, p->code_size) == 0;
++    }
++    __atomic_fetch_add(&s_gate_hash, 1ull, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s_gate_hash_bytes, (unsigned long long)p->code_size, __ATOMIC_RELAXED);
++    if (spu_workload_fingerprint(code, p->code_size) != p->gate_fp) return 0;
++    fmod_golden_record(p, code);
++    return 1;
++}
++
+ /* Exact signature check with shared 256-byte-window hash and prefix reject.
+  * Records the prefix when the signature matches (the bytes are then known to
+  * be the plugin reference prefix up to an FNV collision). */
+ static int fmod_sig_matches(fmod_plugin* p, const uint8_t* code,
+                             uint64_t* h256, int* h256_valid)
+ {
++    const uint8_t* g = fmod_golden(p);
++    if (g)
++        return memcmp(code, g, p->code_size < FMOD_SIG_BYTES ? p->code_size
++                                                             : FMOD_SIG_BYTES) == 0;
+     if (!spu_dma_fast_enabled())
+         return spu_fmod_signature_fp(code, p->code_size) == p->sig_fp;
+     if (!fmod_prefix_possible(p, code)) return 0;
+@@ -604,6 +699,10 @@ void spu_fmod_register_plugin(int image_id, uint32_t code_va, uint32_t code_size
+     p->disabled = 0;
+     p->prefix_state = 0;
+     p->prefix_len = 0;
++    /* Registration runs before any SPU thread, like the resets above. */
++    p->golden_state = 0;
++    free(p->golden);
++    p->golden = NULL;
+     fmod_fn_hash_rebuild();       /* drops stale entries on plugin re-registration */
+     if (spu_fmod_lift_on()) g_spu_fmod_armed = 1;
+     spu_lifted_bump();
+@@ -824,6 +923,7 @@ static void register_instance(spu_context* ctx, int plugin_idx, uint32_t base,
+     in->state_gen = ctx->fmod_ls_gen;
+     fmod_recompute_page_mask(ctx);
+     fmod_update_range(code_start, code_start + p->code_size);
++    __atomic_fetch_add(&s_gate_loads, 1ull, __ATOMIC_RELAXED);
+     spu_lifted_bump();     /* after instance/range/page-mask state is visible */
+ 
+     if (!was_same) {
+@@ -874,7 +974,17 @@ static void fmod_drop_instance(spu_context* ctx, spu_fmod_inst* in)
+     spu_lifted_bump();
+ }
+ 
+-/* Re-hash an instance's entire executable segment. Real lookups cache the
++/* An instance keeps the gate_fp/code_size of its registration; use the plugin's
++ * copy only while they are still the plugin's. */
++static int fmod_inst_gate(const spu_fmod_inst* in, const uint8_t* code)
++{
++    fmod_plugin* p = &s_plugins[in->plugin - 1];
++    if (p->gate_fp == in->gate_fp && p->code_size == in->code_size)
++        return fmod_gate_matches(p, code);
++    return spu_workload_fingerprint(code, in->code_size) == in->gate_fp;
++}
++
++/* Re-check an instance's entire executable segment. Real lookups cache the
+  * verdict per context LS generation; shadow lookups are read-only (never
+  * write the shared instance state). Returns 1 when live LS bytes equal the
+  * lifted bytes. */
+@@ -894,8 +1004,7 @@ static int eval_gate(spu_context* ctx, spu_fmod_inst* in, int readonly)
+             if (st == 1) return 1;
+             if (st == 2) { fmod_drop_instance(ctx, in); return 0; }
+         }
+-        uint64_t fp = spu_workload_fingerprint(ctx->ls + in->code_start, in->code_size);
+-        st = (unsigned)(fp == in->gate_fp ? 1 : 2);
++        st = (unsigned)(fmod_inst_gate(in, ctx->ls + in->code_start) ? 1 : 2);
+         in->state = (uint8_t)st;
+         in->state_gen = gen;
+         if (st == 2) {
+@@ -911,8 +1020,7 @@ static int eval_gate(spu_context* ctx, spu_fmod_inst* in, int readonly)
+         }
+         return 1;
+     }
+-    uint64_t fp = spu_workload_fingerprint(ctx->ls + in->code_start, in->code_size);
+-    return fp == in->gate_fp;
++    return fmod_inst_gate(in, ctx->ls + in->code_start);
+ }
+ 
+ /* Exact-range gate invalidation: a write only changes bytes the gate proves
+@@ -1007,7 +1115,7 @@ static int fmod_find_hit(spu_context* ctx, uint32_t lsa, int readonly, fmod_hit*
+                 uint32_t cs = (uint32_t)cs64;
+                 uint64_t h256c = 0; int h256v = 0;
+                 if (!fmod_sig_matches(p, ctx->ls + cs, &h256c, &h256v)) continue;
+-                if (spu_workload_fingerprint(ctx->ls + cs, p->code_size) != p->gate_fp) continue;
++                if (!fmod_gate_matches(p, ctx->ls + cs)) continue;
+                 if (m_plugin >= 0 && (m_plugin != (int)pi || m_base != base)) {
+                     m_plugin = -2;
+                     break;
+@@ -2484,7 +2592,7 @@ static void fmod_partial_try_complete(spu_context* ctx, unsigned slot)
+     if (code_start < p->code_va) { fmod_partial_clear(ctx, slot); return; }
+     uint64_t h256 = 0; int h256_valid = 0;
+     if (!fmod_sig_matches(p, ctx->ls + code_start, &h256, &h256_valid) ||
+-        spu_workload_fingerprint(ctx->ls + code_start, p->code_size) != p->gate_fp) {
++        !fmod_gate_matches(p, ctx->ls + code_start)) {
+         fmod_partial_clear(ctx, slot);
+         return;
+     }
+@@ -2534,7 +2642,7 @@ void spu_fmod_note_get(const spu_context* ctx, uint32_t lsa, uint32_t size)
+         if (lsa < p->code_va) continue;
+         if ((uint64_t)lsa + p->code_size > SPU_LS_SIZE) continue;
+         if (!fmod_sig_matches(p, ctx->ls + lsa, &h256, &h256_valid)) continue;
+-        if (spu_workload_fingerprint(ctx->ls + lsa, p->code_size) != p->gate_fp) continue;
++        if (!fmod_gate_matches(p, ctx->ls + lsa)) continue;
+         n_match++;
+         if (n_match == 1) match_p = (int)pi;
+         else break;
+diff --git a/tools/test_spu_dma_fast.py b/tools/test_spu_dma_fast.py
+index 28dddfe..86e66d3 100644
+--- a/tools/test_spu_dma_fast.py
++++ b/tools/test_spu_dma_fast.py
+@@ -147,6 +147,8 @@ with tempfile.TemporaryDirectory(prefix='dmafast-') as tmp:
+          'prefixgate bad_state=0 bad_disp=0 good_state=2 good_disp=1'),
+         ({'PS3_FMOD_LIFT': '1', 'PS3_SPU_DMA_FAST': '0'},
+          'prefixgate bad_state=0 bad_disp=0 good_state=0 good_disp=1'),
++        ({'PS3_FMOD_LIFT': '1', 'PS3_FMOD_GATE_COPY': '1'},
++         'prefixgate bad_state=0 bad_disp=0 good_state=2 good_disp=1'),
+     ):
+         r = subprocess.run([str(binp), 'prefixgate'], capture_output=True,
+                            text=True, timeout=30, env=clean_env(extra))
+@@ -183,6 +185,16 @@ with tempfile.TemporaryDirectory(prefix='dmafast-') as tmp:
+     assert 'dmask_mid=FE' in out_fast and 'dmask_end=FF' in out_fast, out_fast
+     print('diff fast(=default) vs legacy bit-exact (state + stderr): PASS')
+ 
++    # PS3_FMOD_GATE_COPY=1 answers the same content gate by comparing with a
++    # proven copy of the segment: same state and log, invalidations included.
++    for fast in ('1', '0'):
++        o, e = run_diff({**base, 'PS3_FMOD_GATE_COPY': '1',
++                         'PS3_SPU_DMA_FAST': fast})
++        e = ''.join(l for l in e.splitlines(True)
++                    if not l.startswith('[FMODGATE]'))
++        assert o == out_fast and e == err_fast, ('gate copy differs', fast, o, out_fast, e)
++    print('diff PS3_FMOD_GATE_COPY=1 vs hash gate bit-exact: PASS')
++
+     for tag, extra in (
+         ('hooks', {**base, 'PS3_HOSTPROF': '1', 'PS3_PMWAIT_PROF': '1',
+                    'PS3_PMWAIT_SITES': '1'}),
