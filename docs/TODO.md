@@ -105,3 +105,9 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - First build: `make patch-check`, `tools/test_ppu_store_fastpath.py`, `tools/test_ppu_lift.py`, then compare the size of the exe and of `ppu_recomp_008.cpp.obj` with the previous build; `llvm-objdump -dr` on that object should show no `__tls_guard`.
 - Still open on the PPU side: guest registers live in `ctx->gpr[]` memory; each compare builds the whole CR field and reads XER; `memset`/`memcpy` tails are lifted once per entry point (`func_005471xx`, up to 1,536 stores each), so a native `memset`/`memcpy` would shrink the exe and help the caches.
 - About 40% of the main thread in heavy scenes is the wait at `0x37E8C8` for SPU jobs. PPU patches do not touch that; the SPU job modules and how many lanes get work do.
+
+## SPU jobs, patch 76 (2026-12-23; NOT lifted, NOT compiled, NOT run: owner asked for no builds)
+- 76 `spufma`: shorter SPU `fma/fms/fnms`, DMA parameter writes inline in merged modules. Relift.
+- First build: `tools/test_spu_fp_diff.py`, `tools/test_spu_merge.py`, `tools/test_spu_pm_native.py`, `tools/test_spu_fmod_lift.py`.
+- First run: compare `[PMWAIT] wall_avg_ms` in a heavy scene with win-v25 (0.47 ms); patches 58-68, 71 and 76 are all newer than that log.
+- Still open: about 25% of each job lane is `nopend` (no job ready), so job order limits the frame as well as job speed. `fa`/`fs` could compare the rounding error against the smaller operand (shorter chain, about two more instructions); needs a benchmark first.

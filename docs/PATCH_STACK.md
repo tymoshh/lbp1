@@ -87,6 +87,7 @@ so it is part of the base for the runtime patches below.
 | 72 (applied after 71, all backends) | `ps3recomp-lbp-ppuvmx.patch` | both | PPU vector float helpers (`vmaddfp vnmsubfp vaddfp vsubfp vmaxfp vminfp vrefp vrsqrtefp`, word/float compares, `vcfsx vctsxs vslw`) four lanes at a time with SSE2, and FMA3 when CPUID reports it, instead of per-lane byte loads and `fmaf()` calls. No knob. Not lift-hashed |
 | 73 (applied after 72, all backends) | `ps3recomp-lbp-hlefast.patch` | both | Firmware import dispatch (`ps3_hle_call`): NID -> table place cache instead of two linear scans per call; 64-entry per-thread call-site cache in `ppu_prof_resolve_host()`. No knob. Not lift-hashed |
 | 74 (applied after 73, all backends) | `ps3recomp-lbp-ppugate.patch` | both | Lifted PPU code: the gate in front of every inline guest load and store is one range compare (with `PPU_VM_FULL_SPACE`, set by `littlebigrecomp-win-ppufast`) instead of four globals; stores check one lock line instead of two; scalar `fmadd` family uses FMA3 by CPUID instead of the C library's `fma()`. IN `PATCH_HASH` (**relift**). No knob |
+| 76 (applied after 74, all backends; 75 is the LittleBigRecomp half of 74) | `ps3recomp-lbp-spufma.patch` | both | SPU `fma/fms/fnms` (AVX2/FMA3 body): one fused double operation, error term only for lanes on a 24-bit boundary. MFC parameter `wrch` inline in merged modules. IN `PATCH_HASH` (**relift**). No knob |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3492,4 +3493,18 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Expected effect:** not measured. It speeds up PPU code on every guest thread. In heavy scenes about 40% of the main thread's time is waiting for SPU jobs, which this does not shorten.
 - **Verified:** `git apply` of both patches in order (75 also on top of `vkcond`), the output of `add_fn_trace.py` on a dummy file, Python syntax. **Not verified (owner asked for no builds or test runs):** lift, compilation, `tools/test_ppu_store_fastpath.py` (now also covers the full-space gate), any real run.
 - **Rollback:** drop the `PPU_VM_FULL_SPACE` line in `littlebigrecomp-win-ppufast.patch` for the old gate terms, or remove both `apply_patch` lines with their preflight, hash and sentinel entries. If 74 goes, 75 may stay: the define then does nothing.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-spufma (patch 76; shorter SPU fused multiply-add, inline DMA parameter writes)
+
+- **Files:** `docker/patches/ps3recomp-lbp-spufma.patch` (`runtime/spu/spu_helpers.h`, `tools/spu_merge.py`, `runtime/spu/tests/test_spu_fp_diff.c`). All backends, IN `PATCH_HASH` (**relift**), no knob.
+- **Why (owner log win-v25, heavy scene, per second):** SPU job modules compute for about 3.4 s spread over 5 lanes, and the main thread waits for them. The 46 modules have 3,900 `fma/fms/fnms` sites against 2,300 each for `fm` and `fa`/`fs`; patch 62 measured `fma` as the slowest of them (4.9 ns against 2.0 and 2.4). There are 3.06 million channel writes, of which about 2.2 million only store a DMA parameter.
+- **`fma`:** patch 62 multiplied and added in double, then ran TwoSum and a sign test for every operation, about eight dependent steps. Now one `vfmadd` gives the same double. Cutting it to 24 bits can only be wrong if it was rounded onto a 24-bit value, that is, if its low 29 bits are zero and the sum was not exact. Lanes with a zero operand are always exact. The remaining lanes with zero low bits, and results outside the normal range, go to the old body, now `spu__x86_fma_err`.
+- **When it does not help:** results that are exact without any zero operand (small whole numbers) now cost the short path and then the old one.
+- **CPUs without AVX2/FMA3:** unchanged SSE4.1 body.
+- **Channel writes:** in modules lifted with `--inline-hops` (job modules, FMOD mixer and plugins), writes to `MFC_LSA`, `MFC_EAH`, `MFC_EAL`, `MFC_Size`, `MFC_TagID` and `MFC_WrTagMask` are one test and one store. `MFC_Cmd` and everything else still call the runtime. While an FMOD self-check runs, all writes call it.
+- **Diagnostics:** `[PMWAIT] wrch/s` and `SPU_CHHIST` no longer count those parameter writes; `mfccmd` and `wrch_tagupd` are unchanged.
+- **Expected effect:** not measured. Channel writes: roughly 1% of job time, from the per-call cost measured for patch 35. `fma`: depends on the job.
+- **Verified:** the argument above on 300,000 random and boundary cases in a Python model with exact fractions (0 wrong on the short path; 20,830 cases that needed the correction were all handed on). `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, `tools/test_spu_fp_diff.py` (now with boundary cases), `tools/test_spu_merge.py`, lift, any real run.
+- **Rollback:** `-DSPU_NO_INLINE_CALL` turns the inline writes off (and patch 67's inline calls); for `fma`, drop the `apply_patch`, preflight, `PATCH_HASH` and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.

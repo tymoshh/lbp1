@@ -1,0 +1,132 @@
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index c9a074c..f6cab26 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -1341,8 +1341,9 @@ static spu__v4i spu__x86_fm_fma3(spu__v4i xa, spu__v4i yb) {
+     if (__builtin_expect(spu__x86_any(bad), 0)) return spu__x86_fm_sse(xa, yb);
+     return (spu__v4i)r;
+ }
++/* The general case: every lane that spu__x86_fma_avx2 below cannot settle. */
+ __attribute__((noinline, unused)) SPU__X86_FMA3 SPU__X86_VCALL
+-static spu__v4i spu__x86_fma_avx2(spu__v4i xa, spu__v4i yb, spu__v4i zc) {
++static spu__v4i spu__x86_fma_err(spu__v4i xa, spu__v4i yb, spu__v4i zc) {
+     const __m128i x = spu__x86_daz((__m128i)xa), y = spu__x86_daz((__m128i)yb),
+                   z = spu__x86_daz((__m128i)zc);
+     const __m256d p = _mm256_mul_pd(_mm256_cvtps_pd(_mm_castsi128_ps(x)),
+@@ -1362,6 +1363,35 @@ static spu__v4i spu__x86_fma_avx2(spu__v4i xa, spu__v4i yb, spu__v4i zc) {
+         r = spu__x86_fma_fix(r, spu__x86_not(bad), x, y, z, 0, 0);
+     return (spu__v4i)r;
+ }
++/* ps3recomp-lbp-spufma: the same result without the error term. The product of
++ * two singles is exact in double, so vfmadd gives s = RN53(x*y + z), the value
++ * the separate multiply and add gave. Cutting s to 24 bits differs from cutting
++ * the exact sum only when a 24-bit value lies between the two, and rounding is
++ * monotone, so s is then that value itself: its low 29 bits are zero. Such a
++ * lane is still right when the sum was exact, which holds whenever an operand
++ * is zero (w lanes, padding). Any other such lane, and any candidate outside
++ * the range of spu__x86_fin3, goes to spu__x86_fma_err. */
++__attribute__((noinline, unused)) SPU__X86_FMA3 SPU__X86_VCALL
++static spu__v4i spu__x86_fma_avx2(spu__v4i xa, spu__v4i yb, spu__v4i zc) {
++    const __m128i ex = _mm_set1_epi32(0x7F800000), n0 = _mm_setzero_si128();
++    const __m128i zx = _mm_cmpeq_epi32(_mm_and_si128((__m128i)xa, ex), n0);
++    const __m128i zy = _mm_cmpeq_epi32(_mm_and_si128((__m128i)yb, ex), n0);
++    const __m128i zz = _mm_cmpeq_epi32(_mm_and_si128((__m128i)zc, ex), n0);
++    const __m256i s = _mm256_castpd_si256(_mm256_fmadd_pd(
++        _mm256_cvtps_pd(_mm_castsi128_ps(_mm_andnot_si128(zx, (__m128i)xa))),
++        _mm256_cvtps_pd(_mm_castsi128_ps(_mm_andnot_si128(zy, (__m128i)yb))),
++        _mm256_cvtps_pd(_mm_castsi128_ps(_mm_andnot_si128(zz, (__m128i)zc)))));
++    const int edge = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(
++        _mm256_slli_epi64(s, 35), _mm256_setzero_si256())));
++    const int exact = _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(_mm_or_si128(zx, zy), zz)));
++    __m128i r = _mm_castps_si128(_mm256_cvtpd_ps(_mm256_castsi256_pd(
++        _mm256_and_si256(s, _mm256_set1_epi64x(~0x1FFFFFFFll)))));
++    __m128i bad;
++    r = spu__x86_fin3(r, r, 0x00800001u, 0x7F7FFFFFu, &bad);
++    if (__builtin_expect((edge & ~exact) | _mm_movemask_ps(_mm_castsi128_ps(bad)), 0))
++        return spu__x86_fma_err(xa, yb, zc);
++    return (spu__v4i)r;
++}
+ /* CPUID leaf 1 ECX: FMA(12) OSXSAVE(27) AVX(28); XCR0 bits 1-2: the OS saves
+  * XMM/YMM; leaf 7 EBX: AVX2(5). Plain asm: no compiler-rt/libgcc dependency. */
+ __attribute__((constructor, unused)) static void spu__x86_fp_select(void) {
+@@ -2282,6 +2312,27 @@ static inline void spu_drain_call_inline(spu_context* ctx, uint32_t return_pc)
+     }
+     spu_drain_call(ctx, return_pc);
+ }
++/* ps3recomp-lbp-spufma: six of the nine channel writes of a DMA command only
++ * store a parameter. The channel is a constant in lifted code, so for those the
++ * whole call becomes one store. A running FMOD self-check has to see every
++ * write, so it gets the call. Not counted by SPU_CHHIST or [PMWAIT] wrch/s. */
++void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
++static inline void spu_wrch_inline(spu_context* ctx, uint32_t channel, u128 value)
++{
++    if (__builtin_expect(!g_spu_fmod_verify_active, 1)) {
++        const uint32_t v = value._u32[0];
++        switch (channel) {
++        case MFC_LSA:       ctx->mfc_lsa = v;        return;
++        case MFC_EAH:       ctx->mfc_eah = v;        return;
++        case MFC_EAL:       ctx->mfc_eal = v;        return;
++        case MFC_Size:      ctx->mfc_size = v;       return;
++        case MFC_TagID:     ctx->mfc_tag = v & 0x1F; return;
++        case MFC_WrTagMask: ctx->mfc_tag_mask = v;   return;
++        default: break;
++        }
++    }
++    spu_wrch(ctx, channel, value);
++}
+ static inline void spu_img_restore_inline(spu_context* ctx, int32_t saved_img)
+ {
+     ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : saved_img;
+diff --git a/runtime/spu/tests/test_spu_fp_diff.c b/runtime/spu/tests/test_spu_fp_diff.c
+index c422070..ea71e69 100644
+--- a/runtime/spu/tests/test_spu_fp_diff.c
++++ b/runtime/spu/tests/test_spu_fp_diff.c
+@@ -119,6 +119,27 @@ static u128 gen_near(int mode) {                            /* cancellation / ne
+     return v;
+ }
+ 
++/* x*y and x*y + z at or next to a 24-bit boundary, exact or off by a tiny z of
++ * either sign, with some zero operands: the cases spu__x86_fma_avx2 hands on. */
++static void gen_edge(u128* x, u128* y, u128* z) {
++    for (int i = 0; i < 4; i++) {
++        const unsigned bits = 1u + r32() % 12u;
++        float p = (float)(1u + (r32() & ((1u << bits) - 1u))), q = (float)(1u + (r32() & ((1u << bits) - 1u)));
++        float t;
++        p = ldexpf((r32() & 1) ? -p : p, (int)(r32() % 40u) - 20);
++        q = (r32() & 1) ? -q : q;
++        t = p * q;                                          /* exact: at most 24 bits */
++        switch (r32() % 4u) {
++        case 0:  t = ldexpf(t, -(int)(20u + r32() % 60u)); break;
++        case 1:  t = -t; break;
++        case 2:  t = ldexpf((float)(int)(r32() % 9u) - 4.0f, (int)(r32() % 40u) - 20); break;
++        default: t = ldexpf(-t, -(int)(20u + r32() % 60u)); break;
++        }
++        switch (r32() % 8u) { case 0: p = 0.0f; break; case 1: q = -0.0f; break; case 2: t = 0.0f; break; default: break; }
++        memcpy(&x->_u32[i], &p, 4); memcpy(&y->_u32[i], &q, 4); memcpy(&z->_u32[i], &t, 4);
++    }
++}
++
+ #define DIFF2(name, a, b) do { \
+     u128 x = old_##name((a), (b)), y = new_##name((a), (b)); \
+     if (memcmp(&x, &y, 16)) { \
+@@ -155,6 +176,8 @@ int main(int argc, char** argv) {
+         DIFF2(fs, a, b);
+         DIFF2(fm, a, b);
+         DIFF3(fma, a, b, c);
++        { u128 ea, eb, ec; gen_edge(&ea, &eb, &ec);
++          DIFF3(fma, ea, eb, ec); DIFF3(fms, ea, eb, ec); DIFF3(fnms, ea, eb, ec); }
+         DIFF3(fms, a, b, c);
+         DIFF3(fnms, a, b, c);
+         DIFF3(shufb, a, b, c);
+diff --git a/tools/spu_merge.py b/tools/spu_merge.py
+index 534e342..26575e6 100644
+--- a/tools/spu_merge.py
++++ b/tools/spu_merge.py
+@@ -41,6 +41,7 @@ MACROS = """
+ #ifndef SPU_NO_INLINE_CALL
+ #define spu_drain_call(ctx, return_pc)  spu_drain_call_inline((ctx), (return_pc))
+ #define spu_img_restore(ctx, saved_img) spu_img_restore_inline((ctx), (saved_img))
++#define spu_wrch(ctx, channel, value)   spu_wrch_inline((ctx), (channel), (value))
+ #endif
+ /* A job's ctx->ls never changes while its code runs: read it once per function. */
+ #define SPU_LS_BASE(ctx) uint8_t* const _ls = (ctx)->ls; (void)_ls

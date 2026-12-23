@@ -519,7 +519,9 @@ patchstack_verify_sentinels() {
              "s_prof_ra:runtime/ppu/ppu_loader.cpp" \
              "PPU_VM_FULL_SPACE:tools/ppu_lifter.py" \
              "vfmadd213sd:tools/ppu_lifter.py" \
-             "vm_inline_span:runtime/ppu/ppu_loader.cpp"; do
+             "vm_inline_span:runtime/ppu/ppu_loader.cpp" \
+             "spu__x86_fma_err:runtime/spu/spu_helpers.h" \
+             "spu_wrch_inline:tools/spu_merge.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
