@@ -573,7 +573,8 @@ patchstack_verify_sentinels() {
              "ps3_cb_spin_for:runtime/spu/spu_job_prof.c" \
              "spu_fastjmp_arm:runtime/spu/spu_fastjmp.h" \
              "spu_fastjmp_arm:runtime/spu/spu_drain.c" \
-             "spu_fastjmp_arm:runtime/spu/spu_channels.c"; do
+             "spu_fastjmp_arm:runtime/spu/spu_channels.c" \
+             "ps3recomp-lbp-ecowait:runtime/platform/ps3_core_budget.h"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

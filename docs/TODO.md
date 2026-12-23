@@ -162,3 +162,9 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - First run: `[HOSTINFO] spufastjmp on` must appear. In `[GPROF2]` the shares of `0x9C0`, `0x4540`, `0x4970` and `0x5848` on the spurs-pm threads should drop sharply. If they do not, the unwinder was not the cause and `0x4540` needs a new look.
 - A crash or hang in SPU jobs right after start: try `PS3_SPU_FASTJMP=0`.
 - Only then pick the next SPU kernel, from the new profile.
+
+## 30 fps with less CPU, patch 88 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 88 `ecowait`: 4-CPU plan uses 4 SPU job lanes and naps after 64 polls. No relift.
+- First build: `tools/test_core_budget.py`.
+- First run: `[HOSTINFO] corebudget` must show `lanes=4`, `timer_sleep=1`, `usleep0_streak=64`. Main-thread `poll=` in `[THREADS]` should fall from about 640,000/s. Compare `[PMWAIT] cpu_ms/s` (3031 in heavy scenes with v35) and check that `fr p50` stays near 33 ms.
+- v35 log: patch 85 kernels 0x06988 and 0x09780 verified OK, 0 mismatches.

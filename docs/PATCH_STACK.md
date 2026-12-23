@@ -98,7 +98,8 @@ so it is part of the base for the runtime patches below.
 | 84 (applied after 83, all backends) | `ps3recomp-lbp-ppurip.patch` | both | `PS3_PPU_RIP=1`: `[PPURIP]` rows name the guest functions the main PPU thread really runs, from its sampled instruction pointer (2 = other PPU threads too; default OFF, 1 in Launcher.bat; Windows x64, needs `PS3_HOSTPROF=1`). Not lift-hashed, no relift |
 | 85 (applied after 84, all backends) | `ps3recomp-lbp-pmnative2.patch` | both | Two more native SPU job kernels under `PS3_PM_NATIVE=1` with the same `PS3_PM_NATIVE_VERIFY` self-check: noise loop `0x6988` (module 15ab, image 208; AVX2+FMA3) and relaxation loop `0x9780` (module a091, image 229; FMA3). IN `PATCH_HASH` (**relift**). No new knob |
 | 86 (applied after 85, all backends) | `ps3recomp-lbp-corebudget.patch` | both | `PS3_CORE_BUDGET=4` (default OFF, 4 in Launcher.bat = the 4-CPU limits on every PC, owner decision; 1 = real CPU count): lock spin, SPU job lanes, 200..999 us sleeps and the `usleep(0)` nap follow that CPU count. No knob: `resv_lock` yields after a bounded spin. Launcher.bat also turns on `PS3_PM_SLOTCACHE` and `PS3_PM_NOWAKE_GUARD` (patch 30). Not lift-hashed, no relift |
-| 87 (applied last after 86, all backends) | `ps3recomp-lbp-spufastjmp.patch` | both | `PS3_SPU_FASTJMP=1` (default OFF, 1 in Launcher.bat): SPU run exits and interrupt returns reload registers directly instead of going through `RtlUnwind`. x64 Windows only. Not lift-hashed, no relift |
+| 87 (applied after 86, all backends) | `ps3recomp-lbp-spufastjmp.patch` | both | `PS3_SPU_FASTJMP=1` (default OFF, 1 in Launcher.bat): SPU run exits and interrupt returns reload registers directly instead of going through `RtlUnwind`. x64 Windows only. Not lift-hashed, no relift |
+| 88 (applied last after 87, all backends) | `ps3recomp-lbp-ecowait.patch` | both | No new knob; changes the 4-CPU limits of `PS3_CORE_BUDGET` (patch 86): 4 SPU job lanes instead of 3, `usleep(0)` nap after 64 polls instead of 256. Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3653,4 +3654,15 @@ documents the single launcher and all knobs. Rollback: restore the three old
 - **Log:** `[HOSTINFO] spufastjmp on: SPU exits skip the unwinder` once.
 - **Verified:** the patch reproduces the edited tree; both `setjmp` sites are armed; the CRT code and the `rdsspq` bytes by disassembly. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
 - **Rollback:** `PS3_SPU_FASTJMP=0`.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-ecowait (patch 88; 4-CPU plan: 4 job lanes, earlier nap)
+
+- **Files:** `docker/patches/ps3recomp-lbp-ecowait.patch` (`runtime/platform/ps3_core_budget.h`, `tools/test_core_budget.py`), Launcher.bat and README text. No relift.
+- **Goal (owner):** stay at 30 fps with far less CPU.
+- **Lanes 3 -> 4:** in the last third of the v35 log (`errors-22301572-19467`) the policy module uses 3031 ms of CPU per second. Three lanes have no room for that, so frames would run past 33 ms.
+- **Nap 256 -> 64 polls:** the job wait at `0x37E8C8` made about 642,000 `usleep(0)` calls/s there, about 0.34 of a core. One poll is about 0.5 us, so the thread now spins about 33 us before each nap. A nap can end about 0.5 ms late, as before.
+- **Already covered by patch 86 once `PS3_CORE_BUDGET=4` is in force:** the flip wait at `0x379EB8` (300 us sleeps, busy-waiting in that log: v35 used `PS3_CORE_BUDGET=1` on 16 CPUs, `timer_sleep=0`), about 0.37 of a core.
+- **Verified:** the patch reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run; the savings are estimates.
+- **Rollback:** `PS3_SPURS_PM_MAXCONT=5` removes the lane cap; `PS3_CORE_BUDGET=0` turns off all of it.
 - **Review state:** self-reviewed only; no independent review.

@@ -96,7 +96,7 @@ rem PS3_HOSTPROF=1. Add the rows up with tools/ppurip_top.py.
 if not defined PS3_PPU_RIP set "PS3_PPU_RIP=1"
 rem PS3_CORE_BUDGET (patch 86): 4 = always plan for a 4-thread CPU, on every PC:
 rem wait on timers and yield sooner instead of keeping cores busy, and run at most
-rem 3 SPU job lanes per workload. 1 = count the CPUs instead (no effect with 9 or
+rem 4 SPU job lanes per workload. 1 = count the CPUs instead (no effect with 9 or
 rem more threads), 0 = off.
 if not defined PS3_CORE_BUDGET set "PS3_CORE_BUDGET=4"
 rem PS3_PM_SLOTCACHE / PS3_PM_NOWAKE_GUARD (patch 30): skip a lock and a wake-up

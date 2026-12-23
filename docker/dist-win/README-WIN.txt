@@ -169,7 +169,7 @@ in cmd before launching overrides it, e.g. set "PS3_FPS_CAP=0".
                                 thread really spends time in (patch 84);
                                 2 = other PPU threads too, 0 = off
   PS3_CORE_BUDGET=4             always plan for a 4-thread CPU: wait without
-                                keeping cores busy, 3 SPU job lanes (patch 86);
+                                keeping cores busy, 4 SPU job lanes (86, 88);
                                 1 = go by the real CPU count, 0 = off
   PS3_PM_SLOTCACHE=1            SPU job workers skip a shared lock (patch 30);
                                 0 = off
