@@ -494,7 +494,8 @@ patchstack_verify_sentinels() {
              "PC-getter idiom:tools/find_spu_functions.py" \
              "SPU_HOP_LOCAL:tools/spu_merge.py" \
              "inline-hops:tools/spu_lifter.py" \
-             "LBP_JOBMOD_INLINE_HOPS:tools/lift_jobmods.py"; do
+             "LBP_JOBMOD_INLINE_HOPS:tools/lift_jobmods.py" \
+             "spu_dma_repeat_hit:runtime/spu/spu_dma.h"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
