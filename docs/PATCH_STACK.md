@@ -88,6 +88,7 @@ so it is part of the base for the runtime patches below.
 | 73 (applied after 72, all backends) | `ps3recomp-lbp-hlefast.patch` | both | Firmware import dispatch (`ps3_hle_call`): NID -> table place cache instead of two linear scans per call; 64-entry per-thread call-site cache in `ppu_prof_resolve_host()`. No knob. Not lift-hashed |
 | 74 (applied after 73, all backends) | `ps3recomp-lbp-ppugate.patch` | both | Lifted PPU code: the gate in front of every inline guest load and store is one range compare (with `PPU_VM_FULL_SPACE`, set by `littlebigrecomp-win-ppufast`) instead of four globals; stores check one lock line instead of two; scalar `fmadd` family uses FMA3 by CPUID instead of the C library's `fma()`. IN `PATCH_HASH` (**relift**). No knob |
 | 76 (applied after 74, all backends; 75 is the LittleBigRecomp half of 74) | `ps3recomp-lbp-spufma.patch` | both | SPU `fma/fms/fnms` (AVX2/FMA3 body): one fused double operation, error term only for lanes on a 24-bit boundary. MFC parameter `wrch` inline in merged modules. IN `PATCH_HASH` (**relift**). No knob |
+| 77 (applied after 76, all backends) | `ps3recomp-lbp-aamask.patch` | both | RSX sample mask (`NV4097_SET_ANTI_ALIASING_CONTROL`, 0x1D7C) on antialiased targets, `PS3RECOMP_RSX_SAMPLE_MASK=1` (default OFF, ON in EXPERIMENTAL). Suspected cause of the empty Pod. Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3507,4 +3508,18 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Expected effect:** not measured. Channel writes: roughly 1% of job time, from the per-call cost measured for patch 35. `fma`: depends on the job.
 - **Verified:** the argument above on 300,000 random and boundary cases in a Python model with exact fractions (0 wrong on the short path; 20,830 cases that needed the correction were all handed on). `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, `tools/test_spu_fp_diff.py` (now with boundary cases), `tools/test_spu_merge.py`, lift, any real run.
 - **Rollback:** `-DSPU_NO_INLINE_CALL` turns the inline writes off (and patch 67's inline calls); for `fma`, drop the `apply_patch`, preflight, `PATCH_HASH` and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-aamask (patch 77; RSX sample mask, the empty Pod)
+
+- **Files:** `docker/patches/ps3recomp-lbp-aamask.patch` (`libs/video/rsx_draw_engine.c`, `rsx_fp_decompiler.c/.h`, `rsx_dispatch.c`, `tests/test_rsx_framebuffer_srgb.c`), EXPERIMENTAL launcher, README. All backends, not in `PATCH_HASH`, no relift.
+- **Symptom (owner, win-v28, 2026-12-23):** after the first level the Pod shows only the PS3 controller; no Pod, no space.
+- **What the log shows (`errors-13233410-1153.log`, from t=420s):** about 200 draws a frame are issued, GPU time is 9 ms, and there are no failed pipelines among those logged, rejected textures or vertex-texture warnings. The scene is submitted but not visible.
+- **Suspected cause:** the engine never read register 0x1D7C. The game function at 0x0017F7DC takes a flag; when set it writes sample mask 0x5555 (`li r7,21845` at 0x0017F824) and sets stencil reference bit 0, otherwise mask 0xFFFF. The mesh code at 0x001A3BAC passes bit 0 of a per-object byte. With 2x antialiasing the layer covers one sample of each pixel and the other sample keeps what is behind. The engine draws these targets at sample resolution (2560x720), so an ignored mask lets the layer overwrite colour, depth and normals of both samples. Another LBP1 port found the same register behind missing hub backdrops (`logs/LBP1_PORT_LESSONS.md` 5.9).
+- **Change:** when antialiasing is enabled in the register, the target has 2 or 4 samples a pixel and the mask excludes some, the fragment program discards the excluded samples. The mask and grid travel in the unused `fp_alpha.yzw`. Such programs are separate pipelines, keyed by exact text in the shader cache; all other programs and keys are unchanged.
+- **Assumption:** mask bit 0 is the left sample. If it is the other one, the picture is still see-through but the game's lighting of the two layers could be swapped.
+- **Diagnostics:** `[rsx engine] sample mask 0x5555 on a 2560x720 target ... applied` (or `IGNORED` with the knob off), first four times.
+- **Verified:** disassembly of the game functions; `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, the Pod itself.
+- **If the Pod is still empty:** no `sample mask` line means the Pod does not use it and the cause is elsewhere. Then capture a frame there with `RSX_ENGINE_PASS_DUMP=<dir>`, `RSX_ENGINE_PASS_DUMP_AFTER=<seconds>` and `RSX_ENGINE_PASS_DUMP_DRAWS=1`. Vulkan vertex textures and user clip planes (0x1478) are also not implemented.
+- **Rollback:** `PS3RECOMP_RSX_SAMPLE_MASK=0`.
 - **Review state:** self-reviewed only; no independent review.
