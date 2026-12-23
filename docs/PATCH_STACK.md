@@ -83,6 +83,7 @@ so it is part of the base for the runtime patches below.
 | 68 (applied last, all backends) | `ps3recomp-lbp-spuins.patch` | both | Short `shufb` for insertion masks (`spu_lifter.py`); `ctx->ls` cached per merged function; one compare for the per-store FMOD gate. Lift-hashed |
 | 69 (applied after 68, all backends) | `ps3recomp-lbp-audiostretch.patch` | both | `PS3_AUDIO_STRETCH=1` (default OFF, ON in EXPERIMENTAL): cellAudio pump that never laps a late guest mixer; missing time is filled by pitch-preserving expansion instead of silence. `[AUDIO-STRETCH]` line. Not lift-hashed |
 | 70 (applied after 69, all backends) | `ps3recomp-lbp-fmodgate.patch` | both | `PS3_FMOD_GATE_COPY=1` (default OFF, ON in EXPERIMENTAL): the FMOD plugin content gate compares with a proven copy of the segment instead of hashing every byte on each overlay load. `[FMODGATE]` line. Not lift-hashed |
+| 71 (applied after 70, all backends) | `ps3recomp-lbp-fmodmerge.patch` | both | `--inline-hops` (patch 64) also for the FMOD mixer image `spu_0003` and the base-relative FMOD plugins. IN `PATCH_HASH` (**relift**). Off at build time: `LBP_FMOD_INLINE_HOPS=0`. |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3437,4 +3438,18 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Diagnostics:** `[FMODGATE] plugin_loads compared hashed hash_kb`, printed with `[FMODLIFT]` (about once a second) while the knob is on. After start-up `hashed` should be 0.
 - **Verified:** by reading only. `git apply` on top of patch 69 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation; the new cases in `tools/test_spu_dma_fast.py` (state and stderr equal with the knob on and off, signature-only match still refused); any real run.
 - **Rollback:** `PS3_FMOD_GATE_COPY=0`, or drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-fmodmerge (patch 71; merged FMOD mixer and plugin functions)
+
+- **Files:** `docker/patches/ps3recomp-lbp-fmodmerge.patch` (`tools/spu_merge.py`, `tools/spu_lifter.py`, `tools/build_spu_workloads.py`), repo `tools/lbp_fmod_lift.sh`, `docker/scripts/dist-win.sh`, `docker/scripts/container/dist-win.sh`. All backends, IN `PATCH_HASH` (**relift**).
+- **Why:** the FMOD mixer task is the audio bottleneck, and its lifted code (image 4 = `spu_0003`, plus the DSP plugins) still returned to the drain loop at every branch between blocks. Patch 64 removed that for the 46 job modules only.
+- **What:** (1) `spu_merge` understands `--plugin-base-rel` code: each function reads `ctx->ls_base` once and uses `SPU_PB(n)` / `SPU_PL(n)`. The base is constant while a function runs, because every call bracket restores it. (2) `build_spu_workloads.py` takes `SPU_INLINE_HOPS_IMAGES="IMAGE[=ADDR,...];..."`; `dist-win.sh` sets it for `spu_0003_at_007D8580`. (3) `lbp_fmod_lift.sh` passes `--inline-hops` for every plugin.
+- **Native kernels (patch 59):** a kernel runs at the hop to its entry, and its self-check stops at the hop to an exit, so entries and exits of the plugin kernels stay behind real hops. The list is in `lbp_fmod_lift.sh` and must follow `s_kernels[]`.
+- **Changed on purpose:** the mixer's copy loop `0xA818`/`0xA828` is merged (only its exits are kept), so `PS3_FMOD_KERNEL_COPY=1` (default OFF) mostly has nothing to replace. Set `LBP_FMOD_INLINE_HOPS=0` to use that kernel.
+- **Diagnostics:** `[GPROF2]` PCs for image 4 and the plugins are coarser, as for the job modules.
+- **Expected effect:** not measured. Patch 64 measured 15.7% less time on job modules; the mixer may differ.
+- **Verified:** nothing beyond `git apply` reproducing the edited tree. Not lifted, compiled, tested or run (owner decision). A lift or compile error is possible.
+- **First check after a build:** `[FMODLIFT] mismatch=0`, no `[FMODLIFT] MISMATCH` or `[FMODKERNEL] MISMATCH`, no `[FMODLIFT] SAFETY`. Plugins are self-checked by `PS3_FMOD_LIFT_VERIFY`; the mixer image has no self-check, so listen for wrong sound.
+- **Rollback:** build with `LBP_FMOD_INLINE_HOPS=0`, or drop the `apply_patch`, preflight, hash and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.

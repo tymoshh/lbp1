@@ -508,7 +508,10 @@ patchstack_verify_sentinels() {
              "AUDIO-STRETCH:runtime/ppu/tests/boot_main.cpp" \
              "PS3_FMOD_GATE_COPY:runtime/spu/spu_fmod_lift.c" \
              "fmod_gate_matches:runtime/spu/spu_fmod_lift.c" \
-             "PS3_FMOD_GATE_COPY:tools/test_spu_dma_fast.py"; do
+             "PS3_FMOD_GATE_COPY:tools/test_spu_dma_fast.py" \
+             "PLUGIN_MACROS:tools/spu_merge.py" \
+             "plugin=args.plugin_base_rel:tools/spu_lifter.py" \
+             "SPU_INLINE_HOPS_IMAGES:tools/build_spu_workloads.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

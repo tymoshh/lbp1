@@ -33,6 +33,21 @@ mkdir -p "$OUT" analysis/fmod
 LIST=analysis/fmod_bases.txt
 "$PY" "$BASES" --analysis "$ANALYSIS" --machine > "$LIST"
 
+# Patch 71: merge the blocks of each plugin (spu_lifter --inline-hops);
+# LBP_FMOD_INLINE_HOPS=0 keeps one function per block. The addresses are the
+# entry and exits of each plugin's native kernel (s_kernels[] in
+# runtime/spu/spu_fmod_kernels.c): the kernel runs at the hop to its entry and its
+# self-check stops at the hop to an exit. A new kernel must be added here.
+hop_args() {
+    [ "${LBP_FMOD_INLINE_HOPS:-1}" != "0" ] || return 0
+    case "$1" in
+        69) echo "--inline-hops --keep-hop 0x3270,0x3864,0x3878,0x3888,0x3C24,0x3DC8" ;;
+        72) echo "--inline-hops --keep-hop 0x218,0x298" ;;
+        79) echo "--inline-hops --keep-hop 0x800,0x9D4" ;;
+        *)  echo "--inline-hops" ;;
+    esac
+}
+
 while read -r iid name code_va code_size sig gate; do
     [ -n "$name" ] || continue
     rm -rf "$OUT/$name"
@@ -44,7 +59,7 @@ while read -r iid name code_va code_size sig gate; do
         --out "analysis/fmod/${name}_funcs.json"
     "$PY" "$T/spu_lifter.py" --auto-functions "$ANALYSIS/$name.elf" \
         --functions "analysis/fmod/${name}_funcs.json" \
-        --plugin-base-rel --symbol-prefix "fmod_${name}_" -o "$OUT/$name"
+        --plugin-base-rel $(hop_args "$iid") --symbol-prefix "fmod_${name}_" -o "$OUT/$name"
     # Normalise includes the same way build_spu_workloads.py does (debase_includes):
     # CMake puts runtime/spu on the include path, so a relative "../../runtime/spu/"
     # prefix in a file that now lives one level deeper would not resolve.
