@@ -1,0 +1,375 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 930ebde..943a8bf 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -18,6 +18,7 @@
+ #include "../../runtime/spu/spu_job_prof.h"   /* PS3_SPUJOB_PROF=1 counters */
+ #include "../../runtime/diag/hostprof.h"      /* PS3_HOSTPROF=1 PM job records */
+ #include "../../runtime/platform/ps3_thread_prof.h" /* PS3_THREAD_PROF=1 registry */
++#include "../../runtime/platform/ps3_core_budget.h" /* PS3_CORE_BUDGET: SPU lane cap */
+ #include <stdio.h>
+ #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
+ #include <string.h>
+@@ -1886,6 +1887,11 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+             for (u32 s = 0; s < 6; s++) si->lane_attr_ns[s] = _lane_now_ns;
+         }
+         const int _prio_all = spurs_pm_prio_all();
++        /* corebudget: on a small CPU run fewer lanes of one workload at a time.
++         * Host-side admission only: the guest still reads the maxContention it
++         * set, and an explicit PS3_SPURS_PM_MAXCONT is left alone. */
++        const u32 _lane_cap = spurs_pm_maxcont_override()
++                                  ? 0 : ps3_cb_lanes_for(ps3_cb_cpus());
+         u32 enabled = vm_read32(ea + SPURS_WKL_ENABLED);
+         if (spu_job_prof_enabled()) {
+             /* queue_depth: enabled workloads with state 2 that are ready or
+@@ -1923,6 +1929,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+                     continue; /* priority zero makes this physical lane ineligible */
+                 }
+                 u32 maxcont = vm_read8(ea + SPURS_WKL_MAXCONT + wid);
++                if (_lane_cap && maxcont > _lane_cap) maxcont = _lane_cap;
+                 if (!maxcont || si->active[wid] >= maxcont) {
+                     if (_kicked_acc) _saw_maxcont = 1;
+                     continue;
+diff --git a/runtime/platform/ps3_core_budget.h b/runtime/platform/ps3_core_budget.h
+new file mode 100644
+index 0000000..4d29623
+--- /dev/null
++++ b/runtime/platform/ps3_core_budget.h
+@@ -0,0 +1,115 @@
++/* ps3_core_budget.h -- core-aware limits for the runtime's own waiting and
++ * SPU-lane policy (ps3recomp-lbp-corebudget).
++ *
++ * On a PC with many hardware threads a busy-wait costs nothing the game can
++ * notice. On a 4-thread CPU the same wait takes the core away from the thread
++ * it is waiting for. This header turns the number of usable CPUs into a few
++ * limits; each call site asks for its own.
++ *
++ *   PS3_CORE_BUDGET unset / 0   off: every limit is the old value
++ *                   1 / auto    count the CPUs this process may use (its
++ *                               affinity mask counts, so `start /affinity F`
++ *                               behaves like a 4-thread PC)
++ *                   2..256      pretend there are this many
++ *
++ *   usable CPUs   lock spin   SPU job lanes   short sleeps   usleep(0) nap
++ *   off, >= 9     4096        no cap          busy-wait      after 2000
++ *   5..8          1024        no cap          timer          after 2000
++ *   1..4          256         3 per workload  timer          after 256
++ *
++ * A knob that names one of these limits itself (PS3_LOCKLINE_BACKOFF,
++ * PS3_SPURS_PM_MAXCONT) wins over the table.
++ *
++ * Header-only on purpose: the callers are compiled standalone by several
++ * fixtures. Each translation unit caches its own copy; the environment and
++ * the affinity mask are read once, so all copies agree. */
++#ifndef PS3_CORE_BUDGET_H
++#define PS3_CORE_BUDGET_H
++
++#include <stdlib.h>
++#include <string.h>
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  ifndef NOMINMAX
++#    define NOMINMAX
++#  endif
++#  include <windows.h>
++#else
++#  include <unistd.h>
++#endif
++
++#define PS3_CB_TIGHT_CPUS   4      /* at most this many: every limit applies  */
++#define PS3_CB_MID_CPUS     8      /* at most this many: no long busy-waits   */
++#define PS3_CB_SPIN_FULL    4096u  /* the old spin budget, in pauses          */
++#define PS3_CB_STREAK_FULL  2000u  /* U0_YIELD_STREAK_N in sys_timer.c        */
++#define PS3_CB_TIMER_MIN_US 200ull /* shorter sleeps stay on the QPC spin     */
++
++/* CPUs this process may run on; at least 1. */
++static inline int ps3_cb_host_cpus(void)
++{
++#ifdef _WIN32
++    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
++    /* With more than 64 CPUs the mask covers one processor group only. */
++    if (n <= 64) {
++        DWORD_PTR proc = 0, sys = 0;
++        if (GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && proc) {
++            DWORD bits = 0;
++            for (; proc; proc &= proc - 1) bits++;
++            if (!n || bits < n) n = bits;
++        }
++    }
++    return n ? (int)n : 1;
++#else
++    long n = sysconf(_SC_NPROCESSORS_ONLN);
++    return n > 0 ? (int)n : 1;
++#endif
++}
++
++/* Knob text -> CPU count to plan for; 0 = governor off. Pure. */
++static inline int ps3_cb_parse(const char* s, int host_cpus)
++{
++    char* end = NULL;
++    long v;
++    if (!s || !*s) return 0;
++    if (!strcmp(s, "auto")) return host_cpus;
++    v = strtol(s, &end, 10);
++    if (end == s || *end || v <= 0) return 0;
++    if (v == 1) return host_cpus;
++    return v > 256 ? 256 : (int)v;
++}
++
++/* The table above. Pure; cpus 0 = off. */
++static inline unsigned ps3_cb_spin_for(int cpus)
++{
++    if (cpus <= 0 || cpus > PS3_CB_MID_CPUS) return PS3_CB_SPIN_FULL;
++    return cpus <= PS3_CB_TIGHT_CPUS ? 256u : 1024u;
++}
++static inline unsigned ps3_cb_lanes_for(int cpus)          /* 0 = no cap */
++{
++    return cpus > 0 && cpus <= PS3_CB_TIGHT_CPUS ? 3u : 0u;
++}
++static inline int ps3_cb_timer_sleep_for(int cpus)
++{
++    return cpus > 0 && cpus <= PS3_CB_MID_CPUS;
++}
++static inline unsigned ps3_cb_streak_for(int cpus)
++{
++    return cpus > 0 && cpus <= PS3_CB_TIGHT_CPUS ? 256u : PS3_CB_STREAK_FULL;
++}
++
++/* The CPU count in force, 0 = off. */
++static inline int ps3_cb_cpus(void)
++{
++    static int cached = -1;
++    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++    if (v < 0) {
++        const char* e = getenv("PS3_CORE_BUDGET");
++        v = (e && *e) ? ps3_cb_parse(e, ps3_cb_host_cpus()) : 0;
++        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);  /* same value from every thread */
++    }
++    return v;
++}
++
++#endif /* PS3_CORE_BUDGET_H */
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 5fe299b..db6b5de 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -778,6 +778,7 @@ void ps3_sampler_start(void) {}
+  *
+  * Called from the reporter thread only: no locking, plain statics. */
+ #include "../diag/hostprof.h"
++#include "../platform/ps3_core_budget.h"   /* PS3_CORE_BUDGET: resv_lock spin budget */
+ #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+ 
+ #define RIP_SNAP_BYTES (32u * 1024u)
+@@ -1258,7 +1259,23 @@ extern "C" void ppu_resv_break_store(uint64_t ea)
+     }
+ }
+ static inline volatile LONG* resv_slot(uint64_t ea) { return &g_resv_locks[((uint32_t)ea >> 4) & (PPU_RESV_LOCKS - 1)]; }
+-static inline void resv_lock(volatile LONG* L)   { while (_InterlockedExchange(L, 1)) { while (*L) YieldProcessor(); } }
++/* The wait used to be an endless pause loop. The holder can itself be waiting
++ * for the lock-line lock (ppu_stwcx32 nests them) or be off its core, and then
++ * the spin burns a core the holder may need: give the core away after a bounded
++ * number of pauses, like spu_lockline_lock does. */
++static void resv_lock_wait(volatile LONG* L)
++{
++    const unsigned limit = ps3_cb_spin_for(ps3_cb_cpus());
++    unsigned spins = 0;
++    do {
++        while (*L) {
++            if (++spins < limit) { YieldProcessor(); continue; }
++            spins = 0;
++            SwitchToThread();
++        }
++    } while (_InterlockedExchange(L, 1));
++}
++static inline void resv_lock(volatile LONG* L)   { if (_InterlockedExchange(L, 1)) resv_lock_wait(L); }
+ static inline void resv_unlock(volatile LONG* L) { _InterlockedExchange(L, 0); }
+ static inline void ppu_resv_break(uint64_t addr)   /* MUST hold g_resv_lock */
+ {
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index bb9432b..ee15c84 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -48,6 +48,7 @@
+ #include "../../diag/frametime.h"           /* PS3_FRAMETIME=1 percentiles (metrics) */
+ #include "../../diag/hostprof.h"             /* PS3_HOSTPROF=1 second-wave profiler */
+ #include "../../platform/ps3_thread_prof.h"  /* PS3_THREAD_PROF=1 registry */
++#include "../../platform/ps3_core_budget.h"  /* PS3_CORE_BUDGET banner */
+ #include "../../spu/spu_job_prof.h"          /* PS3_SPUJOB_PROF=1 counters */
+ 
+ /* Single definition of the buffered-stdout storage passed to
+@@ -2829,6 +2830,15 @@ int main(int argc, char** argv)
+         if (hostprof_hostinfo_line(hbuf, sizeof hbuf, hp_tbp_rc))
+             ps3_log_errf("[HOSTINFO] %s\n", hbuf);
+     }
++    /* PS3_CORE_BUDGET: the limits in force, one line. Tagged [HOSTINFO] so the
++     * launcher's stats filter already knows it. */
++    if (const int cb = ps3_cb_cpus()) {
++        const unsigned lanes = ps3_cb_lanes_for(cb);
++        ps3_log_errf("[HOSTINFO] corebudget host_cpus=%d plan_cpus=%d spin=%u lanes=%u%s "
++                     "timer_sleep=%d usleep0_streak=%u\n",
++                     ps3_cb_host_cpus(), cb, ps3_cb_spin_for(cb), lanes, lanes ? "" : "(no cap)",
++                     ps3_cb_timer_sleep_for(cb), ps3_cb_streak_for(cb));
++    }
+ 
+     /* Flat VM: one host buffer, guest addr -> vm_base + addr. This maps the
+      * FULL 32-bit guest space uniformly (page 0, the 0x60000000..0xD0000000
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 89fc9bb..975e600 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1163,7 +1163,7 @@ int g_spu_force_ch_block = 0;
+ static int yz_ch_block(void)
+ {
+     static int v = -1;
+-    if (v < 0) v = getenv("SPU_CH_BLOCK") ? 1 : 0;
++    if (v < 0) { const char* e = getenv("SPU_CH_BLOCK"); v = (e && *e != '0') ? 1 : 0; }  /* =0 is off */
+     return v || g_spu_force_ch_block;
+ }
+ 
+diff --git a/runtime/spu/spu_job_prof.c b/runtime/spu/spu_job_prof.c
+index e8b6562..602ebbb 100644
+--- a/runtime/spu/spu_job_prof.c
++++ b/runtime/spu/spu_job_prof.c
+@@ -6,6 +6,7 @@
+ #include "spu_job_prof.h"
+ #include "spu_pmwait.h"
+ #include "../platform/ps3_thread_prof.h"  /* spumon: per-thread CPU clock seam */
++#include "../platform/ps3_core_budget.h"  /* PS3_CORE_BUDGET: default lock-line spin */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -893,7 +894,8 @@ unsigned spu_pmwait_lockline_spin(void)
+     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
+         const char* e = getenv("PS3_LOCKLINE_BACKOFF");
+         int warned = 0;
+-        const unsigned v = spu_pmwait_parse_spin(e, 4096u, &warned);
++        /* corebudget: fewer pauses on a small CPU; an explicit value wins. */
++        const unsigned v = spu_pmwait_parse_spin(e, ps3_cb_spin_for(ps3_cb_cpus()), &warned);
+         int expected = 0;
+         if (__atomic_compare_exchange_n(&state, &expected, 1, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
+index e3ed067..f55efbe 100644
+--- a/runtime/syscalls/sys_timer.c
++++ b/runtime/syscalls/sys_timer.c
+@@ -11,6 +11,7 @@
+ #include "sys_event.h"
+ #include "../memory/vm.h"
+ #include "../platform/win32_compat.h"   /* GetCurrentThreadId (trow tid tag) */
++#include "../platform/ps3_core_budget.h" /* PS3_CORE_BUDGET: small-CPU sleep limits */
+ #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
+ #include <string.h>
+ #ifndef _WIN32
+@@ -687,7 +688,7 @@ static void uh_print_window(void)
+  * because sys_timer_usleep is called from several guest threads. The call still
+  * runs ub_reset(), so the backoff patch behaves exactly as before.
+  * -------------------------------------------------------------------------*/
+-#define U0_YIELD_STREAK_N   2000u   /* consecutive usec==0 calls on one thread */
++#define U0_YIELD_STREAK_N   PS3_CB_STREAK_FULL   /* 2000 consecutive usec==0 calls on one thread */
+ #define U0_STREAK_SLEEP_US  50ULL   /* bounded nap at the end of a long streak */
+ 
+ /* ps3recomp-lbp-paceknobs: PS3_USLEEP0_NAP_US=<us> overrides the streak nap
+@@ -762,7 +763,9 @@ static void u0_real_sleep(uint64_t usec)
+ 
+ static void u0_zero_call(void)
+ {
+-    if (++s_u0_streak >= U0_YIELD_STREAK_N) {
++    /* corebudget: 2000 on a large CPU or with the governor off (the constant
++     * above), fewer on a small one. */
++    if (++s_u0_streak >= ps3_cb_streak_for(ps3_cb_cpus())) {
+         u0_real_sleep(ps3_usleep0_nap_us());
+         s_u0_streak = 0;             /* restart the streak after the nap */
+     } else {
+@@ -1204,6 +1207,15 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+             HANDLE timer = sleep_timer_get();
+             if (timer) sleep_precise_timer(timer, deadline);
+             else        sleep_long_fallback(deadline);
++        } else if (actual_us >= PS3_CB_TIMER_MIN_US && actual_us < 1000ULL &&
++                   ps3_cb_timer_sleep_for(ps3_cb_cpus())) {
++            /* corebudget: LBP makes 2000 to 2600 sleeps of 100..999 us a second
++             * in the owner's logs (its flip wait asks for 300). sleep_short
++             * keeps the core busy for all of it, which a 4-thread CPU cannot
++             * spare. The timer may wake up to about 0.5 ms late. */
++            HANDLE timer = sleep_timer_get();
++            if (timer) sleep_precise_timer(timer, deadline);
++            else        sleep_short(deadline);
+         } else if (actual_us < 1000ULL && actual_us == usec) {
+             /* Sub-millisecond sleep: Sleep()/waitable timers round up to the
+              * ~0.5-1 ms scheduler quantum, far too coarse for a guest that
+diff --git a/tools/test_core_budget.py b/tools/test_core_budget.py
+new file mode 100644
+index 0000000..8f67aee
+--- /dev/null
++++ b/tools/test_core_budget.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++"""Checks for runtime/platform/ps3_core_budget.h (ps3recomp-lbp-corebudget).
++
++Compiles the header into a small host program: knob parsing, the CPU-count
++table (off and large CPUs must give the old values), and the source wiring."""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++SRC = r'''
++#include <stdio.h>
++#include "ps3_core_budget.h"
++static int bad;
++#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); bad = 1; } } while (0)
++static void row(int cpus, unsigned spin, unsigned lanes, int timer, unsigned streak)
++{
++    CHECK(ps3_cb_spin_for(cpus) == spin);
++    CHECK(ps3_cb_lanes_for(cpus) == lanes);
++    CHECK(ps3_cb_timer_sleep_for(cpus) == timer);
++    CHECK(ps3_cb_streak_for(cpus) == streak);
++}
++int main(int argc, char** argv)
++{
++    CHECK(ps3_cb_parse(NULL, 16) == 0);
++    CHECK(ps3_cb_parse("", 16) == 0);
++    CHECK(ps3_cb_parse("0", 16) == 0);
++    CHECK(ps3_cb_parse("-3", 16) == 0);
++    CHECK(ps3_cb_parse("4x", 16) == 0);
++    CHECK(ps3_cb_parse("junk", 16) == 0);
++    CHECK(ps3_cb_parse("1", 16) == 16);
++    CHECK(ps3_cb_parse("auto", 6) == 6);
++    CHECK(ps3_cb_parse("4", 16) == 4);
++    CHECK(ps3_cb_parse("9999", 16) == 256);
++    row(0, 4096, 0, 0, 2000);
++    row(16, 4096, 0, 0, 2000);
++    row(9, 4096, 0, 0, 2000);
++    row(8, 1024, 0, 1, 2000);
++    row(5, 1024, 0, 1, 2000);
++    row(4, 256, 3, 1, 256);
++    row(1, 256, 3, 1, 256);
++    CHECK(ps3_cb_host_cpus() >= 1);
++    CHECK(ps3_cb_cpus() == (argc > 1 ? atoi(argv[1]) : 0));
++    return bad;
++}
++'''
++with tempfile.TemporaryDirectory() as d:
++    c, exe = Path(d) / 't.c', Path(d) / 't'
++    c.write_text(SRC)
++    subprocess.run([os.environ.get('CC', 'cc'), '-O1', '-Wall', '-Werror',
++                    '-I' + str(ROOT / 'runtime/platform'), str(c), '-o', str(exe)], check=True)
++    env = {k: v for k, v in os.environ.items() if k != 'PS3_CORE_BUDGET'}
++    subprocess.run([str(exe)], env=env, check=True)
++    subprocess.run([str(exe), '4'], env={**env, 'PS3_CORE_BUDGET': '4'}, check=True)
++
++for path, text in (
++        ('runtime/ppu/ppu_loader.cpp', 'ps3_cb_spin_for(ps3_cb_cpus())'),
++        ('runtime/spu/spu_job_prof.c', 'ps3_cb_spin_for(ps3_cb_cpus())'),
++        ('runtime/syscalls/sys_timer.c', 'ps3_cb_timer_sleep_for(ps3_cb_cpus())'),
++        ('runtime/syscalls/sys_timer.c', 'ps3_cb_streak_for(ps3_cb_cpus())'),
++        ('libs/spurs/cellSpurs.c', 'ps3_cb_lanes_for(ps3_cb_cpus())')):
++    assert text in (ROOT / path).read_text(encoding='utf-8'), f'{text} missing from {path}'
++print('PASS: core budget')

@@ -96,7 +96,8 @@ so it is part of the base for the runtime patches below.
 | 82 (applied after 81, shared engine and Vulkan) | `ps3recomp-lbp-clearscissor.patch` | both | A colour `CLEAR_SURFACE` obeys the guest scissor (new optional backend call `clear_color_rect`). The full clear erased the whole 2048x2048 sticker atlas each time LBP cleared one 128x128 tile: vanishing stickers. Depth/stencil clears unchanged. No knob, not lift-hashed, no relift |
 | 83 (applied after 82, shared engine and Vulkan) | `ps3recomp-lbp-texwindow.patch` | both | A linear 32-bit texture that is smaller than the render target at its address and has the same pitch samples a GPU copy of its own size (new optional backend call `color_window`) instead of the whole target. Tutorial video on the in-level TV filled only a quarter of the screen. No knob, not lift-hashed, no relift |
 | 84 (applied after 83, all backends) | `ps3recomp-lbp-ppurip.patch` | both | `PS3_PPU_RIP=1`: `[PPURIP]` rows name the guest functions the main PPU thread really runs, from its sampled instruction pointer (2 = other PPU threads too; default OFF, 1 in Launcher.bat; Windows x64, needs `PS3_HOSTPROF=1`). Not lift-hashed, no relift |
-| 85 (applied last after 84, all backends) | `ps3recomp-lbp-pmnative2.patch` | both | Two more native SPU job kernels under `PS3_PM_NATIVE=1` with the same `PS3_PM_NATIVE_VERIFY` self-check: noise loop `0x6988` (module 15ab, image 208; AVX2+FMA3) and relaxation loop `0x9780` (module a091, image 229; FMA3). IN `PATCH_HASH` (**relift**). No new knob |
+| 85 (applied after 84, all backends) | `ps3recomp-lbp-pmnative2.patch` | both | Two more native SPU job kernels under `PS3_PM_NATIVE=1` with the same `PS3_PM_NATIVE_VERIFY` self-check: noise loop `0x6988` (module 15ab, image 208; AVX2+FMA3) and relaxation loop `0x9780` (module a091, image 229; FMA3). IN `PATCH_HASH` (**relift**). No new knob |
+| 86 (applied last after 85, all backends) | `ps3recomp-lbp-corebudget.patch` | both | `PS3_CORE_BUDGET=1` (default OFF, 1 in Launcher.bat): lock spin, SPU job lanes, 200..999 us sleeps and the `usleep(0)` nap follow the number of usable CPUs; nothing changes with 9 or more. No knob: `resv_lock` yields after a bounded spin. Launcher.bat also turns on `PS3_PM_SLOTCACHE` and `PS3_PM_NOWAKE_GUARD` (patch 30). Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3615,4 +3616,27 @@ documents the single launcher and all knobs. Rollback: restore the three old
 - **Expected effect:** not measured. The two loops were about 15% of busy job-worker time in the heavy log, roughly 0.3 of a core; that is the ceiling of the gain, and only in scenes that use these jobs.
 - **Verified:** a Python model executes the generated C of both kernels and the lifted step with exact arithmetic and compares all 128 registers and all of local store: 122,000 noise cases and 3,050 random rows per loop (special values, denormals, overlapping buffers, random shuffle masks), 0 differences; deliberate errors in the noise formula, the range check, the store undo, a load offset and the -0 clean-up of `0x9780` were all caught. Removing the -0 clean-up of the last store in `0x6988` was not caught (it needs a rare coincidence), so that one is untested. The lift was run for all 46 modules. `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, `tools/test_spu_pm_native.py`, `tools/test_spu_merge.py`, any real run. There is no C differential test for these two yet; the in-game self-check compares the first 64 calls of each.
 - **Rollback:** `PS3_PM_NATIVE_SKIP=0x6988,0x9780`, or drop the `apply_patch`, preflight, `PATCH_HASH` and sentinel entries (relift).
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-corebudget (patch 86; core-aware waiting and SPU lanes, items A8/A9)
+
+- **Files:** `docker/patches/ps3recomp-lbp-corebudget.patch` (new `runtime/platform/ps3_core_budget.h`, new `tools/test_core_budget.py`; `runtime/ppu/ppu_loader.cpp`, `runtime/ppu/tests/boot_main.cpp`, `runtime/spu/spu_job_prof.c`, `runtime/spu/spu_channels.c`, `runtime/syscalls/sys_timer.c`, `libs/spurs/cellSpurs.c`), Launcher.bat, README. Not in `PATCH_HASH`, no relift.
+- **Knob `PS3_CORE_BUDGET`:** unset or 0 = off; 1 or `auto` = count the CPUs the process may use (affinity mask included, so `start /affinity F` counts as 4); 2..256 = plan for that many.
+
+| usable CPUs | lock spin (pauses) | SPU job lanes | sleeps of 200..999 us | nap in a `usleep(0)` streak |
+|---|---|---|---|---|
+| off, 9 or more | 4096 | no cap | busy-wait (old) | after 2000 calls |
+| 5..8 | 1024 | no cap | timer | after 2000 calls |
+| 1..4 | 256 | 3 per workload | timer | after 256 calls |
+
+- **Precedence:** an explicit `PS3_LOCKLINE_BACKOFF` or `PS3_SPURS_PM_MAXCONT` wins over the table. The lane cap is applied at host-side admission only; guest memory keeps the maxContention the game set.
+- **Why the sleeps (owner logs `errors-15510842-20019`, `errors-17182950-24225`):** on average 2096 and 2611 sleeps/s of 100..999 us, each kept busy to its deadline by `sleep_short`. The histogram does not split that range; if all were the 300 us of the flip wait that is 0.6 to 0.8 of a core. The main thread also makes about 340,000 `usleep(0)` calls/s in the heavy scene.
+- **`resv_lock` (no knob):** the wait was an endless pause loop. It now calls `SwitchToThread` after the lock spin budget (4096 pauses unless the table says less). Same lock, same exchange.
+- **Patch 30 knobs, now 1 in Launcher.bat:** `PS3_PM_SLOTCACHE` and `PS3_PM_NOWAKE_GUARD`, both designed not to change behaviour. The gain is small: about 10,000 to 13,000 policy runs/s in the heavy scene.
+- **`SPU_CH_BLOCK` stays off, on purpose:** `ch_skip/s` is 0 in all 1110 `[PMWAIT]` rows of the two logs and `ch_waits/s` is 0 in the `[SPUTASK]` rows looked at, so it would have nothing to park. Turning it on also cancels `PS3_PM_NOWAKE_GUARD`. `SPU_CH_BLOCK=0` now means off; before, any value turned it on.
+- **Log:** `[HOSTINFO] corebudget host_cpus= plan_cpus= spin= lanes= timer_sleep= usleep0_streak=` at startup when the knob is on.
+- **Risks on small CPUs:** a timer sleep can end up to about 0.5 ms late (more before Windows 10 1803, which has no high-resolution timer), and 3 lanes can make a burst of jobs take longer. The limits are estimates, not tuned on a 4-thread machine.
+- **Not touched:** thread priorities (a spinning high-priority thread could hold up a low-priority lock holder), the SPU mailbox spin lock (no mailbox reads in LBP's job workers).
+- **Verified:** the patch reproduces the edited tree; `bash -n`; launcher text conventions. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
+- **Rollback:** `PS3_CORE_BUDGET=0 PS3_PM_SLOTCACHE=0 PS3_PM_NOWAKE_GUARD=0`.
 - **Review state:** self-reviewed only; no independent review.

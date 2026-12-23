@@ -94,6 +94,15 @@ rem thread really spends time in. It stops that thread for a few microseconds, u
 rem to 250 times a second. 2 = the other PPU threads as well, 0 = off. Needs
 rem PS3_HOSTPROF=1. Add the rows up with tools/ppurip_top.py.
 if not defined PS3_PPU_RIP set "PS3_PPU_RIP=1"
+rem PS3_CORE_BUDGET (patch 86): on a CPU with 8 threads or fewer, wait on timers
+rem and yield sooner instead of keeping cores busy; with 4 or fewer also run at
+rem most 3 SPU job lanes per workload. No effect with 9 or more threads. 1 = count
+rem the CPUs, 4 = act as if there were 4, 0 = off.
+if not defined PS3_CORE_BUDGET set "PS3_CORE_BUDGET=1"
+rem PS3_PM_SLOTCACHE / PS3_PM_NOWAKE_GUARD (patch 30): skip a lock and a wake-up
+rem call the SPU job workers do not need. 0 = old behaviour.
+if not defined PS3_PM_SLOTCACHE set "PS3_PM_SLOTCACHE=1"
+if not defined PS3_PM_NOWAKE_GUARD set "PS3_PM_NOWAKE_GUARD=1"
 rem PS3_GPROF_TOP (patch 42/59): print 64 [GPROF2] PC buckets per row
 rem instead of 8 so the scattered lifted mixer PCs are named; the top-N
 rem selection is single-pass now. Symbolise with tools/gprof_symbolize.py.
@@ -101,7 +110,7 @@ if not defined PS3_GPROF_TOP set "PS3_GPROF_TOP=64"
 
 rem Effective knob list shown in the banner and written as the first line of
 rem logs\errors-*.log in the default quiet mode.
-set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY% PS3_FMOD_KERNELS=%PS3_FMOD_KERNELS% PS3RECOMP_VK_TEX_DEFER=%PS3RECOMP_VK_TEX_DEFER% PS3RECOMP_VK_ASYNC_PRESENT=%PS3RECOMP_VK_ASYNC_PRESENT% PS3_AUDIO_STRETCH=%PS3_AUDIO_STRETCH% PS3_FMOD_GATE_COPY=%PS3_FMOD_GATE_COPY% PS3RECOMP_RSX_SAMPLE_MASK=%PS3RECOMP_RSX_SAMPLE_MASK% PS3_FPS_CAP=%PS3_FPS_CAP% PS3_VBLANK_HZ=%PS3_VBLANK_HZ% PS3_PRESENT_ONCE=%PS3_PRESENT_ONCE% PS3RECOMP_VK_OVERLAY=%PS3RECOMP_VK_OVERLAY% PS3_PPU_RIP=%PS3_PPU_RIP% PS3_GPROF_TOP=%PS3_GPROF_TOP%"
+set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY% PS3_FMOD_KERNELS=%PS3_FMOD_KERNELS% PS3RECOMP_VK_TEX_DEFER=%PS3RECOMP_VK_TEX_DEFER% PS3RECOMP_VK_ASYNC_PRESENT=%PS3RECOMP_VK_ASYNC_PRESENT% PS3_AUDIO_STRETCH=%PS3_AUDIO_STRETCH% PS3_FMOD_GATE_COPY=%PS3_FMOD_GATE_COPY% PS3RECOMP_RSX_SAMPLE_MASK=%PS3RECOMP_RSX_SAMPLE_MASK% PS3_FPS_CAP=%PS3_FPS_CAP% PS3_VBLANK_HZ=%PS3_VBLANK_HZ% PS3_PRESENT_ONCE=%PS3_PRESENT_ONCE% PS3RECOMP_VK_OVERLAY=%PS3RECOMP_VK_OVERLAY% PS3_PPU_RIP=%PS3_PPU_RIP% PS3_CORE_BUDGET=%PS3_CORE_BUDGET% PS3_PM_SLOTCACHE=%PS3_PM_SLOTCACHE% PS3_PM_NOWAKE_GUARD=%PS3_PM_NOWAKE_GUARD% PS3_GPROF_TOP=%PS3_GPROF_TOP%"
 
 echo [launcher] LittleBigRecomp: all fast-path and experimental knobs are ON by default
 echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
@@ -378,12 +387,12 @@ rem PS3_PMWAIT_SITES: set to 1 in the cmd window to add the per-op site clocks
 rem   and [PMWAIT] site= lines (diagnostic A/B only; it slows the PM hot path).
 if not defined PS3_PMWAIT_PROF set "PS3_PMWAIT_PROF=1"
 if not defined PS3_PMWAIT_SITES set "PS3_PMWAIT_SITES=0"
-rem The three A/B knobs stay at their LEGACY default here (nothing set) so they
-rem can be tried one at a time in the cmd window; each prints one [PMWAIT] knob
-rem line when set: PS3_PM_NOWAKE_GUARD=1 (skip spu_ch_wake while channel
-rem blocking is off), PS3_PM_SLOTCACHE=1 (per-worker PmSlot cache; drops the
-rem directory SRW pairs while the directory is unchanged), PS3_LOCKLINE_BACKOFF=n
-rem (spin/pause budget before SwitchToThread in spu_lockline_lock; default 4096).
+rem PS3_PM_NOWAKE_GUARD=1 (skip spu_ch_wake while channel blocking is off) and
+rem PS3_PM_SLOTCACHE=1 (per-worker PmSlot cache; drops the directory SRW pairs
+rem while the directory is unchanged) are set further up since patch 86.
+rem PS3_LOCKLINE_BACKOFF=n (spin/pause budget before SwitchToThread in
+rem spu_lockline_lock) is left unset: PS3_CORE_BUDGET picks it, 4096 on a large
+rem CPU. Each prints one [PMWAIT] knob line when set.
 rem PS3_WAIT_OBJ: set before launching to get the producer wait-object probe in
 rem   the log. 0037E994 (and 0037E9F4) match the game's usleep poll loop and add
 rem   the nested entry/obj/7-counter dump plus a ~50 ms delta (ps3recomp-lbp-
