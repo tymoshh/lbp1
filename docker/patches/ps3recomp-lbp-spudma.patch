@@ -1,0 +1,245 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index b27b185..89fc9bb 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2325,11 +2325,22 @@ static int spu_smc_microstep(spu_context* ctx)
+ {
+     uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
+     for (int steps = 0; steps < 4096; steps++) {
+-        uint32_t w = ((uint32_t)ctx->ls[pc] << 24) | ((uint32_t)ctx->ls[pc+1] << 16) |
+-                     ((uint32_t)ctx->ls[pc+2] << 8) | ctx->ls[pc+3];
+-        uint32_t op11 = w >> 21, op9 = w >> 23, op8 = w >> 24, op7 = w >> 25;
++        uint32_t w; memcpy(&w, &ctx->ls[pc], 4); w = __builtin_bswap32(w);
++        uint32_t op8 = w >> 24;
+         uint32_t rt = w & 0x7F, ra = (w >> 7) & 0x7F, rb = (w >> 14) & 0x7F;
+         int32_t  i10 = (int32_t)(w << 8) >> 22;               /* bits 14-23 sext */
++        /* First: save/restore stubs are almost only these two. */
++        if (op8 == 0x24) {                                    /* stqd rt,i10(ra) */
++            uint32_t a = (ctx->gpr[ra]._u32[0] + ((uint32_t)i10 << 4)) & SPU_LS_MASK & ~15u;
++            spu_ls_write128(ctx, a, ctx->gpr[rt]);
++            pc += 4; continue;
++        }
++        if (op8 == 0x34) {                                    /* lqd rt,i10(ra) */
++            uint32_t a = (ctx->gpr[ra]._u32[0] + ((uint32_t)i10 << 4)) & SPU_LS_MASK & ~15u;
++            ctx->gpr[rt] = spu_ls_read128(ctx, a);
++            pc += 4; continue;
++        }
++        uint32_t op11 = w >> 21, op9 = w >> 23, op7 = w >> 25;
+         int32_t  i16 = (int32_t)(int16_t)((w >> 7) & 0xFFFF);
+         (void)rb;
+ 
+@@ -2390,16 +2401,6 @@ static int spu_smc_microstep(spu_context* ctx)
+             g_spu_trampoline_fn = spu_indirect_branch;
+             return 1;
+         }
+-        if (op8 == 0x24) {                                    /* stqd rt,i10(ra) */
+-            uint32_t a = (ctx->gpr[ra]._u32[0] + ((uint32_t)i10 << 4)) & SPU_LS_MASK & ~15u;
+-            spu_ls_write128(ctx, a, ctx->gpr[rt]);
+-            pc += 4; continue;
+-        }
+-        if (op8 == 0x34) {                                    /* lqd rt,i10(ra) */
+-            uint32_t a = (ctx->gpr[ra]._u32[0] + ((uint32_t)i10 << 4)) & SPU_LS_MASK & ~15u;
+-            ctx->gpr[rt] = spu_ls_read128(ctx, a);
+-            pc += 4; continue;
+-        }
+         if (op9 == 0x041 || op9 == 0x061) {                   /* stqa / lqa (abs) */
+             /* LSA = I16 << 2 (SPU ISA, RI16 form), as in spu_interp.c and
+              * the lifter. */
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index f0c7c5b..37bd173 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -51,6 +51,13 @@ static inline int spu_dma_has_poison(const void* p, uint32_t size)
+ #if defined(__SSE2__) && !defined(__ARM_NEON)
+     {
+         const __m128i pat = _mm_set1_epi32((int)0x08C708C7u);
++        for (; o + 64 <= size; o += 64) {
++            const __m128i a = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(b + o)), pat);
++            const __m128i c = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(b + o + 16)), pat);
++            const __m128i d = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(b + o + 32)), pat);
++            const __m128i e = _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(b + o + 48)), pat);
++            if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, c), _mm_or_si128(d, e)))) return 1;
++        }
+         for (; o + 16 <= size; o += 16) {
+             const __m128i w = _mm_loadu_si128((const __m128i*)(b + o));
+             if (_mm_movemask_epi8(_mm_cmpeq_epi32(w, pat))) { haspoison = 1; break; }
+@@ -227,7 +234,17 @@ static inline int mfc_is_fence(uint32_t cmd)
+  *   - g_spu_put_hook, g_cri_video_dma, SPU_LS_WATCH gate identical.
+  * ===========================================================================*/
+ static SPU_THREAD_LOCAL uint32_t s_mfc0_n;
+-static uint32_t s_dma_rep_ea, s_dma_rep_lsa, s_dma_rep_n, s_dma_rep_limit;
++static uint32_t s_dma_rep_limit;
++/* Repeat watchdog state. Each SPU counts its own run of identical transfers; the
++ * shared token says which transfer is being repeated right now, and any SPU that
++ * issues something else clears it. A run of `limit` therefore still means nobody
++ * did other DMA meanwhile: never reported earlier than one global counter would,
++ * at most one transfer later for a lone SPU. Ordinary transfers only read the
++ * shared line; writing it on every DMA bounced it between all SPU threads. */
++static SPU_THREAD_LOCAL uint32_t s_dma_rep_ea, s_dma_rep_lsa, s_dma_rep_n;
++static SPU_THREAD_LOCAL uint64_t s_dma_rep_mine;
++static uint32_t s_dma_rep_gen;
++static uint64_t s_dma_rep_token;
+ static int s_dma_poison_n;
+ 
+ /* One process-wide lazily cached clean-mode flag. Default ON; disabled by
+@@ -287,6 +304,34 @@ static inline uint32_t spu_dma_repeat_limit(void)
+     return lim;
+ }
+ 
++/* Count one transfer; 1 when it completes a run of `lim` repeats (and re-arm). */
++static inline int spu_dma_repeat_hit(uint32_t ea, uint32_t lsa, uint32_t lim)
++{
++    uint64_t live = __atomic_load_n(&s_dma_rep_token, __ATOMIC_RELAXED);
++    if (__builtin_expect(ea != s_dma_rep_ea || lsa != s_dma_rep_lsa, 1)) {
++        s_dma_rep_ea = ea; s_dma_rep_lsa = lsa; s_dma_rep_n = 0;
++        if (__builtin_expect(live != 0, 0))
++            __atomic_store_n(&s_dma_rep_token, 0, __ATOMIC_RELAXED);
++        return 0;
++    }
++    /* token = ea:32 | lsa:18 | generation:14. The generation tells a run that is
++     * still going from a later run of the same transfer. */
++    const uint64_t key = ((uint64_t)ea << 18) | (lsa & 0x3FFFFu);
++    if (live == 0 || (live >> 14) != key) {
++        live = (key << 14) | (__atomic_add_fetch(&s_dma_rep_gen, 1u, __ATOMIC_RELAXED) & 0x3FFFu);
++        __atomic_store_n(&s_dma_rep_token, live, __ATOMIC_RELAXED);
++    }
++    if (live != s_dma_rep_mine) {    /* new or interrupted run: count from here */
++        s_dma_rep_mine = live;
++        s_dma_rep_n = 0;
++        return 0;
++    }
++    if (++s_dma_rep_n < lim) return 0;
++    s_dma_rep_n = 0;
++    __atomic_store_n(&s_dma_rep_token, 0, __ATOMIC_RELAXED);    /* for every SPU */
++    return 1;
++}
++
+ /* Fast plain GET/PUT execution; returns 1 with *out set if handled, 0 to run
+  * the legacy path (before any state was changed). */
+ static inline int mfc_submit_fast(mfc_engine* mfc, spu_context* spu, uint32_t cmd,
+@@ -312,9 +357,8 @@ static inline int mfc_submit_fast(mfc_engine* mfc, spu_context* spu, uint32_t cm
+ 
+     /* Repeat-limit watchdog (shared state with the legacy path). */
+     { uint32_t lim = spu_dma_repeat_limit();
+-      if ((uint32_t)ea == s_dma_rep_ea && lsa == s_dma_rep_lsa) {
+-          if (++s_dma_rep_n >= lim) {
+-              s_dma_rep_n = 0;
++      {
++          if (spu_dma_repeat_hit((uint32_t)ea, lsa, lim)) {
+               extern void spu_halt(spu_context*);
+               fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
+                       "transfers to ea=0x%08X -- halting the SPU\n",
+@@ -323,7 +367,7 @@ static inline int mfc_submit_fast(mfc_engine* mfc, spu_context* spu, uint32_t cm
+               fflush(stderr);
+               spu_halt(spu);
+           }
+-      } else { s_dma_rep_ea = (uint32_t)ea; s_dma_rep_lsa = lsa; s_dma_rep_n = 0; } }
++      } }
+ 
+     mfc->tag_completed &= ~(1u << tag);
+ 
+@@ -1517,9 +1561,8 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+      * the chain walker instead. Count repeats whether or not the transfer
+      * succeeds, and halt at a known pc rather than hanging silently. */
+     { uint32_t lim = spu_dma_repeat_limit();
+-      if ((uint32_t)ea == s_dma_rep_ea && lsa == s_dma_rep_lsa) {
+-          if (++s_dma_rep_n >= lim) {
+-              s_dma_rep_n = 0;   /* re-arm: the chain may run this job again */
++      {
++          if (spu_dma_repeat_hit((uint32_t)ea, lsa, lim)) { /* re-armed: the chain may run this job again */
+               extern void spu_halt(spu_context*);
+               fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
+                       "transfers to ea=0x%08X -- halting the SPU\n",
+@@ -1528,7 +1571,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+               fflush(stderr);
+               spu_halt(spu);
+           }
+-      } else { s_dma_rep_ea = (uint32_t)ea; s_dma_rep_lsa = lsa; s_dma_rep_n = 0; } }
++      } }
+ 
+     /* Mark tag as in-progress */
+     mfc->tag_completed &= ~(1u << tag);
+diff --git a/tools/test_spu_dma_repeat.py b/tools/test_spu_dma_repeat.py
+new file mode 100644
+index 0000000..1d413e6
+--- /dev/null
++++ b/tools/test_spu_dma_repeat.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python3
++"""spu_dma.h's repeat watchdog (ps3recomp-lbp-spudma): per-SPU run counters plus
++one shared token against the single global counter it replaced. Three threads take
++scripted turns, so the order of transfers is known.
++
++  * it never reports a run the global counter would not have reported by then;
++  * one SPU repeating a transfer alone is reported at most one transfer later;
++  * any other transfer by another SPU restarts the run.
++"""
++import os, re, shutil, subprocess, tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++CC = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
++with open(os.path.join(ROOT, "runtime", "spu", "spu_dma.h")) as f:
++    text = f.read()
++state = re.search(r"static SPU_THREAD_LOCAL uint32_t s_dma_rep_ea.*?s_dma_rep_token;", text, re.S)[0]
++func = re.search(r"static inline int spu_dma_repeat_hit\(.*?\n\}\n", text, re.S)[0]
++assert text.count("spu_dma_repeat_hit((uint32_t)ea, lsa, lim)") == 2, "both DMA paths must share the watchdog"
++
++SRC = r'''
++#include <assert.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#define SPU_THREAD_LOCAL _Thread_local
++%s
++%s
++#define LIM 16u
++#define STEPS 200000
++static struct { uint8_t who; uint32_t ea, lsa; } ops[STEPS];
++static uint8_t hit[STEPS];
++static pthread_barrier_t step;
++static void* spu(void* a) {
++    int me = (int)(intptr_t)a, i;
++    for (i = 0; i < STEPS; i++) {
++        if (ops[i].who == me) hit[i] = (uint8_t)spu_dma_repeat_hit(ops[i].ea, ops[i].lsa, LIM);
++        if (i + 1 < STEPS && ops[i + 1].who != ops[i].who) pthread_barrier_wait(&step);
++    }
++    return 0;
++}
++int main(void) {
++    unsigned i, n = 0, hits = 0, solo = 0; int t; pthread_t th[3];
++    srand(5);
++    for (i = 0; i < STEPS;) {               /* runs: one SPU, or SPUs taking turns */
++        unsigned len = 1 + rand() %% 60, same = rand() %% 3, mix = rand() %% 4 == 0, w = rand() %% 3, k;
++        uint32_t ea = 0x1000u * (1 + rand() %% 3);
++        for (k = 0; k < len && i < STEPS; k++, i++) {
++            ops[i].who = (uint8_t)(mix ? rand() %% 3 : w);
++            ops[i].ea = same ? ea : 0x1000u * (1 + rand() %% 3);
++            ops[i].lsa = 0x80;
++        }
++    }
++    pthread_barrier_init(&step, 0, 3);
++    for (t = 0; t < 3; t++) pthread_create(&th[t], 0, spu, (void*)(intptr_t)t);
++    for (t = 0; t < 3; t++) pthread_join(th[t], 0);
++    unsigned since = 0, alone = 0;          /* repeats since a report: all SPUs / this SPU alone */
++    for (i = 0; i < STEPS; i++) {
++        int rep = i && ops[i].ea == ops[i-1].ea;
++        since = rep ? since + 1 : 0;
++        alone = rep && ops[i].who == ops[i-1].who ? alone + 1 : 0;
++        if (hit[i]) { hits++; assert(since >= LIM); since = 0; alone = 0; }
++        else assert(alone <= LIM);           /* a lone repeater is never missed */
++    }
++    /* a fresh lone run: first transfer, the one that arms it, LIM repeats */
++    for (i = 0; i <= LIM + 1; i++) n += (unsigned)spu_dma_repeat_hit(0x9000, 0x100, LIM);
++    assert(n == 1 && s_dma_rep_n == 0);
++    assert(hits > 100);
++    printf("spu_dma repeat watchdog: PASS (%%u reports)\n", hits);
++    return 0;
++}
++''' % (state, func)
++with tempfile.TemporaryDirectory() as d:
++    c = os.path.join(d, "t.c")
++    with open(c, "w") as f:
++        f.write(SRC)
++    subprocess.run([CC, "-std=gnu17", "-O2", "-w", "-UNDEBUG", "-pthread", c, "-o", c[:-2]], check=True)
++    subprocess.run([c[:-2]], check=True, timeout=120)
