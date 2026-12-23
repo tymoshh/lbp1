@@ -148,11 +148,11 @@ Large formatted writes to unbuffered stderr use `ps3_log_errf()`, which
 `dbg_printf` in `boot_main.cpp` does the same), avoiding the UCRT
 per-character syscall path in hot error/diagnostic paths.
 
-## Launcher integration (`LittleBigRecomp.bat`)
+## Launcher integration (`Launcher.bat`)
 
 The launcher keeps `LBP_LOG=0` as the quiet default (`> NUL 2> logs\errors-*.log`)
 and `LBP_LOG=1` as the full console+file PowerShell tee. Add this block to
-`LittleBigRecomp.bat` in section 5 (runtime environment), before section 7:
+`Launcher.bat` in section 5 (runtime environment), before section 7:
 
 ```bat
 rem --- 5b. Logging level (runtime site-level gates) ----------------------

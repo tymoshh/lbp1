@@ -3133,59 +3133,30 @@ run, so no gate decision has ever been made on the bytes the game really loads a
   byte function hashes plus ~2 ns header compare (we said ~10 ns; ~6-12% of
   6940 native time).
 
-## Windows launcher variants (`docker/dist-win/LittleBigRecomp-FAST.bat`, `LittleBigRecomp-EXPERIMENTAL.bat`)
+## Windows launcher (`docker/dist-win/Launcher.bat`)
 
-Two wrapper batch files ship in the Windows package next to the baseline
-`LittleBigRecomp.bat` so opt-in fixes can be tested without editing the .bat.
-Every wrapper sets each knob with `if not defined NAME set "NAME=..."` (a value
-set in the environment before launching wins), uses
-`setlocal EnableExtensions DisableDelayedExpansion`, prints a
-`[launcher] knobs: ...` banner, and then runs
-`call "%~dp0LittleBigRecomp.bat" %*` and returns its exit code (`exit /b %RC%`),
-so log naming, `logs\`, title, `%~dp0` handling and the stats-only reporting
-are unchanged. The baseline `.bat` sets its knobs with `if not defined` (or
-leaves them commented), so wrapper values reach the exe; when the wrapper's
-`LBP_LAUNCHER_KNOBS` is set, `LittleBigRecomp.bat` writes
-`[launcher] knobs: "..."` (quoted echo, safe with cmd metacharacters in
-pre-set values) as the first line of the quiet-mode `logs\errors-*.log`
-(the exe appends with `2>>`) and the stats-only `findstr /v` filter excludes
-`[launcher]` lines; a wrapper log holding only the `[launcher]` line is
-deleted and reported as "No stderr diagnostics were saved", exactly like an
-empty baseline log.
-
-- `LittleBigRecomp-FAST.bat` (recommended): verified-safe-by-design opt-ins
-  `PS3_FMOD_LIFT=1` (self-checking audio plugin lift from patches 34/39 ON by
-  default; a mismatching plugin is disabled permanently and logged, never
-  trusted; opt out with `set "PS3_FMOD_LIFT=0"` before launching),
-  `PS3_FMOD_LIFT_VERIFY=64`, `PS3_FMOD_LIFT_DUMP=16`,
-  `PS3_FMOD_LIFT_REVERIFY=4096` (patch 56 periodic re-verification after the
-  first 64 calls; history: win-v24 froze at 60-78 s because the self-check's
-  reference pass escaped the plugin segment, fixed in patch 56) and
-  `PS3RECOMP_VK_BATCH_FAST=1` (Vulkan batch fast path, patch 44; runtime
-  default OFF).
-- `LittleBigRecomp-EXPERIMENTAL.bat` (testers): the FAST knobs (FMOD lift ON
-  by default) plus not-yet-hardware-validated knobs `PS3_SPURS_WK_ARG9=1`
-  (patch 41 SPURS maxContention), `PS3_USLEEP_PRECISE=1` (patch 45),
-  `PS3_VK_GPU_TIME=1` (patch 43), `PS3RECOMP_VK_STATS=1` (patch 10; already
-  the baseline default), `PS3_VK_DRAW_PHASES=1` (patch 43 extra monitoring
-  lines) and the native policy-module kernels `PS3_PM_NATIVE=1` /
-  `PS3_PM_NATIVE_VERIFY=64` (patch 51; the lld-link ICF fold of the verify
-  wrappers is fixed in patch 55; opt out with `set "PS3_PM_NATIVE=0"` before
-  launching). FAST does NOT set the `PS3_PM_NATIVE*` knobs.
-
-`docker/scripts/container/dist-win.sh` copies both wrappers into the package
-and asserts CRLF-only text files; `docker/scripts/pkg.sh` lists both in its
-package verification and CRLF loop. `tools/test_launchers.py` (run by
-`make ci-tests` from the repo root) guards CRLF-only, `setlocal`, the `call`
-and exit-code propagation, guarded knob sets, knob names against this document
-/ baseline `.bat` / `docker/patches/*.patch` corpus (typo guard, excluding the
-wrappers themselves plus a mutation check on a temp copy with a typo'd knob
-name), that the baseline `.bat` does not override wrapper knobs, and the
-`[launcher]` log wiring (including wrapper-only log classification). `README-WIN.txt`
-"WHICH LAUNCHER TO USE" documents the three launchers. (Note: patch 46
-`snaprelease` ships `PS3RECOMP_VK_SNAP_DEFER` default ON, so no
-`LittleBigRecomp-FAST.bat` knob is needed.)
-
+Since 2026-12-23 (owner request) the Windows package ships **one** launcher,
+`Launcher.bat`, replacing the earlier `LittleBigRecomp.bat` baseline and the
+`LittleBigRecomp-FAST.bat` / `LittleBigRecomp-EXPERIMENTAL.bat` wrappers. Its
+defaults are the former EXPERIMENTAL set (which already included every FAST
+knob): FMOD lift + verify/reverify, Vulkan batch fast path, SPURS arg9, precise
+sleep, GPU time, draw phases, PM native + verify, FMOD kernels, texture defer +
+async present, audio stretch, FMOD gate copy, sample mask, 30 fps cap +
+`PS3_VBLANK_HZ=60`, present-once, ImGui overlay, `PS3_GPROF_TOP=64`, plus the
+baseline diagnostics/knobs. Every variable is set with `if not defined`, so
+`set NAME=0` (or another value) before launching overrides it. It prints a
+`[launcher] knobs: "..."` banner and writes that line as the first line of
+`logs\errors-*.log` in the default quiet mode; a log holding only the
+`[launcher]` line is deleted and reported as no diagnostics, exactly like the
+old empty baseline log. The single launcher keeps the path/junction setup,
+EBOOT SHA-256 check, logging switch `LBP_LOG=0|1`, and exit-code propagation.
+`docker/scripts/container/dist-win.sh` copies `docker/dist-win/Launcher.bat` to
+`<pkg>/Launcher.bat` (Vulkan post-processing and CRLF check updated);
+`docker/scripts/pkg.sh` verifies `Launcher.bat` in the package;
+`tools/test_launchers.py` checks the merged launcher, knob values, guards,
+cmd syntax, log wiring, README and packaging references. `README-WIN.txt`
+documents the single launcher and all knobs. Rollback: restore the three old
+`.bat` files and revert the packaging/doc/test references.
 
 ## ps3recomp-lbp-lift86 (patch 47; FMOD plugin lift multi-GET registration, exact-range invalidation + stale drop, self-check status normalization)
 

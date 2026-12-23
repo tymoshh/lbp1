@@ -440,7 +440,7 @@ Build/package result (copied to `.tmp/nssub-pmwws-1/dist/win/`):
 | exe | `dist/win/LittleBigRecomp.exe` |
 | SHA-256 | `77f3863e554e5d54d49f56053987f5f9c9bb80485e212f4275139a756772f0bd` |
 | size | 148,612,096 bytes |
-| packages | `LittleBigRecomp.exe`, `LittleBigRecomp.bat`, `README-WIN.txt`, `EBOOT.elf.sha256` |
+| packages | `LittleBigRecomp.exe`, `Launcher.bat`, `README-WIN.txt`, `EBOOT.elf.sha256` |
 | imported DLLs | `D3DCOMPILER_47.dll GDI32.dll KERNEL32.dll USER32.dll WINMM.dll WS2_32.dll XINPUT1_4.dll bcrypt.dll d3d12.dll dxgi.dll ole32.dll` |
 | patch set | `b1fc3af6fbd9ab4052396b062d3187b9f2f9717f296fdea772eced0e339e421b` |
 | built | `2026-12-15T13:41:19Z` |

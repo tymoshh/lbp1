@@ -30,7 +30,7 @@ path to the later deko3d/Switch backend.
 | `littlebigrecomp-win-vkcond.patch` | New incremental patch after `littlebigrecomp-win.patch` + `littlebigrecomp-win-paths.patch`: link `d3d12 dxgi d3dcompiler` only for the D3D12 backend | sha256 `7b96cceb…e189` |
 | `win-builder-glslang.patch` | **Updated replacement** of the committed M2 patch: glslang 16.7.0 + SPIRV-Tools/Headers (ENABLE_OPT=ON), built with the static CRT (/MT), smoke probe validates HLSL→SPIR-V and uses /MT | sha256 `48de6c4f…b10f` |
 | `dist-win-vulkan.patch` | Opt-in `LBP_RSX_BACKEND=vulkan` distribution pipeline (`lbp1:win-builder-vk`, `make dist-win-vulkan`, `dist/win-vulkan`), `win-builder-vk` compose service/image target, Vulkan launcher block, `d3d12` default unchanged | sha256 `0474ce86…97d2` |
-| `launcher-vulkan.diff` | Reference diff of the generated Vulkan-package launcher vs the common launcher (`docker/dist-win/LittleBigRecomp.bat` itself is unchanged) | reference only |
+| `launcher-vulkan.diff` | Reference diff of the generated Vulkan-package launcher vs the common launcher (`docker/dist-win/Launcher.bat` itself is unchanged) | reference only |
 | `docs/VULKAN_WINDOWS.md` | This document | updated each milestone |
 
 No game data is included in any deliverable. All ps3recomp changes stay as
@@ -335,7 +335,7 @@ the new D3D12 output is also copied to `dist/win-d3d12`.
     `rem [vulkan-package: D3D12-only, inert]`, CRLF preserved); asserts the
     apostrophe-safe PowerShell launch line is byte-identical to the committed
     launcher and fails closed if anchors drift. The D3D12 package launcher is
-    byte-identical to `docker/dist-win/LittleBigRecomp.bat`.
+    byte-identical to `docker/dist-win/Launcher.bat`.
   - rejects a static `vulkan-1.dll` import; adds `rsx_backend` and
     `vk_patch_sha256` to build-info.txt.
 - **Image prerequisite / recommendation**: `win-builder-vk` builds from
@@ -459,11 +459,11 @@ From `ps3recomp/docs/BUILDING.md` and this port:
    - D3D12 default: `make dist-win` → `dist/win/` (and `dist/win-d3d12/`).
    - Vulkan: `make dist-win-vulkan` → `dist/win-vulkan/`.
 4. Put the contents of `dist/win-vulkan/` (`LittleBigRecomp.exe`,
-   `LittleBigRecomp.bat`, `README-WIN.txt`, `EBOOT.elf.sha256`) directly in
+   `Launcher.bat`, `README-WIN.txt`, `EBOOT.elf.sha256`) directly in
    your game root next to `PS3_GAME\`, `PS3_UPDATE\` and `PS3_DISC.SFB`
    (same layout as the D3D12 package; keep the extracted disc files as-is).
    The launcher creates `hdd\PS3_GAME` as a junction and the `logs\` folder.
-5. Double-click `LittleBigRecomp.bat`. The Vulkan package launcher sets
+5. Double-click `Launcher.bat`. The Vulkan package launcher sets
    `PS3RECOMP_VK_GUEST_PROGRAMS=1` for you; optional diagnostics are commented
    in the launcher (`PS3RECOMP_VK_WINDOW=0`, `PS3RECOMP_VK_DEVICE=0`,
    `PS3RECOMP_VK_DUMP=logs\frame.ppm`, `PS3RECOMP_VK_DUMP_EVERY=30`) —

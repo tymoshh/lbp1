@@ -209,9 +209,7 @@ if [ "$RSX_BACKEND" = "vulkan" ]; then
     [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p (required for LBP_RSX_BACKEND=vulkan)"
   done
 fi
-[ -f "$DIST_SRC/LittleBigRecomp.bat" ] || die "missing $DIST_SRC/LittleBigRecomp.bat"
-[ -f "$DIST_SRC/LittleBigRecomp-FAST.bat" ] || die "missing $DIST_SRC/LittleBigRecomp-FAST.bat"
-[ -f "$DIST_SRC/LittleBigRecomp-EXPERIMENTAL.bat" ] || die "missing $DIST_SRC/LittleBigRecomp-EXPERIMENTAL.bat"
+[ -f "$DIST_SRC/Launcher.bat" ] || die "missing $DIST_SRC/Launcher.bat"
 [ -f "$DIST_SRC/README-WIN.txt" ] || die "missing $DIST_SRC/README-WIN.txt"
 
 EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
@@ -1111,16 +1109,14 @@ log "Packaging $PKG"
 safe_rm_rf_under "$OUT_ROOT" "$PKG"
 mkdir -p "$PKG"
 cp "$EXE" "$PKG/LittleBigRecomp.exe"
-cp "$DIST_SRC/LittleBigRecomp.bat" "$PKG/LittleBigRecomp.bat"
-cp "$DIST_SRC/LittleBigRecomp-FAST.bat" "$PKG/LittleBigRecomp-FAST.bat"
-cp "$DIST_SRC/LittleBigRecomp-EXPERIMENTAL.bat" "$PKG/LittleBigRecomp-EXPERIMENTAL.bat"
+cp "$DIST_SRC/Launcher.bat" "$PKG/Launcher.bat"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
-  # The launcher is common to both packages; the Vulkan package additionally
-  # gets the guest-program default (needed by the Vulkan draw engine), a
-  # Vulkan block numbered 6c, and the D3D12-only frame-dump knob lines/stanza
-  # neutralised (they are dead in a Vulkan-only exe). CRLF line endings and
-  # the apostrophe-safe PowerShell lines are preserved byte-for-byte.
-  python3 - "$PKG/LittleBigRecomp.bat" <<'PYEOF'
+  # The single Launcher.bat is common to both packages; the Vulkan package
+  # additionally gets the guest-program default (needed by the Vulkan draw
+  # engine), a Vulkan block numbered 6c, and the D3D12-only frame-dump knob
+  # lines/stanza neutralised (they are dead in a Vulkan-only exe). CRLF line
+  # endings and the apostrophe-safe PowerShell lines are preserved byte-for-byte.
+  python3 - "$PKG/Launcher.bat" <<'PYEOF'
 import sys
 p = sys.argv[1]
 d = open(p, "rb").read()
@@ -1177,10 +1173,9 @@ cp "$DIST_SRC/README-WIN.txt" "$PKG/README-WIN.txt"
 printf '%s  EBOOT.elf\n' "$EBOOT_SHA" > "$PKG/EBOOT.elf.sha256"
 
 # Every shipped Windows text file must be CRLF-only with no bare LF/CR
-# (the launcher wrappers are shipped verbatim; the Vulkan post-processing
-# above asserts the same for LittleBigRecomp.bat).
-python3 - "$PKG/LittleBigRecomp.bat" "$PKG/LittleBigRecomp-FAST.bat" \
-  "$PKG/LittleBigRecomp-EXPERIMENTAL.bat" "$PKG/README-WIN.txt" <<'PYEOF'
+# (the launcher is shipped verbatim; the Vulkan post-processing above asserts
+# the same for Launcher.bat).
+python3 - "$PKG/Launcher.bat" "$PKG/README-WIN.txt" <<'PYEOF'
 import sys
 for p in sys.argv[1:]:
     d = open(p, "rb").read()

@@ -27,10 +27,9 @@ WHAT YOU NEED
 
 FOLDER LAYOUT (drop this package into the game root)
 -----------------------------------------------------
-Put LittleBigRecomp.exe, LittleBigRecomp.bat, the two optional launcher
-wrappers LittleBigRecomp-FAST.bat and LittleBigRecomp-EXPERIMENTAL.bat,
-README-WIN.txt and EBOOT.elf.sha256 directly in the folder that already
-contains PS3_GAME\, PS3_UPDATE\ and PS3_DISC.SFB:
+Put LittleBigRecomp.exe, Launcher.bat, README-WIN.txt and EBOOT.elf.sha256
+directly in the folder that already contains PS3_GAME\, PS3_UPDATE\ and
+PS3_DISC.SFB:
 
   <game root>\
     PS3_DISC.SFB
@@ -45,9 +44,7 @@ contains PS3_GAME\, PS3_UPDATE\ and PS3_DISC.SFB:
         output\blurayguids.map
         gamedata\...
     LittleBigRecomp.exe        <- this build (game-derived, do not redistribute)
-    LittleBigRecomp.bat        <- launcher (double-click this; baseline defaults)
-    LittleBigRecomp-FAST.bat   <- optional wrapper: baseline + fast-path opt-ins (recommended)
-    LittleBigRecomp-EXPERIMENTAL.bat <- optional wrapper: FAST + test knobs + extra monitoring
+    Launcher.bat               <- the launcher (double-click this; all knobs on by default)
     README-WIN.txt
     EBOOT.elf.sha256           <- SHA-256 of the EBOOT.elf this build was lifted from
     hdd\                       <- created by the launcher on first run
@@ -98,10 +95,9 @@ FIRST RUN
    that its SHA-256 matches EBOOT.elf.sha256 (the launcher checks this with
    certutil and refuses to start on a mismatch, because the lifted code only
    matches that exact binary).
-2. Double-click LittleBigRecomp.bat first for a baseline sanity run, then use
-   LittleBigRecomp-FAST.bat (recommended; see "WHICH LAUNCHER TO USE"
-   below) for normal play with the fast-path opt-ins. Do not run the exe
-   directly without a launcher: it sets the required environment variables.
+2. Double-click Launcher.bat (see "WHICH LAUNCHER TO USE" below). Do not run
+   the exe directly without the launcher: it sets the required environment
+   variables.
 3. The launcher creates hdd\ and the junction hdd\PS3_GAME -> ..\PS3_GAME (no
    administrator rights required), then starts:
        LittleBigRecomp.exe PS3_GAME\USRDIR\EBOOT.elf
@@ -116,114 +112,110 @@ FIRST RUN
 
 WHICH LAUNCHER TO USE
 ---------------------
-Three launchers are shipped; all run the same LittleBigRecomp.exe:
+One launcher is shipped: Launcher.bat. It runs LittleBigRecomp.exe and sets all
+runtime defaults below (the former FAST and EXPERIMENTAL knobs are now the
+defaults). Every variable is set only with "if not defined", so a value you set
+in cmd before launching overrides it, e.g. set "PS3_FPS_CAP=0".
 
-  LittleBigRecomp.bat               baseline: only the defaults described in
-                                    this file.
-  LittleBigRecomp-FAST.bat          recommended: baseline + verified-safe-by-
-                                    design fast-path opt-ins. It prints a short
-                                    "[launcher] knobs: ..." banner first, then
-                                    calls LittleBigRecomp.bat:
-      PS3_FMOD_LIFT=1               FMOD DSP plugin lift ON by default with
-                                    self-checking verify (see the note below);
-                                    set PS3_FMOD_LIFT=0 before launching to
-                                    opt out
-      PS3_FMOD_LIFT_VERIFY=64       self-checking verify: the first 64 calls
-                                    of every lifted entry are compared with the
-                                    interpreter; a mismatching plugin is
-                                    disabled permanently and logged
-                                    ([FMODLIFT] MISMATCH), never trusted
-      PS3_FMOD_LIFT_DUMP=16         print first differing bytes on a mismatch
-      PS3_FMOD_LIFT_REVERIFY=4096   periodic re-verification: every 4096th
-                                    call of each lifted entry after the first
-                                    64 calls is re-checked against the
-                                    interpreter (the reference pass is fenced
-                                    to the plugin segment, patch 56)
-      PS3RECOMP_VK_BATCH_FAST=1     Vulkan batched-draw fast path (descriptor-
-                                    set cache, persistent render pass, bind
-                                    elision)
-  LittleBigRecomp-EXPERIMENTAL.bat  FAST (including the FMOD lift ON default
-                                    above) + knobs not yet validated on Windows
-                                    hardware (native policy-module kernels,
-                                    SPURS lane fix, precise sleep, GPU time,
-                                    draw phases), plus
-                                    extra monitoring lines for tester logs:
-      PS3_SPURS_WK_ARG9=1           SPURS maxContention fix (more SPU lanes)
-      PS3_USLEEP_PRECISE=1          precise timed usleep for sleeps >= 1 ms
-      PS3_VK_GPU_TIME=1             GPU ms on the [FRAMETIME] lines
-      PS3RECOMP_VK_STATS=1          per-second [RSX vulkan][STATS] lines
-                                    (already the baseline default)
-      PS3_VK_DRAW_PHASES=1          per-draw phase timing lines ([RSX
-                                    vulkan][DRAW]; needs PS3RECOMP_VK_STATS=1)
-      PS3_PM_NATIVE=1               native SPU policy-module kernels for the
-                                    hot lifted job-module functions (patch 51;
-                                    verify-wrapper ICF fix patch 55); set
-                                    PS3_PM_NATIVE=0 before launching to opt out
-      PS3_PM_NATIVE_VERIFY=64       shadow-verify the first 64 calls of each
-                                    native kernel entry against the lifted code
-      PS3_FMOD_KERNELS=1            native audio kernels (patch 59): FMOD
-                                    plugin lowpass and IMA-ADPCM loops
-                                    (ADPCM only for a7 >= 4; smaller blocks
-                                    stay lifted; compressor/image-4 copy need
-                                    opt-in PS3_FMOD_KERNEL_COMPRESSOR=1 /
-                                    PS3_FMOD_KERNEL_COPY=1, default OFF);
-                                    shadow-verified by PS3_FMOD_LIFT_VERIFY=64
-                                    and self-disabled per kernel on mismatch;
-                                    set PS3_FMOD_KERNELS=0 to opt out
-      PS3RECOMP_VK_TEX_DEFER=1      texture create/release join the open GPU
-                                    batch instead of waiting (patch 60)
-      PS3RECOMP_VK_ASYNC_PRESENT=1  presenting a frame does not block on the
-                                    GPU (patch 60); set both to 0 to opt out
-      PS3_AUDIO_STRETCH=1           no holes in the sound when the game's
-                                    audio mixer is late (patch 69): playback
-                                    slows slightly at the same pitch; see the
-                                    [AUDIO-STRETCH] log lines; 0 opts out
-      PS3_FMOD_GATE_COPY=1          less work per audio effect plugin load
-                                    (patch 70); see the [FMODGATE] log
-                                    lines; 0 opts out
-      PS3RECOMP_RSX_SAMPLE_MASK=1   sample mask for see-through layers (patch
-                                    77); fixes the Pod's bright side windows;
-                                    0 opts out
-      PS3_FPS_CAP=30                hold the game at the 30 fps its physics
-                                    expect (patch 78); 0 opts out
-      PS3_VBLANK_HZ=60              exact 60 Hz beat, so the cap is exactly 30
-      PS3_PRESENT_ONCE=1            show each game frame once, so FPS counters
-                                    give the real rate (patch 79); 0 opts out
-      PS3RECOMP_VK_OVERLAY=1        display-only FPS/draws overlay on the game
-                                    frame (patch 81); default on, 0 disables
-      PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row
-                                    instead of 8 (patch 42/59; symbolise
-                                    with tools/gprof_symbolize.py)
+  PS3_FMOD_LIFT=1               FMOD DSP plugin lift ON by default with
+                                self-checking verify (see the note below);
+                                set PS3_FMOD_LIFT=0 before launching to opt out
+  PS3_FMOD_LIFT_VERIFY=64       self-checking verify: the first 64 calls of
+                                every lifted entry are compared with the
+                                interpreter; a mismatching plugin is disabled
+                                permanently and logged ([FMODLIFT] MISMATCH)
+  PS3_FMOD_LIFT_DUMP=16         print first differing bytes on a mismatch
+  PS3_FMOD_LIFT_REVERIFY=4096   periodic re-verification: every 4096th call of
+                                each lifted entry after the first 64 calls is
+                                re-checked against the interpreter (patch 56)
+  PS3RECOMP_VK_BATCH_FAST=1     Vulkan batched-draw fast path (patch 44:
+                                descriptor-set cache, persistent render pass,
+                                bind elision)
+  PS3_SPURS_WK_ARG9=1           SPURS maxContention fix (more SPU lanes)
+  PS3_USLEEP_PRECISE=1          precise timed usleep for sleeps >= 1 ms
+  PS3_VK_GPU_TIME=1             GPU ms on the [FRAMETIME] lines
+  PS3RECOMP_VK_STATS=1          per-second [RSX vulkan][STATS] lines
+  PS3_VK_DRAW_PHASES=1          per-draw phase timing lines ([RSX vulkan][DRAW];
+                                needs PS3RECOMP_VK_STATS=1)
+  PS3_PM_NATIVE=1               native SPU policy-module kernels for the hot
+                                lifted job-module functions (patches 51/55);
+                                set PS3_PM_NATIVE=0 before launching to opt out
+  PS3_PM_NATIVE_VERIFY=64       shadow-verify the first 64 calls of each
+                                native kernel entry against the lifted code
+  PS3_FMOD_KERNELS=1            native audio kernels (patch 59): FMOD plugin
+                                lowpass and IMA-ADPCM loops (ADPCM only for
+                                a7 >= 4; smaller blocks stay lifted; compressor
+                                and image-4 copy need opt-in
+                                PS3_FMOD_KERNEL_COMPRESSOR=1 /
+                                PS3_FMOD_KERNEL_COPY=1, default OFF);
+                                shadow-verified by PS3_FMOD_LIFT_VERIFY=64;
+                                set PS3_FMOD_KERNELS=0 to opt out
+  PS3RECOMP_VK_TEX_DEFER=1      texture create/release join the open GPU batch
+                                instead of waiting (patch 60)
+  PS3RECOMP_VK_ASYNC_PRESENT=1  presenting a frame does not block on the GPU
+                                (patch 60); set both to 0 to opt out
+  PS3_AUDIO_STRETCH=1           no holes in the sound when the game's audio
+                                mixer is late (patch 69); playback slows
+                                slightly at the same pitch; 0 opts out
+  PS3_FMOD_GATE_COPY=1          less work per audio effect plugin load (patch
+                                70); see the [FMODGATE] log lines; 0 opts out
+  PS3RECOMP_RSX_SAMPLE_MASK=1   sample mask for see-through layers (patch 77);
+                                0 opts out
+  PS3_FPS_CAP=30                hold the game at the 30 fps its physics expect
+                                (patch 78); 0 opts out
+  PS3_VBLANK_HZ=60              exact 60 Hz beat, so the cap is exactly 30
+  PS3_PRESENT_ONCE=1            show each game frame once, so FPS counters give
+                                the real rate (patch 79); 0 opts out
+  PS3RECOMP_VK_OVERLAY=1        display-only FPS/draws overlay on the game frame
+                                (patch 81); default on, 0 disables
+  PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row instead of
+                                8 (patch 42/59; symbolise with
+                                tools/gprof_symbolize.py)
+  PS3_SPU_INTERP_FAST=1         fast SPU interpreter (bit-exact; 0 restores the
+                                legacy loop)
+  PS3_FRAMETIME=1               per-second [FRAMETIME] percentile line
+  PS3_GUEST_PROF=1              guest hot-spot sampler ([gprof] lines)
+  PS3_SCBLOCK_PROF=1            syscall blocking report ([BLOCK]/[BLOCKSUM])
+  PS3RECOMP_LOG_ASYNC=1         batched stderr (0 = old unbuffered stderr)
+  PS3_USLEEP_BACKOFF_US=20      adaptive backoff for the 10 us poll loop
+  PS3_USLEEP0_YIELD=1           usleep(0) yields to a ready sibling
+  PS3_USLEEP_HIST=1             per-second usleep histogram ([USLEEP] lines)
+  PS3_PACE_STATS=1              per-second [PACE] frame-pacing line
+  PS3_THREAD_PROF=1             per-second [THREADS] report
+  PS3_SPUJOB_PROF=1             per-second [SPUJOBS] report
+  PS3_THREADS_MAX=48            printed [THREADS] row cap (1..128)
+  PS3_HOSTPROF=1                second-wave host profiling ([GPROF2], etc.)
+  PS3_GPROF_HZ=500              host-profiling sampling rate
+  PS3_PMWAIT_PROF=1             [PMWAIT] SPURS wait/compute split
+  PS3_PMWAIT_SITES=0            per-op site clocks (diagnostic A/B only)
+  PS3_NET_SOCKETS=1             loopback sockets for the single-player session
+  PS3RECOMP_VK_SHADER_CACHE=1   Vulkan disk shader cache
+  PS3RECOMP_VK_GUEST_PROGRAMS=1 Vulkan guest shader programs (set by the
+                                Vulkan package's launcher)
 
-The FMOD DSP plugin lift (PS3_FMOD_LIFT) is ON by default in both FAST and
-EXPERIMENTAL with the self-check (PS3_FMOD_LIFT_VERIFY=64) and periodic
-re-verification (PS3_FMOD_LIFT_REVERIFY=4096). History: the win-v24 package
-froze at 60-78 s because the self-check's reference pass escaped the plugin
-segment; fixed in patch 56. To opt out for an A/B run, add
-`set "PS3_FMOD_LIFT=0"` before the call in the wrapper, or run
-`set "PS3_FMOD_LIFT=0"` in cmd before launching the wrapper. The EXPERIMENTAL
-native policy-module kernels are opt-out the same way with
-`set "PS3_PM_NATIVE=0"`. The EXPERIMENTAL native audio kernels are opt-out
-the same way with `set "PS3_FMOD_KERNELS=0"`; compressor and image-4 copy
-kernels additionally need `set "PS3_FMOD_KERNEL_COMPRESSOR=1"` /
-`set "PS3_FMOD_KERNEL_COPY=1"` (both default OFF). The 64-bucket [GPROF2]
-output is opt-out with `set "PS3_GPROF_TOP=8"` (or any value 1..64).
-The [GPROF2] PCs can be symbolised with `tools/gprof_symbolize.py LOG
---lifted <lifted-tree>` (see docs/PATCH_STACK.md).
+The FMOD DSP plugin lift (PS3_FMOD_LIFT) is ON by default with the self-check
+(PS3_FMOD_LIFT_VERIFY=64) and periodic re-verification
+(PS3_FMOD_LIFT_REVERIFY=4096). History: the win-v24 package froze at 60-78 s
+because the self-check's reference pass escaped the plugin segment; fixed in
+patch 56. To opt out for an A/B run, run `set "PS3_FMOD_LIFT=0"` in cmd before
+launching. The native policy-module kernels are opt-out the same way with
+`set "PS3_PM_NATIVE=0"`. The native audio kernels are opt-out the same way with
+`set "PS3_FMOD_KERNELS=0"`; compressor and image-4 copy kernels additionally
+need `set "PS3_FMOD_KERNEL_COMPRESSOR=1"` / `set "PS3_FMOD_KERNEL_COPY=1"`
+(both default OFF). The 64-bucket [GPROF2] output is opt-out with
+`set "PS3_GPROF_TOP=8"` (or any value 1..64). The [GPROF2] PCs can be
+symbolised with `tools/gprof_symbolize.py LOG --lifted <lifted-tree>` (see
+docs/PATCH_STACK.md).
 
-Both wrappers only set variables that are not already defined ("if not
-defined"), so `set PS3_...=0` (or a different value) before launching, or
-editing the wrapper's own line, overrides it. They call LittleBigRecomp.bat in
-the same folder and return its exit code, so the logs, log naming and
-stats-only reporting behave exactly the same (a log holding only the
-[launcher] line is deleted and reported as no diagnostics, exactly like an
-empty baseline log). In the default quiet mode the "[launcher] knobs: ..."
-line is written as the first line of logs\errors-<HHMMSScc>-<random>.log,
-so a log always records which launcher produced it.
+The launcher is a single .bat: it prints a short "[launcher] knobs: ..." banner
+and writes that line as the first line of logs\errors-<HHMMSScc>-<random>.log
+in the default quiet mode, so a log always records which knobs produced it (a
+log holding only the [launcher] line is deleted and reported as no
+diagnostics, exactly like an empty log).
 
 LOGS AND LBP_LOG
 ----------------
-The launcher has a single switch near the top of LittleBigRecomp.bat:
+The launcher has a single switch near the top of Launcher.bat:
 
     set "LBP_LOG=0"
 
@@ -249,7 +241,7 @@ empty or unset LBP_LOG) uses the quiet path.
     echoed); use it only when you need a complete log for a bug report.
 
 Edit the single set "LBP_LOG=0" line to set "LBP_LOG=1" to enable full
-logging, then run LittleBigRecomp.bat again. Crash minidumps, when written,
+logging, then run Launcher.bat again. Crash minidumps, when written,
 go to crash\crash-<pid>-<tick>.dmp next to the exe (PS3RECOMP_MINIDUMP=0
 disables them; PS3RECOMP_MINIDUMP=<dir> redirects them).
 
@@ -414,7 +406,7 @@ KNOWN LIMITS (from the macOS port, may differ on Windows/D3D12)
 
 OPTIONAL DIAGNOSTIC KNOBS
 -------------------------
-Uncomment lines in LittleBigRecomp.bat (or set them before running); full
+Uncomment lines in Launcher.bat (or set them before running); full
 diagnostic output needs LBP_LOG=1:
   FN_TRACE_EXIT=1            dump each thread's function trace at exit
   FN_TRACE_AT=<sec>          dump traces after N seconds

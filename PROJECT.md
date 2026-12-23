@@ -107,7 +107,7 @@ How `make dist-win` works:
 2. Build in `lbp1:win-builder-vk` (xwin + clang-cl, /O2, static CRT).
 3. Patches (git-archive snapshot of `origin/lbp`, never the submodule): ps3recomp `win`, `gfxfix`, `paths`, then (Vulkan only) `vkwin`, `vkwin-m3`, then `crashdiag`, `inputfix`, `spufix`, `logfix`, `vkstats`; LittleBigRecomp copy: `littlebigrecomp-win`, `littlebigrecomp-win-paths`, (Vulkan only) `littlebigrecomp-win-vkcond`. All in `docker/patches/` (names `ps3recomp-lbp-<name>.patch`); the exact order is the `apply_patch` list in `docker/scripts/container/dist-win.sh`. The lift marker hashes the base list; Vulkan-only patches go into `VK_PATCH_HASH`.
 4. Lift marker/reuse via `LBP_DIST_REUSE=1` (reuses previous lift output if present).
-5. Launcher `docker/dist-win/LittleBigRecomp.bat`: LBP_LOG=0 default (stdout->NUL, stderr->logs\errors-*.log); LBP_LOG=1 full tee.
+5. Launcher `docker/dist-win/Launcher.bat` (single .bat; former FAST + EXPERIMENTAL knobs are the defaults, guarded by `if not defined`): LBP_LOG=0 default (stdout->NUL, stderr->logs\errors-*.log); LBP_LOG=1 full tee.
 6. Env knobs: `PS3RECOMP_LOG`, `PS3RECOMP_VK_STATS`.
 7. Packages contain no game data except the EBOOT.elf sha256.
 

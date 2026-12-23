@@ -148,7 +148,7 @@ which path ran:
 [RSX vulkan][DIRECT] per-draw path: record+single emit (PS3RECOMP_VK_DIRECT=1)
 ```
 
-Launcher, `docker/dist-win/LittleBigRecomp.bat` (CRLF file, commented example only, nothing set):
+Launcher, `docker/dist-win/Launcher.bat` (CRLF file, commented example only, nothing set):
 
 ```
 rem Set PS3RECOMP_VK_DIRECT=1 to use the single-emit per-draw path (A/B, see docs\VULKAN_DIRECT_DESIGN.md).
@@ -234,7 +234,7 @@ rem Set PS3RECOMP_VK_DIRECT=1 to use the single-emit per-draw path (A/B, see doc
   string sentinels `PS3RECOMP_VK_DIRECT:libs/video/rsx_draw_engine.c` (the parse) and
   `vk_eng_emit:libs/video/rsx_vulkan_backend.c` (the slot).
 - `docs/PATCH_STACK.md`: row 35 plus a section at the end, including the no-fps claim.
-- Launcher `docker/dist-win/LittleBigRecomp.bat`: commented `rem set
+- Launcher `docker/dist-win/Launcher.bat`: commented `rem set
   "PS3RECOMP_VK_DIRECT=1"` example only (the knob stays default OFF), CRLF-only.
 - Commit convention: own branch `agent/vkdirect-1`, explicit paths, `--author="tymoshh <tymoshh@github>"`,
   trailer `Co-authored-by: claude <noreply@anthropic.com>`.

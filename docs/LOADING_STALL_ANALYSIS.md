@@ -50,7 +50,7 @@ Log: `logs/run-20262-02-175901.log`, 28,894 lines after stripping NUL bytes
   with the repeated steady-state loops.  That is consistent with a hang that
   was terminated externally (user closed/killed the window) or a fast-fail
   path that bypassed the old filter; it is not evidence of a normal exit.
-  `LittleBigRecomp.bat` would write `[done] exited with code ...` after exit;
+  `Launcher.bat` would write `[done] exited with code ...` after exit;
   the raw captured log stops before that.
 - Boot reaches the audio/mic stage:
   - `12796 [cellMic] Init()`

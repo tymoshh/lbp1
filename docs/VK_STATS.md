@@ -29,7 +29,7 @@ Introduction level for ~10-60 seconds:
 
 ```bat
 set PS3RECOMP_VK_STATS=1
-LittleBigRecomp.bat
+Launcher.bat
 ```
 
 or put `set "PS3RECOMP_VK_STATS=1"` in the launcher just before the game

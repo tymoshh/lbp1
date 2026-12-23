@@ -168,7 +168,7 @@ white/atlas PS.
 1. Install the Windows **Graphics Tools** optional feature (needed for the D3D12
    debug layer to emit the exact validation message).
 2. Launch with `PS3RECOMP_D3D12_DEBUG=1` (add
-   `set "PS3RECOMP_D3D12_DEBUG=1"` to `LittleBigRecomp.bat`). Expect
+   `set "PS3RECOMP_D3D12_DEBUG=1"` to `Launcher.bat`). Expect
    `[D3D12] Debug layer enabled` near startup.
 3. Check the loading screen shows the gold sunburst (not a white square) and that
    the log has no `[FP] PSO FAIL`. If a PSO failure remains, the log now contains:
