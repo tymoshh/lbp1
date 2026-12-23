@@ -174,6 +174,10 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     batch instead of waiting (patch 60)
       PS3RECOMP_VK_ASYNC_PRESENT=1  presenting a frame does not block on the
                                     GPU (patch 60); set both to 0 to opt out
+      PS3_AUDIO_STRETCH=1           no holes in the sound when the game's
+                                    audio mixer is late (patch 69): playback
+                                    slows slightly at the same pitch; see the
+                                    [AUDIO-STRETCH] log lines; 0 opts out
       PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row
                                     instead of 8 (patch 42/59; symbolise
                                     with tools/gprof_symbolize.py)

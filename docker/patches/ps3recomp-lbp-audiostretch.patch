@@ -1,0 +1,889 @@
+diff --git a/libs/audio/audio_stretch.h b/libs/audio/audio_stretch.h
+new file mode 100644
+index 0000000..c0e9dea
+--- /dev/null
++++ b/libs/audio/audio_stretch.h
+@@ -0,0 +1,162 @@
++/*
++ * ps3recomp - pitch-preserving time expansion for the cellAudio output pump
++ * (ps3recomp-lbp-audiostretch, PS3_AUDIO_STRETCH=1; default OFF).
++ *
++ * Purpose: when the guest mixer renders blocks slower than the device plays
++ * them, fill the shortfall by repeating a waveform-matched period of recent
++ * audio (cross-faded) instead of inserting blocks of silence.
++ *
++ * Model: `hist` holds the most recent INPUT frames x[..t-1]; `q` holds output
++ * frames that have not been handed to the device yet. A push appends one
++ * input block to both, so with no expansion the output is bit-identical to
++ * the input. audio_stretch_expand() rewrites the last AST_BLOCK queued frames
++ * as a cross-fade from x[t-B..] to x[t-B-P..] and then appends x[t-P..t-1]:
++ * the output gains P frames, and both joints are continuous (the fade ends at
++ * x[t-1-P], followed by x[t-P]; the appended run ends at x[t-1], followed by
++ * the next input block). The tail of `q` is x[t-B..t-1] again afterwards, so
++ * expansion can be repeated while the producer is still late.
++ *
++ * Precondition of an expansion: the last AST_BLOCK pushed frames are still in
++ * `q`. Pure C on caller-owned state; no allocation, locks or platform calls.
++ */
++#ifndef PS3RECOMP_AUDIO_STRETCH_H
++#define PS3RECOMP_AUDIO_STRETCH_H
++
++#include <string.h>
++
++#define AST_BLOCK    256                       /* frames per block            */
++#define AST_PMIN     256                       /* shortest repeat,  5.3 ms    */
++#define AST_PMAX     768                       /* longest repeat,  16.0 ms    */
++#define AST_HIST     (AST_PMAX + AST_BLOCK)    /* frames of input kept        */
++#define AST_QCAP     2048                      /* output queue, frames        */
++#define AST_DEC      4                         /* coarse search decimation    */
++#define AST_SLEW     (1.0f / 512.0f)           /* gain change per frame       */
++#define AST_SILENCE  1e-7f                     /* sum of squares per block    */
++
++typedef struct {
++    float hist[AST_HIST * 2];
++    float q[AST_QCAP * 2];
++    int   q_len;                               /* frames queued               */
++    float gain, gain_target;
++} audio_stretch;
++
++static inline void audio_stretch_reset(audio_stretch* s)
++{
++    memset(s, 0, sizeof *s);
++    s->gain = s->gain_target = 1.0f;
++}
++
++/* Append one input block (AST_BLOCK stereo frames). */
++static inline void audio_stretch_push(audio_stretch* s, const float* block)
++{
++    if (s->q_len + AST_BLOCK > AST_QCAP) return;   /* cannot happen: see pump */
++    memmove(s->hist, s->hist + AST_BLOCK * 2,
++            (AST_HIST - AST_BLOCK) * 2 * sizeof(float));
++    memcpy(s->hist + (AST_HIST - AST_BLOCK) * 2, block,
++           AST_BLOCK * 2 * sizeof(float));
++    memcpy(s->q + s->q_len * 2, block, AST_BLOCK * 2 * sizeof(float));
++    s->q_len += AST_BLOCK;
++}
++
++/* Similarity of two runs as c*|c|/e: ordered like the normalised correlation
++ * (the energy of the reference run is common to every candidate). */
++static inline float ast_score(float c, float e)
++{
++    return c * (c < 0.0f ? -c : c) / (e + 1e-9f);
++}
++
++/* Best repeat length in [AST_PMIN, AST_PMAX] for the newest block. */
++static inline int ast_find_period(const audio_stretch* s)
++{
++    enum { N = AST_HIST / AST_DEC, B = AST_BLOCK / AST_DEC };
++    float m[N];
++    for (int i = 0; i < N; i++) {
++        float a = 0.0f;
++        for (int k = 0; k < AST_DEC; k++) {
++            const float* f = s->hist + (i * AST_DEC + k) * 2;
++            a += f[0] + f[1];
++        }
++        m[i] = a;
++    }
++    const float* cur = m + (N - B);
++    int best = AST_PMIN / AST_DEC;
++    float best_score = -1e30f;
++    for (int lag = AST_PMIN / AST_DEC; lag <= AST_PMAX / AST_DEC; lag++) {
++        const float* old = cur - lag;
++        float c = 0.0f, e = 0.0f;
++        for (int i = 0; i < B; i++) { c += cur[i] * old[i]; e += old[i] * old[i]; }
++        const float sc = ast_score(c, e);
++        if (sc > best_score) { best_score = sc; best = lag; }
++    }
++
++    /* Refine to single frames around the coarse winner. */
++    const float* fcur = s->hist + (AST_HIST - AST_BLOCK) * 2;
++    int lo = best * AST_DEC - (AST_DEC - 1), hi = best * AST_DEC + (AST_DEC - 1);
++    if (lo < AST_PMIN) lo = AST_PMIN;
++    if (hi > AST_PMAX) hi = AST_PMAX;
++    int p = best * AST_DEC;
++    best_score = -1e30f;
++    for (int lag = lo; lag <= hi; lag++) {
++        const float* old = fcur - lag * 2;
++        float c = 0.0f, e = 0.0f;
++        for (int i = 0; i < AST_BLOCK; i++) {
++            const float a = fcur[i * 2] + fcur[i * 2 + 1];
++            const float b = old[i * 2] + old[i * 2 + 1];
++            c += a * b; e += b * b;
++        }
++        const float sc = ast_score(c, e);
++        if (sc > best_score) { best_score = sc; p = lag; }
++    }
++    return p;
++}
++
++/* Lengthen the queued output; returns the number of frames added (0 when the
++ * precondition does not hold). */
++static inline int audio_stretch_expand(audio_stretch* s)
++{
++    if (s->q_len < AST_BLOCK || s->q_len + AST_PMAX > AST_QCAP) return 0;
++    const float* cur = s->hist + (AST_HIST - AST_BLOCK) * 2;
++    float* end = s->q + s->q_len * 2;
++
++    float energy = 0.0f;
++    for (int i = 0; i < AST_BLOCK * 2; i++) energy += cur[i] * cur[i];
++    if (energy < AST_SILENCE) {
++        /* Silent tail: repeating older history would replay a sound that has
++         * already ended. */
++        memset(end, 0, AST_PMAX * 2 * sizeof(float));
++        s->q_len += AST_PMAX;
++        return AST_PMAX;
++    }
++
++    const int p = ast_find_period(s);
++    const float* old = cur - p * 2;
++    float* tail = end - AST_BLOCK * 2;
++    for (int i = 0; i < AST_BLOCK; i++) {
++        const float w = ((float)i + 0.5f) * (1.0f / (float)AST_BLOCK);
++        tail[i * 2]     = cur[i * 2]     * (1.0f - w) + old[i * 2]     * w;
++        tail[i * 2 + 1] = cur[i * 2 + 1] * (1.0f - w) + old[i * 2 + 1] * w;
++    }
++    memcpy(end, s->hist + (AST_HIST - p) * 2, (size_t)p * 2 * sizeof(float));
++    s->q_len += p;
++    return p;
++}
++
++/* Take AST_BLOCK frames for the device, applying the slewed gain. Bit-exact
++ * copy while the gain rests at 1. The caller guarantees q_len >= AST_BLOCK. */
++static inline void audio_stretch_pop(audio_stretch* s, float* out)
++{
++    memcpy(out, s->q, AST_BLOCK * 2 * sizeof(float));
++    s->q_len -= AST_BLOCK;
++    memmove(s->q, s->q + AST_BLOCK * 2, (size_t)s->q_len * 2 * sizeof(float));
++    if (s->gain == 1.0f && s->gain_target == 1.0f) return;
++    for (int i = 0; i < AST_BLOCK; i++) {
++        const float d = s->gain_target - s->gain;
++        if (d > AST_SLEW)       s->gain += AST_SLEW;
++        else if (d < -AST_SLEW) s->gain -= AST_SLEW;
++        else                    s->gain = s->gain_target;
++        out[i * 2]     *= s->gain;
++        out[i * 2 + 1] *= s->gain;
++    }
++}
++
++#endif /* PS3RECOMP_AUDIO_STRETCH_H */
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index adf52b6..cf009ce 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -14,6 +14,7 @@
+ 
+ #include "../../runtime/memory/vm.h"   /* vm_commit */
+ #include "cellAudio.h"
++#include "audio_stretch.h"          /* PS3_AUDIO_STRETCH=1 output pump */
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
+ #include "../../runtime/platform/ps3_thread_prof.h" /* PS3_THREAD_PROF=1 registry */
+ #include "../../runtime/diag/hostprof.h" /* PS3_HOSTPROF=1 [AUDIO] health counters */
+@@ -129,6 +130,10 @@ typedef struct {
+     u64                  port_addr;      /* guest-visible buffer address */
+     u64                  read_idx_addr;  /* guest-visible read index address */
+     u32                  slot_hash[CELL_AUDIO_BLOCK_32]; /* hostprof: last hash per ring slot */
++    /* PS3_AUDIO_STRETCH=1 only (see "Producer-aware pump"); 0 otherwise. */
++    u8                   st_armed;       /* producer proved a lead: never lap it */
++    u8                   st_pend;        /* newest read_index step not published */
++    u32                  st_lead_run;    /* consecutive blocks with a safe lead */
+ } AudioPortSlot;
+ 
+ static int            s_audio_initialized = 0;
+@@ -465,9 +470,113 @@ static inline float ld_be_f32(const float* p)
+     return f;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Producer-aware pump (ps3recomp-lbp-audiostretch, PS3_AUDIO_STRETCH=1)
++ *
++ * The device clock drives the read index, so a guest mixer slower than real
++ * time is lapped: blocks it has not written yet are played as silence, and a
++ * finished block ends up alone between 5.3 ms holes. FMOD's polled output
++ * makes it worse. It derives its cursor from the read index modulo the ring
++ * and mixes until its own fill counter EQUALS that cursor, so once it is a
++ * whole ring behind it sees "nothing due" and a full ring of audio is lost.
++ *
++ * With the pump on, a port whose producer has shown a steady lead is "armed":
++ *  - a consumed slot is marked, so "not written yet" is distinguishable from
++ *    "written, and silent";
++ *  - the index step that would land on an unwritten slot is taken by the host
++ *    but not PUBLISHED until that slot is written. The guest therefore always
++ *    sees at least one block due and the equality above cannot alias;
++ *  - the missing time is filled by audio_stretch.h: gentle expansion while the
++ *    lead shrinks, repeated periods while there is no block at all, faded out
++ *    and abandoned (port disarmed, old behaviour) after AUDIO_HOLD_FRAMES.
++ * While the producer keeps its lead nothing is inserted and the output is the
++ * same samples as with the pump off.
++ * -----------------------------------------------------------------------*/
++
++/* Guest bytes 80 00 00 01: the smallest negative denormal float. Inaudible if
++ * it were ever mixed, and SPU single-precision arithmetic cannot produce it. */
++#define AUDIO_SLOT_MARK      0x01000080u   /* as loaded by a little-endian host */
++#define AUDIO_ARM_LEAD       3             /* written blocks left after a read  */
++#define AUDIO_ARM_RUN        4             /* reads in a row with that lead     */
++#define AUDIO_HOLD_FRAMES    3840          /* 80 ms: give up on a late producer */
++#define AUDIO_HOLD_FULL      1024          /* full volume for the first 21 ms   */
++
++static audio_stretch s_stretch;
++static int           s_stretch_debt;       /* frames of expansion owed           */
++static int           s_stretch_hold;       /* frames filled since the last block */
++static unsigned      s_notify_due;         /* audio-period events to deliver     */
++static uint64_t      hp_st_frames, hp_st_holds, hp_st_giveups;
++
++static int audio_stretch_on(void)
++{
++    static int on = -1;
++    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
++    if (v < 0) {
++        const char* e = getenv("PS3_AUDIO_STRETCH");
++        v = (e && e[0] == '1' && e[1] == 0) ? 1 : 0;
++        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
++    }
++    return v;
++}
++
++/* Last frame of a ring slot: a producer copies a block in ascending order, so
++ * this frame is the last part of the slot to change. */
++static u8* audio_slot_tail(const AudioPortSlot* port, u32 slot)
++{
++    const size_t nch = (size_t)port->param.nChannel;
++    return (u8*)port->buffer +
++           (((size_t)slot + 1) * CELL_AUDIO_BLOCK_SAMPLES - 1) * nch * sizeof(float);
++}
++
++static void audio_slot_mark(const AudioPortSlot* port, u32 slot)
++{
++    u8* t = audio_slot_tail(port, slot);
++    const u32 mark = AUDIO_SLOT_MARK;
++    for (u32 c = 0; c < (u32)port->param.nChannel; c++)
++        memcpy(t + c * 4u, &mark, 4);
++}
++
++static int audio_slot_written(const AudioPortSlot* port, u32 slot)
++{
++    const u8* t = audio_slot_tail(port, slot);
++    for (u32 c = 0; c < (u32)port->param.nChannel; c++) {
++        u32 v;
++        memcpy(&v, t + c * 4u, 4);
++        if (v != AUDIO_SLOT_MARK) {
++            __atomic_thread_fence(__ATOMIC_ACQUIRE);
++            return 1;
++        }
++    }
++    return 0;
++}
++
++/* Written blocks ahead of the host's read cursor (0..nBlock-1). */
++static u32 audio_port_lead(const AudioPortSlot* port)
++{
++    const u32 nblock = (u32)port->param.nBlock;
++    u32 n = 0;
++    while (n < nblock - 1 &&
++           audio_slot_written(port, (u32)((port->read_index + n) % nblock)))
++        n++;
++    return n;
++}
++
++/* The read index as the guest knows it. */
++static u64 audio_port_index(const AudioPortSlot* port)
++{
++    return port->read_index - port->st_pend;
++}
++
++static int audio_port_live(const AudioPortSlot* port)
++{
++    return port->in_use && port->running && port->buffer;
++}
++
+ /* Mix one block from all active ports into s_mix_buffer (stereo float) */
+ static void audio_mix_one_block(void)
+ {
++    const int stretch = audio_stretch_on();
++    int deferred = 0;
+     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+ 
+     mutex_lock(&s_audio_mutex);
+@@ -505,6 +614,12 @@ static void audio_mix_one_block(void)
+         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
+         float* src = port->buffer + block_offset;
+ 
++        /* An unwritten slot still carries its mark: turn it back into plain
++         * silence so everything below sees the zeros it always saw. */
++        const int fresh = !stretch || audio_slot_written(port, block_idx);
++        if (!fresh)
++            memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
++
+         /* Guest-producer health (PS3_HOSTPROF only, negligible cost): is this
+          * slot fresh? The mixer clears a slot after consuming it, so an
+          * all-zero slot means the guest did not write it in time (silence
+@@ -587,6 +702,20 @@ static void audio_mix_one_block(void)
+          * ring slot to the guest. SurMixer multiplies this value by the block
+          * size directly; an unbounded counter walks beyond the audio buffer. */
+         port->read_index++;
++        if (stretch) {
++            audio_slot_mark(port, block_idx);
++            const u32 lead = audio_port_lead(port);
++            if (!fresh) {
++                port->st_armed = 0;
++                port->st_lead_run = 0;
++            } else if (!port->st_armed) {
++                port->st_lead_run = lead >= AUDIO_ARM_LEAD ? port->st_lead_run + 1 : 0;
++                if (port->st_lead_run >= AUDIO_ARM_RUN) port->st_armed = 1;
++            }
++            port->st_pend = (u8)(port->st_armed && lead == 0);
++            deferred |= port->st_pend;
++            __atomic_thread_fence(__ATOMIC_RELEASE);   /* mark before index */
++        }
+         /* [AUDIO] cons_samples is in STEREO FRAMES (same unit as prod_samples:
+          * 256 frames per active port-block), not channel samples. */
+         if (hostprof_enabled())
+@@ -594,8 +723,9 @@ static void audio_mix_one_block(void)
+                                (uint64_t)CELL_AUDIO_BLOCK_SAMPLES,
+                                __ATOMIC_RELAXED);
+         if (port->read_idx_addr)
+-            vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
++            vm_write64((u32)port->read_idx_addr, audio_port_index(port) % nblock);
+     }
++    if (!deferred) s_notify_due++;   /* else delivered with the deferred index */
+ 
+     mutex_unlock(&s_audio_mutex);
+ 
+@@ -606,6 +736,117 @@ static void audio_mix_one_block(void)
+     }
+ }
+ 
++/* Publish index steps whose next slot has been written since (or whose port
++ * is no longer armed). Returns the lead of the weakest armed port, or
++ * CELL_AUDIO_BLOCK_32 when no port is armed. *solo is set when another armed
++ * port still has data, i.e. the weakest one has probably just stopped. */
++static u32 audio_pump_poll(int* solo)
++{
++    u32 weakest = CELL_AUDIO_BLOCK_32, best = 0;
++    int published = 0;
++    mutex_lock(&s_audio_mutex);
++    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++        AudioPortSlot* port = &s_ports[p];
++        if (!audio_port_live(port)) continue;
++        const u32 lead = port->st_armed ? audio_port_lead(port) : CELL_AUDIO_BLOCK_32;
++        if (port->st_pend && lead > 0) {
++            port->st_pend = 0;
++            published = 1;
++            if (port->read_idx_addr)
++                vm_write64((u32)port->read_idx_addr,
++                           port->read_index % port->param.nBlock);
++        }
++        if (!port->st_armed) continue;
++        if (lead < weakest) weakest = lead;
++        if (lead > best)    best = lead;
++    }
++    if (published) s_notify_due++;
++    mutex_unlock(&s_audio_mutex);
++    if (solo) *solo = weakest == 0 && best >= 2;
++    return weakest;
++}
++
++/* Stop waiting for armed ports that have no block ready. */
++static void audio_pump_give_up(void)
++{
++    mutex_lock(&s_audio_mutex);
++    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
++        AudioPortSlot* port = &s_ports[p];
++        if (audio_port_live(port) && port->st_armed && audio_port_lead(port) == 0) {
++            port->st_armed = 0;
++            port->st_lead_run = 0;
++        }
++    }
++    mutex_unlock(&s_audio_mutex);
++}
++
++/* Leave the next AST_BLOCK device frames in s_mix_buffer. */
++static void audio_pump_block(void)
++{
++    /* Frames of expansion added per block, by blocks left in the ring. In
++     * equilibrium the lead settles where playback matches the producer: 4+ =
++     * real time, 3 = 1.13x, 2 = 1.3x, 1 = 1.6x. */
++    static const int extra[4] = { 0, 154, 77, 33 };
++
++    if (!audio_stretch_on()) {
++        audio_mix_one_block();
++        return;
++    }
++
++    audio_stretch* st = &s_stretch;
++    for (;;) {
++        int solo = 0;
++        const u32 lead = audio_pump_poll(&solo);
++
++        if (st->q_len >= AST_BLOCK * 2) break;         /* enough either way */
++
++        if (st->q_len >= AST_BLOCK) {
++            /* This pop leaves less than a block, so the next one needs guest
++             * data. If there is none yet, lengthen the audio now, while the
++             * frames the cross-fade needs are still in the queue. */
++            if (lead > 0) break;
++            if (s_stretch_hold < (solo ? AUDIO_HOLD_FULL : AUDIO_HOLD_FRAMES)) {
++                const int n = audio_stretch_expand(st);
++                if (n > 0) {
++                    if (s_stretch_hold == 0)
++                        __atomic_fetch_add(&hp_st_holds, 1ull, __ATOMIC_RELAXED);
++                    __atomic_fetch_add(&hp_st_frames, (uint64_t)n, __ATOMIC_RELAXED);
++                    s_stretch_hold += n;
++                    s_stretch_debt = 0;
++                    if (s_stretch_hold > AUDIO_HOLD_FULL)
++                        st->gain_target = s_stretch_hold >= AUDIO_HOLD_FRAMES ? 0.0f :
++                            1.0f - (float)(s_stretch_hold - AUDIO_HOLD_FULL) /
++                                   (float)(AUDIO_HOLD_FRAMES - AUDIO_HOLD_FULL);
++                    break;
++                }
++            }
++            __atomic_fetch_add(&hp_st_giveups, 1ull, __ATOMIC_RELAXED);
++            audio_pump_give_up();
++            continue;                                  /* publishes the index */
++        }
++
++        /* Less than a block queued: the previous pass made sure one is ready
++         * (or that nothing is armed, where a missing block is silence). */
++        audio_mix_one_block();
++        audio_stretch_push(st, s_mix_buffer);
++        s_stretch_hold = 0;
++        st->gain_target = 1.0f;
++
++        const u32 left = audio_pump_poll(NULL);
++        if (left >= 1 && left <= 3) {
++            s_stretch_debt += extra[left];
++            if (s_stretch_debt >= AST_PMAX / 2) {
++                const int n = audio_stretch_expand(st);
++                s_stretch_debt -= n;
++                __atomic_fetch_add(&hp_st_frames, (uint64_t)n, __ATOMIC_RELAXED);
++            }
++        } else if (left > 3) {
++            s_stretch_debt = 0;
++        }
++    }
++    audio_stretch_pop(st, s_mix_buffer);
++}
++
+ /* ---------------------------------------------------------------------------
+  * Mixing thread
+  * -----------------------------------------------------------------------*/
+@@ -625,6 +866,13 @@ static void audio_notify_event_queues(void)
+     }
+ }
+ 
++/* One event per block the guest has seen consumed. Exactly one per call with
++ * PS3_AUDIO_STRETCH off (every mixed block counts itself). */
++static void audio_deliver_notifications(void)
++{
++    for (; s_notify_due; s_notify_due--) audio_notify_event_queues();
++}
++
+ #ifdef _WIN32
+ static unsigned __stdcall audio_mix_thread_func(void* arg)
+ {
+@@ -641,11 +889,16 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+     LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+     unsigned long long blocks = 0;
+     const int hp_on = hostprof_enabled();
++    const int stretch = audio_stretch_on();
+     while (s_mix_thread_running) {
+         const int room = audio_backend_room();
+         if (hp_on && room >= 0 && audio_backend_fill_frames() == 0)
+             __atomic_fetch_add(&hp_underruns, 1ull, __ATOMIC_RELAXED);
+-        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
++        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) {
++            audio_backend_wait();
++            if (stretch) { audio_pump_poll(NULL); audio_deliver_notifications(); }
++            continue;
++        }
+         if (room < 0) {
+             LARGE_INTEGER now; QueryPerformanceCounter(&now);
+             const long long due = q0.QuadPart +
+@@ -659,7 +912,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+         }
+         blocks++;
+         /* Mix and submit one block */
+-        audio_mix_one_block();
++        audio_pump_block();
+         /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
+          * "is any port producing sound" is answerable (LBP Bink movie audio). */
+         { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
+@@ -697,7 +950,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+                 n = z = 0; d0 = g_audio_dropped; t0 = now; } } }
+ 
+         /* Notify event queues */
+-        audio_notify_event_queues();
++        audio_deliver_notifications();
+     }
+ 
+     printf("[cellAudio] Mixing thread stopped\n");
+@@ -712,7 +965,7 @@ static void* audio_mix_thread_func(void* arg)
+ 
+     const int hp_on = hostprof_enabled();
+     while (s_mix_thread_running) {
+-        audio_mix_one_block();
++        audio_pump_block();
+         audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+         if (hp_on) {
+             __atomic_fetch_add(&hp_mix_blocks, 1ull, __ATOMIC_RELAXED);
+@@ -722,7 +975,7 @@ static void* audio_mix_thread_func(void* arg)
+             hp_fill_add((uint64_t)fill);
+             if (fill == 0) __atomic_fetch_add(&hp_underruns, 1ull, __ATOMIC_RELAXED);
+         }
+-        audio_notify_event_queues();
++        audio_deliver_notifications();
+ 
+         u32 queued = audio_backend_queued_samples();
+         if (queued > CELL_AUDIO_BLOCK_SAMPLES * 4) {
+@@ -803,6 +1056,11 @@ s32 cellAudioInit(void)
+     memset(s_ports, 0, sizeof(s_ports));
+     memset(s_notify_queues, 0, sizeof(s_notify_queues));
+     mutex_init(&s_audio_mutex);
++    audio_stretch_reset(&s_stretch);
++    s_stretch_debt = s_stretch_hold = 0;
++    s_notify_due = 0;
++    if (audio_stretch_on())
++        fprintf(stderr, "[cellAudio] PS3_AUDIO_STRETCH=1: producer-aware output pump on\n");
+ 
+     if (audio_backend_init() < 0) {
+         printf("[cellAudio] WARNING: Audio backend init failed, continuing silently\n");
+@@ -898,6 +1156,8 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
+     port->read_index  = 0;
+     port->write_index = 0;
+     memset(port->slot_hash, 0, sizeof port->slot_hash);
++    port->st_armed = port->st_pend = 0;
++    port->st_lead_run = 0;
+ 
+     /* Allocate the audio buffer in GUEST memory so portAddr/readIndexAddr are
+      * real guest addresses (the game's mixer -- FMOD here -- writes PCM there
+@@ -920,6 +1180,8 @@ s32 cellAudioPortOpen(const CellAudioPortParam* param, u32* portNum)
+ 
+     port->buffer = (float*)(vm_base + guest_buf);     /* host view of guest buffer */
+     memset(port->buffer, 0, port->buf_size);
++    if (audio_stretch_on())
++        for (u32 b = 0; b < (u32)nblk; b++) audio_slot_mark(port, b);
+     vm_write64(guest_ridx, 0);                        /* read index counter (u64, see below) */
+ 
+     port->port_addr     = guest_buf;
+@@ -995,6 +1257,8 @@ s32 cellAudioPortStop(u32 portNum)
+ 
+     mutex_lock(&s_audio_mutex);
+     s_ports[portNum].running = 0;
++    s_ports[portNum].st_armed = 0;      /* do not wait for it after a restart */
++    s_ports[portNum].st_lead_run = 0;
+     mutex_unlock(&s_audio_mutex);
+ 
+     return CELL_OK;
+@@ -1019,8 +1283,9 @@ s32 cellAudioGetPortBlockTag(u32 portNum, u64 blockNo, u64* tag)
+         mutex_unlock(&s_audio_mutex);
+         return CELL_AUDIO_ERROR_PARAM;
+     }
+-    u64 t = port->read_index + blockNo - (port->read_index % nblk);
+-    if (blockNo < port->read_index % nblk) t += nblk;
++    const u64 idx = audio_port_index(port);
++    u64 t = idx + blockNo - (idx % nblk);
++    if (blockNo < idx % nblk) t += nblk;
+     mutex_unlock(&s_audio_mutex);
+ 
+     vm_write64(tag_ea, t);
+@@ -1040,7 +1305,7 @@ s32 cellAudioGetPortTimestamp(u32 portNum, u64 tag, u64* stamp)
+         return CELL_AUDIO_ERROR_PARAM;
+ 
+     mutex_lock(&s_audio_mutex);
+-    u64 global_counter = s_ports[portNum].read_index;
++    u64 global_counter = audio_port_index(&s_ports[portNum]);
+     mutex_unlock(&s_audio_mutex);
+     if (tag > global_counter)
+         return CELL_AUDIO_ERROR_TAG_NOT_FOUND;
+@@ -1230,6 +1495,9 @@ int cellAudio_hostprof_read(hostprof_audio_snap* out)
+     out->overruns     = __atomic_load_n(&hp_overruns, __ATOMIC_RELAXED);
+     out->guest_zero   = __atomic_load_n(&hp_guest_zero, __ATOMIC_RELAXED);
+     out->guest_stale  = __atomic_load_n(&hp_guest_stale, __ATOMIC_RELAXED);
++    out->stretch_frames  = __atomic_load_n(&hp_st_frames, __ATOMIC_RELAXED);
++    out->stretch_holds   = __atomic_load_n(&hp_st_holds, __ATOMIC_RELAXED);
++    out->stretch_giveups = __atomic_load_n(&hp_st_giveups, __ATOMIC_RELAXED);
+     return 1;
+ }
+ 
+diff --git a/runtime/diag/hostprof.h b/runtime/diag/hostprof.h
+index 47398d7..66b781a 100644
+--- a/runtime/diag/hostprof.h
++++ b/runtime/diag/hostprof.h
+@@ -227,6 +227,10 @@ typedef struct hostprof_audio_snap {
+     uint64_t overruns;        /* cumulative frames dropped (host buffer full) */
+     uint64_t guest_zero;      /* cumulative: active port slots read as all-zero (producer missed / silent block) */
+     uint64_t guest_stale;     /* cumulative: active port slots identical to the previous read */
++    /* PS3_AUDIO_STRETCH=1 pump (cumulative; all 0 when it is off) */
++    uint64_t stretch_frames;  /* frames inserted by time expansion */
++    uint64_t stretch_holds;   /* times the producer had no block ready */
++    uint64_t stretch_giveups; /* holds that ran out: old silence behaviour */
+ } hostprof_audio_snap;
+ 
+ /* Implemented in libs/audio/cellAudio.c. Returns 1 when audio was initialised
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index f0bb94d..84382bf 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -1582,6 +1582,18 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                               (double)dcons / win_s, fmin, fmax,
+                               (double)dund / win_s, (double)dov / win_s,
+                               (double)dgz / win_s, (double)dgs / win_s);
++                      /* Audio pump: seconds in which the guest mixer was late.
++                       * speed = guest audio played per second of output. */
++                      const uint64_t dsf = au.stretch_frames - hp_aprev.stretch_frames;
++                      const uint64_t dsh = au.stretch_holds - hp_aprev.stretch_holds;
++                      const uint64_t dsg = au.stretch_giveups - hp_aprev.stretch_giveups;
++                      if (dsf || dsh || dsg)
++                          fprintf(stderr,
++                                  "[AUDIO-STRETCH] t=%.0fs inserted_frames/s=%.0f"
++                                  " speed=%.2f holds/s=%.1f giveups/s=%.1f\n",
++                                  t_sec, (double)dsf / win_s,
++                                  dprod ? 1.0 - (double)dsf / (double)dprod : 0.0,
++                                  (double)dsh / win_s, (double)dsg / win_s);
+                       hp_aprev = au;
+                   }
+                   struct HpIRow { int img; uint32_t pc; uint64_t de, ds; };
+diff --git a/tools/test_audio_stretch.py b/tools/test_audio_stretch.py
+new file mode 100644
+index 0000000..a644ff7
+--- /dev/null
++++ b/tools/test_audio_stretch.py
+@@ -0,0 +1,239 @@
++#!/usr/bin/env python3
++"""ps3recomp-lbp-audiostretch: producer-aware cellAudio pump (no game data).
++
++Compiles the real libs/audio/cellAudio.c with an SDL2 shim and drives
++audio_pump_block() against a model of FMOD's polled output (cursor = read index
++modulo the ring, mixes until its fill counter equals the cursor it captured):
++  * producer at full speed: output is bit-identical to the knob-off mixer and
++    nothing is inserted;
++  * producer at 75% / 60% / 40%: every block is played once and in order, no
++    block of silence, no hold runs out, and the waveform stays continuous;
++  * producer stops: the pump fades out, gives up, and re-arms on recovery;
++  * a running port that is never written does not hold the others.
++"""
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++
++if os.name == 'nt':
++    print('SKIP: synthetic cellAudio fixture needs a POSIX C toolchain')
++    raise SystemExit(0)
++
++ROOT = Path(__file__).resolve().parents[1]
++
++FIXTURE = r'''
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include <sys/mman.h>
++#include "libs/audio/cellAudio.c"
++
++int hostprof_enabled(void) { return 1; }
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++
++static int fails;
++#define CHECK(c) do { if (!(c)) { \
++    fprintf(stderr, "FAIL: %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
++
++/* Guest block m of a 220 Hz tone, so any lost or repeated 5.3 ms shows up. */
++static float tone(uint64_t frame)
++{
++    return 0.5f * (float)sin((double)(frame % 48000) * 2.0 * 3.14159265358979 * 220.0 / 48000.0);
++}
++
++/* FMOD Ex polled output. */
++typedef struct { uint64_t mixed; int prev, pos, fill, cursor; double budget; } producer;
++
++static void producer_run(producer* f, AudioPortSlot* port, double blocks)
++{
++    f->budget += blocks;
++    for (;;) {
++        if (f->fill == f->cursor) {
++            const int idx = (int)vm_read64((u32)port->read_idx_addr);
++            f->pos = (f->pos + ((idx - f->prev) & 7)) & 7;
++            f->prev = idx;
++            f->cursor = f->pos;
++            if (f->fill == f->cursor) { if (f->budget > 1.0) f->budget = 1.0; return; }
++        }
++        if (f->budget < 1.0) return;
++        f->budget -= 1.0;
++        const u32 nch = (u32)port->param.nChannel;
++        u8* b = (u8*)port->buffer + (size_t)(f->mixed & 7) * CELL_AUDIO_BLOCK_SAMPLES * nch * 4;
++        for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
++            const float v = tone(f->mixed * CELL_AUDIO_BLOCK_SAMPLES + s);
++            u32 w; memcpy(&w, &v, 4);
++            for (u32 c = 0; c < nch; c++, b += 4) {
++                const u32 x = c < 2 ? w : 0;
++                b[0] = (u8)(x >> 24); b[1] = (u8)(x >> 16); b[2] = (u8)(x >> 8); b[3] = (u8)x;
++            }
++        }
++        f->mixed++;
++        f->fill = (f->fill + 1) & 7;
++    }
++}
++
++static AudioPortSlot* open_port(void)
++{
++    vm_write64(0x100, 8);
++    vm_write64(0x108, 8);
++    CHECK(cellAudioPortOpen((void*)0x100, (void*)0x200) == CELL_OK);
++    const u32 n = vm_read32(0x200);
++    CHECK(cellAudioPortStart(n) == CELL_OK);
++    return &s_ports[n];
++}
++
++typedef struct { double max_step; int silent; } quality;
++
++static quality play(producer* f, AudioPortSlot* port, double rate, int blocks)
++{
++    quality q = { 0.0, 0 };
++    float last = 0.0f; int have = 0;
++    for (int i = 0; i < blocks; i++) {
++        producer_run(f, port, rate);
++        audio_pump_block();
++        int nz = 0;
++        for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
++            const float v = s_mix_buffer[s * 2];
++            CHECK(v == s_mix_buffer[s * 2 + 1]);
++            if (v != 0.0f) nz = 1;
++            if (have && fabs((double)(v - last)) > q.max_step) q.max_step = fabs((double)(v - last));
++            last = v; have = 1;
++        }
++        if (!nz) q.silent++;
++    }
++    return q;
++}
++
++int main(void)
++{
++    vm_base = mmap(NULL, 0x100000000ULL, PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
++    CHECK(vm_base != MAP_FAILED);
++    mutex_init(&s_audio_mutex);
++    audio_stretch_reset(&s_stretch);
++    s_audio_initialized = 1;
++    CHECK(audio_stretch_on());
++
++    AudioPortSlot* port = open_port();
++    AudioPortSlot* idle = open_port();         /* running, never written */
++    producer f;
++    memset(&f, 0, sizeof f);
++
++    /* Full speed: settle, then every sample must be the guest's own. */
++    play(&f, port, 1.5, 32);
++    CHECK(port->st_armed && !idle->st_armed);
++    CHECK(hp_st_frames == 0 && s_stretch.q_len == 0);
++    for (int i = 0; i < 400; i++) {
++        const u32 idx = (u32)(port->read_index & 7);
++        const u8* g = (const u8*)port->buffer + (size_t)idx * CELL_AUDIO_BLOCK_SAMPLES * 32;
++        float want[4];
++        for (int k = 0; k < 4; k++) want[k] = ld_be_f32((const float*)(g + k * 64 * 32));
++        audio_pump_block();
++        for (int k = 0; k < 4; k++) CHECK(s_mix_buffer[k * 64 * 2] == want[k]);
++        producer_run(&f, port, 1.5);
++    }
++    CHECK(hp_st_frames == 0 && hp_st_holds == 0);
++
++    /* Late producer: nothing lost, nothing silent, no hold runs out. A 220 Hz
++     * tone of amplitude 0.5 moves at most 0.0144 per frame. */
++    static const double rates[] = { 0.75, 0.60, 0.40 };
++    for (unsigned r = 0; r < 3; r++) {
++        const uint64_t m0 = f.mixed, c0 = port->read_index, in0 = hp_st_frames;
++        const quality q = play(&f, port, rates[r], 2000);
++        const double made = (double)(f.mixed - m0);
++        printf("  rate %.2f: %.0f blocks mixed, %.0f played, %.0f frames inserted, max step %.4f\n",
++               rates[r], made, (double)(port->read_index - c0),
++               (double)(hp_st_frames - in0), q.max_step);
++        CHECK(made > rates[r] * 2000 - 10);                     /* never idles   */
++        CHECK(port->read_index - port->st_pend <= f.mixed + 7); /* never lapped  */
++        CHECK(fabs((double)(port->read_index - c0) - made) <= 8);
++        CHECK(q.silent == 0);
++        CHECK(q.max_step < 0.03);
++        CHECK(hp_st_giveups == 0);
++        CHECK(port->st_armed);
++    }
++
++    /* Stopped producer: fade, give up once, silence; then recover. */
++    const quality stop = play(&f, port, 0.0, 200);
++    CHECK(hp_st_giveups == 1);
++    CHECK(!port->st_armed && !port->st_pend);
++    CHECK(stop.silent > 150);
++    CHECK(stop.max_step < 0.05);
++    play(&f, port, 1.5, 64);
++    CHECK(port->st_armed);
++    const uint64_t in1 = hp_st_frames;
++    const quality back = play(&f, port, 1.5, 200);
++    CHECK(back.silent == 0 && hp_st_frames == in1);
++
++    if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
++    puts("OK");
++    return 0;
++}
++'''
++
++SDL_SHIM = r'''
++#ifndef TEST_SDL_SHIM_H
++#define TEST_SDL_SHIM_H
++#include <stdint.h>
++#include <stddef.h>
++typedef uint32_t SDL_AudioDeviceID;
++typedef struct SDL_AudioSpec {
++    int freq; int format; int channels; int samples; int padding; void* callback;
++} SDL_AudioSpec;
++#define SDL_INIT_AUDIO 0x10
++#define AUDIO_F32SYS  0x8120
++static inline int SDL_InitSubSystem(uint32_t f) { (void)f; return 0; }
++static inline uint32_t SDL_WasInit(uint32_t f) { (void)f; return 0; }
++static inline const char* SDL_GetError(void) { return "shim"; }
++static inline SDL_AudioDeviceID SDL_OpenAudioDevice(const char* n, int c,
++        const SDL_AudioSpec* w, SDL_AudioSpec* h, int ch) {
++    (void)n; (void)c; (void)w; (void)h; (void)ch; return 0;
++}
++static inline void SDL_PauseAudioDevice(SDL_AudioDeviceID d, int p) { (void)d; (void)p; }
++static inline void SDL_CloseAudioDevice(SDL_AudioDeviceID d) { (void)d; }
++static inline int SDL_QueueAudio(SDL_AudioDeviceID d, const void* b, uint32_t l) {
++    (void)d; (void)b; (void)l; return 0;
++}
++static inline uint32_t SDL_GetQueuedAudioSize(SDL_AudioDeviceID d) { (void)d; return 0; }
++static inline void SDL_Delay(uint32_t ms) { (void)ms; }
++#endif
++'''
++
++with tempfile.TemporaryDirectory(prefix='audio-stretch-') as td:
++    tmp = Path(td)
++    (tmp / 'SDL2').mkdir()
++    (tmp / 'SDL2' / 'SDL.h').write_text(SDL_SHIM)
++    src = tmp / 'fixture.c'
++    src.write_text(FIXTURE)
++    exe = tmp / 'fixture'
++    cc = os.environ.get('CC') or ('clang' if os.path.exists('/usr/bin/clang') else 'cc')
++    cmd = [cc, '-std=gnu17', '-O2', '-Wall', '-Wextra', '-Wno-unused-function', '-UNDEBUG',
++           '-DPS3RECOMP_AUDIO_USE_SDL2', '-ffunction-sections', '-fdata-sections',
++           '-I', str(ROOT), '-I', str(ROOT / 'include'), '-I', str(tmp), str(src),
++           '-Wl,--gc-sections', '-lm', '-o', str(exe)]
++    r = subprocess.run(cmd, capture_output=True, text=True)
++    if r.returncode != 0:
++        print(r.stdout)
++        print(r.stderr)
++        raise SystemExit('FAIL: fixture compile failed')
++    env = {k: v for k, v in os.environ.items() if not k.startswith('PS3_')}
++    env['PS3_AUDIO_STRETCH'] = '1'
++    r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60, env=env)
++    print(r.stdout, end='')
++    if r.returncode != 0:
++        print(r.stderr, end='')
++        raise SystemExit('FAIL: audio stretch checks failed')
++
++print('PASS: audio pump plays a late producer without gaps and is transparent for a punctual one')
