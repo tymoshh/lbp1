@@ -934,7 +934,7 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-ppurip.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmnative2.patch"
 # SLOT 86 (all backends, after 85): ps3recomp-lbp-corebudget -- waiting and SPU
 # lane limits that follow the number of usable CPUs (PS3_CORE_BUDGET, default OFF,
-# 1 in Launcher.bat; no change with 9 or more CPUs), and resv_lock gives the core
+# 4 in Launcher.bat = the 4-CPU limits on every PC), and resv_lock gives the core
 # away after a bounded spin (no knob). Runtime only, not in PATCH_HASH, no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-corebudget.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"

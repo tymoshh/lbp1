@@ -150,8 +150,8 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - Not done, on purpose: `0x181F4` (mixer DMA loop, now 0.2-0.3% of the mixer's busy time) and the FMOD mixer image (mostly DMA set-up; largest DSP piece about 2% of a core).
 
 ## Threading on small CPUs, patch 86 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
-- 86 `corebudget` (A8/A9): `PS3_CORE_BUDGET=1` limits busy-waiting and SPU lanes on CPUs with 8 threads or fewer; `resv_lock` yields after a bounded spin on every CPU. `PS3_PM_SLOTCACHE` and `PS3_PM_NOWAKE_GUARD` are now on in Launcher.bat. No relift.
+- 86 `corebudget` (A8/A9): `PS3_CORE_BUDGET=4` (Launcher.bat, owner decision) applies the 4-CPU limits on busy-waiting and SPU lanes on every PC; `resv_lock` yields after a bounded spin on every CPU. `PS3_PM_SLOTCACHE` and `PS3_PM_NOWAKE_GUARD` are now on in Launcher.bat. No relift.
 - First build: `tools/test_core_budget.py`, `tools/test_pmwait.py`, `tools/test_launchers.py`, `tools/test_usleep_precise.py`.
-- First run on a 16-thread PC: `[HOSTINFO] corebudget ... plan_cpus=16 spin=4096 lanes=0(no cap) timer_sleep=0`, and no change in feel.
-- 4-core test on the same PC: `set "PS3_CORE_BUDGET=0"` against `1`, both started with `start /affinity F Launcher.bat`; compare `[FRAMETIME]` and `maxcont_ms` in `[SPURSLANES]`. If the lane cap costs frames, set `PS3_SPURS_PM_MAXCONT=5`.
+- First run: `[HOSTINFO] corebudget ... plan_cpus=4 spin=256 lanes=3 timer_sleep=1 usleep0_streak=256`. If the 1% lows get worse, compare with `PS3_CORE_BUDGET=0`.
+- 4-core test on the same PC: `set "PS3_CORE_BUDGET=0"` against `4`, both started with `start /affinity F Launcher.bat`; compare `[FRAMETIME]` and `maxcont_ms` in `[SPURSLANES]`. If the lane cap costs frames, set `PS3_SPURS_PM_MAXCONT=5`.
 - `SPU_CH_BLOCK` left off: the logs show no read it would park.

@@ -97,7 +97,7 @@ so it is part of the base for the runtime patches below.
 | 83 (applied after 82, shared engine and Vulkan) | `ps3recomp-lbp-texwindow.patch` | both | A linear 32-bit texture that is smaller than the render target at its address and has the same pitch samples a GPU copy of its own size (new optional backend call `color_window`) instead of the whole target. Tutorial video on the in-level TV filled only a quarter of the screen. No knob, not lift-hashed, no relift |
 | 84 (applied after 83, all backends) | `ps3recomp-lbp-ppurip.patch` | both | `PS3_PPU_RIP=1`: `[PPURIP]` rows name the guest functions the main PPU thread really runs, from its sampled instruction pointer (2 = other PPU threads too; default OFF, 1 in Launcher.bat; Windows x64, needs `PS3_HOSTPROF=1`). Not lift-hashed, no relift |
 | 85 (applied after 84, all backends) | `ps3recomp-lbp-pmnative2.patch` | both | Two more native SPU job kernels under `PS3_PM_NATIVE=1` with the same `PS3_PM_NATIVE_VERIFY` self-check: noise loop `0x6988` (module 15ab, image 208; AVX2+FMA3) and relaxation loop `0x9780` (module a091, image 229; FMA3). IN `PATCH_HASH` (**relift**). No new knob |
-| 86 (applied last after 85, all backends) | `ps3recomp-lbp-corebudget.patch` | both | `PS3_CORE_BUDGET=1` (default OFF, 1 in Launcher.bat): lock spin, SPU job lanes, 200..999 us sleeps and the `usleep(0)` nap follow the number of usable CPUs; nothing changes with 9 or more. No knob: `resv_lock` yields after a bounded spin. Launcher.bat also turns on `PS3_PM_SLOTCACHE` and `PS3_PM_NOWAKE_GUARD` (patch 30). Not lift-hashed, no relift |
+| 86 (applied last after 85, all backends) | `ps3recomp-lbp-corebudget.patch` | both | `PS3_CORE_BUDGET=4` (default OFF, 4 in Launcher.bat = the 4-CPU limits on every PC, owner decision; 1 = real CPU count): lock spin, SPU job lanes, 200..999 us sleeps and the `usleep(0)` nap follow that CPU count. No knob: `resv_lock` yields after a bounded spin. Launcher.bat also turns on `PS3_PM_SLOTCACHE` and `PS3_PM_NOWAKE_GUARD` (patch 30). Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3621,7 +3621,7 @@ documents the single launcher and all knobs. Rollback: restore the three old
 ## ps3recomp-lbp-corebudget (patch 86; core-aware waiting and SPU lanes, items A8/A9)
 
 - **Files:** `docker/patches/ps3recomp-lbp-corebudget.patch` (new `runtime/platform/ps3_core_budget.h`, new `tools/test_core_budget.py`; `runtime/ppu/ppu_loader.cpp`, `runtime/ppu/tests/boot_main.cpp`, `runtime/spu/spu_job_prof.c`, `runtime/spu/spu_channels.c`, `runtime/syscalls/sys_timer.c`, `libs/spurs/cellSpurs.c`), Launcher.bat, README. Not in `PATCH_HASH`, no relift.
-- **Knob `PS3_CORE_BUDGET`:** unset or 0 = off; 1 or `auto` = count the CPUs the process may use (affinity mask included, so `start /affinity F` counts as 4); 2..256 = plan for that many.
+- **Knob `PS3_CORE_BUDGET`:** unset or 0 = off; 1 or `auto` = count the CPUs the process may use (affinity mask included, so `start /affinity F` counts as 4); 2..256 = plan for that many. **Launcher.bat sets 4 (owner decision, 2026-12-23): the last row of the table applies on every PC, large ones included.**
 
 | usable CPUs | lock spin (pauses) | SPU job lanes | sleeps of 200..999 us | nap in a `usleep(0)` streak |
 |---|---|---|---|---|
