@@ -1,0 +1,541 @@
+diff --git a/tools/lift_jobmods.py b/tools/lift_jobmods.py
+index d2e6b07..538ad17 100644
+--- a/tools/lift_jobmods.py
++++ b/tools/lift_jobmods.py
+@@ -58,6 +58,14 @@ EXTRA_FUNCS = [a.strip() for a in
+                os.environ.get("LBP_JOBMOD_EXTRA_FUNCS", "").split(",") if a.strip()]
+ 
+ 
++# Merge basic blocks into whole functions (spu_lifter --inline-hops, see
++# tools/spu_merge.py); LBP_JOBMOD_INLINE_HOPS=0 keeps one function per block.
++INLINE_HOPS = os.environ.get("LBP_JOBMOD_INLINE_HOPS", "1") != "0"
++# Entries runtime/spu/spu_pm_native.c replaces with native kernels at the
++# trampoline. Applied to every module; harmless where the address is no block.
++KEEP_HOP = (0x4528, 0x4EA0, 0x6940, 0x88D8, 0xA9E0)
++
++
+ def manual_link_targets(raw, base=BASE):
+     """Return targets built into the link register by hand:
+         ila  $r0, off
+@@ -166,6 +174,8 @@ def main():
+         cmd = [sys.executable, LIFTER, "--auto-functions", tmp_elf, "--base", hex(BASE),
+                "--symbol-prefix", prefix, "-o", outsub,
+                "--source-name", "spu_recomp.c", "--header-name", "spu_recomp.h"]
++        if INLINE_HOPS:
++            cmd += ["--inline-hops", "--keep-hop", ",".join(map(hex, KEEP_HOP))]
+         if name in CODE_END:
+             cmd += ["--code-end", hex(CODE_END[name])]
+         # Only offer addresses that fall inside THIS module's image.
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index f159ec7..6861e5f 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -53,6 +53,7 @@ from dataclasses import dataclass, field
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ 
+ try:
++    import spu_merge
+     from spu_disasm import SPUInstruction, disassemble_spu, spu_decode, CHANNEL_NAMES
+ except ImportError:
+     print("Error: spu_disasm.py must be in the same directory.", file=sys.stderr)
+@@ -1125,6 +1126,9 @@ class SPULifter:
+ 
+     def emit_source(self,header_name: str) -> str:
+         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
++        merged = getattr(self, "merged", None)      # (declarations, source) of --inline-hops
++        if merged:
++            lines += [spu_merge.MACROS] + merged[0] + [""]
+         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
+         for f in self.functions:
+             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
+@@ -1133,6 +1137,9 @@ class SPULifter:
+             lines.append("}")
+             lines.append("")
+ 
++        if merged:
++            lines += merged[1]
++
+         # Stubs for cross-function branch/call targets the function-boundary
+         # detector did not promote to standalone functions. The lifter emits
+         # `spu_func_<tgt>(ctx)` calls eagerly, so the linker needs a symbol;
+@@ -1245,6 +1252,16 @@ def main() -> None:
+                         "changes speed, not which code can be reached.")
+     p.add_argument("--max-group-insns", type=int, default=4000,
+                    help="Cap on instructions per merged group (keeps clang fast).")
++    p.add_argument("--inline-hops", action="store_true",
++                   help="Merge contiguous blocks into one C function without "
++                        "duplicating them and keep loop registers in locals "
++                        "(tools/spu_merge.py). Pending interrupts still take the "
++                        "trampoline at every hop. Not with --merge-chunks, "
++                        "--trace or --plugin-base-rel.")
++    p.add_argument("--keep-hop", default="",
++                   help="Comma-separated block addresses --inline-hops must leave "
++                        "as separate functions reached through the trampoline "
++                        "(entries that native kernels replace there).")
+     p.add_argument("--force-indirect", default="",
+                    help="Comma-separated `bi $rN` addresses to emit as GENERIC "
+                         "indirect dispatch, overriding the link-register-return "
+@@ -1255,6 +1272,8 @@ def main() -> None:
+                         "dispatched blocks later -- classified as a return, which "
+                         "silently skipped every job-command handler).")
+     args = p.parse_args()
++    if args.inline_hops and (args.merge_chunks or args.trace or args.plugin_base_rel):
++        p.error("--inline-hops cannot be combined with --merge-chunks, --trace or --plugin-base-rel")
+ 
+     if args.auto_functions:
+         from find_spu_functions import detect_functions, parse_elf, pick_text
+@@ -1411,6 +1430,15 @@ def main() -> None:
+               f"(--merge-chunks, max {args.max_group_insns} insns)")
+     for s, e in bounds:
+         lifter.lift_function(insns, s, groups.get(s, e))
++    if args.inline_hops:
++        decls, src, st = spu_merge.merge(
++            lifter.functions, set(lifter.call_targets), lifter.prefix,
++            keep_hop=[int(x, 0) for x in args.keep_hop.split(",") if x.strip()],
++            max_insns=args.max_group_insns)
++        lifter.merged = (decls, src)
++        print(f"  --inline-hops: {st['blocks']} block(s) in {st['groups']} function(s), "
++              f"{st['loops']} loop(s) in locals, {st['toggles']} direct bie/bid, "
++              f"{st['separate']} loop-inner block(s) also kept separate")
+ 
+     os.makedirs(args.output, exist_ok=True)
+     hp = os.path.join(args.output, args.header_name)
+diff --git a/tools/spu_merge.py b/tools/spu_merge.py
+new file mode 100644
+index 0000000..c9d118b
+--- /dev/null
++++ b/tools/spu_merge.py
+@@ -0,0 +1,255 @@
++#!/usr/bin/env python3
++"""Merge the basic-block functions of one lifted SPU image (spu_lifter
++--inline-hops).
++
++find_spu_functions starts a function at every branch target, so each branch
++between blocks is a trampoline hop: publish pc + function pointer, return to
++SPU_DRAIN, check for interrupts and native kernels, call. This pass works on the
++finished text of the lifted functions and changes only that:
++
++  * Contiguous blocks from one call target to the next become one static
++    function; a hop between two of them becomes SPU_HOP_LOCAL: publish pc and
++    `goto`, or the original hop when an interrupt is pending -- the only thing
++    besides diagnostics and native kernels that SPU_DRAIN can do at a hop.
++  * Every block keeps its spu_func_XXXXXXXX symbol (a stub that enters the merged
++    function at that block), so indirect branches and saved pcs still resolve.
++  * Blocks in keep_hop (entries replaced by native kernels at the hop) stay
++    separate functions reached by real hops.
++  * `brsl rX,.+4; ai rX,rX,8; bid/bie rX` jumps to a constant address: it
++    becomes a direct hop instead of spu_indirect_branch.
++  * Loops made only of register helpers and local-store accesses keep the
++    registers they use in C locals and write them back on every exit. LS writes
++    may alias *ctx for the compiler, so it reloads ctx->gpr[] otherwise.
++
++Every hop and loop back edge carries a compiler fence (see MACROS): without it
++clang hoists the interrupt check and polled local-store loads out of the loop.
++"""
++import re
++
++MACROS = """
++/* --inline-hops: a hop between blocks of one merged function (tools/spu_merge.py) */
++/* The real hop is an opaque call. Other threads raise events and write local
++ * store, so a merged loop must reload both each time round: compiler-only fence. */
++#define SPU_HOP_PENDING(ctx) \\
++    (__atomic_signal_fence(__ATOMIC_SEQ_CST), \\
++     __builtin_expect((ctx)->int_enable && \\
++        (__atomic_load_n(&(ctx)->event_status, __ATOMIC_RELAXED) & (ctx)->event_mask), 0))
++#define SPU_HOP_LOCAL(ctx, lspc, fn, label) do { \\
++        (ctx)->pc = (lspc); \\
++        if (SPU_HOP_PENDING(ctx)) { g_spu_trampoline_fn = (fn); return; } \\
++        goto label; \\
++    } while (0)
++"""
++
++_HOP = re.compile(r"\{ ctx->pc = 0x([0-9A-F]+); g_spu_trampoline_fn = (\w*spu_func_([0-9A-F]{8})); return; \}")
++_LINK = re.compile(r"^\s*ctx->gpr\[(\d+)\] = spu_link\(0x([0-9A-F]+)\); goto loc_([0-9A-F]{8});$")
++_ADD = re.compile(r"^\s*ctx->gpr\[(\d+)\] = spu_ai\(ctx->gpr\[(\d+)\], (-?\d+)\);$")
++_TOGGLE = re.compile(r"^(\s*)ctx->int_enable = ([01]); ctx->pc = ctx->gpr\[(\d+)\]\._u32\[0\]; "
++                     r"g_spu_trampoline_fn = spu_indirect_branch; return;$")
++_GPR = re.compile(r"ctx->gpr\[(\d+)\]")
++_COMMENT = re.compile(r"^\s*(/\*.*?\*/\s*;?)?\s*$")
++_LABEL = re.compile(r"^(\w+):$")
++_SET = re.compile(r"^ctx->gpr\[(\d+)\] = (\w+)\((.*)\);$")
++_GOTO = re.compile(r"goto (\w+);")
++_LOCAL = re.compile(r"^(?:if \((.*?)\) )?SPU_HOP_LOCAL\(ctx, (0x[0-9A-F]+), (\w+), (\w+)\);$")
++_IFGOTO = re.compile(r"^(?:if \((.*?)\) )?goto (\w+);$")
++_LINKGOTO = re.compile(r"^(ctx->gpr\[\d+\] = spu_link\(0x[0-9A-F]+\);) goto (\w+);$")
++_EXIT = re.compile(r"^(?:if \((.*?)\) )?(\{ ctx->pc = 0x[0-9A-F]+; g_spu_trampoline_fn = \w+; return; \}"
++                   r"|\{ SPU_RET(?:_REG)?\(ctx(?:, \d+)?\); \}|SPU_RET(?:_REG)?\(ctx(?:, \d+)?\);)$")
++
++
++def direct_toggles(body, starts, prefix):
++    """bid/bie through a register that holds a constant block address."""
++    out, n = list(body), 0
++    for i, line in enumerate(out):
++        m = _LINK.match(line)
++        if not m or i + 1 >= len(out) or out[i + 1] != f"loc_{m[3]}:" or int(m[2], 16) != int(m[3], 16):
++            continue
++        reg, val = m[1], int(m[2], 16)
++        for k in range(i + 2, len(out)):
++            t = _TOGGLE.match(out[k])
++            if t:
++                tgt = val & 0x3FFFF
++                if t[3] == reg and tgt in starts and tgt != int(m[2], 16):
++                    out[k] = (f"{t[1]}ctx->int_enable = {t[2]}; {{ ctx->pc = 0x{tgt:X}; "
++                              f"g_spu_trampoline_fn = {prefix}spu_func_{tgt:08X}; return; }}")
++                    n += 1
++                break
++            a = _ADD.match(out[k])
++            if a and a[1] == reg and a[2] == reg:
++                val += int(a[3])
++            elif not (_COMMENT.match(out[k]) or (_SET.match(out[k].strip()) and
++                      _SET.match(out[k].strip())[1] != reg and "spu_link" not in out[k])):
++                break
++    return out, n
++
++
++def _pure(stmt):
++    """A statement that touches ctx only through gpr[] and local store."""
++    t = _GPR.sub("R", stmt)
++    t = t.replace("spu_ls_read128(ctx, ", "L(").replace("spu_ls_write128(ctx, ", "L(")
++    if t == "spu_arch_fence();":
++        return True
++    if re.search(r"\bctx\b|goto|return|SPU_|[{}?]", t):
++        return False
++    return bool(re.match(r"^R = \w+\(.*\);$", t) or re.match(r"^L\(.*\);$", t))
++
++
++def _jump_targets(line):
++    m = _LOCAL.match(line.strip())
++    return [m[4]] if m else _GOTO.findall(line)
++
++
++# A loop with inner blocks keeps its registers in locals only up to this many:
++# beyond that clang spills them and copies spill slots at every block edge
++# (measured on the 46 LBP job modules: 32 best of 0/32/48/unlimited).
++MAX_BRANCHY_LOOP_REGS = 32
++
++
++def promote_loops(lines):
++    """Rewrite qualifying loops. Returns (lines, labels that lost their entry from
++    outside, count): the blocks inside a loop must be entered through its head."""
++    label_at = {m[1]: i for i, l in enumerate(lines) for m in [_LABEL.match(l)] if m}
++    jumps = [(i, t) for i, l in enumerate(lines) for t in _jump_targets(l)]
++    last_back = {}
++    for i, t in jumps:
++        if t in label_at and label_at[t] <= i:
++            last_back[t] = max(i, last_back.get(t, -1))
++    ok = [bool(_COMMENT.match(l) or _LABEL.match(l) or _pure(l.strip()) or _LOCAL.match(l.strip())
++               or _IFGOTO.match(l.strip()) or _LINKGOTO.match(l.strip()) or _EXIT.match(l.strip()))
++          for l in lines]
++    taken, regions = [False] * len(lines), []
++    for head, end in sorted(last_back.items(), key=lambda kv: (label_at[kv[0]] - kv[1], label_at[kv[0]])):
++        a = label_at[head]
++        if any(taken[a:end + 1]) or not all(ok[a:end + 1]):
++            continue
++        inner = {m[1] for l in lines[a:end + 1] for m in [_LABEL.match(l)] if m} - {head}
++        if any(t in inner and not a <= i <= end for i, t in jumps):
++            continue
++        nregs = len(set(_GPR.findall("\n".join(lines[a:end + 1]))))
++        if inner and nregs > MAX_BRANCHY_LOOP_REGS:
++            continue
++        for i in range(a, end + 1):
++            taken[i] = True
++        regions.append((a, end, head, inner))
++    lost = set()
++    for a, end, head, inner in sorted(regions, reverse=True):
++        block = next((m[1] for l in reversed(lines[:a + 1]) for m in [_LABEL.match(l)]
++                      if m and m[1].startswith("blk_")), None)
++        lines[a:end + 1] = _rewrite(lines[a:end + 1], head, inner, block)
++        lost |= inner
++    return lines, lost, len(regions)
++
++
++def _rewrite(region, head, inner, block):
++    # block: label of the block being executed; hops inside the region do not
++    # publish pc, so exits that stay in the merged function publish it.
++    text = "\n".join(region)
++    used = sorted(set(map(int, _GPR.findall(text))))
++    written = sorted({int(m[1]) for l in region for m in [re.match(r"^\s*ctx->gpr\[(\d+)\] =", l)] if m})
++    loc = lambda s: _GPR.sub(r"r\1", s)
++    exits, keys = [], {}
++
++    def leave(action):
++        if action not in keys:
++            keys[action] = len(exits)
++            exits.append(action)
++        return f"{{ _x = {keys[action]}; goto {head}_out; }}"
++
++    out = []
++    for l in region[1:]:
++        s = l.strip()
++        lab, hop, br, lnk, ex = _LABEL.match(l), _LOCAL.match(s), _IFGOTO.match(s), _LINKGOTO.match(s), _EXIT.match(s)
++        if lab:
++            block = lab[1] if lab[1].startswith("blk_") else block
++            out.append(l)
++            continue
++        here = f"ctx->pc = 0x{int(block[4:], 16):X}; " if block else ""
++        cond = next((m[1] for m in (hop, br, ex) if m and m[1]), None)
++        pre = f"if ({loc(cond)}) " if cond else ""
++        tgt = lambda t: f"goto {head}_in;" if t == head else f"goto {t};"
++        if hop:
++            inside = hop[4] == head or hop[4] in inner
++            away = leave(f"ctx->pc = {hop[2]}; g_spu_trampoline_fn = {hop[3]}; return;")
++            if inside:
++                out.append(f"        {pre}{{ if (SPU_HOP_PENDING(ctx)) {away} {tgt(hop[4])} }}")
++            else:
++                out.append(f"        {pre}" + leave(f"SPU_HOP_LOCAL(ctx, {hop[2]}, {hop[3]}, {hop[4]});"))
++        elif br:
++            inside = br[2] == head or br[2] in inner
++            out.append(f"        {pre}" + (tgt(br[2]) if inside else leave(f"{here}goto {br[2]};")))
++        elif lnk:
++            inside = lnk[2] == head or lnk[2] in inner
++            out.append(f"        {loc(lnk[1])} " + (tgt(lnk[2]) if inside else leave(f"{here}goto {lnk[2]};")))
++        elif ex:
++            out.append(f"        {pre}" + leave(ex[2]))
++        else:
++            out.append(loc(l))
++    here = f"ctx->pc = 0x{int(block[4:], 16):X}; " if block else ""
++    fall = leave(f"{here}goto {head}_end;")
++    res = [f"{head}:", "        {", "        int _x;",
++           "        u128 " + ", ".join(f"r{r} = ctx->gpr[{r}]" for r in used) + ";" if used else "        ;",
++           f"{head}_in:;", "        __atomic_signal_fence(__ATOMIC_SEQ_CST);"] + out + [f"        {fall}", f"{head}_out:",
++           "        " + " ".join(f"ctx->gpr[{r}] = r{r};" for r in written),
++           "        switch (_x) {"]
++    res += [f"        {'default' if i == len(exits) - 1 else 'case %d' % i}: {a}" for i, a in enumerate(exits)]
++    res += ["        }", "        }", f"{head}_end:;"]
++    return res
++
++
++def merge(functions, call_targets, prefix, keep_hop=(), max_insns=4000):
++    """functions: objects with name/start_addr/end_addr/body_lines, in place.
++    Returns (forward declarations, group source text, stats)."""
++    keep = set(keep_hop)
++    order = sorted(functions, key=lambda f: f.start_addr)
++    starts = {f.start_addr for f in order}
++    stats = {"groups": 0, "blocks": 0, "loops": 0, "toggles": 0, "separate": 0}
++    for f in order:
++        f.body_lines, n = direct_toggles(f.body_lines, starts, prefix)
++        stats["toggles"] += n
++    groups, i = [], 0
++    while i < len(order):
++        g = [order[i]]
++        i += 1
++        if g[0].start_addr in keep:
++            continue
++        while (i < len(order) and order[i].start_addr == g[-1].end_addr
++               and order[i].start_addr not in call_targets and order[i].start_addr not in keep
++               and (order[i].end_addr - g[0].start_addr) // 4 <= max_insns):
++            g.append(order[i])
++            i += 1
++        groups.append(g)
++    decls, src = [], []
++    for g in groups:
++        members = {f.start_addr: f for f in g}
++
++        def local(m):
++            t = int(m[3], 16)
++            return (f"SPU_HOP_LOCAL(ctx, 0x{m[1]}, {m[2]}, blk_{t:08X});"
++                    if t in members and int(m[1], 16) == t else m[0])
++
++        lines = []
++        for f in g:
++            lines.append(f"blk_{f.start_addr:08X}:")
++            lines += [_HOP.sub(local, b) for b in f.body_lines]
++        lines, lost, loops = promote_loops(lines)
++        if len(g) == 1 and not loops:
++            continue
++        lost_addr = {int(x[4:], 16) for x in lost if x.startswith("blk_")}
++        name = f"{prefix}spu_grp_{g[0].start_addr:08X}"
++        entries = [f.start_addr for f in g if f.start_addr not in lost_addr]
++        body = [f"static __attribute__((noinline)) void {name}(spu_context* ctx, uint32_t _entry) {{"]
++        if len(entries) > 1:
++            body.append("    switch (_entry) {")
++            body += [f"    case 0x{a:X}: goto blk_{a:08X};" for a in entries[1:]]
++            body += ["    default: break;", "    }"]
++        body += [b if _LABEL.match(b) else f"    {b}" for b in lines] + ["}", ""]
++        src += body
++        decls.append(f"static void {name}(spu_context* ctx, uint32_t _entry);")
++        for a in entries:
++            members[a].body_lines = [f"    {name}(ctx, 0x{a:X});"]
++        stats["groups"] += 1
++        stats["blocks"] += len(g)
++        stats["loops"] += loops
++        stats["separate"] += len(lost_addr)
++    return decls, src, stats
+diff --git a/tools/test_spu_merge.py b/tools/test_spu_merge.py
+new file mode 100644
+index 0000000..5c78d90
+--- /dev/null
++++ b/tools/test_spu_merge.py
+@@ -0,0 +1,172 @@
++#!/usr/bin/env python3
++"""tools/spu_merge.py (spu_lifter --inline-hops) on synthetic code; no game data.
++
++  * merged and unmerged lifts of random programs end in the same state, with and
++    without interrupts pending at the hops;
++  * a merged loop still sees an interrupt raised by another thread and a
++    local-store word written by another thread (the compiler must not hoist
++    either load out of the loop);
++  * every native kernel/helper address of runtime/spu/spu_pm_native.c is kept
++    behind a real hop by tools/lift_jobmods.py.
++"""
++import os, random, re, shutil, struct, subprocess, sys, tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, os.path.join(ROOT, "tools"))
++import lift_jobmods
++
++CC = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
++BASE = 0x3000
++
++
++def ri16(op, rt, imm):  return (op << 23) | ((imm & 0xFFFF) << 7) | rt
++def ri10(op, rt, ra, imm):  return (op << 24) | ((imm & 0x3FF) << 14) | (ra << 7) | rt
++def rr(op, rt, ra, rb):  return (op << 21) | (rb << 14) | (ra << 7) | rt
++def il(rt, v):  return ri16(0x081, rt, v)
++def ai(rt, ra, v):  return ri10(0x1C, rt, ra, v)
++def a(rt, ra, rb):  return rr(0x0C0, rt, ra, rb)
++def xor(rt, ra, rb):  return rr(0x241, rt, ra, rb)
++def lqd(rt, ra, q):  return ri10(0x34, rt, ra, q)
++def stqd(rt, ra, q):  return ri10(0x24, rt, ra, q)
++def br(off):  return ri16(0x064, 0, off)
++def brz(rt, off):  return ri16(0x040, rt, off)
++def brnz(rt, off):  return ri16(0x042, rt, off)
++STOP = 0x00000000
++
++
++def program(rng):
++    """Blocks of register/local-store work joined by random forward branches and
++    counted backward branches; always terminates."""
++    code, r = [il(2, 0x1000), il(3, 7), il(4, -3), il(5, 11)], lambda: rng.randint(3, 9)
++    for ctr in range(20, 20 + rng.randint(2, 5)):
++        code.append(il(ctr, rng.randint(1, 6)))
++        head = len(code)
++        for _ in range(rng.randint(1, 4)):
++            for _ in range(rng.randint(1, 5)):
++                code.append(rng.choice([
++                    lambda: a(r(), r(), r()), lambda: xor(r(), r(), r()), lambda: ai(r(), r(), rng.randint(-99, 99)),
++                    lambda: lqd(r(), 2, rng.randint(0, 7)), lambda: stqd(r(), 2, rng.randint(0, 7))])())
++            code += [rng.choice([brz, brnz])(r(), 2), ai(r(), r(), 1)]
++        code.append(ai(ctr, ctr, -1))
++        code.append(brnz(ctr, head - len(code)))
++    return code + [STOP]
++
++
++HARNESS = r'''
++#include <pthread.h>
++#include <setjmp.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include "spu_recomp.h"
++#include "spu_helpers.h"
++SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
++unsigned long long g_spu_fmod_ls_range;
++void spu_fmod_note_ls_write(const spu_context* c, uint32_t a, uint32_t n) {}
++static jmp_buf done; static int hops, interrupts;
++void spu_indirect_branch(spu_context* c) { longjmp(done, 2); }
++void spu_register_function(uint32_t a, void (*f)(spu_context*)) {}
++void spu_stop(spu_context* c) { longjmp(done, 1); }
++static void run(spu_context* c, void (*f)(spu_context*)) {
++    if (setjmp(done)) return;
++    g_spu_trampoline_fn = f;
++    while (g_spu_trampoline_fn) {
++        f = g_spu_trampoline_fn; g_spu_trampoline_fn = 0; hops++;
++        if (c->int_enable && (c->event_status & c->event_mask)) {
++            interrupts++;
++            /* the handler: visible in the state, leaves the event pending */
++            c->gpr[60]._u32[0] = c->gpr[60]._u32[0] * 31u + (uint32_t)c->pc;
++            if (ONESHOT) return;
++        }
++        f(c);
++    }
++}
++static spu_context* c;
++static void* poke(void* a) {
++    usleep(50000);
++    if (ONESHOT == 2) __atomic_store_n((uint32_t*)&c->ls[0x1000], 0xFFFFFFFFu, __ATOMIC_SEQ_CST);
++    else __atomic_fetch_or(&c->event_status, 1u, __ATOMIC_SEQ_CST);
++    return 0;
++}
++int main(int argc, char** argv) {
++    c = calloc(1, sizeof *c); spu_context_init(c, 0);
++    c->int_enable = argc > 1; c->event_mask = argc > 1; c->event_status = argc > 1 && !ONESHOT;
++    if (ONESHOT) { pthread_t t; alarm(10); pthread_create(&t, 0, poke, 0); }
++    run(c, ENTRY);
++    unsigned long long h = 14695981039346656037ull; int i;
++    for (i = 0; i < 128 * 16; i++) h = (h ^ ((unsigned char*)c->gpr)[i]) * 1099511628211ull;
++    for (i = 0; i < SPU_LS_SIZE; i++) h = (h ^ c->ls[i]) * 1099511628211ull;
++    printf("%llx %d %d\n", h, interrupts, hops);
++    return 0;
++}
++'''
++
++
++def build(tmp, name, code, merged, oneshot=0):
++    d = os.path.join(tmp, f"{name}_{int(merged)}")
++    os.makedirs(d)
++    with open(os.path.join(d, "in.elf"), "wb") as f:
++        f.write(lift_jobmods.wrap(b"".join(struct.pack(">I", w) for w in code), base=BASE, entry=BASE))
++    cmd = [sys.executable, os.path.join(ROOT, "tools", "spu_lifter.py"),
++           "--auto-functions", os.path.join(d, "in.elf"), "--base", hex(BASE), "--output", d,
++           "--source-name", "spu_recomp.c", "--header-name", "spu_recomp.h"]
++    subprocess.run(cmd + (["--inline-hops"] if merged else []), check=True, stdout=subprocess.DEVNULL)
++    src = os.path.join(d, "spu_recomp.c")
++    with open(src) as f:
++        text = f.read()
++    text = text.replace('"../../runtime/spu/', '"')
++    with open(src, "w") as f:
++        f.write(text)
++    entry = re.search(r"void (\w*spu_func_0*%X)\(" % BASE, text)[1]
++    with open(os.path.join(d, "main.c"), "w") as f:
++        f.write(HARNESS)
++    exe = os.path.join(d, "t")
++    inc = [f"-I{d}", f"-I{ROOT}/runtime/spu", f"-I{ROOT}/include"]
++    sources = [os.path.join(d, "main.c"), src]
++    subprocess.run([CC, "-O2", "-std=gnu17", "-w", "-msse4.1", "-fno-strict-aliasing", "-fwrapv",
++                    "-ffp-contract=off", "-DSPU_LS_NO_PROBES", f"-DENTRY={entry}", f"-DONESHOT={oneshot}", *inc,
++                    *sources, "-o", exe, "-lpthread", "-lm"], check=True)
++    return exe, text
++
++
++def out(exe, *args):
++    p = subprocess.run([exe, *args], stdout=subprocess.PIPE, text=True)
++    assert p.returncode == 0, f"{exe} {args}: exit {p.returncode} (a merged loop never left?)"
++    return p.stdout.split()
++
++
++def main():
++    rng = random.Random(64)
++    with tempfile.TemporaryDirectory() as tmp:
++        saved = loops = 0
++        for i in range(12):
++            code = program(rng)
++            old, _ = build(tmp, f"p{i}", code, False)
++            new, text = build(tmp, f"p{i}", code, True)
++            loops += text.count("_in:;")
++            o, n = out(old), out(new)
++            assert o[0] == n[0], (i, o, n)
++            saved += int(o[2]) - int(n[2])
++            o, n = out(old, "irq"), out(new, "irq")
++            assert o[:2] == n[:2], (i, "interrupts", o, n)
++            assert int(o[1]) > 0
++        assert saved > 0 and loops > 0, (saved, loops)
++        # Endless two-block loop, left only by an interrupt another thread raises;
++        # then one polling a local-store word another thread writes. (A one-block
++        # loop is a plain goto in the unmerged lift too, so it proves nothing.)
++        spin = [il(3, 1), ai(3, 3, 0), brz(3, 2), ai(5, 5, 0), ai(6, 6, 0), br(-4), STOP]
++        poll = [il(2, 0x1000), lqd(4, 2, 0), brz(5, 2), ai(5, 5, 0), ai(6, 6, 0), brz(4, -4), STOP]
++        for name, code, oneshot, args in (("spin", spin, 1, ["irq"]), ("poll", poll, 2, [])):
++            for merged in (False, True):
++                exe, text = build(tmp, name, code, merged, oneshot)
++                assert ("_in:;" in text) == merged
++                assert out(exe, *args)[1] == ("1" if oneshot == 1 else "0")
++    with open(os.path.join(ROOT, "runtime", "spu", "spu_pm_native.c")) as f:
++        native = {int(x, 16) for x in re.findall(r"#define SPU_PM_\w+_CODE_ADDR\s+(0x[0-9A-Fa-f]+)u", f.read())}
++    assert native and native <= set(lift_jobmods.KEEP_HOP), native - set(lift_jobmods.KEEP_HOP)
++    print(f"spu_merge: PASS ({loops} promoted loops, {saved} hops removed)")
++
++
++if __name__ == "__main__":
++    main()
