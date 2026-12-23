@@ -73,10 +73,10 @@ rem PS3_FMOD_GATE_COPY (patch 70): cheaper check of the sound effect plugins the
 rem audio mixer keeps loading: compares with a verified copy instead of hashing
 rem every byte again. Same decisions. Set PS3_FMOD_GATE_COPY=0 to opt out.
 if not defined PS3_FMOD_GATE_COPY set "PS3_FMOD_GATE_COPY=1"
-rem PS3RECOMP_RSX_SAMPLE_MASK (patch 77): glass and other see-through layers no
-rem longer hide what is behind them (the Pod showed only the controller). Set
-rem PS3RECOMP_RSX_SAMPLE_MASK=0 before launching to opt out.
-if not defined PS3RECOMP_RSX_SAMPLE_MASK set "PS3RECOMP_RSX_SAMPLE_MASK=1"
+rem PS3RECOMP_RSX_SAMPLE_MASK (patch 77): draws see-through layers through the
+rem game's sample mask. OFF for now: suspected of hiding objects and overlays in
+rem the level. Set PS3RECOMP_RSX_SAMPLE_MASK=1 before launching to turn it on.
+if not defined PS3RECOMP_RSX_SAMPLE_MASK set "PS3RECOMP_RSX_SAMPLE_MASK=0"
 rem PS3_FPS_CAP (patch 78): hold the game at 30 fps; its physics advance once a
 rem frame, so more fps means a faster game. PS3_VBLANK_HZ=60 makes it exactly 30.
 rem Set PS3_FPS_CAP=0 before launching to opt out.

@@ -127,4 +127,4 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 ## Missing objects and empty Pod, patch 80 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
 - 80 `pipecap`: the Vulkan pipeline table was full (512) after the first level and new materials were dropped. Now 8192. No relift.
 - First run: play past the first level into the Pod; `pl=` may now add up to more than 512, and no `TABLE FULL` line should appear.
-- If objects are missing in the first two minutes too, that is a different cause: A/B `PS3RECOMP_RSX_SAMPLE_MASK=0`.
+- EXPERIMENTAL now sets `PS3RECOMP_RSX_SAMPLE_MASK=0` (patch 77 off, owner request). If the next build looks right, A/B `=1` to learn whether 77 hid objects; if objects are still missing, 77 is not the cause.

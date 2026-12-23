@@ -88,7 +88,7 @@ so it is part of the base for the runtime patches below.
 | 73 (applied after 72, all backends) | `ps3recomp-lbp-hlefast.patch` | both | Firmware import dispatch (`ps3_hle_call`): NID -> table place cache instead of two linear scans per call; 64-entry per-thread call-site cache in `ppu_prof_resolve_host()`. No knob. Not lift-hashed |
 | 74 (applied after 73, all backends) | `ps3recomp-lbp-ppugate.patch` | both | Lifted PPU code: the gate in front of every inline guest load and store is one range compare (with `PPU_VM_FULL_SPACE`, set by `littlebigrecomp-win-ppufast`) instead of four globals; stores check one lock line instead of two; scalar `fmadd` family uses FMA3 by CPUID instead of the C library's `fma()`. IN `PATCH_HASH` (**relift**). No knob |
 | 76 (applied after 74, all backends; 75 is the LittleBigRecomp half of 74) | `ps3recomp-lbp-spufma.patch` | both | SPU `fma/fms/fnms` (AVX2/FMA3 body): one fused double operation, error term only for lanes on a 24-bit boundary. MFC parameter `wrch` inline in merged modules. IN `PATCH_HASH` (**relift**). No knob |
-| 77 (applied after 76, all backends) | `ps3recomp-lbp-aamask.patch` | both | RSX sample mask (`NV4097_SET_ANTI_ALIASING_CONTROL`, 0x1D7C) on antialiased targets, `PS3RECOMP_RSX_SAMPLE_MASK=1` (default OFF, ON in EXPERIMENTAL). Suspected cause of the empty Pod. Not lift-hashed, no relift |
+| 77 (applied after 76, all backends) | `ps3recomp-lbp-aamask.patch` | both | RSX sample mask (`NV4097_SET_ANTI_ALIASING_CONTROL`, 0x1D7C) on antialiased targets, `PS3RECOMP_RSX_SAMPLE_MASK=1` (default OFF; set to 0 in EXPERIMENTAL since 2026-12-23, suspected of hiding objects). Once suspected as the fix for the empty Pod, see patch 80. Not lift-hashed, no relift |
 | 78 (applied after 77, all backends) | `ps3recomp-lbp-fpscap.patch` | both | `PS3_FPS_CAP=<n>` frame cap at the guest's flip wait (default OFF; 30 in EXPERIMENTAL, with `PS3_VBLANK_HZ=60`). LBP ran at about 42 fps and its physics with it. Not lift-hashed, no relift |
 | 79 (applied after 78, all backends) | `ps3recomp-lbp-presentonce.patch` | both | `PS3_PRESENT_ONCE=1` presents each guest flip once instead of up to twice (default OFF, ON in EXPERIMENTAL). Not lift-hashed, no relift |
 | 80 (applied after 79, Vulkan; one log line in the shared engine) | `ps3recomp-lbp-pipecap.patch` | both | Vulkan pipeline table 512 -> 8192, sampler table 64 -> 512, full tables logged. A full pipeline table silently dropped every new material: missing objects, empty Pod. No knob, not lift-hashed, no relift |
@@ -3524,7 +3524,7 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Diagnostics:** `[rsx engine] sample mask 0x5555 on a 2560x720 target ... applied` (or `IGNORED` with the knob off), first four times.
 - **Verified:** disassembly of the game functions; `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, the Pod itself.
 - **If the Pod is still empty:** no `sample mask` line means the Pod does not use it and the cause is elsewhere. Then capture a frame there with `RSX_ENGINE_PASS_DUMP=<dir>`, `RSX_ENGINE_PASS_DUMP_AFTER=<seconds>` and `RSX_ENGINE_PASS_DUMP_DRAWS=1`. Vulkan vertex textures and user clip planes (0x1478) are also not implemented.
-- **Rollback:** `PS3RECOMP_RSX_SAMPLE_MASK=0`.
+- **Rollback:** `PS3RECOMP_RSX_SAMPLE_MASK=0`, which EXPERIMENTAL sets since 2026-12-23.
 - **Review state:** self-reviewed only; no independent review.
 
 ## ps3recomp-lbp-fpscap (patch 78; 30 fps cap)
