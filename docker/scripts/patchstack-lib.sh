@@ -168,7 +168,8 @@ patchstack_verify_sentinels() {
            runtime/platform/ps3_core_budget.h \
            tools/test_core_budget.py \
            runtime/spu/spu_fastjmp.h \
-           tools/test_spu_fastjmp.py; do
+           tools/test_spu_fastjmp.py \
+           tools/test_spu_block_regs.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -574,7 +575,10 @@ patchstack_verify_sentinels() {
              "spu_fastjmp_arm:runtime/spu/spu_fastjmp.h" \
              "spu_fastjmp_arm:runtime/spu/spu_drain.c" \
              "spu_fastjmp_arm:runtime/spu/spu_channels.c" \
-             "ps3recomp-lbp-ecowait:runtime/platform/ps3_core_budget.h"; do
+             "ps3recomp-lbp-ecowait:runtime/platform/ps3_core_budget.h" \
+             "check_blocks:tools/spu_merge.py" \
+             "PS3RECOMP_X86_AVX2:CMakeLists.txt" \
+             "SPU__X86_FP_DIRECT:runtime/spu/spu_helpers.h"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

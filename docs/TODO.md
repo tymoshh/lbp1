@@ -168,3 +168,9 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - First build: `tools/test_core_budget.py`.
 - First run: `[HOSTINFO] corebudget` must show `lanes=4`, `timer_sleep=1`, `usleep0_streak=64`. Main-thread `poll=` in `[THREADS]` should fall from about 640,000/s. Compare `[PMWAIT] cpu_ms/s` (3031 in heavy scenes with v35) and check that `fr p50` stays near 33 ms.
 - v35 log: patch 85 kernels 0x06988 and 0x09780 verified OK, 0 mismatches.
+
+## SPU registers in locals (patch 89) and AVX2 build (patch 90) (2026-12-23; NOT built, NOT run: owner asked for no builds)
+- 89 `spuregs`: relift. 90 `avx2`: no relift. Turn off at build time with `LBP_SPU_BLOCK_REGS=0` / `LBP_AVX2=0`.
+- First build: `tools/test_spu_block_regs.py`, `tools/test_spu_merge.py`, `tools/test_spu_fp_diff.py`. The configure log must say `C code built for AVX2 + FMA3`.
+- First run: compare CPU per policy-module run, `[PMWAIT] cpu_avg_ms`; 0.155 ms in the last third of `errors-23172741-17482` (patches 87 and 88), 0.204 in `errors-22301572-19467` (v35). The scenes differ, so per run is the fairer number.
+- Kernels: 0 MISMATCH expected in `[pmnative]` and `[FMODLIFT]`.

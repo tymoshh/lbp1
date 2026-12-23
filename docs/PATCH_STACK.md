@@ -99,7 +99,9 @@ so it is part of the base for the runtime patches below.
 | 85 (applied after 84, all backends) | `ps3recomp-lbp-pmnative2.patch` | both | Two more native SPU job kernels under `PS3_PM_NATIVE=1` with the same `PS3_PM_NATIVE_VERIFY` self-check: noise loop `0x6988` (module 15ab, image 208; AVX2+FMA3) and relaxation loop `0x9780` (module a091, image 229; FMA3). IN `PATCH_HASH` (**relift**). No new knob |
 | 86 (applied after 85, all backends) | `ps3recomp-lbp-corebudget.patch` | both | `PS3_CORE_BUDGET=4` (default OFF, 4 in Launcher.bat = the 4-CPU limits on every PC, owner decision; 1 = real CPU count): lock spin, SPU job lanes, 200..999 us sleeps and the `usleep(0)` nap follow that CPU count. No knob: `resv_lock` yields after a bounded spin. Launcher.bat also turns on `PS3_PM_SLOTCACHE` and `PS3_PM_NOWAKE_GUARD` (patch 30). Not lift-hashed, no relift |
 | 87 (applied after 86, all backends) | `ps3recomp-lbp-spufastjmp.patch` | both | `PS3_SPU_FASTJMP=1` (default OFF, 1 in Launcher.bat): SPU run exits and interrupt returns reload registers directly instead of going through `RtlUnwind`. x64 Windows only. Not lift-hashed, no relift |
-| 88 (applied last after 87, all backends) | `ps3recomp-lbp-ecowait.patch` | both | No new knob; changes the 4-CPU limits of `PS3_CORE_BUDGET` (patch 86): 4 SPU job lanes instead of 3, `usleep(0)` nap after 64 polls instead of 256. Not lift-hashed, no relift |
+| 88 (applied after 87, all backends) | `ps3recomp-lbp-ecowait.patch` | both | No new knob; changes the 4-CPU limits of `PS3_CORE_BUDGET` (patch 86): 4 SPU job lanes instead of 3, `usleep(0)` nap after 64 polls instead of 256. Not lift-hashed, no relift |
+| 89 (applied after 88, all backends) | `ps3recomp-lbp-spuregs.patch` | both | No runtime knob; `LBP_SPU_BLOCK_REGS=0` at build time leaves it out. Merged SPU code (job modules, FMOD mixer and plugins) keeps registers in C locals between labels and calls and drops unused writes. **IN PATCH_HASH, relift** |
+| 90 (applied last after 89, all backends) | `ps3recomp-lbp-avx2.patch` | both | Build option `PS3RECOMP_X86_AVX2` (default OFF; dist-win.sh sets it from `LBP_AVX2`, default 1): C code for AVX2 + FMA3, SPU fm/fma/fms/fnms inlined. Older CPUs are not supported (owner decision) and there is no check. Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3665,4 +3667,26 @@ documents the single launcher and all knobs. Rollback: restore the three old
 - **Already covered by patch 86 once `PS3_CORE_BUDGET=4` is in force:** the flip wait at `0x379EB8` (300 us sleeps, busy-waiting in that log: v35 used `PS3_CORE_BUDGET=1` on 16 CPUs, `timer_sleep=0`), about 0.37 of a core.
 - **Verified:** the patch reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run; the savings are estimates.
 - **Rollback:** `PS3_SPURS_PM_MAXCONT=5` removes the lane cap; `PS3_CORE_BUDGET=0` turns off all of it.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-spuregs (patch 89; SPU registers in locals, unused writes dropped)
+
+- **Files:** `docker/patches/ps3recomp-lbp-spuregs.patch` (`tools/spu_merge.py`, new `tools/test_spu_block_regs.py`). In `PATCH_HASH`: relift.
+- **Problem:** lifted SPU code kept its registers in `ctx->gpr[]`. A local-store access may alias the context, so the compiler had to store and reload registers around each one. Only simple loops had them in locals (patch 64).
+- **Fix:** between two labels, calls or channel operations each register is read from `ctx` once and stays in a local. It is written back at its last write in that stretch, not at the end, so locals do not pile up. A register that every path overwrites before reading it is not written back (liveness over the whole merged function). Before a call, a channel operation, a return or a real hop every register is in `ctx`.
+- **Proof at every lift:** `check_blocks` compares each stretch with its input symbolically: same local-store accesses, conditions, calls and jumps in the same order, same values in `ctx` for every live register. A difference stops the lift.
+- **Numbers (counted in the generated code, not weighted by how often it runs):** 46 job modules: register reads from memory -70%, writes -13%. FMOD mixer: -78% and -19%.
+- **Not covered:** the policy module `pm_wws` is not lifted with `--inline-hops`.
+- **Verified:** all 46 job modules, the mixer and the 20 FMOD plugins lift and pass the proof. With the pass off the 46 job modules lift to the same text as before. `tools/test_spu_block_regs.py` passes (15,550 planted faults, all found). Three job modules and the mixer pass `clang -fsyntax-only`. **Not verified (owner asked for no builds or test runs):** a build, speed, any real run.
+- **Rollback:** build with `LBP_SPU_BLOCK_REGS=0` (relift).
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-avx2 (patch 90; AVX2 + FMA3 build)
+
+- **Files:** `docker/patches/ps3recomp-lbp-avx2.patch` (`CMakeLists.txt`, `runtime/spu/spu_helpers.h`, `tools/test_spu_fp_diff.py`), `docker/scripts/container/dist-win.sh`, `docker/scripts/dist-win.sh`. No relift.
+- **What:** `-mavx2 -mfma` on the runtime's C code and, through `PUBLIC`, on the lifted SPU code. C++ (the lifted PPU code) is unchanged.
+- **Direct float math:** SPU multiply and multiply-add were called through a function pointer picked at startup. In this build they are inlined. The function bodies are the ones an AVX2 CPU already used, so results do not change; `-ffp-contract=off` stays.
+- **CPU:** needs AVX2 and FMA3. No startup check (owner: older CPUs do not matter); such a CPU stops with an illegal instruction.
+- **Verified:** the patch reproduces the edited tree; three job modules pass `clang -fsyntax-only` with the flags. **Not verified (owner asked for no builds or test runs):** a build, speed, any real run.
+- **Rollback:** build with `LBP_AVX2=0`.
 - **Review state:** self-reviewed only; no independent review.

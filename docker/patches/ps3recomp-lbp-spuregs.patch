@@ -1,0 +1,476 @@
+diff --git a/tools/spu_merge.py b/tools/spu_merge.py
+index 26575e6..8d0b660 100644
+--- a/tools/spu_merge.py
++++ b/tools/spu_merge.py
+@@ -20,6 +20,10 @@ finished text of the lifted functions and changes only that:
+   * Loops made only of register helpers and local-store accesses keep the
+     registers they use in C locals and write them back on every exit. LS writes
+     may alias *ctx for the compiler, so it reloads ctx->gpr[] otherwise.
++  * Everywhere else, registers stay in C locals from one label or call to the
++    next (promote_blocks), and a register that every path overwrites before
++    reading it is not written back. check_blocks proves each rewritten stretch
++    equal to its input at every lift. LBP_SPU_BLOCK_REGS=0 leaves this out.
+ 
+ Plugin images (--plugin-base-rel) address local store as ctx->ls_base + N. Each
+ function reads the base once (it is constant while the function runs: call
+@@ -28,6 +32,7 @@ brackets restore it) and SPU_PB/SPU_PL below replace the emitted expressions.
+ Every hop and loop back edge carries a compiler fence (see MACROS): without it
+ clang hoists the interrupt check and polled local-store loads out of the loop.
+ """
++import os
+ import re
+ 
+ MACROS = """
+@@ -244,6 +249,320 @@ def _rewrite(region, head, inner, block, addr):
+     return res
+ 
+ 
++# ---- registers in locals between labels, and unused writes -------------------
++BLOCK_REGS = os.environ.get("LBP_SPU_BLOCK_REGS", "1") != "0"
++ALL_REGS = (1 << 128) - 1
++_WRITE = re.compile(r"^ctx->gpr\[(\d+)\] = (.*)$")
++_LOOP_END = re.compile(r"^\w+_end:;$")
++
++
++def _mask(text):
++    m = 0
++    for r in _GPR.findall(text):
++        m |= 1 << int(r)
++    return m
++
++
++def _regs(mask):
++    return [r for r in range(128) if mask >> r & 1]
++
++
++def _flow(line):
++    """(kind, registers read, register written or None, target label, falls through).
++    Kinds: skip, pure, jump (stays in this function), exit (leaves it), opaque
++    (a call, a channel, ...: every register must be in ctx before it)."""
++    s = line.strip()
++    if _COMMENT.match(line):
++        return "skip", 0, None, None, True
++    if _pure(s):
++        m = _WRITE.match(s)
++        return ("pure", _mask(m[2]), int(m[1]), None, True) if m else ("pure", _mask(s), None, None, True)
++    m = _LOCAL.match(s)
++    if m:
++        return "jump", _mask(m[1] or ""), None, m[4], bool(m[1])
++    m = _IFGOTO.match(s)
++    if m:
++        return "jump", _mask(m[1] or ""), None, m[2], bool(m[1])
++    m = _LINKGOTO.match(s)
++    if m:
++        return "jump", 0, int(_WRITE.match(m[1])[1]), m[2], False
++    m = _EXIT.match(s)
++    if m:
++        return "exit", _mask(m[1] or ""), None, None, bool(m[1])
++    return "opaque", ALL_REGS, None, None, True
++
++
++def label_liveness(lines):
++    """Label -> registers some path from it may read before writing them."""
++    flows = [None if _LABEL.match(l) else _flow(l) for l in lines]
++    live = {m[1]: 0 for l in lines for m in [_LABEL.match(l)] if m}
++    changed = True
++    while changed:
++        changed, cur = False, ALL_REGS
++        for i in range(len(lines) - 1, -1, -1):
++            if flows[i] is None:
++                name = _LABEL.match(lines[i])[1]
++                if cur & ~live[name]:
++                    live[name] |= cur
++                    changed = True
++                cur = live[name]
++                continue
++            kind, reads, wr, tgt, falls = flows[i]
++            after = cur if falls else 0
++            if kind == "jump":
++                after |= live.get(tgt, ALL_REGS)
++            elif kind in ("exit", "opaque"):
++                after = ALL_REGS
++            if wr is not None:
++                after &= ~(1 << wr)
++            cur = after | reads
++    return live
++
++
++def _region(stmts, flows, end_live, live):
++    """Rewrite one straight stretch. None when no access would be saved."""
++    n, last, fut, need = len(stmts), {}, [0] * len(stmts), end_live
++    for i in range(n - 1, -1, -1):
++        kind, _, wr, tgt, falls = flows[i]
++        if kind == "jump":
++            need = (need if falls else 0) | live.get(tgt, ALL_REGS)
++        elif kind == "exit":
++            need = ALL_REGS
++        fut[i] = need                    # registers memory must hold at some later exit
++        if wr is not None:
++            last.setdefault(wr, i)
++    out, valid, dirty, saved, used = [], 0, 0, 0, 0
++    loc = lambda t: _GPR.sub(r"r\1", t)
++    for i, l in enumerate(stmts):
++        kind, reads, wr, tgt, falls = flows[i]
++        s = l.strip()
++        if kind == "skip":
++            out.append(l)
++            continue
++        saved += bin(reads & valid).count("1")
++        for r in _regs(reads & ~valid):
++            out.append(f"        r{r} = ctx->gpr[{r}];")
++        valid |= reads
++        used |= reads
++        if kind == "pure":
++            if wr is None:
++                out.append("        " + loc(s))
++                continue
++            bit, rhs = 1 << wr, loc(_WRITE.match(s)[2])
++            valid |= bit
++            used |= bit
++            if last[wr] == i and fut[i] & bit:
++                out.append(f"        ctx->gpr[{wr}] = r{wr} = {rhs}")
++                dirty &= ~bit
++            else:
++                saved += 1
++                out.append(f"        r{wr} = {rhs}")
++                # a later write follows, or nobody reads it: only an exit in between needs it
++                dirty = dirty | bit if last[wr] != i else dirty & ~bit
++            continue
++        want = ALL_REGS if kind == "exit" else live.get(tgt, ALL_REGS)
++        flush = dirty & want & ~(1 << wr if wr is not None else 0)     # brsl .+4 sets its link itself
++        if not falls:
++            assert not flush, s
++            out.append(l)
++            continue
++        cond = (_LOCAL.match(s) or _IFGOTO.match(s) or _EXIT.match(s))[1]
++        act = s[len(f"if ({cond}) "):]
++        assert s == f"if ({cond}) {act}", s
++        back = "".join(f"ctx->gpr[{r}] = r{r}; " for r in _regs(flush))
++        out.append(f"        if ({loc(cond)}) " + (f"{{ {back}{act} }}" if back else act))
++    return (out, used) if saved else None
++
++
++def promote_blocks(lines, live):
++    """Registers in locals (r0..r127, declared by the caller) between labels,
++    calls and promoted loops. Returns (lines, registers used)."""
++    out, used, i, n = [], 0, 0, len(lines)
++    while i < n:
++        if lines[i] == "        {":                      # a loop of promote_loops
++            while not _LOOP_END.match(lines[i]):
++                out.append(lines[i])
++                i += 1
++        if _LABEL.match(lines[i]) or _LOOP_END.match(lines[i]):
++            out.append(lines[i])
++            i += 1
++            continue
++        j, flows, end_live = i, [], ALL_REGS
++        while j < n:
++            m = _LABEL.match(lines[j])
++            if m:
++                end_live = live.get(m[1], ALL_REGS)
++                break
++            f = _flow(lines[j])
++            if f[0] == "opaque":
++                break
++            flows.append(f)
++            j += 1
++            if not f[4]:
++                break
++        res = _region(lines[i:j], flows, end_live, live) if flows else None
++        if res:
++            out += res[0]
++            used |= res[1]
++        else:
++            out += lines[i:j]
++        i = j
++        if i < n and not _LABEL.match(lines[i]) and _flow(lines[i])[0] == "opaque":
++            out.append(lines[i])
++            i += 1
++    return out, used
++
++
++class _Sym:
++    """Symbolic state of one side of check_blocks."""
++    def __init__(self):
++        self.mem, self.loc, self.ls, self.ev = {}, {}, 0, []
++
++    def reset(self, stale):
++        # registers in `stale` may differ between the two sides from here on
++        self.mem = {r: f"<old{r}>" if stale >> r & 1 else f"<m{r}>" for r in range(128)}
++        self.loc, self.ls, self.ev = {}, 0, []
++
++    def ev_expr(self, t):
++        t = _GPR.sub(lambda m: self.mem[int(m[1])], t)
++        return re.sub(r"\br(\d+)\b", lambda m: self.loc[int(m[1])], t)
++
++    def pure(self, s, ids):
++        m = re.match(r"^ctx->gpr\[(\d+)\] = r(\d+) = (.*);$", s)
++        m2 = m or re.match(r"^r(\d+) = (.*);$", s) or re.match(r"^ctx->gpr\[(\d+)\] = (.*);$", s)
++        if not m2:
++            t = self.ev_expr(s)
++            self.ev.append(t)
++            if s != "spu_arch_fence();":
++                self.ls += 1
++            return
++        rhs = m2[m2.re.groups]
++        plain = re.match(r"^(?:ctx->gpr\[\d+\]|r\d+)$", rhs)
++        t = self.ev_expr(rhs)
++        if not plain:
++            if "spu_ls_read128" in t:
++                t = f"{t}@{self.ls}"
++            t = f"<{ids.setdefault(t, len(ids))}>"
++        if m or s.startswith("ctx->gpr"):
++            self.mem[int(m2[1])] = t
++        if m:
++            self.loc[int(m[2])] = t
++        elif s.startswith("r"):
++            self.loc[int(m2[1])] = t
++
++
++_BACK = re.compile(r"^(if \(.*?\)) \{ ((?:ctx->gpr\[\d+\] = r\d+; )+)(.*) \}$")
++
++
++def check_blocks(old, new, live, stale_check=False):
++    """Prove `new` equal to `old`: same local-store accesses, conditions, calls
++    and jumps in the same order; at a jump to L the same value in ctx for every
++    register in live[L], at any other way out for every register. By induction
++    over the jumps this holds for whole runs, whatever computed `live`.
++    stale_check: old is new; shows that code never depends on a register that
++    `live` calls unused (for the loops, which promote_blocks leaves alone)."""
++    ids, a, b, i, j = {}, _Sym(), _Sym(), 0, 0
++    a.reset(0); b.reset(0)
++
++    def fail(why):
++        raise AssertionError(f"spu_merge.check_blocks: {why}\n  old: {old[min(i, len(old) - 1)]}\n"
++                             f"  new: {new[min(j, len(new) - 1)]}")
++
++    def same(mask):
++        if a.ev != b.ev:
++            fail("local-store accesses differ")
++        for r in _regs(mask):
++            if a.mem[r] != b.mem[r] or (stale_check and a.mem[r].startswith("<old")):
++                fail(f"r{r} differs")
++
++    def step_pure(side, seq, k):
++        while k < len(seq):
++            s = seq[k].strip()
++            if _COMMENT.match(seq[k]):
++                k += 1
++                continue
++            t = re.sub(r"\br(\d+)\b", r"ctx->gpr[\1]", s)
++            t = re.sub(r"^(ctx->gpr\[\d+\] = )(ctx->gpr\[\d+\] = )", r"\1", t)
++            if not (_pure(t) or re.match(r"^r(\d+) = ctx->gpr\[\1\];$", s)):
++                break
++            side.pure(s, ids)
++            k += 1
++        return k
++
++    while True:
++        i, j = step_pure(a, old, i), step_pure(b, new, j)
++        if i >= len(old) or j >= len(new):
++            if i < len(old) or j < len(new):
++                fail("different length")
++            same(ALL_REGS)
++            return
++        lo, ln = old[i], new[j]
++        if lo == "        {":
++            same(0)
++            while not _LOOP_END.match(old[i]):
++                if old[i] != new[j]:
++                    fail("loop text differs")
++                i += 1
++                j += 1
++            if old[i] != new[j]:
++                fail("loop text differs")
++            i += 1
++            j += 1
++            a.reset(0); b.reset(0)
++            continue
++        m = _LABEL.match(lo)
++        if m:
++            if ln != lo:
++                fail("labels differ")
++            same(live.get(m[1], ALL_REGS))
++            dead = ~live.get(m[1], ALL_REGS) & ALL_REGS
++            a.reset(dead); b.reset(dead)
++            if not stale_check:                          # must not agree by accident
++                b.mem = {r: v.replace("<old", "<stale") for r, v in b.mem.items()}
++            i += 1
++            j += 1
++            continue
++        kind, _, wr, tgt, falls = _flow(lo)
++        so, sn = lo.strip(), ln.strip()
++        if kind in ("jump", "exit"):
++            back = _BACK.match(sn)
++            keep = dict(b.mem)
++            if back:
++                sn = f"{back[1]} {back[3]}"
++            co, cn = so, sn
++            if falls:
++                mo = _LOCAL.match(so) or _IFGOTO.match(so) or _EXIT.match(so)
++                k = len(f"if ({mo[1]}) ")
++                mn = re.match(r"^if \((.*?)\) (SPU_HOP_LOCAL\(|goto |\{ |SPU_RET)", sn)
++                if not mn:
++                    fail("jump differs")
++                if a.ev_expr(mo[1]) != b.ev_expr(mn[1]):
++                    fail("condition differs")
++                if stale_check and "<old" in a.ev_expr(mo[1]):
++                    fail("condition reads a stale register")
++                co, cn = so[k:], sn[mn.start(2):]
++            if co != cn:
++                fail("jump differs")
++            if back:
++                for r, v in re.findall(r"ctx->gpr\[(\d+)\] = r(\d+);", back[2]):
++                    b.mem[int(r)] = b.loc[int(v)]
++            if wr is not None:                           # link register, then goto
++                a.mem[wr] = b.mem[wr] = "<link>"
++            same(ALL_REGS if kind == "exit" else live.get(tgt, ALL_REGS))
++            b.mem = keep
++            if not falls:
++                a.reset(0); b.reset(0)                   # unreachable until a label
++            i += 1
++            j += 1
++            continue
++        if lo != ln:
++            fail("statement differs")
++        same(ALL_REGS)
++        a.reset(0); b.reset(0)
++        i += 1
++        j += 1
++
++
+ def merge(functions, call_targets, prefix, keep_hop=(), max_insns=4000, plugin=False):
+     """functions: objects with name/start_addr/end_addr/body_lines, in place.
+     Returns (forward declarations, group source text, stats)."""
+@@ -251,6 +570,15 @@ def merge(functions, call_targets, prefix, keep_hop=(), max_insns=4000, plugin=F
+     order = sorted(functions, key=lambda f: f.start_addr)
+     starts = {f.start_addr for f in order}
+     stats = {"groups": 0, "blocks": 0, "loops": 0, "toggles": 0, "separate": 0}
++
++    def blocks(lines, live):
++        """promote_blocks, proved; returns (lines, declaration of the locals)."""
++        if not BLOCK_REGS:
++            return lines, []
++        new, used = promote_blocks(lines, live)
++        check_blocks(lines, new, live)
++        return new, ["    u128 " + ", ".join(f"r{r}" for r in _regs(used)) + ";"] if used else []
++
+     addr = plugin_addr if plugin else hex_addr
+     for f in order:
+         if plugin:
+@@ -282,9 +610,17 @@ def merge(functions, call_targets, prefix, keep_hop=(), max_insns=4000, plugin=F
+         for f in g:
+             lines.append(f"blk_{f.start_addr:08X}:")
+             lines += [_HOP.sub(local, b) for b in f.body_lines]
++        live = {}
++        if BLOCK_REGS:
++            live = label_liveness(lines)
++            check_blocks(lines, lines, live, stale_check=True)
+         lines, lost, loops = promote_loops(lines, addr)
+         if len(g) == 1 and not loops:
++            alone = [f"blk_{g[0].start_addr:08X}:"] + g[0].body_lines
++            alone, decl = blocks(alone, label_liveness(alone) if BLOCK_REGS else live)
++            g[0].body_lines = decl + alone[1:]
+             continue
++        lines, decl = blocks(lines, live)
+         lost_addr = {int(x[4:], 16) for x in lost if x.startswith("blk_")}
+         name = f"{prefix}spu_grp_{g[0].start_addr:08X}"
+         entries = [f.start_addr for f in g if f.start_addr not in lost_addr]
+@@ -292,6 +628,7 @@ def merge(functions, call_targets, prefix, keep_hop=(), max_insns=4000, plugin=F
+                 "    SPU_LS_BASE(ctx);", "    SPU_GRP_ENTER(ctx);"]
+         if plugin:
+             body.insert(1, "    SPU_PB_BASE(ctx);")
++        body[1:1] = decl
+         if len(entries) > 1:
+             body.append("    switch (_entry) {")
+             body += [f"    case 0x{a:X}: goto blk_{a:08X};" for a in entries[1:]]
+diff --git a/tools/test_spu_block_regs.py b/tools/test_spu_block_regs.py
+new file mode 100644
+index 0000000..cda9f50
+--- /dev/null
++++ b/tools/test_spu_block_regs.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""promote_blocks / check_blocks of tools/spu_merge.py on random synthetic code.
++
++The rewritten code must pass the proof, and the proof must reject planted faults:
++a dropped write-back, a wrong reload, a dropped operation or local-store write.
++Pure Python, no compiler and no game data. tools/test_spu_merge.py runs whole
++lifted programs with the pass on."""
++import os, random, re, sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import spu_merge as S
++
++R = lambda r: f"ctx->gpr[{r}]"
++
++
++def program(rnd, blocks=6, regs=9):
++    lab = [f"blk_{0x4000 + 64 * i:08X}" for i in range(blocks)]
++    hop = lambda t: f"SPU_HOP_LOCAL(ctx, 0x{int(t[4:], 16):X}, spu_func_{t[4:]}, {t});"
++    out = []
++    for i, l in enumerate(lab):
++        out.append(l + ":")
++        for _ in range(rnd.randint(1, 12)):
++            a, b, c = (rnd.randrange(regs) for _ in range(3))
++            k = rnd.random()
++            if k < .60: s = f"{R(a)} = spu_a({R(b)}, {R(c)});"
++            elif k < .72: s = f"{R(a)} = spu_ls_read128(ctx, {R(b)}._u32[0] + 0x10);"
++            elif k < .82: s = f"spu_ls_write128(ctx, {R(b)}._u32[0] + 0x20, {R(c)});"
++            elif k < .90: s = f"if ({R(a)}._u32[0] != 0) " + hop(rnd.choice(lab))
++            elif k < .93: s = f"if ({R(a)}._u32[0] == 0) {{ SPU_RET(ctx); }}"
++            elif k < .97: s = f"spu_wrch(ctx, MFC_LSA, {R(a)});"
++            else: s = "/* nop */;"
++            out.append("        " + s)
++        out.append("        " + (hop(lab[i + 1]) if i + 1 < blocks else "SPU_RET(ctx);"))
++    return out
++
++
++def faults(line):
++    s = line.strip()
++    if re.match(r"^ctx->gpr\[\d+\] = r\d+ = ", s):
++        yield re.sub(r"ctx->gpr\[\d+\] = ", "", line, count=1)
++    if re.match(r"^r\d+ = ctx->gpr", s):
++        yield re.sub(r"gpr\[(\d+)\]", lambda m: f"gpr[{int(m[1]) + 40}]", line)
++    if re.search(r"\{ ctx->gpr\[\d+\] = r\d+;", s):
++        yield re.sub(r"ctx->gpr\[\d+\] = r\d+; ", "", line, count=1)
++    if re.match(r"^spu_ls_write128", s):
++        yield None
++
++
++def main():
++    rnd, planted, before, after = random.Random(89), 0, 0, 0
++    for _ in range(300):
++        old = program(rnd)
++        live = S.label_liveness(old)
++        S.check_blocks(old, old, live, stale_check=True)
++        new, _ = S.promote_blocks(old, live)
++        S.check_blocks(old, new, live)
++        before += sum(l.count("ctx->gpr[") for l in old)
++        after += sum(l.count("ctx->gpr[") for l in new)
++        for i, l in enumerate(new):
++            for bad in faults(l):
++                try:
++                    S.check_blocks(old, new[:i] + ([bad] if bad else []) + new[i + 1:], live)
++                except (AssertionError, KeyError):
++                    planted += 1
++                    continue
++                raise SystemExit(f"FAIL: planted fault not found at: {l}")
++    assert planted > 1000 and after < before
++    # a liveness map that forgets a register must be rejected, not trusted
++    old = ["blk_00004000:", f"        {R(1)} = spu_il(1);",
++           "        SPU_HOP_LOCAL(ctx, 0x4040, spu_func_00004040, blk_00004040);",
++           "blk_00004040:", f"        {R(2)} = spu_a({R(1)}, {R(1)});", "        SPU_RET(ctx);"]
++    live = S.label_liveness(old)
++    live["blk_00004040"] &= ~2
++    try:
++        S.check_blocks(old, old, live, stale_check=True)
++    except AssertionError:
++        pass
++    else:
++        raise SystemExit("FAIL: wrong liveness accepted")
++    print(f"PASS: spu block regs ({planted} planted faults found, register accesses {before} -> {after})")
++
++
++if __name__ == "__main__":
++    main()
