@@ -1,0 +1,404 @@
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index a556437..0782b8d 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -284,6 +284,11 @@ typedef struct vk_state {
+     double           gpu_ns_per_tick;  /* VkPhysicalDeviceLimits.timestampPeriod */
+     u32              gpu_ts_bits;      /* queue family timestampValidBits (1..64) */
+     double           gpu_acc_ms;       /* resolved GPU ms since the last present */
++    /* ps3recomp-lbp-rsxwait: the window present was submitted and s_vk.fence
++     * not waited on yet (PS3RECOMP_VK_ASYNC_PRESENT=1). While set, s_vk.cmd,
++     * the batch rings, pools and retire lists still belong to the GPU:
++     * vk_fence_complete() must run before any of them is touched. */
++    int              pending;
+ } vk_state;
+ 
+ static vk_state s_vk;
+@@ -1197,7 +1202,13 @@ static struct {
+     u64              fast_sets, fast_dchit, fast_dcmiss, fast_rpbeg, fast_bars;
+     u64              fast_bad_open, fast_bad_cache, fast_fb_hits;
+     u64              fast_cclr_release, fast_cclr_grow, fast_cclr_full;
++    /* ps3recomp-lbp-rsxwait: ordinary textures released while a batch (or an
++     * async present) may still sample them; destroyed after the next wait. */
++#define VK_BAT_DEADTEX_MAX 64u
++    u32              deadtex[VK_BAT_DEADTEX_MAX];
++    u32              ndeadtex;
+ } s_bat;
++static int vk_fence_complete(void);
+ static void vk_bat_quiesce(void);
+ static void vk_bat_after_wait(void);
+ 
+@@ -1256,6 +1267,7 @@ static int vk_begin(void)
+     /* A non-batched op needs a fresh CB: the open batch is submitted first.
+      * A failed flush means that work is gone; the op must not run on top. */
+     if (s_bat.open && vk_bat_flush(VK_FL_OTHER)) return -1;
++    if (vk_fence_complete()) return -1;      /* async present still owns the CB */
+     VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
+     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+@@ -1323,6 +1335,65 @@ static int vk_submit_and_wait(void)
+     return 0;
+ }
+ 
++/* ps3recomp-lbp-rsxwait: finish an async present (see s_vk.pending). Exactly
++ * what vk_submit_and_wait() does after its own submit, only later: by then the
++ * GPU has normally finished, so the RSX thread does not block. No-op when
++ * nothing is pending. */
++static int vk_fence_complete(void)
++{
++    if (!s_vk.pending) return 0;
++    const int stats = vk_stats_on();
++    const double t0 = stats ? vk_now_ms() : 0.0;
++    s_vk.pending = 0;
++    if (pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
++        VK_LOG("vkWaitForFences (async present) failed (device lost?): batching disabled\n");
++        s_bat.dead = 1;
++        s_bat.open = 0;
++        s_bat.ndraw = 0;
++        vk_bat_pass_state_reset();
++        return -1;
++    }
++    if (stats) {
++        s_win.waits++;
++        s_win.wait_ms += vk_now_ms() - t0;
++    }
++    s_snapp.stat_waits++;
++    s_snapp.done_serial++;
++    vk_gpu_resolve_after_wait();
++    vk_bat_after_wait();
++    return 0;
++}
++
++static int vk_bat_enabled(void);
++static int vk_env_flag(const char* name, int def)
++{
++    const char* v = getenv(name);
++    return (v && v[0]) ? v[0] != '0' : def;
++}
++
++/* PS3RECOMP_VK_ASYNC_PRESENT=1 (default off): the frame's batch, the display
++ * blit and the window blit go into ONE submission, and the present does not
++ * wait for it (the next command buffer does). */
++static int vk_async_present_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = vk_env_flag("PS3RECOMP_VK_ASYNC_PRESENT", 0);
++    /* Only with a live window: a headless run or a pixel consumer (dump,
++     * host-test readback) keeps the synchronous sequence. */
++    return on && vk_bat_enabled() && !s_bat.dead && s_vk.windowed && s_vk.swapchain &&
++           !s_vk.present_rb && !s_vk.dump_path;
++}
++
++/* PS3RECOMP_VK_TEX_DEFER=1 (default off): creating a texture joins the open
++ * batch and releasing one waits for the batch's own fence, instead of each
++ * forcing a submit+wait of its own. */
++static int vk_tex_defer_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = vk_env_flag("PS3RECOMP_VK_TEX_DEFER", 0);
++    return on && vk_bat_enabled() && !s_bat.dead;
++}
++
+ /* ---- batch bookkeeping (PS3RECOMP_VK_BATCH) ----
+  * Invariant: after a successful vkWaitForFences nothing submitted is in
+  * flight, so the rings, the descriptor pool and the staging retire list are
+@@ -1384,7 +1455,7 @@ static int vk_bat_fast_enabled(void)
+ 
+ static int vk_bat_flush(int reason)
+ {
+-    if (!s_bat.open) return 0;
++    if (!s_bat.open) return vk_fence_complete();   /* callers want an idle GPU */
+     vk_bat_close_pass();
+     vk_bat_check_closed();
+     s_win.bt_fl[reason]++;
+@@ -1433,6 +1504,8 @@ static void vk_bat_after_wait(void)
+     if (s_bat.pool) pvkResetDescriptorPool(s_vk.device, s_bat.pool, 0);
+     vk_bat_retire_drain();
+     vk_snap_reap();
++    /* Idle now, so vk_eng_release_now()'s own quiesce is a no-op. */
++    while (s_bat.ndeadtex) vk_eng_release_now(NULL, s_bat.deadtex[--s_bat.ndeadtex]);
+ }
+ 
+ /* Join the open batch, or start one. Only for ops that may be recorded
+@@ -2225,6 +2298,7 @@ static struct {
+     vk_buffer             vertices;
+     float*                cpu;
+     size_t                cpu_cap, cpu_count;   /* in vertices */
++    u8*                   ubo_cpu;          /* ordinary-RAM copy of the engine's constants */
+     vk_vp_entry           vp[VK_VP_CACHE];     u32 vp_count;
+     vk_fp_entry           fp[VK_FP_CACHE];     u32 fp_count;
+     vk_gpipe_entry        pipes[VK_GPIPE_CACHE]; u32 pipe_count;
+@@ -2530,6 +2604,8 @@ static int vk_guest_init(void)
+         VK_LOG("guest programs: no host-coherent uniform memory\n");
+         return -1;
+     }
++    s_g.ubo_cpu = (u8*)calloc(1, (size_t)s_g.ubo.size);
++    if (!s_g.ubo_cpu) return -1;
+     s_g.on = 1;
+     VK_LOG("guest programs: on (HLSL -> SPIR-V through glslang)\n");
+     return 0;
+@@ -2554,6 +2630,7 @@ static void vk_guest_shutdown(void)
+     free(s_g.hlsl);
+     free(s_g.spv);
+     free(s_g.cpu);
++    free(s_g.ubo_cpu);
+     memset(&s_g, 0, sizeof s_g);
+ }
+ 
+@@ -3110,6 +3187,9 @@ static void vk_present_window(void)
+ #endif
+         if (vk_create_swapchain()) return;
+     }
++    const int async = vk_async_present_on();
++    /* sem_acquire is reused: the submission that waited on it must be done. */
++    if (vk_fence_complete()) return;
+ 
+     u32 idx = 0;
+     VkResult r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, UINT64_MAX,
+@@ -3119,7 +3199,11 @@ static void vk_present_window(void)
+         VK_LOG("vkAcquireNextImageKHR failed (VkResult %d)\n", (int)r); return;
+     }
+ 
+-    if (vk_begin()) return;
++    const int joined = async && s_bat.open;   /* the frame's own batch */
++    if (joined) {
++        vk_bat_close_pass();
++        vk_bat_check_closed();
++    } else if (vk_begin()) return;
+     vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+     VkImageMemoryBarrier b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+@@ -3150,6 +3234,7 @@ static void vk_present_window(void)
+     vk_gpu_ts_end();
+     if (pvkEndCommandBuffer(s_vk.cmd) != VK_SUCCESS) {
+         s_vk.gpu_cur_valid = 0;
++        if (joined) vk_bat_after_wait();     /* never submitted: safe to reset */
+         VK_LOG("vkEndCommandBuffer failed\n"); return;
+     }
+ 
+@@ -3168,19 +3253,39 @@ static void vk_present_window(void)
+         if (stats) t0 = vk_now_ms();
+         if (pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence) != VK_SUCCESS) {
+             s_vk.gpu_cur_valid = 0;
++            if (joined) vk_bat_after_wait();
+             VK_LOG("vkQueueSubmit (window) failed\n"); return;
+         }
++        if (joined) {
++            s_win.bt_fl[VK_FL_PRESENT]++;
++            s_bat.tot_fl[VK_FL_PRESENT]++;
++            if (s_bat.ndraw) {
++                s_win.bt_batches++;
++                s_win.bt_draws += s_bat.ndraw;
++                s_bat.tot_batches++;
++                s_bat.tot_draws += s_bat.ndraw;
++            }
++            /* Nothing is being recorded any more; the ring cursors stay put
++             * until vk_fence_complete() resets them. */
++            s_bat.open = 0;
++            s_bat.ndraw = 0;
++            vk_bat_pass_state_reset();
++        }
+         if (stats) {
+             s_win.submits++;
+             s_win.submit_ms += vk_now_ms() - t0;
+             t0 = vk_now_ms();
+         }
+-        pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX);
+-        if (stats) {
+-            s_win.waits++;
+-            s_win.wait_ms += vk_now_ms() - t0;
++        if (async) {
++            s_vk.pending = 1;                /* waited on by vk_fence_complete() */
++        } else {
++            pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX);
++            if (stats) {
++                s_win.waits++;
++                s_win.wait_ms += vk_now_ms() - t0;
++            }
++            vk_gpu_resolve_after_wait();
+         }
+-        vk_gpu_resolve_after_wait();
+     }
+ 
+     VkPresentInfoKHR pi = {
+@@ -3224,7 +3329,7 @@ static void vk_dump_ppm(const unsigned char* rgba)
+ 
+ static void vk_cb_present(void* ud, u32 buffer_id)
+ {
+-    vk_bat_flush(VK_FL_PRESENT);
++    if (!vk_async_present_on()) vk_bat_flush(VK_FL_PRESENT);
+     const int stats = vk_stats_on();
+     double t_present = 0.0;
+     vk_stats_frame_base base = { 0 };
+@@ -3298,6 +3403,9 @@ static void vk_cb_present(void* ud, u32 buffer_id)
+     s_g.draws = 0;
+     if (px && s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
+     vk_present_window();
++    /* Async present that never got to submit (no swapchain image): the frame's
++     * work must still run. No-op after a normal present. */
++    if (s_bat.open) (void)vk_bat_flush(VK_FL_PRESENT);
+     if (s_vk.gpu_time) {
+         /* ps3recomp-lbp-metrics: one GPU-time sample per presented frame (sum
+          * of the resolved submissions since the previous present). */
+@@ -3735,6 +3843,17 @@ static void vk_eng_release(void* user, u32 handle)
+         vk_snap_retire(handle);
+         return;
+     }
++    /* ps3recomp-lbp-rsxwait: an animated texture is re-created on every change,
++     * and each release of the old image used to be a full submit+wait. The
++     * handle stays allocated (never reissued) until the list is drained. A
++     * full list falls through to the synchronous path, which drains it. */
++    if (handle && handle < VK_ENG_MAX_OBJ &&
++        s_eobj[handle].kind == VK_ENG_TEXTURE && !s_eobj[handle].snap_dest &&
++        (s_bat.open || s_vk.pending) && s_bat.ndeadtex < VK_BAT_DEADTEX_MAX &&
++        vk_tex_defer_on()) {
++        s_bat.deadtex[s_bat.ndeadtex++] = handle;
++        return;
++    }
+     vk_eng_release_now(user, handle);
+ }
+ 
+@@ -3869,11 +3988,12 @@ static void vk_eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
+  * the existing present does the readback, the PPM dump and the window. */
+ static void vk_eng_present(void* user, u32 surface)
+ {
+-    vk_bat_flush(VK_FL_PRESENT);
++    const int async = vk_async_present_on();
++    if (!async) vk_bat_flush(VK_FL_PRESENT);
+     vk_snap_idle_tick();   /* patch 49: shrink the snapshot pool after idle frames */
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (o && !vk_begin()) {
++    if (o && !(async ? vk_bat_begin() : vk_begin())) {
+         vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+         vk_barrier_image(s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+         VkImageBlit blit = {
+@@ -3886,7 +4006,8 @@ static void vk_eng_present(void* user, u32 surface)
+                         s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+                         (o->w == s_vk.width && o->h == s_vk.height) ? VK_FILTER_NEAREST
+                                                                     : VK_FILTER_LINEAR);
+-        vk_submit_and_wait();
++        if (async) vk_bat_end();
++        else       vk_submit_and_wait();
+     }
+     vk_cb_present(&s_vk, 0);
+ }
+@@ -3994,6 +4115,12 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube;
+     o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
+     /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
++    if (vk_tex_defer_on()) {
++        if (vk_bat_begin()) goto fail;
++        vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++        vk_bat_end();
++        return hd;
++    }
+     if (vk_begin()) goto fail;
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+     if (vk_submit_and_wait()) goto fail;
+@@ -5221,7 +5348,7 @@ static void vk_snap_finish_retired(u32 h, u64 serial, int recycle)
+ static void vk_snap_reap(void)
+ {
+     if (!s_snapp.nret) return;
+-    if (s_bat.open || s_bat.rp_open) return;
++    if (s_bat.open || s_bat.rp_open || s_vk.pending) return;
+     const u64 done = s_snapp.done_serial;
+     u32 kept = 0, cleared = 0;
+     VkDeviceSize kept_bytes = 0;
+@@ -5286,7 +5413,7 @@ static void vk_snap_retire(u32 h)
+          * count/byte cap does the release path wait for the oldest fence. */
+         s_snapp.stat_forced_wait++;
+         if (vk_stats_on()) s_win.sn_forced_wait++;
+-        if (s_bat.open) (void)vk_bat_flush(VK_FL_SNAP);
++        if (s_bat.open || s_vk.pending) (void)vk_bat_flush(VK_FL_SNAP);
+         else vk_snap_reap();
+         while (s_snapp.nret &&
+                (s_snapp.nret >= (u32)s_snapp.retire_max ||
+@@ -5304,7 +5431,7 @@ static void vk_snap_retire(u32 h)
+             vk_snap_force_destroy(oh);
+         }
+     }
+-    const u64 ser = s_snapp.done_serial + (s_bat.open ? 1u : 0u);
++    const u64 ser = s_snapp.done_serial + ((s_bat.open || s_vk.pending) ? 1u : 0u);
+     s_eobj[h].snap_pooled = 1;
+     s_snapp.ret[s_snapp.nret].h = h;
+     s_snapp.ret[s_snapp.nret].serial = ser;
+@@ -6179,15 +6306,19 @@ static void vk_eng2_shutdown(void* user)
+     s_esamp_count = 0;
+ }
+ 
+-/* Constants go straight into the shared UBO: vertex at 0, pixel at ps_off.
+- * Every operation is waited on, so overwriting per draw is safe. */
++/* Constants go into the CPU copy: vertex at 0, pixel at ps_off. The batched
++ * path copies them from there into its ring; the unbatched path writes them
++ * to the shared UBO (vk_eng_sync_ubo). ps3recomp-lbp-rsxwait: they used to be
++ * stored in the mapped UBO and READ BACK from it for every batched draw. That
++ * memory is write-combined on desktop drivers, where an uncached read of the
++ * 8 KB vertex block costs ~65 us: 300-500 ms/s of the RSX thread in LBP. */
+ static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
+ {
+     (void)user;
+     if (!s_g.on || !data) { s_e2.vs_bytes = 0; return; }
+     const u32 cap = (u32)s_g.ps_off;
+     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
+-    memcpy(s_g.ubo.ptr, data, bytes);
++    memcpy(s_g.ubo_cpu, data, bytes);
+     s_e2.vs_bytes = bytes;
+ }
+ static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
+@@ -6196,9 +6327,16 @@ static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
+     if (!s_g.on || !data) { s_e2.ps_bytes = 0; return; }
+     const u32 cap = (u32)(s_g.ubo.size - s_g.ps_off);
+     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 4u)) { VK_LOG("engine: PS constants truncated\n"); s_e2.warned |= 4u; } }
+-    memcpy((u8*)s_g.ubo.ptr + s_g.ps_off, data, bytes);
++    memcpy(s_g.ubo_cpu + s_g.ps_off, data, bytes);
+     s_e2.ps_bytes = bytes;
+ }
++/* Unbatched draws are waited on one by one, so overwriting is safe. */
++static void vk_eng_sync_ubo(void)
++{
++    if (s_e2.vs_bytes) memcpy(s_g.ubo.ptr, s_g.ubo_cpu, s_e2.vs_bytes);
++    if (s_e2.ps_bytes)
++        memcpy((u8*)s_g.ubo.ptr + s_g.ps_off, s_g.ubo_cpu + s_g.ps_off, s_e2.ps_bytes);
++}
+ static int vk_bat_test_self_sample(void);
+ static void vk_eng_bind_textures(void* user, const u32* textures,
+                                  const rsx_be_sampler_desc* samplers, u32 mask)
+@@ -6482,6 +6620,9 @@ static int vk_bat_init(void)
+ static int vk_bat_reserve(VkDeviceSize vbytes, VkDeviceSize ibytes, VkDeviceSize ubytes)
+ {
+     if (s_bat.dead) return -1;
++    /* Before the rings, sets or descriptor cache are looked at: completing an
++     * async present resets all three. */
++    if (vk_fence_complete()) return -1;
+     if (s_bat.ndraw >= s_bat.max_draws) (void)vk_bat_flush(VK_FL_CAP);
+     if (!vk_bat_fits(&s_bat.vring, s_bat.vcur, vbytes, 16) ||
+         (ibytes && !vk_bat_fits(&s_bat.iring, s_bat.icur, ibytes, 16)) ||
+@@ -6816,8 +6957,8 @@ static int vk_eng_draw_batched(const vk_eng_pipe* P, VkPipeline pipe, VkRenderPa
+         memcpy((u8*)s_bat.iring.ptr + ioff, indices, (size_t)ibytes);
+     }
+     const VkDeviceSize ubase = vk_bat_take(&s_bat.ucur, ublk, s_g.ubo_align);
+-    memcpy((u8*)s_bat.uring.ptr + ubase, s_g.ubo.ptr, (size_t)vs_rng);
+-    memcpy((u8*)s_bat.uring.ptr + ubase + ps_rel, (u8*)s_g.ubo.ptr + s_g.ps_off, (size_t)ps_rng);
++    memcpy((u8*)s_bat.uring.ptr + ubase, s_g.ubo_cpu, (size_t)vs_rng);
++    memcpy((u8*)s_bat.uring.ptr + ubase + ps_rel, s_g.ubo_cpu + s_g.ps_off, (size_t)ps_rng);
+     if (dp) {
+         s_win.vd_mem_ms += vk_now_ms() - dpt;
+         dpt = vk_now_ms();
+@@ -7054,6 +7195,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
+         if (vk_eng_ensure_indices((VkDeviceSize)index_count * 4u)) return;
+         memcpy(s_e2.indices.ptr, indices, (size_t)index_count * 4u);
+     }
++    if (s_g.on) vk_eng_sync_ubo();
+     const VkDescriptorSet set = vk_eng_write_descriptors(P);
+     if (!set) return;
+ 
+@@ -7501,7 +7643,7 @@ int rsx_vulkan_backend_pump_messages(void)
+ 
+ void rsx_vulkan_backend_present(void)
+ {
+-    vk_bat_flush(VK_FL_PRESENT);
++    if (!vk_async_present_on()) vk_bat_flush(VK_FL_PRESENT);
+     if (s_vk.eng_active) rsx_draw_engine_present();
+     else                 vk_cb_present(&s_vk, 0);
+ }

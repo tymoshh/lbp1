@@ -58,6 +58,12 @@ rem PS3_FMOD_KERNEL_COMPRESSOR=1 / PS3_FMOD_KERNEL_COPY=1, default OFF and
 rem not enabled here), shadow-verified via PS3_FMOD_LIFT_VERIFY=64 and
 rem self-disabled per kernel on a mismatch. Set PS3_FMOD_KERNELS=0 to opt out.
 if not defined PS3_FMOD_KERNELS set "PS3_FMOD_KERNELS=1"
+rem PS3RECOMP_VK_TEX_DEFER / PS3RECOMP_VK_ASYNC_PRESENT (patch 60): fewer GPU
+rem waits on the RSX thread (texture create/release join the open batch; the
+rem present does not block on its own submission). If you see flicker, wrong
+rem textures or a device-lost message, set both to 0 before launching.
+if not defined PS3RECOMP_VK_TEX_DEFER set "PS3RECOMP_VK_TEX_DEFER=1"
+if not defined PS3RECOMP_VK_ASYNC_PRESENT set "PS3RECOMP_VK_ASYNC_PRESENT=1"
 rem PS3_GPROF_TOP (patch 42/59): print 64 [GPROF2] PC buckets per row
 rem instead of 8 so the scattered lifted mixer PCs are named; the top-N
 rem selection is single-pass now. Symbolise with tools/gprof_symbolize.py.
@@ -65,7 +71,7 @@ if not defined PS3_GPROF_TOP set "PS3_GPROF_TOP=64"
 
 rem Effective knob list shown in the banner and written by LittleBigRecomp.bat
 rem as the first line of logs\errors-*.log in the default quiet mode.
-set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY% PS3_FMOD_KERNELS=%PS3_FMOD_KERNELS% PS3_GPROF_TOP=%PS3_GPROF_TOP%"
+set "LBP_LAUNCHER_KNOBS=PS3_FMOD_LIFT=%PS3_FMOD_LIFT% PS3_FMOD_LIFT_VERIFY=%PS3_FMOD_LIFT_VERIFY% PS3_FMOD_LIFT_DUMP=%PS3_FMOD_LIFT_DUMP% PS3_FMOD_LIFT_REVERIFY=%PS3_FMOD_LIFT_REVERIFY% PS3RECOMP_VK_BATCH_FAST=%PS3RECOMP_VK_BATCH_FAST% PS3_SPURS_WK_ARG9=%PS3_SPURS_WK_ARG9% PS3_USLEEP_PRECISE=%PS3_USLEEP_PRECISE% PS3_VK_GPU_TIME=%PS3_VK_GPU_TIME% PS3RECOMP_VK_STATS=%PS3RECOMP_VK_STATS% PS3_VK_DRAW_PHASES=%PS3_VK_DRAW_PHASES% PS3_PM_NATIVE=%PS3_PM_NATIVE% PS3_PM_NATIVE_VERIFY=%PS3_PM_NATIVE_VERIFY% PS3_FMOD_KERNELS=%PS3_FMOD_KERNELS% PS3RECOMP_VK_TEX_DEFER=%PS3RECOMP_VK_TEX_DEFER% PS3RECOMP_VK_ASYNC_PRESENT=%PS3RECOMP_VK_ASYNC_PRESENT% PS3_GPROF_TOP=%PS3_GPROF_TOP%"
 
 echo [launcher] LittleBigRecomp-EXPERIMENTAL (testers): FAST opt-ins + not-yet-validated knobs + extra monitoring
 echo [launcher] knobs: "%LBP_LAUNCHER_KNOBS%"
