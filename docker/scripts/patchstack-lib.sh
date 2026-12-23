@@ -558,7 +558,10 @@ patchstack_verify_sentinels() {
              "PS3_PPU_RIP:runtime/diag/hostprof.c" \
              "ppu_rip_sample:runtime/diag/hostprof.h" \
              "rip_guest_caller:runtime/ppu/ppu_loader.cpp" \
-             "hp_rip_tick:runtime/ppu/tests/boot_main.cpp"; do
+             "hp_rip_tick:runtime/ppu/tests/boot_main.cpp" \
+             "spu_pm_6988_fast:runtime/spu/spu_pm_native.c" \
+             "spu_pm_9780_fast:runtime/spu/spu_pm_native.c" \
+             "KEEP_HOP_MODULE:tools/lift_jobmods.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
