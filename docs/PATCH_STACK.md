@@ -79,7 +79,8 @@ so it is part of the base for the runtime patches below.
 | 64 (applied after 63, all backends) | `ps3recomp-lbp-spumerge.patch` | both | Job modules lifted with `spu_lifter.py --inline-hops` (`tools/spu_merge.py`): contiguous blocks merged into one function, branches between them are gotos that still take interrupts, loops keep registers in locals. IN `PATCH_HASH` (**relift**). Off at build time: `LBP_JOBMOD_INLINE_HOPS=0`. |
 | 65 (applied after 64, all backends) | `ps3recomp-lbp-spudma.patch` | both | SPU DMA overhead: per-SPU repeat watchdog instead of shared counters written on every transfer, 64-byte-per-step POISON-DMA scan, faster runtime-stub interpreter. Not lift-hashed |
 | 66 (applied after 65, all backends) | `ps3recomp-lbp-spushufb.patch` | both | x86 `shufb`: OR in the constant selectors instead of compare + blend. Not lift-hashed |
-| 67 (applied last, all backends) | `ps3recomp-lbp-spucall.patch` | both | Return half of lifted SPU calls inline in merged job modules; recursion guard on merged functions; 16 MB worker stack reservation. Lift-hashed |
+| 67 (applied after 66, all backends) | `ps3recomp-lbp-spucall.patch` | both | Return half of lifted SPU calls inline in merged job modules; recursion guard on merged functions; 16 MB worker stack reservation. Lift-hashed |
+| 68 (applied last, all backends) | `ps3recomp-lbp-spuins.patch` | both | Short `shufb` for insertion masks (`spu_lifter.py`); `ctx->ls` cached per merged function; one compare for the per-store FMOD gate. Lift-hashed |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3394,4 +3395,16 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Measured (Linux):** a call to an empty leaf 5.6 -> 2.9 ns (hostprof on: 6.6 -> 3.3). All 46 job modules with the Windows calling convention: 0.8% and 1.0% less total time in the two run orders, 0.7-1.4% geomean. Job code only, not frame time.
 - **Verified:** differential against the patch 64 lift and against the unmerged lift, 57,879 runs each: 0 mismatches (about 3,550 timeouts each not compared; no run reached the depth limit; the guard is covered by an endless recursion in `tools/test_spu_merge.py`, which fails without it). `tools/test_spu_pm_native.py` with the real lifted functions, 20/20. **Not verified:** any build, any Windows timing, any real run.
 - **Rollback:** drop the `apply_patch`, preflight, `PATCH_HASH` and sentinel entries. `-DSPU_NO_INLINE_CALL` turns off the inlining alone.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-spuins (patch 68; insertion shuffles and cheaper local-store access)
+
+- **Files:** `docker/patches/ps3recomp-lbp-spuins.patch` (`tools/spu_lifter.py`, `tools/spu_merge.py`, `runtime/spu/spu_helpers.h`, `runtime/spu/spu_context.h`, tests). All backends. In `PATCH_HASH`: relift.
+- **Insertion shuffles:** 35% of the `shufb`s in the job modules use a mask made by `cbd/chd/cwd/cdd` or `cbx/chx/cwx/cdx` earlier in the same basic block. Such a mask keeps `b`'s own bytes and never holds a special selector, so `spu_shufb_ins` needs one lookup and a blend. The lifter tracks the mask registers and forgets them at a label, a call, or anything that is not a plain helper assignment or a store. Applies to every lifted SPU image.
+- **Local-store base:** stores may alias the context, so clang reloaded `ctx->ls` for every access. Merged job functions read it once on entry. A job's `ctx->ls` never changes while its code runs; the only code that rewrites it is the FMOD kernel fallback, which runs FMOD functions and puts back the same pointer.
+- **FMOD gate:** the two adjacent words tested after every store are compared as one 64-bit word.
+- **Measured (Linux, 46 job modules, Windows calling convention):** 2.2% and 2.7% less total time in the two run orders against patch 67; geomean 0.981 and 1.002 (second-slot bias favours the second module). Insertion shuffles alone 1.3%. Job code only, not frame time.
+- **Verified:** all insertion masks against `spu_shufb_ref`, clang and gcc, SIMD and scalar builds; differential of the lift against patch 64's, 57,879 runs, 0 mismatches (3,555 timeouts not compared); `test_spu_pm_native.py` with the real lifted functions 20/20. **Not verified:** any build, any Windows timing, any real run.
+- **Tried and dropped:** running SPU threads with MXCSR set to round toward zero, so that `fa/fm/fma` become one instruction plus a range check. At most 4% of job code on this benchmark, and every other float operation on those threads would have to be correct in that mode; a miss would give silently wrong numbers.
+- **Rollback:** drop the `apply_patch`, preflight, `PATCH_HASH` and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.
