@@ -94,11 +94,11 @@ rem thread really spends time in. It stops that thread for a few microseconds, u
 rem to 250 times a second. 2 = the other PPU threads as well, 0 = off. Needs
 rem PS3_HOSTPROF=1. Add the rows up with tools/ppurip_top.py.
 if not defined PS3_PPU_RIP set "PS3_PPU_RIP=1"
-rem PS3_CORE_BUDGET (patch 86): on a CPU with 8 threads or fewer, wait on timers
-rem and yield sooner instead of keeping cores busy; with 4 or fewer also run at
-rem most 3 SPU job lanes per workload. No effect with 9 or more threads. 1 = count
-rem the CPUs, 4 = act as if there were 4, 0 = off.
-if not defined PS3_CORE_BUDGET set "PS3_CORE_BUDGET=1"
+rem PS3_CORE_BUDGET (patch 86): 4 = always plan for a 4-thread CPU, on every PC:
+rem wait on timers and yield sooner instead of keeping cores busy, and run at most
+rem 3 SPU job lanes per workload. 1 = count the CPUs instead (no effect with 9 or
+rem more threads), 0 = off.
+if not defined PS3_CORE_BUDGET set "PS3_CORE_BUDGET=4"
 rem PS3_PM_SLOTCACHE / PS3_PM_NOWAKE_GUARD (patch 30): skip a lock and a wake-up
 rem call the SPU job workers do not need. 0 = old behaviour.
 if not defined PS3_PM_SLOTCACHE set "PS3_PM_SLOTCACHE=1"
@@ -391,8 +391,8 @@ rem PS3_PM_NOWAKE_GUARD=1 (skip spu_ch_wake while channel blocking is off) and
 rem PS3_PM_SLOTCACHE=1 (per-worker PmSlot cache; drops the directory SRW pairs
 rem while the directory is unchanged) are set further up since patch 86.
 rem PS3_LOCKLINE_BACKOFF=n (spin/pause budget before SwitchToThread in
-rem spu_lockline_lock) is left unset: PS3_CORE_BUDGET picks it, 4096 on a large
-rem CPU. Each prints one [PMWAIT] knob line when set.
+rem spu_lockline_lock) is left unset: PS3_CORE_BUDGET picks it, 256 for 4
+rem CPUs. Each prints one [PMWAIT] knob line when set.
 rem PS3_WAIT_OBJ: set before launching to get the producer wait-object probe in
 rem   the log. 0037E994 (and 0037E9F4) match the game's usleep poll loop and add
 rem   the nested entry/obj/7-counter dump plus a ~50 ms delta (ps3recomp-lbp-

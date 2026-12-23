@@ -55,7 +55,7 @@ EXPECTED = {
     "PS3_PRESENT_ONCE": "1",
     "PS3RECOMP_VK_OVERLAY": "1",
     "PS3_PPU_RIP": "1",
-    "PS3_CORE_BUDGET": "1",
+    "PS3_CORE_BUDGET": "4",
     "PS3_PM_SLOTCACHE": "1",
     "PS3_PM_NOWAKE_GUARD": "1",
     "PS3_GPROF_TOP": "64",
