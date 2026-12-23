@@ -886,7 +886,7 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufma.patch"
 # mask (NV4097_SET_ANTI_ALIASING_CONTROL) on antialiased targets. LBP draws
 # see-through layers into one of two samples; ignoring the mask made them hide
 # the scene behind (Pod: only the controller visible). Behind
-# PS3RECOMP_RSX_SAMPLE_MASK (default OFF, ON in EXPERIMENTAL). Runtime only,
+# PS3RECOMP_RSX_SAMPLE_MASK (default OFF, also OFF in EXPERIMENTAL since patch 80). Runtime only,
 # not in PATCH_HASH, no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-aamask.patch"
 # SLOT 78 (all backends, after 77): ps3recomp-lbp-fpscap -- PS3_FPS_CAP=<n>
