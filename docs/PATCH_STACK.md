@@ -89,6 +89,7 @@ so it is part of the base for the runtime patches below.
 | 74 (applied after 73, all backends) | `ps3recomp-lbp-ppugate.patch` | both | Lifted PPU code: the gate in front of every inline guest load and store is one range compare (with `PPU_VM_FULL_SPACE`, set by `littlebigrecomp-win-ppufast`) instead of four globals; stores check one lock line instead of two; scalar `fmadd` family uses FMA3 by CPUID instead of the C library's `fma()`. IN `PATCH_HASH` (**relift**). No knob |
 | 76 (applied after 74, all backends; 75 is the LittleBigRecomp half of 74) | `ps3recomp-lbp-spufma.patch` | both | SPU `fma/fms/fnms` (AVX2/FMA3 body): one fused double operation, error term only for lanes on a 24-bit boundary. MFC parameter `wrch` inline in merged modules. IN `PATCH_HASH` (**relift**). No knob |
 | 77 (applied after 76, all backends) | `ps3recomp-lbp-aamask.patch` | both | RSX sample mask (`NV4097_SET_ANTI_ALIASING_CONTROL`, 0x1D7C) on antialiased targets, `PS3RECOMP_RSX_SAMPLE_MASK=1` (default OFF, ON in EXPERIMENTAL). Suspected cause of the empty Pod. Not lift-hashed, no relift |
+| 78 (applied after 77, all backends) | `ps3recomp-lbp-fpscap.patch` | both | `PS3_FPS_CAP=<n>` frame cap at the guest's flip wait (default OFF; 30 in EXPERIMENTAL, with `PS3_VBLANK_HZ=60`). LBP ran at about 42 fps and its physics with it. Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3522,4 +3523,19 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Verified:** disassembly of the game functions; `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, the Pod itself.
 - **If the Pod is still empty:** no `sample mask` line means the Pod does not use it and the cause is elsewhere. Then capture a frame there with `RSX_ENGINE_PASS_DUMP=<dir>`, `RSX_ENGINE_PASS_DUMP_AFTER=<seconds>` and `RSX_ENGINE_PASS_DUMP_DRAWS=1`. Vulkan vertex textures and user clip planes (0x1478) are also not implemented.
 - **Rollback:** `PS3RECOMP_RSX_SAMPLE_MASK=0`.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-fpscap (patch 78; 30 fps cap)
+
+- **Files:** `docker/patches/ps3recomp-lbp-fpscap.patch` (`libs/video/cellGcmSys.c`, `runtime/ppu/tests/boot_main.cpp`), EXPERIMENTAL launcher, README. All backends, not in `PATCH_HASH`, no relift.
+- **Why:** LBP advances its simulation once a frame and expects 30. In `errors-13233410-1153.log` (win-v28) the guest queued 40-45 flips a second in most seconds, so the game ran up to about 1.4 times too fast.
+- **Why the game's own limiter did not hold:** its vblank handler (0x00379AE4) counts down from an interval (0x00881E2C, initially 2) and then sets GCM label 65 to 1. The frame function (0x0037B780) queues, before each flip, an RSX semaphore wait for label 65 = 1 and a write back to 0. The FIFO walker skips semaphore ACQUIRE unless `GCM_SEMA_ACQUIRE=1`.
+- **Change:** `cellGcmResetFlipStatus` (the start of a guest frame) records the vblank count; `cellGcmTickFlip` reports the flip as done only once the frame has lasted `PS3_VBLANK_HZ / PS3_FPS_CAP` vblanks (2). The guest waits in its own loop (0x00379EB8: poll, sleep 300 us). No new thread, sleep or lock. Frames that already take longer are not delayed.
+- **Why not `GCM_SEMA_ACQUIRE=1`:** it blocks the FIFO for good on any label nobody writes, and flip status would still turn done at the next vblank before the held flip ran, so frames could pile up in the FIFO.
+- **Exact rate:** the legacy beat is about 62.5 Hz, which gives about 31 fps; EXPERIMENTAL therefore also sets `PS3_VBLANK_HZ=60`.
+- **Limits:** a cap cannot speed up scenes below 30 fps; the game still runs in slow motion there. It applies everywhere, menus included. No effect with `PS3_FLIP_IMMEDIATE=1`.
+- **Audio:** in that log the output had one underrun in 512 logged seconds, so the frame rate was not starving the mixer. The cap keeps game events in step with real-time sound and frees CPU time in light scenes.
+- **Check:** `[PACE] fps_cap=30` at startup, then `flips_queued/s` at about 30 instead of 40-45. `present/s` may be higher because repeated presents are counted.
+- **Verified:** disassembly of the game functions; `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
+- **Rollback:** `PS3_FPS_CAP=0` (and `PS3_VBLANK_HZ=0` for the old beat).
 - **Review state:** self-reviewed only; no independent review.

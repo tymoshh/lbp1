@@ -115,3 +115,7 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 ## Empty Pod, patch 77 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
 - 77 `aamask`: honours the RSX sample mask, the suspected cause of the Pod showing only the controller. No relift.
 - First run: EXPERIMENTAL, enter the Pod, look for `[rsx engine] sample mask` in the log. Still empty: capture a pass dump there (see `docs/PATCH_STACK.md`, aamask).
+
+## 30 fps cap, patch 78 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 78 `fpscap`: `PS3_FPS_CAP=30` (ON in EXPERIMENTAL, with `PS3_VBLANK_HZ=60`). No relift.
+- First run: `[PACE] fps_cap=30` at startup, then `flips_queued/s` about 30. Check that jumps and moving platforms feel right and that menus are fine at 30.
