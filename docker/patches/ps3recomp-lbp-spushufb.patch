@@ -17,7 +17,7 @@ index 50ca92f..b951773 100644
 -    const __m128i special = _mm_shuffle_epi8(tbl, hi);
 -    const __m128i m80 = _mm_cmpgt_epi8(zero, C);
 -    r = _mm_blendv_epi8(r, special, m80);
-+    /* No blend: where bit7 is set both shuffles above gave 0 (the XOR keeps bit7),
++    /* No blend. Where bit7 is set both shuffles above gave 0 (the XOR keeps bit7),
 +     * and tbl is 0 for every selector without it. */
 +    r = _mm_or_si128(r, _mm_shuffle_epi8(tbl, hi));
      u128 out; memcpy(&out, &r, 16); return out;
