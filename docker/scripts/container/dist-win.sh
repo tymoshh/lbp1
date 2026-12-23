@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch ps3recomp-lbp-spudma.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch ps3recomp-lbp-spudma.patch ps3recomp-lbp-spushufb.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -813,11 +813,15 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuint.patch"
 # keep their hop. LBP_JOBMOD_INLINE_HOPS=0 at build time restores one function per
 # block. Changes the lifted job modules: IN PATCH_HASH (relift).
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spumerge.patch"
-# SLOT 65 (all backends, applied last): ps3recomp-lbp-spudma -- the DMA repeat
+# SLOT 65 (all backends, after 64): ps3recomp-lbp-spudma -- the DMA repeat
 # watchdog no longer writes shared state on every transfer, the POISON-DMA scan
 # tests 64 bytes per step, and the runtime-stub interpreter decodes lqd/stqd
 # first. Runtime/test only: NOT in PATCH_HASH or VK_PATCH_HASH; no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spudma.patch"
+# SLOT 66 (all backends, applied last): ps3recomp-lbp-spushufb -- x86 shufb
+# merges the constant selectors with an OR instead of compare + blend. Header
+# only: NOT in PATCH_HASH or VK_PATCH_HASH; no relift.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spushufb.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \

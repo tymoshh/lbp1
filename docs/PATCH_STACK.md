@@ -77,7 +77,8 @@ so it is part of the base for the runtime patches below.
 | 62 (applied after 61, all backends) | `ps3recomp-lbp-spufp3.patch` | both | Cheaper bit-exact SPU `fa/fs/fm/fma/fms/fnms` in `runtime/spu/spu_helpers.h`: round-to-nearest result plus exact error term; FMA3/AVX2 bodies picked by CPUID. Not lift-hashed |
 | 63 (applied after 62, all backends) | `ps3recomp-lbp-spuint.patch` | both | Vector forms of the SPU integer/convert helpers that wrote their result piecewise, cheaper `fi/fcgt/fceq/csflt`, early-out for the per-store FMOD check. Not lift-hashed |
 | 64 (applied after 63, all backends) | `ps3recomp-lbp-spumerge.patch` | both | Job modules lifted with `spu_lifter.py --inline-hops` (`tools/spu_merge.py`): contiguous blocks merged into one function, branches between them are gotos that still take interrupts, loops keep registers in locals. IN `PATCH_HASH` (**relift**). Off at build time: `LBP_JOBMOD_INLINE_HOPS=0`. |
-| 65 (applied last, all backends) | `ps3recomp-lbp-spudma.patch` | both | SPU DMA overhead: per-SPU repeat watchdog instead of shared counters written on every transfer, 64-byte-per-step POISON-DMA scan, faster runtime-stub interpreter. Not lift-hashed |
+| 65 (applied after 64, all backends) | `ps3recomp-lbp-spudma.patch` | both | SPU DMA overhead: per-SPU repeat watchdog instead of shared counters written on every transfer, 64-byte-per-step POISON-DMA scan, faster runtime-stub interpreter. Not lift-hashed |
+| 66 (applied last, all backends) | `ps3recomp-lbp-spushufb.patch` | both | x86 `shufb`: OR in the constant selectors instead of compare + blend. Not lift-hashed |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3358,7 +3359,7 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Threads:** a hop was an opaque call, so it also forced a reload of `event_status` and local store. Merged hops and loop back edges carry a compiler-only fence; without it clang and gcc both turn a loop polling a word written by another thread into an endless loop (`test_spu_merge.py` covers this).
 - **Native kernels:** `KEEP_HOP` in `lift_jobmods.py` keeps every address of `spu_pm_native.c` behind a real hop. A new native kernel must be added there; the test fails otherwise.
 - **Diagnostics:** `[GPROF2]`, `SPU_PCHIST` and `ctx->steps` see fewer hops in job modules, so job PCs are coarser and step counts are lower than before.
-- **Measured (Linux, clang, helpers forced to the Windows calling convention, random job states, all 46 modules):** total time 15.7% lower than patch 63, per-entry geometric mean about 5% lower (a same-against-same control run showed 0.0% bias in the total and 1.6% in the geometric mean, subtracted here). Not uniform: a few entries are 20-40% slower. This is job code only, not frame time.
+- **Measured (Linux, clang, helpers forced to the Windows calling convention, random job states, all 46 modules):** total time 15.7% lower than patch 63, per-entry geometric mean about 5% lower (a same-against-same control run showed 0.0% bias in the total and 1.6% in the geometric mean, subtracted here). Not uniform: a few entries are 20-40% slower. With the lifted functions themselves also on the Windows calling convention (`xmm6`-`xmm15` callee-saved) the total was 18% and 22% lower in the two run orders: the per-block code pays those saves more often. This is job code only, not frame time.
 - **Verified:** differential run of every block entry of all 46 modules, old lift against new (57,879 runs, 3 interrupt modes): registers, local store, access trace and hop sequence equal; 3,556 runs timed out and were not compared. An earlier build of the same harness caught three injected bugs. With the switch off the output is identical to patch 61's lift. Module code grows about 8%. **Not verified:** any full build, Windows timing, any real run.
 - **Tried and dropped (no measurable gain):** `restrict` on `ctx` in the merged functions (identical code, `ctx` escapes into calls); locals for straight-line runs outside loops (code 20% larger, same time).
 - **Rollback:** `LBP_JOBMOD_INLINE_HOPS=0 make dist-win` (forwarded to the container and part of the lift hash), or drop the `apply_patch`, preflight, hash and sentinel entries. Relift either way.
@@ -3371,5 +3372,15 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **What:** (1) repeat watchdog: each SPU counts its own run, a shared token (transfer + generation) is written only when a repeat starts or ends. It never reports earlier than the old counter would, and at most one transfer later for a lone SPU. (2) `spu_dma_has_poison` compares 64 bytes per step, same result. (3) `spu_smc_microstep` (about 55k calls/s, register save/restore stubs) tests `stqd`/`lqd` first and loads the word at once.
 - **Measured (Linux, 5 threads):** 16-byte DMA 104 -> 79 ns, logged sizes about 600 -> 575 ns, 80-move stub 415 -> 295 ns. Estimated below 1% of SPU job-thread time in heavy scenes (about 25 ms/s of 3,700 ms/s in the owner's log).
 - **Verified:** `test_spu_dma_repeat.py` (three threads in scripted order against the old counter, several seeds, clang and gcc), `test_spu_dma_fast.py`, `test_spuchan.py`, `test_spu_smc_lqa_stqa.py`. **Not verified:** any build, Windows timing, any real run.
+- **Rollback:** drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-spushufb (patch 66; one step less per x86 `shufb`)
+
+- **Files:** `docker/patches/ps3recomp-lbp-spushufb.patch` (`runtime/spu/spu_helpers.h`). All backends, not lift-hashed, no relift, no knob.
+- **What:** `pshufb` already gives 0 where the selector has bit 7 set, and the constant table is 0 for all other selectors, so an OR replaces the compare and blend.
+- **Measured (46 job modules, Linux):** 0.3-0.6% less total time in four runs, two per order.
+- **Verified:** 20M vectors against `spu_shufb_ref`, clang and gcc; `tools/test_spu_simd.py`. **Not verified:** any build, any real run.
+- **Tried and dropped:** explicit vector forms for `a/ai/sf/and/or/il/ceq/shli` and similar. They remove most split stores but were 1-7% slower in total: clang's lane loops keep a fast scalar copy of the address lane.
 - **Rollback:** drop the `apply_patch`, preflight and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.
