@@ -142,3 +142,9 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - 84 `ppurip` (A14): `[PPURIP]` rows name the guest functions the main thread really runs. `PS3_PPU_RIP=1` in Launcher.bat. No relift.
 - First run: play a heavy scene, then `python3 -I tools/ppurip_top.py logs/errors-*.log`. Check `[PPURIP] on: 33212 guest functions` at startup, `unnamed` of a few percent at most, and `stop_us` of some tens of microseconds at most.
 - Then pick the next override from the top of `run`. If the 1% lows get worse, compare with `PS3_PPU_RIP=0`.
+
+## More native SPU kernels, patch 85 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 85 `pmnative2` (A7/A5): job-worker loops `0x6988` (noise, module 15ab) and `0x9780` (relaxation, module a091) as native kernels under the existing `PS3_PM_NATIVE=1`. **Relift.**
+- First run: the log must show `[pmnative] armed image=208 entry=0x06988` and `image=229 entry=0x09780` at startup, then `verify OK ... calls=64 mismatches=0` for each in a level that uses them. A `MISMATCH` line switches that kernel off by itself; keep the log.
+- A/B: `PS3_PM_NATIVE_SKIP=0x6988,0x9780`.
+- Not done, on purpose: `0x181F4` (mixer DMA loop, now 0.2-0.3% of the mixer's busy time) and the FMOD mixer image (mostly DMA set-up; largest DSP piece about 2% of a core).
