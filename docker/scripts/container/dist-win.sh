@@ -52,6 +52,9 @@
 #                      (runtime interpreter/channels/DMA keep them; see
 #                      ps3recomp-lbp-lsnoprobe + littlebigrecomp-win-lsnoprobe);
 #                      1 = keep them in lifted code (debugging builds)
+#   LBP_FN_PROBES      0 (default) = compile the FN_PROBE/FN_DUMP_AT hooks out of
+#                      the lifted PPU functions (littlebigrecomp-win-ppufast);
+#                      1 = keep them (debugging builds)
 set -euo pipefail
 
 WORK=${LBP_WORK:-/work}
@@ -68,6 +71,11 @@ SPU_PROBES=${LBP_SPU_PROBES:-0}
 case "$SPU_PROBES" in
   0|1) ;;
   *) echo "ERROR: LBP_SPU_PROBES must be 0 or 1 (got '$SPU_PROBES')" >&2; exit 1 ;;
+esac
+FN_PROBES=${LBP_FN_PROBES:-0}
+case "$FN_PROBES" in
+  0|1) ;;
+  *) echo "ERROR: LBP_FN_PROBES must be 0 or 1 (got '$FN_PROBES')" >&2; exit 1 ;;
 esac
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   PKG_DEFAULT="$OUT_ROOT/dist-win-vulkan"
@@ -187,9 +195,10 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spusimd.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spusimd.patch"
 [ -f "$PATCHES/littlebigrecomp-win-lsnoprobe.patch" ] || die "missing $PATCHES/littlebigrecomp-win-lsnoprobe.patch"
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
+[ -f "$PATCHES/littlebigrecomp-win-ppufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-ppufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch ps3recomp-lbp-spudma.patch ps3recomp-lbp-spushufb.patch ps3recomp-lbp-spucall.patch ps3recomp-lbp-spuins.patch ps3recomp-lbp-audiostretch.patch ps3recomp-lbp-fmodgate.patch ps3recomp-lbp-fmodmerge.patch ps3recomp-lbp-ppuvmx.patch ps3recomp-lbp-hlefast.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch ps3recomp-lbp-spudma.patch ps3recomp-lbp-spushufb.patch ps3recomp-lbp-spucall.patch ps3recomp-lbp-spuins.patch ps3recomp-lbp-audiostretch.patch ps3recomp-lbp-fmodgate.patch ps3recomp-lbp-fmodmerge.patch ps3recomp-lbp-ppuvmx.patch ps3recomp-lbp-hlefast.patch ps3recomp-lbp-ppugate.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -213,7 +222,7 @@ EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # littlebigrecomp-win-vkcond, wposfix, vksnap, shadercache) do not touch the
 # lifter or lifted-output tooling; they are recorded in VK_PATCH_HASH /
 # build-info.txt instead.
-PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/ps3recomp-lbp-spudisc.patch" "$PATCHES/ps3recomp-lbp-spumerge.patch" "$PATCHES/ps3recomp-lbp-spucall.patch" "$PATCHES/ps3recomp-lbp-spuins.patch" "$PATCHES/ps3recomp-lbp-fmodmerge.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
+PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/ps3recomp-lbp-spudisc.patch" "$PATCHES/ps3recomp-lbp-spumerge.patch" "$PATCHES/ps3recomp-lbp-spucall.patch" "$PATCHES/ps3recomp-lbp-spuins.patch" "$PATCHES/ps3recomp-lbp-fmodmerge.patch" "$PATCHES/ps3recomp-lbp-ppugate.patch" "$PATCHES/littlebigrecomp-win-paths.patch" "$PATCHES/littlebigrecomp-win-ppufast.patch" | sha256sum | awk '{print $1}')
 # LBP_JOBMOD_INLINE_HOPS=0 (patch 64 off) lifts different job-module code.
 if [ "${LBP_JOBMOD_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nohops"; fi
 # LBP_FMOD_INLINE_HOPS=0 (patch 71 off) lifts different FMOD mixer/plugin code.
@@ -861,6 +870,12 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-ppuvmx.patch"
 # entries each time; 64-entry call-site cache for the profiler breadcrumb.
 # Runtime/test only: NOT in PATCH_HASH or VK_PATCH_HASH; no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-hlefast.patch"
+# SLOT 74 (all backends, after 73): ps3recomp-lbp-ppugate -- the inline guest
+# load/store gate of ppu_recomp.h becomes one range compare for a port that
+# defines PPU_VM_FULL_SPACE (slot 75 does), a store looks up one lock line
+# instead of two, and scalar fused multiply-adds use FMA3 when CPUID reports it.
+# Changes the generated header and preamble: IN PATCH_HASH (relift).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-ppugate.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \
@@ -899,6 +914,11 @@ apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-lsnoprobe.patch"
 # VK_PATCH_HASH (no relift; CMake reconfigures and changed flags rebuild the
 # affected lifted objects, also in a persisted LBP_TMPFS=0 build dir).
 apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-spufast.patch"
+# SLOT 75: littlebigrecomp-win-ppufast -- lifted PPU files: no on-demand TLS
+# guards, PPU_VM_FULL_SPACE (see slot 74), and FN_PROBE/FN_DUMP_AT hooks only
+# with LBP_FN_PROBES=1. tools/add_fn_trace.py writes into the lifted files, so
+# this one is IN PATCH_HASH (relift).
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-ppufast.patch"
 
 # ---- lift (fresh by default; LBP_DIST_REUSE=1 opts into reuse) ---------------
 need_lift=1
@@ -1010,6 +1030,8 @@ else
 fi
 SPU_PROBES_CMAKE=OFF
 [ "$SPU_PROBES" = "1" ] && SPU_PROBES_CMAKE=ON
+FN_PROBES_CMAKE=OFF
+[ "$FN_PROBES" = "1" ] && FN_PROBES_CMAKE=ON
 log "Configuring LittleBigRecomp (clang-cl, Ninja, Release, static CRT; RSX backend=$RSX_BACKEND)"
 RSX_CMAKE_ARGS=()
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -1020,6 +1042,7 @@ cmake -S "$LBC" -B "$BUILD" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DPS3RECOMP_DIR="$PS3" \
     -DLBP_SPU_PROBES="$SPU_PROBES_CMAKE" \
+    -DLBP_FN_PROBES="$FN_PROBES_CMAKE" \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     ${RSX_CMAKE_ARGS[@]+"${RSX_CMAKE_ARGS[@]}"} 2>&1 | tee "$OUT_STAGE/configure.log"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -1162,6 +1185,7 @@ EXE_SHA=$(sha256sum "$PKG/LittleBigRecomp.exe" | awk '{print $1}')
   echo "eboot_sha256=$EBOOT_SHA"
   echo "rsx_backend=$RSX_BACKEND"
   echo "spu_ls_probes=${SPU_PROBES}"
+  echo "fn_probes=${FN_PROBES}"
   echo "patch_set_sha256=$PATCH_HASH"
   echo "vk_patch_sha256=$VK_PATCH_HASH"
   echo "exe_sha256=$EXE_SHA"

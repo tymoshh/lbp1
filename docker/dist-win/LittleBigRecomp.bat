@@ -347,6 +347,7 @@ rem set "PS3RECOMP_BISECT="
 rem --- 6. Optional diagnostics (remove "rem " to enable) --------------------
 rem set "FN_TRACE_EXIT=1"
 rem set "FN_TRACE_AT=30"
+rem (FN_PROBE and FN_DUMP_AT need a build made with LBP_FN_PROBES=1)
 rem set "FN_PROBE=0x00000000"
 rem set "FN_DUMP_AT=0x00000000"
 rem set "AUDIO_WAV=logs\audio.wav"
