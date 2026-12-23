@@ -1,0 +1,70 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index fe1f820..adaf226 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -850,7 +850,13 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+         return slot < ENG_MAX_SURFACES ? slot : ENG_INVALID;
+     }
+     if (slot == ENG_MAX_SURFACES) {
+-        if (g.n_surfaces >= ENG_MAX_SURFACES) return ENG_INVALID;
++        if (g.n_surfaces >= ENG_MAX_SURFACES) {
++            static int told;
++            if (!told++)
++                fprintf(stderr, "[rsx engine] SURFACE TABLE FULL (%d): draws into new"
++                                " render targets are dropped\n", ENG_MAX_SURFACES);
++            return ENG_INVALID;
++        }
+         slot = g.n_surfaces;
+     }
+ 
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 0782b8d..f2652ca 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -5853,7 +5853,10 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+  * samplers s0..s3 would alias the pixel samplers' binding), colour targets
+  * other than RGBA8 and RGBA16F, depth-only passes, and stencil (the depth format
+  * has no stencil aspect yet, so the test is inert). */
+-#define VK_ENG_MAX_PIPE   512
++/* ps3recomp-lbp-pipecap: as many as the engine's own ENG_MAX_PIPELINES. Handles
++ * are never evicted, so a full table drops every draw of a new material for the
++ * rest of the run. LBP filled the old 512 within its first level. */
++#define VK_ENG_MAX_PIPE   8192
+ #define VK_ENG_TOPOLOGIES 5
+ #define VK_ENG_FB_CACHE   64
+ 
+@@ -5897,7 +5900,7 @@ static struct {
+     u32                   dummy_cube;
+ } s_e2;
+ 
+-#define VK_ENG_SAMP_CACHE 64
++#define VK_ENG_SAMP_CACHE 512          /* ps3recomp-lbp-pipecap: was 64 */
+ static struct { u64 key; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];
+ static u32 s_esamp_count;
+ 
+@@ -6119,7 +6122,11 @@ static u32 vk_eng_pipeline_create_impl(void* user, const char* vs_hlsl, const ch
+     if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
+     u32 slot = VK_ENG_MAX_PIPE;
+     for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) if (!s_epipe[i].used) { slot = i; break; }
+-    if (slot == VK_ENG_MAX_PIPE) return 0;
++    if (slot == VK_ENG_MAX_PIPE) {
++        static int told;
++        if (!told++) VK_LOG("engine: PIPELINE TABLE FULL (%d): draws with new materials are dropped\n", VK_ENG_MAX_PIPE);
++        return 0;
++    }
+     vk_eng_pipe* P = &s_epipe[slot];
+     memset(P, 0, sizeof *P);
+     rsx_shader_variant vs_fallback, fs_fallback;
+@@ -6450,7 +6457,11 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
+                   | ((u64)(d->wrap_t & 0xF) << 8) | ((u64)(d->wrap_r & 0xF) << 12)
+                   | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32);
+     for (u32 i = 0; i < s_esamp_count; i++) if (s_esamp[i].key == key) return s_esamp[i].s;
+-    if (s_esamp_count >= VK_ENG_SAMP_CACHE) return s_vk.sampler;
++    if (s_esamp_count >= VK_ENG_SAMP_CACHE) {
++        static int told;
++        if (!told++) VK_LOG("engine: SAMPLER TABLE FULL (%d): new samplers use the default one\n", VK_ENG_SAMP_CACHE);
++        return s_vk.sampler;
++    }
+     float min_lod = d->min_lod, max_lod = d->mip_present ? d->max_lod : d->min_lod;
+     if (max_lod < min_lod) max_lod = min_lod;
+     VkSamplerCreateInfo sci = {
