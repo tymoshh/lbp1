@@ -1,0 +1,49 @@
+diff --git a/runtime/platform/ps3_core_budget.h b/runtime/platform/ps3_core_budget.h
+index 4d29623..fa122b3 100644
+--- a/runtime/platform/ps3_core_budget.h
++++ b/runtime/platform/ps3_core_budget.h
+@@ -15,7 +15,10 @@
+  *   usable CPUs   lock spin   SPU job lanes   short sleeps   usleep(0) nap
+  *   off, >= 9     4096        no cap          busy-wait      after 2000
+  *   5..8          1024        no cap          timer          after 2000
+- *   1..4          256         3 per workload  timer          after 256
++ *   1..4          256         4 per workload  timer          after 64
++ *
++ * 4 lanes, not 3 (ps3recomp-lbp-ecowait): heavy scenes in the owner's v35 log
++ * need 3.03 cores of SPU job work, so 3 lanes cannot hold 30 fps.
+  *
+  * A knob that names one of these limits itself (PS3_LOCKLINE_BACKOFF,
+  * PS3_SPURS_PM_MAXCONT) wins over the table.
+@@ -88,7 +91,7 @@ static inline unsigned ps3_cb_spin_for(int cpus)
+ }
+ static inline unsigned ps3_cb_lanes_for(int cpus)          /* 0 = no cap */
+ {
+-    return cpus > 0 && cpus <= PS3_CB_TIGHT_CPUS ? 3u : 0u;
++    return cpus > 0 && cpus <= PS3_CB_TIGHT_CPUS ? 4u : 0u;
+ }
+ static inline int ps3_cb_timer_sleep_for(int cpus)
+ {
+@@ -96,7 +99,7 @@ static inline int ps3_cb_timer_sleep_for(int cpus)
+ }
+ static inline unsigned ps3_cb_streak_for(int cpus)
+ {
+-    return cpus > 0 && cpus <= PS3_CB_TIGHT_CPUS ? 256u : PS3_CB_STREAK_FULL;
++    return cpus > 0 && cpus <= PS3_CB_TIGHT_CPUS ? 64u : PS3_CB_STREAK_FULL;
+ }
+ 
+ /* The CPU count in force, 0 = off. */
+diff --git a/tools/test_core_budget.py b/tools/test_core_budget.py
+index 8f67aee..115a905 100644
+--- a/tools/test_core_budget.py
++++ b/tools/test_core_budget.py
+@@ -42,8 +42,8 @@ int main(int argc, char** argv)
+     row(9, 4096, 0, 0, 2000);
+     row(8, 1024, 0, 1, 2000);
+     row(5, 1024, 0, 1, 2000);
+-    row(4, 256, 3, 1, 256);
+-    row(1, 256, 3, 1, 256);
++    row(4, 256, 4, 1, 64);
++    row(1, 256, 4, 1, 64);
+     CHECK(ps3_cb_host_cpus() >= 1);
+     CHECK(ps3_cb_cpus() == (argc > 1 ? atoi(argv[1]) : 0));
+     return bad;
