@@ -123,3 +123,8 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 ## Duplicate presents, patch 79 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
 - 79 `presentonce`: FPS counters should now read the real game rate. No relift.
 - OPEN: owner reports fast physics on win-v29 with the 30 fps cap. Needs a v29 EXPERIMENTAL log (`fps_cap`, `flips_queued/s`).
+
+## Missing objects and empty Pod, patch 80 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 80 `pipecap`: the Vulkan pipeline table was full (512) after the first level and new materials were dropped. Now 8192. No relift.
+- First run: play past the first level into the Pod; `pl=` may now add up to more than 512, and no `TABLE FULL` line should appear.
+- If objects are missing in the first two minutes too, that is a different cause: A/B `PS3RECOMP_RSX_SAMPLE_MASK=0`.

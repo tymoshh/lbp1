@@ -526,7 +526,9 @@ patchstack_verify_sentinels() {
              "rsx_fp_apply_sample_mask_buffered:libs/video/rsx_fp_decompiler.c" \
              "PS3_FPS_CAP:libs/video/cellGcmSys.c" \
              "cellGcm_pace_cap_beats:runtime/ppu/tests/boot_main.cpp" \
-             "PS3_PRESENT_ONCE:runtime/ppu/tests/boot_main.cpp"; do
+             "PS3_PRESENT_ONCE:runtime/ppu/tests/boot_main.cpp" \
+             "PIPELINE TABLE FULL:libs/video/rsx_vulkan_backend.c" \
+             "SURFACE TABLE FULL:libs/video/rsx_draw_engine.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
