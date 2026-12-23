@@ -510,10 +510,16 @@ patchstack_verify_sentinels() {
              "PS3_FMOD_GATE_COPY:runtime/spu/spu_fmod_lift.c" \
              "fmod_gate_matches:runtime/spu/spu_fmod_lift.c" \
              "PS3_FMOD_GATE_COPY:tools/test_spu_dma_fast.py" \
+             "PLUGIN_MACROS:tools/spu_merge.py" \
+             "plugin=args.plugin_base_rel:tools/spu_lifter.py" \
+             "SPU_INLINE_HOPS_IMAGES:tools/build_spu_workloads.py" \
              "VMX_X86_SIMD:runtime/ppu/ppu_vmx.h" \
              "vmx_vmaddfp_ref:runtime/ppu/ppu_vmx.h" \
              "HLE_AT_SLOTS:runtime/ppu/ppu_hle.cpp" \
-             "s_prof_ra:runtime/ppu/ppu_loader.cpp"; do
+             "s_prof_ra:runtime/ppu/ppu_loader.cpp" \
+             "PPU_VM_FULL_SPACE:tools/ppu_lifter.py" \
+             "vfmadd213sd:tools/ppu_lifter.py" \
+             "vm_inline_span:runtime/ppu/ppu_loader.cpp"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

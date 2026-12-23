@@ -1,0 +1,288 @@
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 0b80bca..397b5e6 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -1559,6 +1559,10 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
+ /* ppu_recomp.h's inline loads (vm_read*_inl) skip the out-of-line accessors'
+  * probes, so they run only while no read diagnostic is armed. */
+ extern "C" int vm_inline_ok = 0;
++/* The same verdict for lifted code built with PPU_VM_FULL_SPACE: see vm_inl_ok
++ * in ppu_recomp.h. 0 until the check below has run, i.e. out of line. */
++extern "C" uint32_t ppu_hle_inject_base;
++extern "C" uint32_t vm_inline_span = 0, vm_inline_skip = 0;
+ static struct VmInlineInit {
+     VmInlineInit() {
+         static const char* const vars[] = {
+@@ -1573,6 +1577,12 @@ static struct VmInlineInit {
+         int d = 0;
+         for (int i = 0; vars[i]; i++) if (getenv(vars[i])) d = 1;
+         vm_inline_ok = !d;
++        /* The full-space gate has no run-time test for these two, so asking for
++         * them closes it: SPU_ATOM_EA arms g_barrier_sync_watch, PS3_NULL_SWEEP
++         * lets a null store arm g_null_sweep_hi. */
++        if (getenv("SPU_ATOM_EA") || getenv("PS3_NULL_SWEEP")) d = 1;
++        vm_inline_skip = ppu_hle_inject_base + 0x2008u;
++        vm_inline_span = d ? 0u : 0xE0000000u - 0x10000u;
+     }
+ } s_vm_inline_init;
+ 
+diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
+index e757f22..7027f97 100644
+--- a/runtime/ppu/ppu_vmx.h
++++ b/runtime/ppu/ppu_vmx.h
+@@ -414,6 +414,7 @@ static int vmx_x_fma __attribute__((unused));   /* 0 = not asked, 1 = yes, 2 = n
+ VMX_COLD int vmx_x_fma_probe(void) {
+     const uint32_t need = (1u << 12) | (1u << 27) | (1u << 28);   /* FMA, OSXSAVE, AVX */
+     uint32_t a, b, c, d; int have = 2;
++    if (vmx_x_fma) return vmx_x_fma;   /* callers come back every time when it is "no" */
+     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u), "c"(0u));
+     if ((c & need) == need) {
+         __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0u));
+diff --git a/runtime/ppu/tests/test_ppu_store_fastpath.cpp b/runtime/ppu/tests/test_ppu_store_fastpath.cpp
+index dcc1048..21e7cdf 100644
+--- a/runtime/ppu/tests/test_ppu_store_fastpath.cpp
++++ b/runtime/ppu/tests/test_ppu_store_fastpath.cpp
+@@ -131,6 +131,43 @@ static void random_ops(Op* ops, size_t n, uint32_t lo, uint32_t hi)
+ 
+ static Op s_ops[200000];
+ 
++#ifdef PPU_VM_FULL_SPACE
++/* The folded gate: open exactly where the general one is open with no end of
++ * the mapping, and the same store results. */
++int main(void)
++{
++    const int armed = vm_inline_span == 0;
++    ppu_vm_size = 0;
++    clear_reservations();
++    reserve_line(0x20000u);
++    static const uint32_t eas[] = {
++        0u, 1u, 0xFFFu, 0x1000u, 0xFFFCu, 0xFFFFu, 0x10000u, 0x10001u, 0x1234Bu, 0x1FFFEu, 0x1FF80u,
++        0x20000u, 0x2007Fu, 0x20080u, 0x200FCu, 0x200FFu, 0x20002004u, 0x20002008u, 0x2000200Cu,
++        0x7FFFFFFFu, 0x80000000u, 0xDFFFFFF8u, 0xDFFFFFFFu, 0xE0000000u, 0xFFFFFFF0u, 0xFFFFFFFFu,
++        ppu_hle_inject_base + 0x2008u };
++    for (uint32_t ea : eas) for (uint32_t n : {1u, 2u, 4u, 8u}) {
++        const int ram = !armed && ea >= 0x10000u && ea < 0xE0000000u;
++        const int one = (ea >> 7) == ((ea + n - 1u) >> 7);
++        const int ld = ram && ea != ppu_hle_inject_base + 0x2008u;
++        const int st = ram && one && !((spu_coh_bitmap[ea >> 10] >> ((ea >> 7) & 7)) & 1);
++        if ((vm_inl_ok(ea, n) != 0) != ld || (vm_wr_inl_ok(ea, n) != 0) != st) {
++            fprintf(stderr, "FAIL full-space gate ea=0x%08X n=%u load=%d/%d store=%d/%d\n",
++                    ea, n, vm_inl_ok(ea, n), ld, vm_wr_inl_ok(ea, n), st);
++            failures++;
++        }
++    }
++    for (int burst = 0; burst < 8; burst++) {
++        clear_reservations();
++        for (int i = 0; i < burst * 4; i++) reserve_line(0x10000u + (uint32_t)(rnd() % 0x1F000u));
++        random_ops(s_ops, 50000, 0x10000u, 0x1FF000u);
++        check_equal("full-space", s_ops, 50000);
++    }
++    printf("vm_inline_ok=%d\n", !armed);
++    if (failures) return 1;
++    printf("PASS: full-space gate matches the out-of-line path\n");
++    return 0;
++}
++#else
+ int main(void)
+ {
+     vm_base = arenaA;
+@@ -238,3 +275,4 @@ int main(void)
+     printf("PASS: inline guest stores match the out-of-line path\n");
+     return 0;
+ }
++#endif
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 8d5bfb4..ab5bc3d 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -163,15 +163,32 @@ static inline void vm_raw_st16(uint64_t ea, const void* src) {
+ extern int      vm_inline_ok;
+ extern uint32_t ppu_vm_size;
+ extern uint32_t ppu_hle_inject_base;
++/* ps3recomp-lbp-ppugate: the gate below folded into one range compare, for a
++ * port that defines PPU_VM_FULL_SPACE because the whole 32-bit guest space is
++ * backed (ppu_vm_size stays 0, so there is no end of the mapping to test).
++ * vm_inline_span is 0 while a diagnostic needs the out-of-line accessors, else
++ * the size of [0x10000, 0xE0000000); vm_inline_skip is the gcm ref-poll word.
++ * Both are set once, before main() (ppu_loader.cpp). */
++extern uint32_t vm_inline_span;
++extern uint32_t vm_inline_skip;
+ #ifdef __cplusplus
+ }
+ #endif
++#ifdef PPU_VM_FULL_SPACE
++static inline int vm_inl_ok(uint32_t ea, uint32_t n)
++{
++    (void)n;
++    return __builtin_expect(ea - 0x10000u < vm_inline_span, 1) &&
++           __builtin_expect(ea != vm_inline_skip, 1);
++}
++#else
+ static inline int vm_inl_ok(uint32_t ea, uint32_t n)
+ {
+     return __builtin_expect(vm_inline_ok, 1) && ea >= 0x10000u && ea < 0xE0000000u &&
+            ea != ppu_hle_inject_base + 0x2008u &&
+            (ppu_vm_size == 0 || (uint64_t)ea + n <= ppu_vm_size);
+ }
++#endif
+ static inline uint8_t vm_read8_inl(uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+@@ -255,17 +272,22 @@ extern uint32_t      g_null_sweep_hi;        /* ppu_loader.cpp: null-store sweep
+  *                    diagnostic armed (vm_inline_ok, set by the runtime).
+  *   barrier sync     g_barrier_sync_watch == 0: barrier_watch_hit prints nothing.
+  *   null sweep       g_null_sweep_hi == 0: vm_null_store returns 0.
+- *   SPU lines        no reservation bit for the first or the last byte's
+- *                    128-byte line: VM_WRITE_COH takes the plain memcpy.
+- * Checking both ends is stricter than the out-of-line path, which looks only at
+- * the first byte; a straddling store that falls back simply runs the old code. */
++ *   SPU lines        the store lies in one 128-byte line and that line has no
++ *                    reservation bit: VM_WRITE_COH takes the plain memcpy.
++ * A store that straddles two lines falls back and simply runs the old code.
++ * With PPU_VM_FULL_SPACE the first three terms are one compare: vm_inline_span
++ * is also 0 when a variable is set that could arm the barrier sync watch or the
++ * null sweep. The ref-poll word is special for loads only. */
+ static inline int vm_wr_inl_ok(uint32_t ea, uint32_t n)
+ {
++#ifdef PPU_VM_FULL_SPACE
++    if (!__builtin_expect(ea - 0x10000u < vm_inline_span, 1)) return 0;
++#else
+     if (!vm_inl_ok(ea, n) || g_barrier_sync_watch != 0 || g_null_sweep_hi != 0) return 0;
+-    {   const uint32_t l0 = ea >> 7, l1 = (ea + n - 1u) >> 7;
+-        const uint32_t b0 = (__atomic_load_n(&spu_coh_bitmap[l0 >> 3], __ATOMIC_RELAXED) >> (l0 & 7u)) & 1u;
+-        const uint32_t b1 = (__atomic_load_n(&spu_coh_bitmap[l1 >> 3], __ATOMIC_RELAXED) >> (l1 & 7u)) & 1u;
+-        return !(b0 | b1); }
++#endif
++    if (__builtin_expect((ea & 127u) > 128u - n, 0)) return 0;
++    {   const uint32_t line = ea >> 7;
++        return __builtin_expect(!((__atomic_load_n(&spu_coh_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7u)) & 1u), 1); }
+ }
+ static inline void vm_write8_inl(uint64_t a, uint8_t v)
+ {
+@@ -409,17 +431,6 @@ static inline double ppu_fadd(double a, double b) { return ppu_fp_bin(a, b, a +
+ static inline double ppu_fsub(double a, double b) { return ppu_fp_bin(a, b, a - b); }
+ static inline double ppu_fmul(double a, double b) { return ppu_fp_bin(a, b, a * b); }
+ static inline double ppu_fdiv(double a, double b) { return ppu_fp_bin(a, b, a / b); }
+-/* FRT = (neg_res ? - : +)([FRA*FRC] + (neg_b ? -FRB : FRB)), fused.
+- * NaN priority: FRA, FRB, FRC (negations never apply to propagated NaNs). */
+-static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int neg_res)
+-{
+-    if (a != a) return ppu_fp_quiet(a);
+-    if (b != b) return ppu_fp_quiet(b);
+-    if (c != c) return ppu_fp_quiet(c);
+-    double r = fma(a, c, neg_b ? -b : b);
+-    if (r != r) return ppu_fp_default_qnan();
+-    return neg_res ? -r : r;
+-}
+ /* Round to single: the result must be representable in single format, NaNs
+  * included -- their payload is truncated to the single fraction (as RPCS3). */
+ static inline double ppu_fp_single(double r)
+@@ -557,6 +568,30 @@ static inline uint64_t ppc_mulhdu(uint64_t a, uint64_t b) {
+ 
+ #include "ppu_vmx.h"   /* exact VMX semantics (runtime/ppu/ppu_vmx.h) */
+ 
++/* Fused a * c + b, rounded once: FMA3 when ppu_vmx.h's CPUID probe reports it,
++ * else the C library's fma(). Both are correctly rounded in MXCSR's mode. */
++static inline double ppu_fma(double a, double c, double b)
++{
++#ifdef VMX_X86_SIMD
++    if (__builtin_expect(vmx_x_fma == 1, 1) || vmx_x_fma_probe() == 1) {
++        __asm__("vfmadd213sd {%2, %1, %0|%0, %1, %2}" : "+x"(a) : "x"(c), "x"(b));
++        return a;
++    }
++#endif
++    return fma(a, c, b);
++}
++/* FRT = (neg_res ? - : +)([FRA*FRC] + (neg_b ? -FRB : FRB)), fused.
++ * NaN priority: FRA, FRB, FRC (negations never apply to propagated NaNs). */
++static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int neg_res)
++{
++    if (a != a) return ppu_fp_quiet(a);
++    if (b != b) return ppu_fp_quiet(b);
++    if (c != c) return ppu_fp_quiet(c);
++    double r = ppu_fma(a, c, neg_b ? -b : b);
++    if (r != r) return ppu_fp_default_qnan();
++    return neg_res ? -r : r;
++}
++
+ /* VM base pointer (defined by game project) */
+ extern "C" uint8_t* vm_base;
+ 
+diff --git a/tools/test_ppu_store_fastpath.py b/tools/test_ppu_store_fastpath.py
+index d7ed6c6..1059f26 100644
+--- a/tools/test_ppu_store_fastpath.py
++++ b/tools/test_ppu_store_fastpath.py
+@@ -21,6 +21,7 @@ from check_ppu_scaffold import stub_header  # noqa: E402
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ DIAG_ENVS = ['PPU_WWATCH', 'PPU_WVAL', 'PT']
++FULL_ENVS = ['SPU_ATOM_EA', 'PS3_NULL_SWEEP']   # only the PPU_VM_FULL_SPACE gate closes for these
+ 
+ 
+ def run(binary, extra_env=None):
+@@ -31,6 +32,33 @@ def run(binary, extra_env=None):
+     return subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=120)
+ 
+ 
++def check(tmp, full):
++    envs = DIAG_ENVS + (FULL_ENVS if full else [])
++    binary = tmp / ('test_full' if full else 'test')
++    flags = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-ldl']
++    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-w',
++                    '-ffunction-sections', '-fdata-sections', '-fno-strict-aliasing', '-fwrapv',
++                    '-I' + str(tmp), *(['-DPPU_VM_FULL_SPACE'] if full else []), '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime/platform'),
++                    str(ROOT / 'runtime/ppu/ppu_loader.cpp'),
++                    str(ROOT / 'runtime/ppu/tests/test_ppu_store_fastpath.cpp'),
++                    *flags, '-o', str(binary)], check=True)
++
++    r = run(binary)
++    print(r.stdout, end='')
++    if r.returncode:
++        sys.stderr.write(r.stderr[-2000:])
++        raise SystemExit('FAIL: inline store fast path differs from the out-of-line path')
++    if 'vm_inline_ok=1' not in r.stdout:
++        raise SystemExit('FAIL: no diagnostic armed but vm_inline_ok is not 1')
++
++    for name in envs:
++        r = run(binary, {name: '1'})
++        if r.returncode or 'vm_inline_ok=0' not in r.stdout:
++            sys.stderr.write(r.stderr[-2000:])
++            raise SystemExit(f'FAIL: {name} set but the inline store gate stayed open')
++    print('PASS: inline gate closes under ' + ', '.join(envs))
++
++
+ def main():
+     if os.name == 'nt':
+         print('SKIP: fixture uses POSIX host process model')
+@@ -38,29 +66,8 @@ def main():
+     with tempfile.TemporaryDirectory(prefix='ppu-store-fastpath-') as tmp:
+         tmp = Path(tmp)
+         (tmp / 'ppu_recomp.h').write_text(stub_header())
+-        binary = tmp / 'test'
+-        flags = ['-Wl,-dead_strip'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-ldl']
+-        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-w',
+-                        '-ffunction-sections', '-fdata-sections', '-fno-strict-aliasing', '-fwrapv',
+-                        '-I' + str(tmp), '-I' + str(ROOT / 'include'), '-I' + str(ROOT / 'runtime/platform'),
+-                        str(ROOT / 'runtime/ppu/ppu_loader.cpp'),
+-                        str(ROOT / 'runtime/ppu/tests/test_ppu_store_fastpath.cpp'),
+-                        *flags, '-o', str(binary)], check=True)
+-
+-        r = run(binary)
+-        print(r.stdout, end='')
+-        if r.returncode:
+-            sys.stderr.write(r.stderr[-2000:])
+-            raise SystemExit('FAIL: inline store fast path differs from the out-of-line path')
+-        if 'vm_inline_ok=1' not in r.stdout:
+-            raise SystemExit('FAIL: no diagnostic armed but vm_inline_ok is not 1')
+-
+-        for name in DIAG_ENVS:
+-            r = run(binary, {name: '1'})
+-            if r.returncode or 'vm_inline_ok=0' not in r.stdout:
+-                sys.stderr.write(r.stderr[-2000:])
+-                raise SystemExit(f'FAIL: {name} set but the inline store gate stayed open')
+-        print('PASS: inline gate closes under ' + ', '.join(DIAG_ENVS))
++        for full in (False, True):
++            check(tmp, full)
+ 
+ 
+ if __name__ == '__main__':

@@ -83,8 +83,10 @@ so it is part of the base for the runtime patches below.
 | 68 (applied last, all backends) | `ps3recomp-lbp-spuins.patch` | both | Short `shufb` for insertion masks (`spu_lifter.py`); `ctx->ls` cached per merged function; one compare for the per-store FMOD gate. Lift-hashed |
 | 69 (applied after 68, all backends) | `ps3recomp-lbp-audiostretch.patch` | both | `PS3_AUDIO_STRETCH=1` (default OFF, ON in EXPERIMENTAL): cellAudio pump that never laps a late guest mixer; missing time is filled by pitch-preserving expansion instead of silence. `[AUDIO-STRETCH]` line. Not lift-hashed |
 | 70 (applied after 69, all backends) | `ps3recomp-lbp-fmodgate.patch` | both | `PS3_FMOD_GATE_COPY=1` (default OFF, ON in EXPERIMENTAL): the FMOD plugin content gate compares with a proven copy of the segment instead of hashing every byte on each overlay load. `[FMODGATE]` line. Not lift-hashed |
-| 72 (applied after 70, all backends; 71 is `fmodmerge`, not merged) | `ps3recomp-lbp-ppuvmx.patch` | both | PPU vector float helpers (`vmaddfp vnmsubfp vaddfp vsubfp vmaxfp vminfp vrefp vrsqrtefp`, word/float compares, `vcfsx vctsxs vslw`) four lanes at a time with SSE2, and FMA3 when CPUID reports it, instead of per-lane byte loads and `fmaf()` calls. No knob. Not lift-hashed |
+| 71 (applied after 70, all backends) | `ps3recomp-lbp-fmodmerge.patch` | both | `--inline-hops` (patch 64) also for the FMOD mixer image `spu_0003` and the base-relative FMOD plugins. IN `PATCH_HASH` (**relift**). Off at build time: `LBP_FMOD_INLINE_HOPS=0`. |
+| 72 (applied after 71, all backends) | `ps3recomp-lbp-ppuvmx.patch` | both | PPU vector float helpers (`vmaddfp vnmsubfp vaddfp vsubfp vmaxfp vminfp vrefp vrsqrtefp`, word/float compares, `vcfsx vctsxs vslw`) four lanes at a time with SSE2, and FMA3 when CPUID reports it, instead of per-lane byte loads and `fmaf()` calls. No knob. Not lift-hashed |
 | 73 (applied after 72, all backends) | `ps3recomp-lbp-hlefast.patch` | both | Firmware import dispatch (`ps3_hle_call`): NID -> table place cache instead of two linear scans per call; 64-entry per-thread call-site cache in `ppu_prof_resolve_host()`. No knob. Not lift-hashed |
+| 74 (applied after 73, all backends) | `ps3recomp-lbp-ppugate.patch` | both | Lifted PPU code: the gate in front of every inline guest load and store is one range compare (with `PPU_VM_FULL_SPACE`, set by `littlebigrecomp-win-ppufast`) instead of four globals; stores check one lock line instead of two; scalar `fmadd` family uses FMA3 by CPUID instead of the C library's `fma()`. IN `PATCH_HASH` (**relift**). No knob |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -102,6 +104,7 @@ snapshot), in this order, after all ps3recomp patches:
 | `littlebigrecomp-win-spusimd.patch` | (all backends, slot 31) CMakeLists.txt: probed `-msse4.1` on the lifted SPU TUs' `COMPILE_OPTIONS` (Clang/GNU, `check_c_compiler_flag`), keeping `-fno-strict-aliasing -fwrapv -ffp-contract=off`; enables the `spu_helpers.h` SSE4.1 paths in all 76 `SPU_SOURCES` objects (75 under `src/spu_gen` + `runtime/spu/spu_dispatch_mt.c`). Flags only, no lift-hash entry. |
 | `littlebigrecomp-win-lsnoprobe.patch` | (all backends, slot 33; applied after `littlebigrecomp-win-spusimd.patch`; slot 32 `spumon` has no LittleBigRecomp half) CMakeLists.txt: option `LBP_SPU_PROBES` (default OFF) appends `SPU_LS_NO_PROBES` to the `COMPILE_DEFINITIONS` of the 76 `SPU_SOURCES` lifted SPU objects (75 under `src/spu_gen` + `runtime/spu/spu_dispatch_mt.c`) via `set_property(APPEND)`, independent of the patch-31 `COMPILE_OPTIONS` block, and defines `SPU_LIFTED_NO_PROBES` on `ps3recomp_runtime` for the startup warning line. Compile definitions only; no lift-hash entry. |
 | `littlebigrecomp-win-spufast.patch` | (all backends, slot 35; applied after `littlebigrecomp-win-lsnoprobe.patch`) CMakeLists.txt: appends `/clang:-fno-ms-tls-guards` to `LBP_SPU_COMPILE_OPTIONS` when the compiler frontend variant is MSVC (clang-cl), dropping the on-demand TLS init guard from the 76 `SPU_SOURCES` lifted objects (static-CRT exe; probed lifted `pm_wws`: `__tls_guard` 268->0, `__dyn_tls_on_demand_init` 210->0, `_tls_index` 450->191, `callq` 693->480, object 281,750->252,196 B with `SPU_LS_NO_PROBES` + `SPU_USE_DISPATCH_MT`). Flags only; no lift-hash entry. |
+| `littlebigrecomp-win-ppufast.patch` | (all backends, slot 75; applied last) Lifted PPU files: `/clang:-fno-ms-tls-guards`, `PPU_VM_FULL_SPACE` (patch 74), option `LBP_FN_PROBES` (default OFF = `FN_PROBE`/`FN_DUMP_AT` hooks compiled out; `tools/add_fn_trace.py` writes both forms). IN `PATCH_HASH` (**relift**). Described with patch 74. |
 
 
 Roll back by removing the corresponding `apply_patch "$LBC" ...` lines from
@@ -3441,6 +3444,20 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Rollback:** `PS3_FMOD_GATE_COPY=0`, or drop the `apply_patch`, preflight and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.
 
+## ps3recomp-lbp-fmodmerge (patch 71; merged FMOD mixer and plugin functions)
+
+- **Files:** `docker/patches/ps3recomp-lbp-fmodmerge.patch` (`tools/spu_merge.py`, `tools/spu_lifter.py`, `tools/build_spu_workloads.py`), repo `tools/lbp_fmod_lift.sh`, `docker/scripts/dist-win.sh`, `docker/scripts/container/dist-win.sh`. All backends, IN `PATCH_HASH` (**relift**).
+- **Why:** the FMOD mixer task is the audio bottleneck, and its lifted code (image 4 = `spu_0003`, plus the DSP plugins) still returned to the drain loop at every branch between blocks. Patch 64 removed that for the 46 job modules only.
+- **What:** (1) `spu_merge` understands `--plugin-base-rel` code: each function reads `ctx->ls_base` once and uses `SPU_PB(n)` / `SPU_PL(n)`. The base is constant while a function runs, because every call bracket restores it. (2) `build_spu_workloads.py` takes `SPU_INLINE_HOPS_IMAGES="IMAGE[=ADDR,...];..."`; `dist-win.sh` sets it for `spu_0003_at_007D8580`. (3) `lbp_fmod_lift.sh` passes `--inline-hops` for every plugin.
+- **Native kernels (patch 59):** a kernel runs at the hop to its entry, and its self-check stops at the hop to an exit, so entries and exits of the plugin kernels stay behind real hops. The list is in `lbp_fmod_lift.sh` and must follow `s_kernels[]`.
+- **Changed on purpose:** the mixer's copy loop `0xA818`/`0xA828` is merged (only its exits are kept), so `PS3_FMOD_KERNEL_COPY=1` (default OFF) mostly has nothing to replace. Set `LBP_FMOD_INLINE_HOPS=0` to use that kernel.
+- **Diagnostics:** `[GPROF2]` PCs for image 4 and the plugins are coarser, as for the job modules.
+- **Expected effect:** not measured. Patch 64 measured 15.7% less time on job modules; the mixer may differ.
+- **Verified:** nothing beyond `git apply` reproducing the edited tree. Not lifted, compiled, tested or run (owner decision). A lift or compile error is possible.
+- **First check after a build:** `[FMODLIFT] mismatch=0`, no `[FMODLIFT] MISMATCH` or `[FMODKERNEL] MISMATCH`, no `[FMODLIFT] SAFETY`. Plugins are self-checked by `PS3_FMOD_LIFT_VERIFY`; the mixer image has no self-check, so listen for wrong sound.
+- **Rollback:** build with `LBP_FMOD_INLINE_HOPS=0`, or drop the `apply_patch`, preflight, hash and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
 ## ps3recomp-lbp-ppuvmx (patch 72; vector forms of the PPU vector float helpers)
 
 - **Files:** `docker/patches/ps3recomp-lbp-ppuvmx.patch` (`runtime/ppu/ppu_vmx.h`, new `tools/test_ppu_vmx_simd.py`). All backends, not lift-hashed, no relift, no knob. Every lifted PPU file includes the header, so all of them recompile.
@@ -3448,7 +3465,7 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **What:** SSE2 for all of them; the fused multiply-adds use FMA3 when CPUID and XGETBV report it (one flag per file, asked on first use) and the old code otherwise. The old definitions stay as `vmx_X_ref`; an operation that meets a NaN, or a saturating `vctsxs`, runs them. `-DVMX_NO_X86_SIMD` turns the new forms off.
 - **Same results by design:** add, sub, div, sqrt and FMA are correctly rounded in both; VSCR[NJ] flushing, the sign of zero in max/min and `vnmsubfp`, VSCR[SAT] and CR6 follow the reference.
 - **Expected effect:** unknown. In the owner's log `[GPROF2]` addresses for PPU threads are stamped at HLE calls and syscalls only, so they do not say how much time goes to vector code. It helps the PPU thread, not the SPU jobs the main thread waits for.
-- **Verified:** by reading only. `git apply` on top of patch 70 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation with any compiler, `tools/test_ppu_vmx_simd.py` (written, never run), any real run.
+- **Verified:** by reading only. `git apply` on top of patch 71 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation with any compiler, `tools/test_ppu_vmx_simd.py` (written, never run), any real run.
 - **Rollback:** `-DVMX_NO_X86_SIMD`, or drop the `apply_patch`, preflight and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.
 
@@ -3461,4 +3478,18 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Expected effect:** estimated, not measured: 0.4-0.7 ms of a 37 ms frame, mostly on the main thread.
 - **Verified:** by reading only. `git apply` on top of patch 72 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, the new cases in `runtime/ppu/tests/test_hle.cpp`, `tools/test_profhot.py`, any real run.
 - **Rollback:** drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-ppugate (patch 74; smaller guest load/store gate) + littlebigrecomp-win-ppufast (slot 75; per-call overhead)
+
+- **Files:** `docker/patches/ps3recomp-lbp-ppugate.patch` (`tools/ppu_lifter.py`, `runtime/ppu/ppu_loader.cpp`, `runtime/ppu/ppu_vmx.h`, `runtime/ppu/tests/test_ppu_store_fastpath.cpp`, `tools/test_ppu_store_fastpath.py`) and `docker/patches/littlebigrecomp-win-ppufast.patch` (`CMakeLists.txt`, `tools/add_fn_trace.py`, `src/port/fn_trace.c`). All backends, both IN `PATCH_HASH` (**relift**), no runtime knob.
+- **Why:** measured in the object files of the last build here (2026-12-15, one of 48 lifted PPU files, 3,000-odd functions): 23,331 on-demand TLS guards, 33,516 reads of `vm_inline_ok`, and an unwind frame plus a lookup in a 3 MB probe table in each function. The sources have about 508,000 guest loads, 2.2 million guest stores (mostly unrolled `memset`/`memcpy` tails repeated for each entry point) and 141,000 calls followed by a trampoline check. That build predates the inline stores of `storefast`, which put the old, larger gate at each store as well.
+- **Load/store gate (74):** `vm_inl_ok()` read `vm_inline_ok`, `ppu_hle_inject_base` and `ppu_vm_size` and compared the address four times; a store also read `g_barrier_sync_watch`, `g_null_sweep_hi` and two bytes of the lock-line bitmap. `boot_main.cpp` always sets `ppu_vm_size = 0` (whole 32-bit space backed), so with `PPU_VM_FULL_SPACE` a load needs `ea - 0x10000 < vm_inline_span` and the ref-poll word test, and a store the same range test and one bitmap byte. Without the define the old terms stay (tests, other ports).
+- **Diagnostics:** the variables that turned the inline paths off still do. `SPU_ATOM_EA` and `PS3_NULL_SWEEP`, which arm what the store gate used to test at run time, are read at start-up and also turn the loads off.
+- **Straddling stores:** a store across two 128-byte lines now always takes the out-of-line path, which does what it did before.
+- **Fused multiply-add (74):** about 3,000 sites called the C library. NaN handling is unchanged. The CPUID answer is now remembered when it is "no": patch 72 ran CPUID again for every vector multiply-add on a CPU without FMA3.
+- **Per-call overhead (75):** `/clang:-fno-ms-tls-guards` for the lifted PPU files, as patch 35 did for the SPU ones (the only such variable is a plain pointer in a static-CRT exe), and `FN_PROBE`/`FN_DUMP_AT` compiled out unless the build sets `LBP_FN_PROBES=1`. The function-entry ring (`FN_TRACE_AT`, `FN_TRACE_EXIT`) stays. A build without the hooks says so when `FN_PROBE` is set.
+- **Expected effect:** not measured. It speeds up PPU code on every guest thread. In heavy scenes about 40% of the main thread's time is waiting for SPU jobs, which this does not shorten.
+- **Verified:** `git apply` of both patches in order (75 also on top of `vkcond`), the output of `add_fn_trace.py` on a dummy file, Python syntax. **Not verified (owner asked for no builds or test runs):** lift, compilation, `tools/test_ppu_store_fastpath.py` (now also covers the full-space gate), any real run.
+- **Rollback:** drop the `PPU_VM_FULL_SPACE` line in `littlebigrecomp-win-ppufast.patch` for the old gate terms, or remove both `apply_patch` lines with their preflight, hash and sentinel entries. If 74 goes, 75 may stay: the define then does nothing.
 - **Review state:** self-reviewed only; no independent review.

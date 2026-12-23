@@ -408,6 +408,7 @@ Uncomment lines in LittleBigRecomp.bat (or set them before running); full
 diagnostic output needs LBP_LOG=1:
   FN_TRACE_EXIT=1            dump each thread's function trace at exit
   FN_TRACE_AT=<sec>          dump traces after N seconds
+  (the next three need a build made with LBP_FN_PROBES=1)
   FN_PROBE=<hexaddr,...>     log entry/return of guest functions
   FN_PROBE_REGS=1            add all GPRs to FN_PROBE lines
   FN_DUMP_AT=<fn>[:n]        dump guest memory at function entry

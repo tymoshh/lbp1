@@ -1,0 +1,68 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9d968ef..c7cc7ad 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -146,3 +146,23 @@ if(SPU_SOURCES AND NOT LBP_SPU_PROBES)
+         target_compile_definitions(ps3recomp_runtime PRIVATE SPU_LIFTED_NO_PROBES)
+     endif()
+ endif()
++
++# littlebigrecomp-win-ppufast (slot 75): costs paid on every call and memory
++# access in the lifted PPU files.
++#   - clang-cl puts an on-demand TLS init guard on every access to
++#     g_trampoline_fn, which follows each lifted call (23,331 guards in one of
++#     the 48 files). It is a plain __declspec(thread) pointer in a static-CRT
++#     exe, so there is nothing to initialise.
++#   - LBP_FN_PROBES (default OFF): FN_PROBE / FN_DUMP_AT look up a 3 MB table on
++#     entry to each lifted function and need an unwind frame in it. The
++#     function-entry ring behind FN_TRACE_AT and FN_TRACE_EXIT stays.
++#   - PPU_VM_FULL_SPACE: boot_main.cpp backs the whole 32-bit guest space, so
++#     the inline load/store gate has no end of the mapping to test (patch 74).
++option(LBP_FN_PROBES "Keep the FN_PROBE/FN_DUMP_AT hooks in lifted PPU functions" OFF)
++set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS PPU_VM_FULL_SPACE)
++if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
++    set_property(SOURCE ${RECOMP_SOURCES} APPEND PROPERTY COMPILE_OPTIONS /clang:-fno-ms-tls-guards)
++endif()
++if(LBP_FN_PROBES)
++    target_compile_definitions(LittleBigRecomp PRIVATE LBP_FN_PROBES)
++endif()
+diff --git a/src/port/fn_trace.c b/src/port/fn_trace.c
+index 0793570..64357a6 100644
+--- a/src/port/fn_trace.c
++++ b/src/port/fn_trace.c
+@@ -33,6 +33,11 @@ unsigned char g_fn_probe[0x300000];
+ __attribute__((constructor)) static void fn_probe_init(void)
+ {
+     const char* e = getenv("FN_PROBE");
++#ifndef LBP_FN_PROBES
++    if (e && *e)
++        fprintf(stderr, "[probe] FN_PROBE/FN_DUMP_AT are compiled out of this build; "
++                        "rebuild with LBP_FN_PROBES=1\n");
++#endif
+     while (e && *e) {
+         unsigned a = (unsigned)strtoul(e, (char**)&e, 16);
+         g_fn_probe[(a >> 2) & 0x2FFFFF] = 1;
+diff --git a/tools/add_fn_trace.py b/tools/add_fn_trace.py
+index 931b310..045d306 100644
+--- a/tools/add_fn_trace.py
++++ b/tools/add_fn_trace.py
+@@ -13,12 +13,17 @@ for f in sorted(glob.glob(d + "/ppu_recomp_[0-9]*.cpp")):
+                   '#include "ppu_recomp.h"\n'
+                   'extern "C" unsigned g_fn_trace[64][65536];\n'
+                   'extern "C" unsigned short g_fn_trace_pos[64];\n'
++                  '#define PPU_FN_RING(c, a) g_fn_trace[(c)->thread_id & 63][g_fn_trace_pos[(c)->thread_id & 63]++] = (a)\n'
++                  '#ifdef LBP_FN_PROBES\n'
+                   'extern "C" unsigned char g_fn_probe[0x300000];\n'
+                   'extern "C" void fn_probe_hit(ppu_context*, unsigned);\n'
+                   'extern "C" void fn_probe_ret(ppu_context*, unsigned);\n'
+                   'struct FnProbeGuard { ppu_context* c; unsigned a; bool on;\n'
+                   '    ~FnProbeGuard() { if (__builtin_expect(on, 0)) fn_probe_ret(c, a); } };\n'
+-                  '#define PPU_FN_ENTER(c, a) g_fn_trace[(c)->thread_id & 63][g_fn_trace_pos[(c)->thread_id & 63]++] = (a); \\\n'
++                  '#define PPU_FN_ENTER(c, a) PPU_FN_RING(c, a); \\\n'
+                   '    FnProbeGuard _probe{(c), (a), g_fn_probe[((a) >> 2) & 0x2FFFFF] != 0}; \\\n'
+-                  '    if (__builtin_expect(_probe.on, 0)) fn_probe_hit((c), (a))\n', 1)
++                  '    if (__builtin_expect(_probe.on, 0)) fn_probe_hit((c), (a))\n'
++                  '#else\n'
++                  '#define PPU_FN_ENTER(c, a) PPU_FN_RING(c, a)\n'
++                  '#endif\n', 1)
+     open(f, "w").write(s)
