@@ -25,7 +25,7 @@ lbp1 Docker orchestration -- make targets
   make dist-win-d3d12       Legacy D3D12 package (opt-in, unmaintained).
   make linux-vk-test        Build + ctest the UNPATCHED ps3recomp submodule's
                             Vulkan backend in lbp1:linux-vk.
-  make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=6]
+  make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=10]
                             Compile (and, MODE=full default, ctest) the PATCHED
                             ps3recomp tree from `make patch-check` with the
                             Vulkan RSX backend in lbp1:linux-vk (lavapipe,
@@ -47,7 +47,7 @@ lbp1 Docker orchestration -- make targets
 Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
   make doctor               Environment checklist: docker reachable, images,
                             free disk, RAM, disc present. Run this first.
-  make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=6]
+  make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=10]
                             Build the Windows Vulkan package into
                             OUT/pkg (6 files: exe, baseline + FAST +
                             EXPERIMENTAL launchers, README-WIN.txt,
@@ -64,7 +64,7 @@ Developer workflow (zero-argument defaults; see docker/README.md cheat sheet):
   make host-tests           ps3recomp Vulkan build + ctest + the 14 host
                             Vulkan modes (lavapipe, lbp1:linux-vk) in the
                             RAM build tree; compact pass/fail table.
-  make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=6]
+  make linux-vk-patched [MODE=full|compile] [BUILD_JOBS=10]
                             Compile the PATCHED tree (from make patch-check,
                             patches applied + verified) with the Vulkan RSX
                             backend in lbp1:linux-vk; MODE=full (default) also
@@ -99,7 +99,7 @@ Build knobs (see docker/README.md):
   LBP_TMPFS=0               explicit opt-out: build on disk (old behaviour).
   LBP_TMPFS_SIZE=4g        tmpfs size (must hold sources + lifted tree +
                             build objects).
-  BUILD_JOBS=6              parallel compile jobs; the RAM guard reserves
+  BUILD_JOBS=10              parallel compile jobs; the RAM guard reserves
                             2.2 GB per job on top of LBP_TMPFS_SIZE.
   LBP_DIST_REUSE=1          reuse the previous lift from out/dist-win-work
                             (opt-in, NOT reproducible; for developers).

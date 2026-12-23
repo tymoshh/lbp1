@@ -9,7 +9,7 @@
 #   LBP_TMPFS=0            explicit opt-out: build on disk (old behaviour).
 #   LBP_TMPFS_SIZE=4g     tmpfs size; the host wrapper aborts if MemAvailable
 #                          is less than tmpfs size + BUILD_JOBS * 2.2 GB.
-#   BUILD_JOBS=6          parallel compile jobs (default).
+#   BUILD_JOBS=10          parallel compile jobs (default).
 #   LBP_DIST_REUSE=1       opt-in reuse of the previous lift (NOT reproducible;
 #                          default 0 = fresh lift every build).
 #   LBP_DRY_RUN=1          print the exact docker command, run nothing.
@@ -70,7 +70,7 @@ linux-vk-test:
 # Compile (and, MODE=full default, ctest) the PATCHED ps3recomp tree from
 # `make patch-check` with the Vulkan RSX backend in lbp1:linux-vk (lavapipe).
 # MODE=compile is the fast compile-only gate (ps3recomp_runtime only).
-# Helper container: 6 cpus, BUILD_JOBS=6 default, nice -n 19 inside.
+# Helper container: 10 cpus, BUILD_JOBS=10 default, nice -n 19 inside.
 linux-vk-patched:
 	@LBP_VK_PATCHED_MODE="$(or $(MODE),full)" bash docker/scripts/linux-vk-patched.sh
 

@@ -4,7 +4,7 @@
 # Vulkan modes with PS3RECOMP_VK_GUEST_PROGRAMS=1. The build tree lives in the
 # RAM (tmpfs) work tree by default (LBP_TMPFS=0: on disk under out/).
 #
-# Usage: make host-tests [BUILD_JOBS=6]
+# Usage: make host-tests [BUILD_JOBS=10]
 # LBP_DRY_RUN=1 prints the exact docker command and runs nothing.
 set -euo pipefail
 # shellcheck source=docker/scripts/_common.sh

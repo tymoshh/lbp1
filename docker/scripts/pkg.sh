@@ -3,7 +3,7 @@
 # OUT/pkg (OUT=out/pkg-build by default) + OUT/logs, in the RAM (tmpfs) build
 # tree with the memory guard. Never writes dist/ (that stays `make dist-win`).
 #
-# Usage: make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=6] [LBP_SPU_PROBES=1]
+# Usage: make pkg [OUT=out/pkg-build] [REUSE=1] [BUILD_JOBS=10] [LBP_SPU_PROBES=1]
 #   REUSE=1  reuse a previous lift from OUT/logs (same stage dir); NOT
 #            reproducible, developer opt-in only (default 0 = fresh lift).
 # LBP_DRY_RUN=1 prints the exact docker command and runs nothing.

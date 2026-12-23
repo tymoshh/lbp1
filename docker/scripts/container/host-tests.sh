@@ -7,7 +7,7 @@
 set -uo pipefail
 
 OUT=${LBP_HOST_TESTS_OUT:-/out/host-tests}
-JOBS=${BUILD_JOBS:-6}
+JOBS=${BUILD_JOBS:-10}
 MODE_TIMEOUT=${LBP_HOST_MODE_TIMEOUT:-120}
 mkdir -p "$OUT"
 

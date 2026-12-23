@@ -9,7 +9,7 @@
 # Builds run in a RAM work tree (tmpfs /tmp inside the container); the host
 # checks free RAM first and aborts rather than falling back to disk. Knobs:
 # LBP_TMPFS (default 1, 0 = on disk), LBP_TMPFS_SIZE (default 4g),
-# BUILD_JOBS (default 6), LBP_DIST_REUSE (default 0; 1 reuses a previous lift,
+# BUILD_JOBS (default 10), LBP_DIST_REUSE (default 0; 1 reuses a previous lift,
 # not reproducible), LBP_SPU_PROBES (default 0 = compile the per-LS-access SPU
 # diagnostic probes out of the lifted SPU TUs; 1 = keep them in lifted code).
 # Images are built with --no-cache and ccache is disabled.

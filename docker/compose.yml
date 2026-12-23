@@ -86,8 +86,8 @@ services:
         TOOLCHAIN: xwin
         # user accepted the Microsoft CRT/SDK licence (consent recorded in PROJECT.md)
         ACCEPT_MSVC_LICENSE: "yes"
-    cpus: ${WIN_BUILDER_CPUS:-8}
-    mem_limit: ${WIN_BUILDER_MEM:-16g}
+    cpus: ${WIN_BUILDER_CPUS:-10}
+    mem_limit: ${WIN_BUILDER_MEM:-28g}
     tmpfs:
       - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"
     environment:
@@ -117,8 +117,8 @@ services:
         TOOLCHAIN: xwin
         # user accepted the Microsoft CRT/SDK licence (consent recorded in PROJECT.md)
         ACCEPT_MSVC_LICENSE: "yes"
-    cpus: ${WIN_BUILDER_VK_CPUS:-8}
-    mem_limit: ${WIN_BUILDER_VK_MEM:-16g}
+    cpus: ${WIN_BUILDER_VK_CPUS:-10}
+    mem_limit: ${WIN_BUILDER_VK_MEM:-28g}
     tmpfs:
       - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"
     environment:
@@ -143,8 +143,8 @@ services:
       no_cache: true
       args:
         TOOLCHAIN: mingw
-    cpus: ${WIN_BUILDER_MINGW_CPUS:-8}
-    mem_limit: ${WIN_BUILDER_MINGW_MEM:-16g}
+    cpus: ${WIN_BUILDER_MINGW_CPUS:-10}
+    mem_limit: ${WIN_BUILDER_MINGW_MEM:-28g}
     tmpfs:
       - "/tmp:exec,mode=1777,size=${LBP_TMPFS_SIZE:-4g}"
     environment:
