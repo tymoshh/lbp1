@@ -178,6 +178,9 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
                                     audio mixer is late (patch 69): playback
                                     slows slightly at the same pitch; see the
                                     [AUDIO-STRETCH] log lines; 0 opts out
+      PS3_FMOD_GATE_COPY=1          less work per audio effect plugin load
+                                    (patch 70); see the [FMODGATE] log
+                                    lines; 0 opts out
       PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row
                                     instead of 8 (patch 42/59; symbolise
                                     with tools/gprof_symbolize.py)

@@ -82,6 +82,7 @@ so it is part of the base for the runtime patches below.
 | 67 (applied after 66, all backends) | `ps3recomp-lbp-spucall.patch` | both | Return half of lifted SPU calls inline in merged job modules; recursion guard on merged functions; 16 MB worker stack reservation. Lift-hashed |
 | 68 (applied last, all backends) | `ps3recomp-lbp-spuins.patch` | both | Short `shufb` for insertion masks (`spu_lifter.py`); `ctx->ls` cached per merged function; one compare for the per-store FMOD gate. Lift-hashed |
 | 69 (applied after 68, all backends) | `ps3recomp-lbp-audiostretch.patch` | both | `PS3_AUDIO_STRETCH=1` (default OFF, ON in EXPERIMENTAL): cellAudio pump that never laps a late guest mixer; missing time is filled by pitch-preserving expansion instead of silence. `[AUDIO-STRETCH]` line. Not lift-hashed |
+| 70 (applied after 69, all backends) | `ps3recomp-lbp-fmodgate.patch` | both | `PS3_FMOD_GATE_COPY=1` (default OFF, ON in EXPERIMENTAL): the FMOD plugin content gate compares with a proven copy of the segment instead of hashing every byte on each overlay load. `[FMODGATE]` line. Not lift-hashed |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3424,4 +3425,16 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Diagnostics:** `[AUDIO-STRETCH] inserted_frames/s speed holds/s giveups/s`, printed after `[AUDIO]` (`PS3_HOSTPROF=1`) only in seconds with activity. `speed` is the share of real time the mixer delivered. With the knob on, `guest_zero/s` no longer counts late blocks of an armed port.
 - **Verified:** by reading only. `git apply` on top of patch 68 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, `tools/test_audio_stretch.py` (written, never run), any real run.
 - **Rollback:** `PS3_AUDIO_STRETCH=0`, or drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-fmodgate (patch 70; cheap FMOD plugin content gate)
+
+- **Files:** `docker/patches/ps3recomp-lbp-fmodgate.patch` (`runtime/spu/spu_fmod_lift.c`, `tools/test_spu_dma_fast.py`). All backends, not lift-hashed, no relift. Knob `PS3_FMOD_GATE_COPY=1`; default OFF, ON in `LittleBigRecomp-EXPERIMENTAL.bat`.
+- **Why:** the FMOD mixer runs its DSP plugins from one local-store overlay area. In the owner's log images 65, 72 and 79 (LS `0x25360`, `0x253B0`, `0x253E0`) are served in the same phases at overlapping addresses, so they replace each other all the time. Every load ran `spu_workload_fingerprint()` (FNV-1a, one dependent multiply per byte) over the whole code segment, up to 25,648 bytes for image 69. A load also advances the context's gate generation, so every other resident plugin was hashed again at its next call. Patch 58 removed the 256-byte hash on ordinary GETs, not this one.
+- **What:** the first time a segment matches `gate_fp` it is copied, and the copy itself is hashed before it is published. Later checks (load, multi-GET completion, re-check after an invalidation, self-check lookups, the 256-byte signature) are a `memcmp` with that copy.
+- **Same decisions:** equal bytes give the same hash; different bytes are refused, as before except for a 64-bit hash collision, where the compare is the stricter answer. Invalidation, instance and generation handling are unchanged.
+- **Expected effect:** estimated, not measured. FNV costs about 4 cycles per byte and `memcmp` a small fraction of one. The number of plugin loads per block is not known from existing logs; `[FMODGATE]` now reports it.
+- **Diagnostics:** `[FMODGATE] plugin_loads compared hashed hash_kb`, printed with `[FMODLIFT]` (about once a second) while the knob is on. After start-up `hashed` should be 0.
+- **Verified:** by reading only. `git apply` on top of patch 69 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation; the new cases in `tools/test_spu_dma_fast.py` (state and stderr equal with the knob on and off, signature-only match still refused); any real run.
+- **Rollback:** `PS3_FMOD_GATE_COPY=0`, or drop the `apply_patch`, preflight and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.
