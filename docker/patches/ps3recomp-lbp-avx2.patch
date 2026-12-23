@@ -1,0 +1,103 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0bbea0d..c792c16 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -510,6 +510,21 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+     if(PS3RECOMP_HAS_MSSE41)
+         target_compile_options(ps3recomp_runtime PRIVATE -msse4.1)
+     endif()
++    # ps3recomp-lbp-avx2: build the C code (SPU runtime and, through PUBLIC, the
++    # lifted SPU code of the title) for CPUs with AVX2 and FMA3. There is no
++    # check at startup: an older CPU stops with an illegal instruction.
++    # -mfma does not let the compiler fuse anything: -ffp-contract=off stays.
++    option(PS3RECOMP_X86_AVX2 "Require AVX2 and FMA3 (x86-64 only)" OFF)
++    if(PS3RECOMP_X86_AVX2)
++        check_c_compiler_flag(-mavx2 PS3RECOMP_HAS_MAVX2)
++        check_c_compiler_flag(-mfma PS3RECOMP_HAS_MFMA)
++        if(NOT PS3RECOMP_HAS_MAVX2 OR NOT PS3RECOMP_HAS_MFMA)
++            message(FATAL_ERROR "PS3RECOMP_X86_AVX2=ON, but the compiler rejects -mavx2 -mfma")
++        endif()
++        target_compile_options(ps3recomp_runtime PUBLIC
++            $<$<COMPILE_LANGUAGE:C>:-mavx2> $<$<COMPILE_LANGUAGE:C>:-mfma>)
++        message(STATUS "x86: C code built for AVX2 + FMA3")
++    endif()
+     # ps3recomp-lbp-spufast (slot 35): same Windows-only -fno-ms-tls-guards for
+     # the SPU runtime C TUs (spu_channels.c expands SPU_DRAIN and touches
+     # g_spu_trampoline_fn/g_spu_pch_n/g_spu_pch per hop: 29 guards / 27
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index f6cab26..d2f37f0 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -1266,6 +1266,15 @@ SPU__X86_INLINE u128 spu__x86_stv(spu__v4i v) { u128 r; memcpy(&r, &v, 16); retu
+ #if !defined(SPU_NO_X86_FMA3)
+ #  define SPU__X86_FMA3 __attribute__((target("avx2,fma")))
+ #endif
++/* ps3recomp-lbp-avx2: a build for AVX2 CPUs only (PS3RECOMP_X86_AVX2) needs no
++ * choice at run time, so fm/fma/fms/fnms are inlined instead of called through
++ * the pointers below. Same bodies, same results. */
++#if defined(SPU__X86_FMA3) && defined(__AVX2__) && defined(__FMA__)
++#  define SPU__X86_FP_DIRECT 1
++#  define SPU__X86_FPFN __attribute__((unused)) inline
++#else
++#  define SPU__X86_FPFN __attribute__((noinline, unused))
++#endif
+ /* Operand as the SPU reads it: biased exponent 0 is zero (sign kept). */
+ SPU__X86_INLINE __m128i spu__x86_daz(__m128i x) {
+     return _mm_andnot_si128(_mm_cmpeq_epi32(
+@@ -1323,10 +1332,15 @@ static spu__v4i spu__x86_fma_sse(spu__v4i x, spu__v4i y, spu__v4i z) {
+ }
+ /* One indirect call per op instead of a feature test inside the body; the
+  * constructor below only ever switches these to a CPU-supported version. */
++#if defined(SPU__X86_FP_DIRECT)
++#  define spu__x86_fm_v  spu__x86_fm_fma3
++#  define spu__x86_fma_v spu__x86_fma_avx2
++#else
+ static spu__v4i (SPU__X86_VCALL *spu__x86_fm_v)(spu__v4i, spu__v4i) = spu__x86_fm_sse;
+ static spu__v4i (SPU__X86_VCALL *spu__x86_fma_v)(spu__v4i, spu__v4i, spu__v4i) = spu__x86_fma_sse;
++#endif
+ #if defined(SPU__X86_FMA3)
+-__attribute__((noinline, unused)) SPU__X86_FMA3 SPU__X86_VCALL
++SPU__X86_FPFN SPU__X86_FMA3 SPU__X86_VCALL
+ static spu__v4i spu__x86_fm_fma3(spu__v4i xa, spu__v4i yb) {
+     const __m128i x = spu__x86_daz((__m128i)xa), y = spu__x86_daz((__m128i)yb);
+     const __m128 a = _mm_castsi128_ps(x), b = _mm_castsi128_ps(y);
+@@ -1371,7 +1385,7 @@ static spu__v4i spu__x86_fma_err(spu__v4i xa, spu__v4i yb, spu__v4i zc) {
+  * lane is still right when the sum was exact, which holds whenever an operand
+  * is zero (w lanes, padding). Any other such lane, and any candidate outside
+  * the range of spu__x86_fin3, goes to spu__x86_fma_err. */
+-__attribute__((noinline, unused)) SPU__X86_FMA3 SPU__X86_VCALL
++SPU__X86_FPFN SPU__X86_FMA3 SPU__X86_VCALL
+ static spu__v4i spu__x86_fma_avx2(spu__v4i xa, spu__v4i yb, spu__v4i zc) {
+     const __m128i ex = _mm_set1_epi32(0x7F800000), n0 = _mm_setzero_si128();
+     const __m128i zx = _mm_cmpeq_epi32(_mm_and_si128((__m128i)xa, ex), n0);
+@@ -1392,6 +1406,7 @@ static spu__v4i spu__x86_fma_avx2(spu__v4i xa, spu__v4i yb, spu__v4i zc) {
+         return spu__x86_fma_err(xa, yb, zc);
+     return (spu__v4i)r;
+ }
++#if !defined(SPU__X86_FP_DIRECT)
+ /* CPUID leaf 1 ECX: FMA(12) OSXSAVE(27) AVX(28); XCR0 bits 1-2: the OS saves
+  * XMM/YMM; leaf 7 EBX: AVX2(5). Plain asm: no compiler-rt/libgcc dependency. */
+ __attribute__((constructor, unused)) static void spu__x86_fp_select(void) {
+@@ -1408,6 +1423,7 @@ __attribute__((constructor, unused)) static void spu__x86_fp_select(void) {
+     spu__x86_fma_v = spu__x86_fma_avx2;
+ }
+ #endif
++#endif
+ static inline u128 spu_fa(u128 a, u128 b) {
+     return spu__x86_stv(spu__x86_fa_v(spu__x86_ldv(a), spu__x86_ldv(b)));
+ }
+diff --git a/tools/test_spu_fp_diff.py b/tools/test_spu_fp_diff.py
+index 7b2c114..785845c 100644
+--- a/tools/test_spu_fp_diff.py
++++ b/tools/test_spu_fp_diff.py
+@@ -87,6 +87,10 @@ def main():
+         small = min(ITERS, 10000)
+         # spufp3: the SSE4.1 bodies a CPU without AVX2/FMA3 uses
+         run_variant(tmp, 'nofma3', ['-msse4.1', '-DSPU_NO_X86_FMA3', '-DEXPECT_X86_SIMD'], ITERS)
++        # avx2: the same bodies inlined (PS3RECOMP_X86_AVX2 builds)
++        cpu = Path('/proc/cpuinfo')
++        if cpu.exists() and {'avx2', 'fma'} <= set(cpu.read_text().split()):
++            run_variant(tmp, 'avx2', ['-mavx2', '-mfma', '-DEXPECT_X86_SIMD'], ITERS)
+         run_variant(tmp, 'kill', ['-msse4.1', '-DSPU_NO_X86_FP_SIMD', '-DEXPECT_SCALAR'], small)
+         run_variant(tmp, 'nosse41', ['-mno-sse4.1', '-DEXPECT_SCALAR'], small)
+         # 3) Integer kill switch (spusimd) must not disturb the FP path.
