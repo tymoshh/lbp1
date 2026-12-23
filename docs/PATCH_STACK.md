@@ -78,7 +78,8 @@ so it is part of the base for the runtime patches below.
 | 63 (applied after 62, all backends) | `ps3recomp-lbp-spuint.patch` | both | Vector forms of the SPU integer/convert helpers that wrote their result piecewise, cheaper `fi/fcgt/fceq/csflt`, early-out for the per-store FMOD check. Not lift-hashed |
 | 64 (applied after 63, all backends) | `ps3recomp-lbp-spumerge.patch` | both | Job modules lifted with `spu_lifter.py --inline-hops` (`tools/spu_merge.py`): contiguous blocks merged into one function, branches between them are gotos that still take interrupts, loops keep registers in locals. IN `PATCH_HASH` (**relift**). Off at build time: `LBP_JOBMOD_INLINE_HOPS=0`. |
 | 65 (applied after 64, all backends) | `ps3recomp-lbp-spudma.patch` | both | SPU DMA overhead: per-SPU repeat watchdog instead of shared counters written on every transfer, 64-byte-per-step POISON-DMA scan, faster runtime-stub interpreter. Not lift-hashed |
-| 66 (applied last, all backends) | `ps3recomp-lbp-spushufb.patch` | both | x86 `shufb`: OR in the constant selectors instead of compare + blend. Not lift-hashed |
+| 66 (applied after 65, all backends) | `ps3recomp-lbp-spushufb.patch` | both | x86 `shufb`: OR in the constant selectors instead of compare + blend. Not lift-hashed |
+| 67 (applied last, all backends) | `ps3recomp-lbp-spucall.patch` | both | Return half of lifted SPU calls inline in merged job modules; recursion guard on merged functions; 16 MB worker stack reservation. Lift-hashed |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3383,4 +3384,14 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Verified:** 20M vectors against `spu_shufb_ref`, clang and gcc; `tools/test_spu_simd.py`. **Not verified:** any build, any real run.
 - **Tried and dropped:** explicit vector forms for `a/ai/sf/and/or/il/ceq/shli` and similar. They remove most split stores but were 1-7% slower in total: clang's lane loops keep a fast scalar copy of the address lane.
 - **Rollback:** drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-spucall (patch 67; inline return half of lifted SPU calls)
+
+- **Files:** `docker/patches/ps3recomp-lbp-spucall.patch` (`runtime/spu/spu_helpers.h`, `tools/spu_merge.py`, `libs/spurs/cellSpurs.c`). All backends. In `PATCH_HASH`: relift.
+- **What:** every lifted `brsl`/`bisl` is followed by `spu_drain_call` and `spu_img_restore`. When the callee simply returned (no pending transfer, pc at the return address, depth below the limit, no FMOD self-check, flags initialised) the first only publishes the pc sample and clears `drain_ret_pc`; that case is now inline. Everything else still calls the real function. `spu_img_restore` is one assignment and is inline too. Only modules lifted with `--inline-hops` use them (macros emitted by `spu_merge.py`).
+- **Recursion guard:** patch 64 keeps hops inside a function, so a merged function could recurse without passing the drain loop's depth check. Merged functions now check `host_depth` on entry. Their frames reach about 2.4 KB on the Windows target, so 2000 nested calls no longer fit the workers' 1 MB stack; the SPURS SPU workers now reserve 16 MB (reserved, not committed). No such recursion was seen in the logs; this is a precaution.
+- **Measured (Linux):** a call to an empty leaf 5.6 -> 2.9 ns (hostprof on: 6.6 -> 3.3). All 46 job modules with the Windows calling convention: 0.8% and 1.0% less total time in the two run orders, 0.7-1.4% geomean. Job code only, not frame time.
+- **Verified:** differential against the patch 64 lift and against the unmerged lift, 57,879 runs each: 0 mismatches (about 3,550 timeouts each not compared; no run reached the depth limit, so the guard itself is untested). `tools/test_spu_pm_native.py` with the real lifted functions, 20/20. **Not verified:** any build, any Windows timing, any real run.
+- **Rollback:** drop the `apply_patch`, preflight, `PATCH_HASH` and sentinel entries. `-DSPU_NO_INLINE_CALL` turns off the inlining alone.
 - **Review state:** self-reviewed only; no independent review.
