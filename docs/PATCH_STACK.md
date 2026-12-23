@@ -83,6 +83,8 @@ so it is part of the base for the runtime patches below.
 | 68 (applied last, all backends) | `ps3recomp-lbp-spuins.patch` | both | Short `shufb` for insertion masks (`spu_lifter.py`); `ctx->ls` cached per merged function; one compare for the per-store FMOD gate. Lift-hashed |
 | 69 (applied after 68, all backends) | `ps3recomp-lbp-audiostretch.patch` | both | `PS3_AUDIO_STRETCH=1` (default OFF, ON in EXPERIMENTAL): cellAudio pump that never laps a late guest mixer; missing time is filled by pitch-preserving expansion instead of silence. `[AUDIO-STRETCH]` line. Not lift-hashed |
 | 70 (applied after 69, all backends) | `ps3recomp-lbp-fmodgate.patch` | both | `PS3_FMOD_GATE_COPY=1` (default OFF, ON in EXPERIMENTAL): the FMOD plugin content gate compares with a proven copy of the segment instead of hashing every byte on each overlay load. `[FMODGATE]` line. Not lift-hashed |
+| 72 (applied after 70, all backends; 71 is `fmodmerge`, not merged) | `ps3recomp-lbp-ppuvmx.patch` | both | PPU vector float helpers (`vmaddfp vnmsubfp vaddfp vsubfp vmaxfp vminfp vrefp vrsqrtefp`, word/float compares, `vcfsx vctsxs vslw`) four lanes at a time with SSE2, and FMA3 when CPUID reports it, instead of per-lane byte loads and `fmaf()` calls. No knob. Not lift-hashed |
+| 73 (applied after 72, all backends) | `ps3recomp-lbp-hlefast.patch` | both | Firmware import dispatch (`ps3_hle_call`): NID -> table place cache instead of two linear scans per call; 64-entry per-thread call-site cache in `ppu_prof_resolve_host()`. No knob. Not lift-hashed |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3437,4 +3439,26 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Diagnostics:** `[FMODGATE] plugin_loads compared hashed hash_kb`, printed with `[FMODLIFT]` (about once a second) while the knob is on. After start-up `hashed` should be 0.
 - **Verified:** by reading only. `git apply` on top of patch 69 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation; the new cases in `tools/test_spu_dma_fast.py` (state and stderr equal with the knob on and off, signature-only match still refused); any real run.
 - **Rollback:** `PS3_FMOD_GATE_COPY=0`, or drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-ppuvmx (patch 72; vector forms of the PPU vector float helpers)
+
+- **Files:** `docker/patches/ps3recomp-lbp-ppuvmx.patch` (`runtime/ppu/ppu_vmx.h`, new `tools/test_ppu_vmx_simd.py`). All backends, not lift-hashed, no relift, no knob. Every lifted PPU file includes the header, so all of them recompile.
+- **Why:** each lifted VMX float instruction loaded its operands byte by byte, worked on one lane at a time and called `fmaf()`, `sqrtf()` or `ldexpf()` per lane. The lifted game has about 24,000 `vmaddfp`, 6,900 `vaddfp`, 3,000 `vnmsubfp` and 2,400 `vsubfp`.
+- **What:** SSE2 for all of them; the fused multiply-adds use FMA3 when CPUID and XGETBV report it (one flag per file, asked on first use) and the old code otherwise. The old definitions stay as `vmx_X_ref`; an operation that meets a NaN, or a saturating `vctsxs`, runs them. `-DVMX_NO_X86_SIMD` turns the new forms off.
+- **Same results by design:** add, sub, div, sqrt and FMA are correctly rounded in both; VSCR[NJ] flushing, the sign of zero in max/min and `vnmsubfp`, VSCR[SAT] and CR6 follow the reference.
+- **Expected effect:** unknown. In the owner's log `[GPROF2]` addresses for PPU threads are stamped at HLE calls and syscalls only, so they do not say how much time goes to vector code. It helps the PPU thread, not the SPU jobs the main thread waits for.
+- **Verified:** by reading only. `git apply` on top of patch 70 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation with any compiler, `tools/test_ppu_vmx_simd.py` (written, never run), any real run.
+- **Rollback:** `-DVMX_NO_X86_SIMD`, or drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-hlefast (patch 73; constant-time firmware import dispatch)
+
+- **Files:** `docker/patches/ps3recomp-lbp-hlefast.patch` (`runtime/ppu/ppu_hle.cpp`, `runtime/ppu/ppu_loader.cpp`, `runtime/ppu/tests/test_hle.cpp`). All backends, not lift-hashed, no relift, no knob.
+- **Why:** `ps3_hle_call()` walked the 78 context handlers and then the table of about 1,200 NIDs on every import call. The owner's log shows about 23,000 calls a second (`[PACE] pump/s`), roughly 830 a frame. `sceNpUtilCmpNpId`, one of the calls the main thread makes most, is near the end of the table. `hle_ms` in `[FRAMEBRK]` does not show this cost: the in-flight name it samples is set after the lookup.
+- **What:** (1) a 4,096-slot cache of NID -> place, one atomic 64-bit word per slot, filled by the first walk. The first registration still wins and context handlers still outrank the table: registering one drops the slot of its NID. Unresolved NIDs are never cached. (2) `ppu_prof_resolve_host()` keeps 64 call sites per thread besides the last one (patch 53), which missed whenever a loop alternated between two imports.
+- **Assumption:** handlers are registered at boot, before guest threads run. A context handler registered while another thread is resolving the same NID for the first time could be missed.
+- **Expected effect:** estimated, not measured: 0.4-0.7 ms of a 37 ms frame, mostly on the main thread.
+- **Verified:** by reading only. `git apply` on top of patch 72 reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, the new cases in `runtime/ppu/tests/test_hle.cpp`, `tools/test_profhot.py`, any real run.
+- **Rollback:** drop the `apply_patch`, preflight and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.

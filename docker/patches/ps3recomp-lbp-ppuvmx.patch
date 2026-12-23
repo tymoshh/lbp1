@@ -1,0 +1,363 @@
+diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
+index 35052c6..e757f22 100644
+--- a/runtime/ppu/ppu_vmx.h
++++ b/runtime/ppu/ppu_vmx.h
+@@ -19,6 +19,14 @@
+ #include <string.h>
+ #include <math.h>
+ 
++/* ps3recomp-lbp-ppuvmx: SSE2 forms of the float, compare and convert helpers
++ * lifted code uses most (end of this file). -DVMX_NO_X86_SIMD turns them off. */
++#if (defined(__SSE2__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && \
++    !defined(__ARM_NEON) && !defined(VMX_NO_X86_SIMD)
++#define VMX_X86_SIMD 1
++#include <emmintrin.h>
++#endif
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -92,7 +100,7 @@ VMX_BIN(vmx_vrlh, 8, vmx_h, vmx_sh, (uint16_t)((x << (y & 15)) | (x >> ((16 - (y
+ VMX_BIN(vmx_vrlw, 4, vmx_w, vmx_sw, (uint32_t)((x << (y & 31)) | (x >> ((32 - (y & 31)) & 31))))
+ VMX_BIN(vmx_vslb, 16, vmx_b, vmx_sb, (uint8_t)(x << (y & 7)))
+ VMX_BIN(vmx_vslh, 8, vmx_h, vmx_sh, (uint16_t)(x << (y & 15)))
+-VMX_BIN(vmx_vslw, 4, vmx_w, vmx_sw, (uint32_t)(x << (y & 31)))
++VMX_BIN(vmx_vslw_ref, 4, vmx_w, vmx_sw, (uint32_t)(x << (y & 31)))
+ VMX_BIN(vmx_vsrb, 16, vmx_b, vmx_sb, (uint8_t)(x >> (y & 7)))
+ VMX_BIN(vmx_vsrh, 8, vmx_h, vmx_sh, (uint16_t)(x >> (y & 15)))
+ VMX_BIN(vmx_vsrw, 4, vmx_w, vmx_sw, (uint32_t)(x >> (y & 31)))
+@@ -270,17 +278,17 @@ VMX_INL float vmx_minf(float x, float y) {
+     if (x == 0 && y == 0) return signbit(x) ? x : y;      /* min(-0,+0) = -0 */
+     return x < y ? x : y;
+ }
+-VMX_FBIN(vmx_vaddfp, vmx_f(x) + vmx_f(y), 1)
+-VMX_FBIN(vmx_vsubfp, vmx_f(x) - vmx_f(y), 1)
+-VMX_FBIN(vmx_vmaxfp, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
+-VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
++VMX_FBIN(vmx_vaddfp_ref, vmx_f(x) + vmx_f(y), 1)
++VMX_FBIN(vmx_vsubfp_ref, vmx_f(x) - vmx_f(y), 1)
++VMX_FBIN(vmx_vmaxfp_ref, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
++VMX_FBIN(vmx_vminfp_ref, vmx_minf(vmx_f(x), vmx_f(y)), 0)
+ 
+-VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
++VMX_INL void vmx_vmaddfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+     for (int i = 0; i < 4; i++) {
+         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
+               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
+         vmx_sw(r, i, vmx_flush(vmx_fix(vmx_u(fmaf(x, z, y))), vscr)); } VMX_OUT; }
+-VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
++VMX_INL void vmx_vnmsubfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+     for (int i = 0; i < 4; i++) {
+         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
+               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
+@@ -291,8 +299,8 @@ VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { const uint8_t* b = (const uint8
+     for (int i = 0; i < 4; i++) { uint32_t y = vmx_w(b, i); if (flush_in) y = vmx_flush(y, vscr); \
+         float f = vmx_f(y); uint32_t z = vmx_u(expr); \
+         vmx_sw(r, i, nanmode == 2 ? vmx_flush(vmx_vnan1(z, y), vscr) : vmx_fix(z)); } VMX_OUT; }
+-VMX_FUN(vmx_vrefp, 1.0f / f, 1, 2)
+-VMX_FUN(vmx_vrsqrtefp, 1.0f / sqrtf(f), 1, 2)
++VMX_FUN(vmx_vrefp_ref, 1.0f / f, 1, 2)
++VMX_FUN(vmx_vrsqrtefp_ref, 1.0f / sqrtf(f), 1, 2)
+ VMX_FUN(vmx_vexptefp, exp2f(f), 0, 1)
+ VMX_FUN(vmx_vlogefp, log2f(f), 0, 1)
+ VMX_FUN(vmx_vrfin, nearbyintf(f), 0, 2)      /* host default rounding: to nearest even */
+@@ -303,9 +311,9 @@ VMX_FUN(vmx_vrfim, floorf(f), 1, 2)
+ /* int <-> float with a 2^uimm scale */
+ VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
+-VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
++VMX_INL void vmx_vcfsx_ref(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)(int32_t)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
+-VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
++VMX_INL void vmx_vctsxs_ref(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+     for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * ldexpf(1.0f, (int)uimm); int32_t v;
+         if (f != f) v = 0;
+         else if (f < -2147483648.0f) { v = INT32_MIN; *vscr |= VMX_SAT; }
+@@ -330,22 +338,184 @@ VMX_INL void vmx_sh64(uint8_t* v, int i, uint64_t x) { vmx_sh(v, i, (uint16_t)x)
+ VMX_INL void vmx_sw64(uint8_t* v, int i, uint64_t x) { vmx_sw(v, i, (uint32_t)x); }
+ VMX_CMP(vmx_vcmpequb, 16, vmx_b, vmx_sb64, x == y)
+ VMX_CMP(vmx_vcmpequh, 8, vmx_h, vmx_sh64, x == y)
+-VMX_CMP(vmx_vcmpequw, 4, vmx_w, vmx_sw64, x == y)
++VMX_CMP(vmx_vcmpequw_ref, 4, vmx_w, vmx_sw64, x == y)
+ VMX_CMP(vmx_vcmpgtub, 16, vmx_b, vmx_sb64, x > y)
+ VMX_CMP(vmx_vcmpgtuh, 8, vmx_h, vmx_sh64, x > y)
+-VMX_CMP(vmx_vcmpgtuw, 4, vmx_w, vmx_sw64, x > y)
++VMX_CMP(vmx_vcmpgtuw_ref, 4, vmx_w, vmx_sw64, x > y)
+ VMX_CMP(vmx_vcmpgtsb, 16, vmx_b, vmx_sb64, (int8_t)x > (int8_t)y)
+ VMX_CMP(vmx_vcmpgtsh, 8, vmx_h, vmx_sh64, (int16_t)x > (int16_t)y)
+-VMX_CMP(vmx_vcmpgtsw, 4, vmx_w, vmx_sw64, (int32_t)x > (int32_t)y)
+-VMX_CMP(vmx_vcmpeqfp, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) == vmx_f((uint32_t)y))
+-VMX_CMP(vmx_vcmpgefp, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) >= vmx_f((uint32_t)y))
+-VMX_CMP(vmx_vcmpgtfp, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) > vmx_f((uint32_t)y))
++VMX_CMP(vmx_vcmpgtsw_ref, 4, vmx_w, vmx_sw64, (int32_t)x > (int32_t)y)
++VMX_CMP(vmx_vcmpeqfp_ref, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) == vmx_f((uint32_t)y))
++VMX_CMP(vmx_vcmpgefp_ref, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) >= vmx_f((uint32_t)y))
++VMX_CMP(vmx_vcmpgtfp_ref, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) > vmx_f((uint32_t)y))
+ /* vcmpbfp: bit 31 = !(a <= b), bit 30 = !(a >= -b); CR6 EQ = every lane in bounds */
+ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int inb = 1;
+     for (int i = 0; i < 4; i++) { float x = vmx_f(vmx_w(a, i)), y = vmx_f(vmx_w(b, i));
+         uint32_t v = (!(x <= y) ? 0x80000000u : 0) | (!(x >= -y) ? 0x40000000u : 0);
+         inb &= v == 0; vmx_sw(r, i, v); } VMX_OUT; return (uint32_t)(inb << 1); }
+ 
++/* ======================================================================
++ * x86 forms (ps3recomp-lbp-ppuvmx)
++ *
++ * The vmx_X_ref definitions above load every big-endian element byte by byte
++ * and call fmaf() / sqrtf() / ldexpf() once per lane. These do four lanes at a
++ * time with the same result, bit for bit: SSE add, sub, div, sqrt and FMA3 are
++ * correctly rounded, as the C operations are. The one place where x86 differs is
++ * NaN results (sign of the default NaN, operand order), so an operation that
++ * sees one runs its _ref definition. tools/test_ppu_vmx_simd.py compares both.
++ * ==================================================================== */
++#ifdef VMX_X86_SIMD
++#define VMX_COLD static __attribute__((noinline, cold, unused))
++
++VMX_INL __m128i vmx_x_swap(__m128i x) {   /* byte swap in each word */
++    x = _mm_or_si128(_mm_srli_epi16(x, 8), _mm_slli_epi16(x, 8));
++    return _mm_shufflehi_epi16(_mm_shufflelo_epi16(x, 0xB1), 0xB1);
++}
++VMX_INL __m128i vmx_x_ld(const void* p) { return vmx_x_swap(_mm_loadu_si128((const __m128i*)p)); }
++VMX_INL void vmx_x_st(void* p, __m128i x) { _mm_storeu_si128((__m128i*)p, vmx_x_swap(x)); }
++/* the bits vmx_flush clears in a denormal lane: none unless VSCR[NJ] */
++VMX_INL __m128i vmx_x_nj(uint32_t vscr) { return _mm_set1_epi32((vscr & VMX_NJ) ? 0x7FFFFFFF : 0); }
++VMX_INL __m128i vmx_x_flush(__m128i x, __m128i nj) {
++    __m128i e = _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
++    return _mm_andnot_si128(_mm_and_si128(e, nj), x);
++}
++VMX_INL int vmx_x_unord(__m128 x, __m128 y) { return _mm_movemask_ps(_mm_cmpunord_ps(x, y)); }
++
++/* ---- a + b, a - b: a NaN operand always gives a NaN result ---- */
++#define VMX_X_ARITH(name, op) \
++VMX_COLD void name##_slow(VMX_D, VMX_A, VMX_B, uint32_t vscr) { name##_ref(d_, a_, b_, vscr); } \
++VMX_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
++    const __m128i nj = vmx_x_nj(vscr); \
++    const __m128 x = _mm_castsi128_ps(vmx_x_flush(vmx_x_ld(a_), nj)); \
++    const __m128 y = _mm_castsi128_ps(vmx_x_flush(vmx_x_ld(b_), nj)); \
++    const __m128 z = op(x, y); \
++    if (__builtin_expect(vmx_x_unord(z, z), 0)) { name##_slow(d_, a_, b_, vscr); return; } \
++    vmx_x_st(d_, vmx_x_flush(_mm_castps_si128(z), nj)); }
++VMX_X_ARITH(vmx_vaddfp, _mm_add_ps)
++VMX_X_ARITH(vmx_vsubfp, _mm_sub_ps)
++
++/* ---- max / min: MAXPS and MINPS return the second operand for a pair of
++ * zeros, so both orders are taken: AND gives max(-0,+0) = +0, OR gives
++ * min(-0,+0) = -0, and any other pair gives the same value twice. ---- */
++#define VMX_X_MINMAX(name, op, merge) \
++VMX_COLD void name##_slow(VMX_D, VMX_A, VMX_B, uint32_t vscr) { name##_ref(d_, a_, b_, vscr); } \
++VMX_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
++    const __m128 x = _mm_castsi128_ps(vmx_x_ld(a_)), y = _mm_castsi128_ps(vmx_x_ld(b_)); \
++    if (__builtin_expect(vmx_x_unord(x, y), 0)) { name##_slow(d_, a_, b_, vscr); return; } \
++    vmx_x_st(d_, vmx_x_flush(_mm_castps_si128(merge(op(x, y), op(y, x))), vmx_x_nj(vscr))); }
++VMX_X_MINMAX(vmx_vmaxfp, _mm_max_ps, _mm_and_ps)
++VMX_X_MINMAX(vmx_vminfp, _mm_min_ps, _mm_or_ps)
++
++/* ---- fused multiply-add. FMA3 is found by CPUID (these files are built for
++ * baseline x86-64) and used through asm, because a target("fma") function
++ * cannot be inlined here. The VEX.128 form leaves no dirty upper halves, so
++ * there is no SSE/AVX transition. CPUs without FMA3 run the _ref code. ---- */
++static int vmx_x_fma __attribute__((unused));   /* 0 = not asked, 1 = yes, 2 = no */
++VMX_COLD int vmx_x_fma_probe(void) {
++    const uint32_t need = (1u << 12) | (1u << 27) | (1u << 28);   /* FMA, OSXSAVE, AVX */
++    uint32_t a, b, c, d; int have = 2;
++    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u), "c"(0u));
++    if ((c & need) == need) {
++        __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0u));
++        if ((a & 6u) == 6u) have = 1;                             /* OS saves XMM and YMM */
++    }
++    vmx_x_fma = have;
++    return have;
++}
++#define VMX_X_FMA(name, insn, sign) \
++VMX_COLD void name##_slow(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { name##_ref(d_, a_, b_, c_, vscr); } \
++VMX_INL void name(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { \
++    if (__builtin_expect(vmx_x_fma != 1, 0) && vmx_x_fma_probe() != 1) { name##_slow(d_, a_, b_, c_, vscr); return; } \
++    const __m128i nj = vmx_x_nj(vscr); \
++    __m128 r = _mm_castsi128_ps(vmx_x_flush(vmx_x_ld(a_), nj)); \
++    const __m128 y = _mm_castsi128_ps(vmx_x_flush(vmx_x_ld(b_), nj)); \
++    const __m128 z = _mm_castsi128_ps(vmx_x_flush(vmx_x_ld(c_), nj)); \
++    __asm__(insn " {%2, %1, %0|%0, %1, %2}" : "+x"(r) : "x"(z), "x"(y)); \
++    r = _mm_xor_ps(r, _mm_castsi128_ps(_mm_set1_epi32((int)(sign)))); \
++    const __m128 n = _mm_cmpunord_ps(r, r);      /* every NaN becomes the default one */ \
++    r = _mm_or_ps(_mm_andnot_ps(n, r), _mm_and_ps(n, _mm_castsi128_ps(_mm_set1_epi32(0x7FC00000)))); \
++    vmx_x_st(d_, vmx_x_flush(_mm_castps_si128(r), nj)); }
++VMX_X_FMA(vmx_vmaddfp, "vfmadd213ps", 0u)              /*   a * c + b  */
++VMX_X_FMA(vmx_vnmsubfp, "vfmsub213ps", 0x80000000u)    /* -(a * c - b): negated last, for the sign of 0 */
++
++/* ---- estimates (exact here): a NaN operand always gives a NaN result ---- */
++#define VMX_X_EST(name, expr) \
++VMX_COLD void name##_slow(VMX_D, VMX_B, uint32_t vscr) { name##_ref(d_, b_, vscr); } \
++VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { \
++    const __m128i nj = vmx_x_nj(vscr); \
++    const __m128 y = _mm_castsi128_ps(vmx_x_flush(vmx_x_ld(b_), nj)); \
++    const __m128 z = _mm_div_ps(_mm_set1_ps(1.0f), expr); \
++    if (__builtin_expect(vmx_x_unord(z, z), 0)) { name##_slow(d_, b_, vscr); return; } \
++    vmx_x_st(d_, vmx_x_flush(_mm_castps_si128(z), nj)); }
++VMX_X_EST(vmx_vrefp, y)
++VMX_X_EST(vmx_vrsqrtefp, _mm_sqrt_ps(y))
++
++/* ---- int <-> float. 2^-uimm and 2^uimm (0..31) are exact floats, and the
++ * products stay normal, so a multiply equals ldexpf. ---- */
++VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) {
++    const __m128 k = _mm_castsi128_ps(_mm_set1_epi32((int)((127u - (uimm & 31u)) << 23)));
++    vmx_x_st(d_, _mm_castps_si128(_mm_mul_ps(_mm_cvtepi32_ps(vmx_x_ld(b_)), k)));
++}
++VMX_COLD void vmx_vctsxs_slow(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { vmx_vctsxs_ref(d_, b_, uimm, vscr); }
++VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) {
++    const __m128 k = _mm_castsi128_ps(_mm_set1_epi32((int)((127u + (uimm & 31u)) << 23)));
++    const __m128 f = _mm_mul_ps(_mm_castsi128_ps(vmx_x_ld(b_)), k);
++    const __m128 in = _mm_and_ps(_mm_cmpge_ps(f, _mm_set1_ps(-2147483648.0f)),
++                                 _mm_cmplt_ps(f, _mm_set1_ps(2147483648.0f)));
++    if (__builtin_expect(_mm_movemask_ps(in) != 15, 0)) { vmx_vctsxs_slow(d_, b_, uimm, vscr); return; }  /* NaN or saturated */
++    vmx_x_st(d_, _mm_cvttps_epi32(f));
++}
++
++/* ---- compares: the result is all ones or zero, so it needs no swap ---- */
++VMX_INL uint32_t vmx_x_cmp(void* d_, __m128i m) {
++    const int k = _mm_movemask_ps(_mm_castsi128_ps(m));
++    _mm_storeu_si128((__m128i*)d_, m);
++    return (uint32_t)((k == 15) << 3 | (k == 0) << 1);
++}
++VMX_INL uint32_t vmx_vcmpequw(VMX_D, VMX_A, VMX_B) {
++    return vmx_x_cmp(d_, _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)a_), _mm_loadu_si128((const __m128i*)b_))); }
++VMX_INL uint32_t vmx_vcmpgtsw(VMX_D, VMX_A, VMX_B) { return vmx_x_cmp(d_, _mm_cmpgt_epi32(vmx_x_ld(a_), vmx_x_ld(b_))); }
++VMX_INL uint32_t vmx_vcmpgtuw(VMX_D, VMX_A, VMX_B) {
++    const __m128i s = _mm_set1_epi32((int)0x80000000u);
++    return vmx_x_cmp(d_, _mm_cmpgt_epi32(_mm_xor_si128(vmx_x_ld(a_), s), _mm_xor_si128(vmx_x_ld(b_), s))); }
++#define VMX_X_FCMP(name, op) \
++VMX_INL uint32_t name(VMX_D, VMX_A, VMX_B) { \
++    return vmx_x_cmp(d_, _mm_castps_si128(op(_mm_castsi128_ps(vmx_x_ld(a_)), _mm_castsi128_ps(vmx_x_ld(b_))))); }
++VMX_X_FCMP(vmx_vcmpeqfp, _mm_cmpeq_ps)
++VMX_X_FCMP(vmx_vcmpgefp, _mm_cmpge_ps)
++VMX_X_FCMP(vmx_vcmpgtfp, _mm_cmpgt_ps)
++
++/* ---- vslw: a * 2^n. 2^31 does not fit an int32, and CVTTPS2DQ answers
++ * 0x80000000, which is the bit pattern wanted. ---- */
++VMX_INL void vmx_vslw(VMX_D, VMX_A, VMX_B) {
++    const __m128i a = vmx_x_ld(a_);
++    const __m128i n = _mm_and_si128(vmx_x_ld(b_), _mm_set1_epi32(31));
++    const __m128i p = _mm_cvttps_epi32(_mm_castsi128_ps(
++        _mm_add_epi32(_mm_slli_epi32(n, 23), _mm_set1_epi32(0x3F800000))));
++    const __m128i ev = _mm_mul_epu32(a, p);
++    const __m128i od = _mm_mul_epu32(_mm_srli_epi64(a, 32), _mm_srli_epi64(p, 32));
++    vmx_x_st(d_, _mm_unpacklo_epi32(_mm_shuffle_epi32(ev, 0x08), _mm_shuffle_epi32(od, 0x08)));
++}
++#else
++VMX_INL void vmx_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vaddfp_ref(d_, a_, b_, vscr); }
++VMX_INL void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vsubfp_ref(d_, a_, b_, vscr); }
++VMX_INL void vmx_vmaxfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vmaxfp_ref(d_, a_, b_, vscr); }
++VMX_INL void vmx_vminfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { vmx_vminfp_ref(d_, a_, b_, vscr); }
++VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { vmx_vmaddfp_ref(d_, a_, b_, c_, vscr); }
++VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { vmx_vnmsubfp_ref(d_, a_, b_, c_, vscr); }
++VMX_INL void vmx_vrefp(VMX_D, VMX_B, uint32_t vscr) { vmx_vrefp_ref(d_, b_, vscr); }
++VMX_INL void vmx_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) { vmx_vrsqrtefp_ref(d_, b_, vscr); }
++VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { vmx_vcfsx_ref(d_, b_, uimm); }
++VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { vmx_vctsxs_ref(d_, b_, uimm, vscr); }
++VMX_INL void vmx_vslw(VMX_D, VMX_A, VMX_B) { vmx_vslw_ref(d_, a_, b_); }
++VMX_INL uint32_t vmx_vcmpequw(VMX_D, VMX_A, VMX_B) { return vmx_vcmpequw_ref(d_, a_, b_); }
++VMX_INL uint32_t vmx_vcmpgtuw(VMX_D, VMX_A, VMX_B) { return vmx_vcmpgtuw_ref(d_, a_, b_); }
++VMX_INL uint32_t vmx_vcmpgtsw(VMX_D, VMX_A, VMX_B) { return vmx_vcmpgtsw_ref(d_, a_, b_); }
++VMX_INL uint32_t vmx_vcmpeqfp(VMX_D, VMX_A, VMX_B) { return vmx_vcmpeqfp_ref(d_, a_, b_); }
++VMX_INL uint32_t vmx_vcmpgefp(VMX_D, VMX_A, VMX_B) { return vmx_vcmpgefp_ref(d_, a_, b_); }
++VMX_INL uint32_t vmx_vcmpgtfp(VMX_D, VMX_A, VMX_B) { return vmx_vcmpgtfp_ref(d_, a_, b_); }
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tools/test_ppu_vmx_simd.py b/tools/test_ppu_vmx_simd.py
+new file mode 100644
+index 0000000..d81ec4a
+--- /dev/null
++++ b/tools/test_ppu_vmx_simd.py
+@@ -0,0 +1,91 @@
++#!/usr/bin/env python3
++"""ps3recomp-lbp-ppuvmx: the x86 forms in runtime/ppu/ppu_vmx.h against their
++vmx_X_ref definitions, bit for bit (result, VSCR and CR6). No game data."""
++import os
++import shutil
++import subprocess
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++SRC = r"""
++#include <stdio.h>
++#include "ppu_vmx.h"
++#ifndef VMX_X86_SIMD
++int main(void) { puts("SKIP: no x86 forms on this host"); return 0; }
++#else
++static uint64_t rs = 0x9E3779B97F4A7C15ull;
++static uint32_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)(rs >> 16); }
++static const uint32_t E[] = { 0, 0x80000000u, 1, 0x80000001u, 0x007FFFFFu, 0x807FFFFFu, 0x00800000u, 0x80800000u,
++    0x3F800000u, 0xBF800000u, 0x40000000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFF800000u, 0x7FC00000u,
++    0xFFC00000u, 0x7F800001u, 0xFF812345u, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x4F000000u, 0xCF000000u, 0xCF000001u,
++    0x4EFFFFFFu, 31, 32, 0x33800000u, 0x0C000000u };
++static uint32_t word(void) {
++    switch (rnd() & 7) {
++    case 0: case 1: return E[rnd() % (sizeof E / sizeof E[0])];
++    case 2: return rnd();
++    case 3: return (rnd() & 0x80FFFFFFu);
++    default: return (rnd() & 0x807FFFFFu) | ((110u + rnd() % 34u) << 23); }   /* ordinary values */
++}
++static int bad;
++static void chk(const char* n, const uint8_t* g, const uint8_t* w, uint32_t cg, uint32_t cw,
++                const uint8_t (*in)[16], uint32_t vscr) {
++    if (!memcmp(g, w, 16) && cg == cw) return;
++    if (bad++ < 20) { printf("FAIL %s vscr=%x side=%x/%x", n, vscr, cg, cw);
++        for (int k = 0; k < 3; k++) { printf(" "); for (int i = 0; i < 16; i++) printf("%02x", in[k][i]); }
++        printf(" got "); for (int i = 0; i < 16; i++) printf("%02x", g[i]);
++        printf(" want "); for (int i = 0; i < 16; i++) printf("%02x", w[i]); puts(""); }
++}
++#define A in[0]
++#define B in[1]
++#define C in[2]
++#define T_ABF(f)  f(g, A, B, vs); f##_ref(w, A, B, vs); chk(#f, g, w, 0, 0, in, vs);
++#define T_ABCF(f) f(g, A, B, C, vs); f##_ref(w, A, B, C, vs); chk(#f, g, w, 0, 0, in, vs);
++#define T_BF(f)   f(g, B, vs); f##_ref(w, B, vs); chk(#f, g, w, 0, 0, in, vs);
++#define T_CMP(f)  { uint32_t x = f(g, A, B), y = f##_ref(w, A, B); chk(#f, g, w, x, y, in, vs); }
++int main(void) {
++    uint8_t in[3][16], g[16], w[16];
++    for (int n = 0; n < 1000000; n++) {
++        for (int k = 0; k < 3; k++) for (int i = 0; i < 4; i++) vmx_sw(in[k], i, word());
++        if ((n & 15) == 0) memcpy(B, A, 16);                    /* equal operands, exact zeros */
++        if ((n & 63) == 1) { for (int i = 0; i < 4; i++) vmx_sw(C, i, 0x3F800000u); memcpy(B, A, 16); }
++        const uint32_t vs = (n & 1) ? VMX_NJ : 0; const unsigned u = rnd() & 31;
++        T_ABF(vmx_vaddfp) T_ABF(vmx_vsubfp) T_ABF(vmx_vmaxfp) T_ABF(vmx_vminfp)
++        T_ABCF(vmx_vmaddfp) T_ABCF(vmx_vnmsubfp) T_BF(vmx_vrefp) T_BF(vmx_vrsqrtefp)
++        T_CMP(vmx_vcmpequw) T_CMP(vmx_vcmpgtuw) T_CMP(vmx_vcmpgtsw)
++        T_CMP(vmx_vcmpeqfp) T_CMP(vmx_vcmpgefp) T_CMP(vmx_vcmpgtfp)
++        vmx_vslw(g, A, B); vmx_vslw_ref(w, A, B); chk("vmx_vslw", g, w, 0, 0, in, vs);
++        vmx_vcfsx(g, B, u); vmx_vcfsx_ref(w, B, u); chk("vmx_vcfsx", g, w, 0, 0, in, vs);
++        { uint32_t x = vs, y = vs; vmx_vctsxs(g, B, u, &x); vmx_vctsxs_ref(w, B, u, &y);
++          chk("vmx_vctsxs", g, w, x, y, in, vs); }
++        memcpy(g, A, 16); vmx_vmaddfp(g, g, B, g, vs); vmx_vmaddfp_ref(w, A, B, A, vs);   /* aliased */
++        chk("vmx_vmaddfp alias", g, w, 0, 0, in, vs);
++    }
++    printf("%s: %d mismatches, FMA3 %s\n", bad ? "FAIL" : "OK", bad, vmx_x_fma == 1 ? "yes" : "no (reference used)");
++    return bad != 0;
++}
++#endif
++"""
++
++
++def main():
++    ccs = [c for c in dict.fromkeys(filter(None, (os.environ.get("CC"), "clang", "gcc"))) if shutil.which(c)]
++    if not ccs:
++        print("SKIP: no C compiler")
++        return 0
++    with tempfile.TemporaryDirectory() as td:
++        c = Path(td) / "t.c"
++        c.write_text(SRC)
++        for cc in ccs:
++            exe = Path(td) / "t.exe"
++            subprocess.run([cc, "-std=gnu11", "-O2", "-ffp-contract=off", "-fno-strict-aliasing",
++                            "-I", str(ROOT / "runtime/ppu"), str(c), "-o", str(exe), "-lm"], check=True)
++            r = subprocess.run([str(exe)], capture_output=True, text=True)
++            print(cc, r.stdout.strip())
++            if r.returncode:
++                return 1
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
