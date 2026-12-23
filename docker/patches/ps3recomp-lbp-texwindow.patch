@@ -1,0 +1,319 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 6c20f1a..f9bbcea 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -255,6 +255,16 @@ extern u32 ppu_vm_size;
+ 
+ /* ---- module state -------------------------------------------------------- */
+ 
++/* ps3recomp-lbp-texwindow (patch 83): copies of a surface's top-left corner,
++ * one per texture size the title reads it at. */
++#define ENG_SURFACE_WINDOWS 4
++
++typedef struct {
++    u32 handle, w, h;
++    u64 serial;             /* the surface's color_serial when it was copied */
++    u64 stamp;              /* last use, for eviction */
++} eng_surface_window;
++
+ typedef struct {
+     u32 location, offset;
+     u32 w, h;
+@@ -271,6 +281,7 @@ typedef struct {
+     u64 feedback_serial;
+     u32 feedback_rx, feedback_ry, feedback_rw, feedback_rh;
+     u8  feedback_full;
++    eng_surface_window window[ENG_SURFACE_WINDOWS];
+ } eng_surface;
+ 
+ typedef struct {
+@@ -429,6 +440,7 @@ static struct {
+     u32 last_present_surface;
+     u32 last_flip_buffer;
+     u64 write_serial;       /* orders colour and depth writes to one address */
++    u64 window_stamp;       /* use order of the surface window copies */
+ 
+     /* ps3recomp-lbp-rsxbind (patch 50): object generation counters and memo
+      * tables. surf_gen bumps on every g.surfaces[] mutation that can change a
+@@ -820,6 +832,75 @@ static const void* eng_surface_seed(u32 location, u32 offset, u32 w, u32 h,
+     return g.tex_staging;
+ }
+ 
++/* Drop a surface's window copies (its image is going away). */
++static void eng_surface_windows_release(eng_surface* s)
++{
++    for (u32 i = 0; i < ENG_SURFACE_WINDOWS; i++)
++        if (s->window[i].handle)
++            g.be->texture_release(g.be->user, s->window[i].handle);
++    memset(s->window, 0, sizeof s->window);
++}
++
++/* ps3recomp-lbp-texwindow (patch 83): does this texture read only the top-left
++ * corner of the surface at its address? Then its coordinates span the corner,
++ * not the surface. LBP plays its in-level videos that way: the frame is drawn
++ * into the corner of a larger target and the TV samples it as a smaller linear
++ * texture with the target's own pitch. Only the layout where the two share
++ * every texel address qualifies: linear, one level, 4 bytes a texel and the
++ * same non-zero pitch. */
++static int eng_texture_is_window(const eng_surface* s, const rsx_dsp_texture* t)
++{
++    const u32 base = t->format & RSX_TEX_FMT_BASE_MASK;
++    if (s->fmt != RSX_BE_FMT_R8G8B8A8) return 0;
++    if (base != RSX_TEX_FMT_A8R8G8B8 && base != 0x9Eu /* D8R8G8B8 */) return 0;
++    if (!(t->format & RSX_TEX_FMT_LINEAR) || t->dimension != 2 || t->cubemap ||
++        t->mipmaps > 1 || t->depth > 1)
++        return 0;
++    if (!s->pitch || t->pitch != s->pitch) return 0;
++    if (!t->width || !t->height || t->width > s->w || t->height > s->h) return 0;
++    return t->width < s->w || t->height < s->h;
++}
++
++/* A texture of the window's own size holding the surface's current pixels, or
++ * 0. The copy is reused until something writes the surface's colour. */
++static u32 eng_surface_window_get(eng_surface* s, u32 w, u32 h)
++{
++    if (!g.be->color_window) return 0;
++    eng_surface_window* v = NULL;
++    for (u32 i = 0; i < ENG_SURFACE_WINDOWS && !v; i++)
++        if (s->window[i].handle && s->window[i].w == w && s->window[i].h == h)
++            v = &s->window[i];
++    if (v && v->serial == s->color_serial) {
++        v->stamp = ++g.window_stamp;
++        return v->handle;
++    }
++    const u32 copy = g.be->color_window(g.be->user, s->handle, w, h);
++    if (!copy) {
++        static int told;
++        if (!told++)
++            fprintf(stderr, "[rsx engine] TEXTURE WINDOW FAILED %ux%u of %ux%u:"
++                            " sampling the whole surface\n", w, h, s->w, s->h);
++        return 0;
++    }
++    if (!v) {
++        v = &s->window[0];      /* a free entry, else the least recently used */
++        for (u32 i = 0; i < ENG_SURFACE_WINDOWS; i++) {
++            if (!s->window[i].handle) { v = &s->window[i]; break; }
++            if (s->window[i].stamp < v->stamp) v = &s->window[i];
++        }
++        static u32 logs;
++        if (logs++ < 8)
++            fprintf(stderr, "[rsx engine] texture window %ux%u of surface"
++                            " %u:0x%08X %ux%u\n", w, h, s->location, s->offset,
++                    s->w, s->h);
++    }
++    if (v->handle) g.be->texture_release(g.be->user, v->handle);
++    v->handle = copy; v->w = w; v->h = h;
++    v->serial = s->color_serial;
++    v->stamp = ++g.window_stamp;
++    return copy;
++}
++
+ /* The colour target for this (location, offset), created or reallocated when
+  * the size or format moved. Returns a slot index, or ENG_INVALID.
+  * rsx_live_draw.c's surface_get (2605-2690). */
+@@ -870,6 +951,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+ 
+     eng_surface* s = &g.surfaces[slot];
+     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
++    eng_surface_windows_release(s);
+     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+     s->location = location; s->offset = offset;
+     s->w = want_w; s->h = want_h; s->fmt = want_fmt;
+@@ -3255,11 +3337,21 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             continue;
+         }
+         if (sampled >= 0) {
++            u32 image = g.surfaces[sampled].handle;
++            if (g.be->color_window && zsrc < 0 &&
++                eng_texture_is_window(&g.surfaces[sampled], &t)) {
++                /* The copy follows the surface's write serial, which is not in
++                 * the memo key: keep this bind out of the memo. */
++                excluded = 1;
++                const u32 win = eng_surface_window_get(&g.surfaces[sampled],
++                                                       t.width, t.height);
++                if (win) image = win;
++            }
+             const u32 view = g.be->surface_view
+-                ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
++                ? g.be->surface_view(g.be->user, image,
+                                      t.remap & 0xFFFFu, t.format)
+                 : 0;
+-            textures[u] = view ? view : g.surfaces[sampled].handle;
++            textures[u] = view ? view : image;
+             rec.unit[u].kind = ENG_BIND_HANDLE;
+             rec.unit[u].handle = textures[u];
+             continue;
+@@ -4277,6 +4369,7 @@ void rsx_draw_engine_shutdown(void)
+         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
++        eng_surface_windows_release(&g.surfaces[i]);
+         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
+     }
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index b7d6e42..0fbfec0 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -273,6 +273,13 @@ typedef struct rsx_draw_backend {
+      * only part of the surface; NULL falls back to a full clear_color. */
+     void (*clear_color_rect)(void* user, u32 surface, const float rgba[4],
+                              u32 x, u32 y, u32 w, u32 h);
++    /* Optional (ps3recomp-lbp-texwindow, patch 83): copy the top-left w x h
++     * texels of a colour surface into a new sampleable texture that is exactly
++     * w x h, so normalised coordinates span the window and not the surface.
++     * Never larger than the surface. The caller owns the handle and drops it
++     * with texture_release. Ordered against draws like color_snapshot. NULL,
++     * or a 0 return, falls back to sampling the whole surface. */
++    u32 (*color_window)(void* user, u32 surface, u32 w, u32 h);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 016fef9..50175d8 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -5937,6 +5937,27 @@ static u32 vk_eng_color_snapshot_rect(void* user, u32 surface, u32 x, u32 y,
+     return copy;
+ }
+ 
++/* ps3recomp-lbp-texwindow (patch 83): the surface's top-left w x h texels in
++ * an image of exactly that size. Same queue, pool and ordering as the colour
++ * snapshots; only the destination extent differs. */
++static u32 vk_eng_color_window(void* user, u32 surface, u32 w, u32 h)
++{
++    vk_eng_obj* src = vk_eng_get(surface, VK_ENG_COLOR);
++    if (!src || !w || !h || w > src->w || h > src->h) return 0;
++    const u32 copy = vk_snap_new_dest(src->fmt, src->bpp, w, h,
++                                      VK_IMAGE_USAGE_SAMPLED_BIT |
++                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++                                      VK_NULL_HANDLE, NULL);
++    if (!copy) return 0;
++    vk_snap_pending p = {
++        .kind = VK_SNAP_COLOR_COPY, .src_img = src->im.img,
++        .dst_img = s_eobj[copy].im.img, .dst_obj = copy, .dst_undef = 1,
++        .w = w, .h = h };
++    if (vk_snap_add(&p)) { vk_eng_release(user, copy); return 0; }
++    return copy;
++}
++
+ /* Read a rectangle of a depth target back as floats. D32 formats copy out as
+  * 32-bit floats; D24 and D16 decode their integer UNORM lanes on the CPU
+  * after the same GPU transfer. */
+@@ -7546,6 +7567,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .draw                 = vk_eng_draw_stats,
+     .clear_color          = vk_eng_clear_color,
+     .clear_color_rect     = vk_eng_clear_color_rect,
++    .color_window         = vk_eng_color_window,
+     .clear_depth_stencil  = vk_eng_clear_depth_stencil,
+     .present              = vk_eng_present,
+     .readback             = vk_eng_readback,
+diff --git a/libs/video/tests/test_rsx_draw_engine.c b/libs/video/tests/test_rsx_draw_engine.c
+index a96603e..84b155b 100644
+--- a/libs/video/tests/test_rsx_draw_engine.c
++++ b/libs/video/tests/test_rsx_draw_engine.c
+@@ -77,6 +77,8 @@ typedef struct {
+     u32 cleared[STUB_MAX_CLEARED];
+     int n_clear_rect;             /* clears limited to a rectangle */
+     u32 clear_rect[4];
++    int n_window;                 /* texture-sized copies of a surface corner */
++    u32 window_surface, window_w, window_h, last_window;
+ 
+     /* the last draw's bindings */
+     u32 bound_tex[RSX_BE_MAX_TEXTURES];
+@@ -280,6 +282,15 @@ static void stub_clear_color_rect(void* u, u32 s, const float rgba[4],
+     stub.clear_rect[2] = w; stub.clear_rect[3] = h;
+ }
+ 
++static u32 stub_color_window(void* u, u32 s, u32 w, u32 h)
++{
++    (void)u;
++    stub.n_window++;
++    stub.window_surface = s; stub.window_w = w; stub.window_h = h;
++    stub.last_window = stub_handle();
++    return stub.last_window;
++}
++
+ static void stub_clear_ds(void* u, u32 d, u32 f, float z, u8 s)
+ { (void)u; (void)d; (void)f; (void)s; stub.n_clear_ds++; stub.last_clear_depth = z; }
+ 
+@@ -354,6 +365,7 @@ static const rsx_draw_backend g_stub_backend = {
+     .draw = stub_draw,
+     .clear_color = stub_clear_color,
+     .clear_color_rect = stub_clear_color_rect,
++    .color_window = stub_color_window,
+     .clear_depth_stencil = stub_clear_ds,
+     .present = stub_present,
+     .readback = stub_readback,
+@@ -1193,6 +1205,62 @@ static void test_scissored_clear(void)
+     engine_down();
+ }
+ 
++/* ---- 9a2. a texture smaller than the surface it aliases ------------------- */
++
++#define M_TEX_SIZE1_0         0x1840
++
++/* A video frame drawn into the corner of a target and sampled as a texture of
++ * its own size with the target's pitch must span the corner, not the target. */
++static void test_texture_window(void)
++{
++    printf("-- texture window\n");
++    engine_up();
++
++    m(M_COLOR_A_PITCH, 256u * 4u);
++    m(M_COLOR_A_OFFSET, 0x50000u);
++    m(M_CLEAR_BUFFERS, 0xF0u);                  /* the 256x256 video target */
++    const u32 video = stub.last_created_color;
++
++    m(M_COLOR_A_OFFSET, 0x90000u);
++    bind_texture_unit(RSX_LOCATION_LOCAL, 0x50000u);
++    m(M_TEX_UNIT + 0x18, (128u << 16) | 64u);
++    m(M_TEX_SIZE1_0, (1u << 20) | (256u * 4u));
++    draw_triangle();
++    CHECK(stub.n_window == 1 && stub.window_surface == video &&
++          stub.window_w == 128 && stub.window_h == 64 &&
++          stub.bound_tex[0] == stub.last_window,
++          "a smaller texture samples a copy of its own size (%d copies, %ux%u)",
++          stub.n_window, stub.window_w, stub.window_h);
++    const u32 first = stub.last_window;
++
++    draw_triangle();
++    CHECK(stub.n_window == 1 && stub.bound_tex[0] == first,
++          "the copy is reused while the surface is unchanged");
++
++    m(M_COLOR_A_OFFSET, 0x50000u);
++    m(M_CLEAR_BUFFERS, 0xF0u);                  /* the next video frame */
++    m(M_COLOR_A_OFFSET, 0x90000u);
++    draw_triangle();
++    CHECK(stub.n_window == 2 && stub.bound_tex[0] == stub.last_window &&
++          stub.last_window != first && !stub.alive[first],
++          "a new write to the surface refreshes the copy and frees the old one");
++
++    m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
++    draw_triangle();
++    CHECK(stub.n_window == 2 && stub.bound_tex[0] == video,
++          "a texture of the surface's size samples the surface itself");
++
++    m(M_TEX_UNIT + 0x18, (128u << 16) | 64u);
++    m(M_TEX_SIZE1_0, (1u << 20) | 512u);
++    draw_triangle();
++    CHECK(stub.n_window == 2 && stub.bound_tex[0] == video,
++          "another pitch is not a window of the surface");
++
++    const u32 last = stub.last_window;
++    engine_down();
++    CHECK(!stub.alive[last], "shutdown frees the copy");
++}
++
+ /* ---- 9b. antialiased surfaces at sample resolution ------------------------ */
+ 
+ #define M_VIEWPORT_TRANSLATE  0x0A20
+@@ -1634,6 +1702,7 @@ int main(void)
+     test_inline_array();
+     test_depth_clear_value();
+     test_scissored_clear();
++    test_texture_window();
+     test_antialiased_surface();
+     test_wpos_conversion();
+     test_depth_read_as_color();

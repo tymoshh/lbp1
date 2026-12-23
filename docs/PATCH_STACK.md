@@ -93,7 +93,8 @@ so it is part of the base for the runtime patches below.
 | 79 (applied after 78, all backends) | `ps3recomp-lbp-presentonce.patch` | both | `PS3_PRESENT_ONCE=1` presents each guest flip once instead of up to twice (default OFF, ON in EXPERIMENTAL). Not lift-hashed, no relift |
 | 80 (applied after 79, Vulkan; one log line in the shared engine) | `ps3recomp-lbp-pipecap.patch` | both | Vulkan pipeline table 512 -> 8192, sampler table 64 -> 512, full tables logged. A full pipeline table silently dropped every new material: missing objects, empty Pod. No knob, not lift-hashed, no relift |
 | 81 (applied after 80, Vulkan) | `ps3recomp-lbp-vkfpsui.patch` | both | Display-only Dear ImGui v1.90.9 overlay on the offscreen RGBA8 frame (top-right box: FPS, draws, 1% low / 95% / 99% FPS, 1 Hz FPS graph), drawn inside `vk_present_window()` before the swapchain blit; present-to-present stats ring (`libs/video/rsx_fps_stats.*`); Win32 titlebar FPS/draws/size suffix removed (static title kept). Default ON, `PS3RECOMP_VK_OVERLAY=0/false/no/off` disables with no ImGui calls; lazy init after the windowed/swapchain checks, fails safely to disabled; headless/`PS3RECOMP_VK_WINDOW=0` never inits. ImGui v1.90.9 vendored bit-identical under `libs/video/imgui/`, Vulkan loaded at run time (`IMGUI_IMPL_VULKAN_NO_PROTOTYPES` + shim loader; no `vulkan-1.dll` import). Not in `PATCH_HASH`/`VK_PATCH_HASH`, not lift-hashed, no relift |
-| 82 (applied last after 81, shared engine and Vulkan) | `ps3recomp-lbp-clearscissor.patch` | both | A colour `CLEAR_SURFACE` obeys the guest scissor (new optional backend call `clear_color_rect`). The full clear erased the whole 2048x2048 sticker atlas each time LBP cleared one 128x128 tile: vanishing stickers. Depth/stencil clears unchanged. No knob, not lift-hashed, no relift |
+| 82 (applied after 81, shared engine and Vulkan) | `ps3recomp-lbp-clearscissor.patch` | both | A colour `CLEAR_SURFACE` obeys the guest scissor (new optional backend call `clear_color_rect`). The full clear erased the whole 2048x2048 sticker atlas each time LBP cleared one 128x128 tile: vanishing stickers. Depth/stencil clears unchanged. No knob, not lift-hashed, no relift |
+| 83 (applied last after 82, shared engine and Vulkan) | `ps3recomp-lbp-texwindow.patch` | both | A linear 32-bit texture that is smaller than the render target at its address and has the same pitch samples a GPU copy of its own size (new optional backend call `color_window`) instead of the whole target. Tutorial video on the in-level TV filled only a quarter of the screen. No knob, not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3594,6 +3595,21 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Not changed:** depth and stencil clears still ignore the scissor (owner's decision; no case where LBP needs it was found). The per-channel clear mask is still ignored for colour.
 - **Tests:** new `test_scissored_clear`. The two golden-hash stream tests now open the scissor before a colour clear so their hashes should stay valid; the stress test keeps its narrow-scissor clears and so covers the new path.
 - **Diagnostics:** `PARTIAL CLEAR SKIPPED`, once, if the render pass or framebuffer cannot be made. It should not appear.
+- **Verified:** `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
+- **Rollback:** drop the `apply_patch`, preflight and sentinel entries.
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-texwindow (patch 83; quarter-size video on the in-level TV)
+
+- **Files:** `docker/patches/ps3recomp-lbp-texwindow.patch` (`libs/video/rsx_draw_engine.c/.h`, `libs/video/rsx_vulkan_backend.c`, `libs/video/tests/test_rsx_draw_engine.c`). Not in `PATCH_HASH`, no relift, no knob.
+- **Symptom (owner):** the tutorial movie covers only a quarter of the in-game TV.
+- **Cause:** `sink_bind_textures` matched a render target by address alone and bound all of it. Texture coordinates 0..1 then spanned the whole target, while the video sits in its top-left corner.
+- **Evidence:** the missing size check is certain from the code. That the TV texture is such a window is inferred: `logs/LBP1_PORT_LESSONS.md` 5.6 measured it in another LBP1 port with the same symptom (640x360 texture on a 1280x720 target, both pitch 5120). Our logs do not show the TV texture's size.
+- **Change:** a texture counts as a window when it is linear A8R8G8B8/D8R8G8B8, 2D, one level, has the target's non-zero pitch, and is smaller in width or height. It then samples a GPU copy of exactly its size. The copy is reused until the target's colour is written, up to four sizes per target, and freed with the target. Such binds stay out of the bind memo. All other textures bind as before.
+- **Not covered:** a window that does not start at the target's first texel; FP16 targets; a window of the target being drawn into (still rejected as colour feedback).
+- **Cost:** one small GPU copy per new video frame. A window of a target written between draws is copied again each time.
+- **Diagnostics:** `[rsx engine] texture window WxH of surface ...`, at most 8 lines. `TEXTURE WINDOW FAILED`, once, if the copy cannot be made (then the old behaviour).
+- **Tests:** new `test_texture_window` (size, reuse, refresh, equal size, other pitch, release).
 - **Verified:** `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
 - **Rollback:** drop the `apply_patch`, preflight and sentinel entries.
 - **Review state:** self-reviewed only; no independent review.

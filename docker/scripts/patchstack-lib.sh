@@ -551,7 +551,10 @@ patchstack_verify_sentinels() {
              "SURFACE TABLE FULL:libs/video/rsx_draw_engine.c" \
              "eng_guest_scissor:libs/video/rsx_draw_engine.c" \
              "clear_color_rect:libs/video/rsx_draw_engine.h" \
-             "vk_eng_clear_color_rect:libs/video/rsx_vulkan_backend.c"; do
+             "vk_eng_clear_color_rect:libs/video/rsx_vulkan_backend.c" \
+             "eng_texture_is_window:libs/video/rsx_draw_engine.c" \
+             "color_window:libs/video/rsx_draw_engine.h" \
+             "vk_eng_color_window:libs/video/rsx_vulkan_backend.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
