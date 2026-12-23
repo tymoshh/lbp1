@@ -133,3 +133,7 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - 82 `clearscissor`: a colour clear ignored the scissor, so clearing one 128x128 sticker tile erased the whole sticker atlas. No relift.
 - First run: stickers and painted faces on terrain should stay. If some are still missing, look next at the sticker page table (256x256 A8R8G8B8, CPU-written) and at depth.
 - OPEN: depth/stencil clears still ignore the scissor (owner: leave depth for now).
+
+## Quarter-size TV video, patch 83 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 83 `texwindow`: a texture smaller than the render target at its address now samples only its own part. No relift.
+- First run: the tutorial movie should fill the TV, and the log should have `[rsx engine] texture window WxH of surface ...`. No such line and still a quarter: the TV texture is not a same-pitch window; log its size, format and pitch next.
