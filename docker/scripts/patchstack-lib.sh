@@ -510,6 +510,9 @@ patchstack_verify_sentinels() {
              "PS3_FMOD_GATE_COPY:runtime/spu/spu_fmod_lift.c" \
              "fmod_gate_matches:runtime/spu/spu_fmod_lift.c" \
              "PS3_FMOD_GATE_COPY:tools/test_spu_dma_fast.py" \
+             "PLUGIN_MACROS:tools/spu_merge.py" \
+             "plugin=args.plugin_base_rel:tools/spu_lifter.py" \
+             "SPU_INLINE_HOPS_IMAGES:tools/build_spu_workloads.py" \
              "VMX_X86_SIMD:runtime/ppu/ppu_vmx.h" \
              "vmx_vmaddfp_ref:runtime/ppu/ppu_vmx.h" \
              "HLE_AT_SLOTS:runtime/ppu/ppu_hle.cpp" \

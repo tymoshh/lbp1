@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch ps3recomp-lbp-spudma.patch ps3recomp-lbp-spushufb.patch ps3recomp-lbp-spucall.patch ps3recomp-lbp-spuins.patch ps3recomp-lbp-audiostretch.patch ps3recomp-lbp-fmodgate.patch ps3recomp-lbp-ppuvmx.patch ps3recomp-lbp-hlefast.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch ps3recomp-lbp-spudma.patch ps3recomp-lbp-spushufb.patch ps3recomp-lbp-spucall.patch ps3recomp-lbp-spuins.patch ps3recomp-lbp-audiostretch.patch ps3recomp-lbp-fmodgate.patch ps3recomp-lbp-fmodmerge.patch ps3recomp-lbp-ppuvmx.patch ps3recomp-lbp-hlefast.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -213,9 +213,11 @@ EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # littlebigrecomp-win-vkcond, wposfix, vksnap, shadercache) do not touch the
 # lifter or lifted-output tooling; they are recorded in VK_PATCH_HASH /
 # build-info.txt instead.
-PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/ps3recomp-lbp-spudisc.patch" "$PATCHES/ps3recomp-lbp-spumerge.patch" "$PATCHES/ps3recomp-lbp-spucall.patch" "$PATCHES/ps3recomp-lbp-spuins.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
+PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/ps3recomp-lbp-spudisc.patch" "$PATCHES/ps3recomp-lbp-spumerge.patch" "$PATCHES/ps3recomp-lbp-spucall.patch" "$PATCHES/ps3recomp-lbp-spuins.patch" "$PATCHES/ps3recomp-lbp-fmodmerge.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
 # LBP_JOBMOD_INLINE_HOPS=0 (patch 64 off) lifts different job-module code.
 if [ "${LBP_JOBMOD_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nohops"; fi
+# LBP_FMOD_INLINE_HOPS=0 (patch 71 off) lifts different FMOD mixer/plugin code.
+if [ "${LBP_FMOD_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nofmodhops"; fi
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch" "$PATCHES/ps3recomp-lbp-vkbatchfast.patch" "$PATCHES/ps3recomp-lbp-snaprelease.patch" "$PATCHES/ps3recomp-lbp-rsxbind.patch" "$PATCHES/ps3recomp-lbp-snaprel2.patch" "$PATCHES/ps3recomp-lbp-rsxwait.patch" | sha256sum | awk '{print $1}')
 else
@@ -844,7 +846,12 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiostretch.patch"
 # default OFF, ON in EXPERIMENTAL). Runtime/test only: NOT in PATCH_HASH or
 # VK_PATCH_HASH; no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodgate.patch"
-# SLOT 72 (all backends, after 70; 71 is the unmerged fmodmerge):
+# SLOT 71 (all backends, after 70): ps3recomp-lbp-fmodmerge -- --inline-hops
+# (patch 64) for the FMOD mixer image and, with --plugin-base-rel, for the FMOD
+# plugins. IN PATCH_HASH (relift). LBP_FMOD_INLINE_HOPS=0 at build time restores
+# one function per block.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fmodmerge.patch"
+# SLOT 72 (all backends, after 71):
 # ps3recomp-lbp-ppuvmx -- SSE2/FMA3 forms of the PPU vector float, compare and
 # convert helpers in runtime/ppu/ppu_vmx.h, which ran lane by lane with fmaf()
 # calls. Header/test only: NOT in PATCH_HASH or VK_PATCH_HASH; no relift.
@@ -929,6 +936,11 @@ if [ "$need_lift" = "1" ]; then
   set +e
   (
     cd "$LIFT_STAGE"
+    # Patch 71: merge the blocks of the FMOD mixer image too. 0xA83C/0xAB0C are
+    # the exits of its native copy kernel (spu_fmod_kernels.c).
+    if [ "${LBP_FMOD_INLINE_HOPS:-1}" != "0" ]; then
+      export SPU_INLINE_HOPS_IMAGES="spu_0003_at_007D8580=0xA83C,0xAB0C"
+    fi
     PYTHON="${PYTHON:-python3}" sh tools/relift.sh
   ) 2>&1 | tee "$OUT_STAGE/lift.log"
   lift_rc=${PIPESTATUS[0]}
