@@ -9,7 +9,7 @@
 #   MODE=compile  compile-only gate: configure + build target ps3recomp_runtime
 #                 from the patched tree (rsx_vulkan_backend.c, rsx_draw_engine.c
 #                 and the rest of the Vulkan library); no tests, no ctest.
-# Helper-container rules (AGENTS.md): at most 3 cpus, BUILD_JOBS defaults to 3,
+# Helper-container rules (PROJECT.md): at most 3 cpus, BUILD_JOBS defaults to 3,
 # builds run under `nice -n 19` inside, and the RAM guard from _common.sh
 # applies. The patched tree is mounted read-only at /work/ps3recomp.
 # Patched-tree overrides (same as `make patch-check`): LBP_PS3RECOMP_SRC,
@@ -17,7 +17,7 @@
 # LBP_DRY_RUN=1 prints the exact docker command and runs nothing.
 set -euo pipefail
 
-# Defaults for this helper container: 3 cpus (AGENTS.md helper limit) and
+# Defaults for this helper container: 3 cpus (PROJECT.md helper limit) and
 # BUILD_JOBS=3. Set BEFORE _common.sh, which only defaults BUILD_JOBS to 8
 # when unset.
 export LINUX_VK_CPUS="${LINUX_VK_CPUS:-3}"
@@ -28,14 +28,14 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 # shellcheck source=docker/scripts/patchstack-lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patchstack-lib.sh"
 
-# Helper containers are limited to 3 cpus or less (AGENTS.md). Lower is fine.
+# Helper containers are limited to 3 cpus or less (PROJECT.md). Lower is fine.
 case "$LINUX_VK_CPUS" in
   ''|*[!0-9]*|0)
     echo "ERROR: LINUX_VK_CPUS must be an integer between 1 and 3 (got '$LINUX_VK_CPUS')." >&2
     exit 1 ;;
 esac
 if [ "$LINUX_VK_CPUS" -gt 3 ]; then
-  echo "ERROR: LINUX_VK_CPUS=$LINUX_VK_CPUS exceeds the helper-container limit of 3 cpus (AGENTS.md)." >&2
+  echo "ERROR: LINUX_VK_CPUS=$LINUX_VK_CPUS exceeds the helper-container limit of 3 cpus (PROJECT.md)." >&2
   echo "       Use LINUX_VK_CPUS=1..3 (default 3)." >&2
   exit 1
 fi

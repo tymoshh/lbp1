@@ -21,7 +21,7 @@ docker build -t lbp1:win-builder \
 ```
 
 The project owner has explicitly accepted those terms for this repo (recorded
-in the root `AGENTS.md`); the compose/Makefile layer passes the build arg with
+in the root `PROJECT.md`); the compose/Makefile layer passes the build arg with
 that comment. Without it the xwin stage fails with a clear error. The mingw
 fallback needs no licence acceptance:
 

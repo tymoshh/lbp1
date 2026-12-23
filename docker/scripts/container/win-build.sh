@@ -65,5 +65,5 @@ Intended steps (lbp1:win-builder = xwin + clang-cl, Ninja, CMake):
      Smoke-test with: make wine-smoke
 
 The xwin image was built with ACCEPT_MSVC_LICENSE=yes because the user
-accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md).
+accepted the Microsoft CRT/SDK licence (consent recorded in PROJECT.md).
 EOF

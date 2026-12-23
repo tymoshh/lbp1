@@ -84,7 +84,7 @@ services:
       no_cache: true
       args:
         TOOLCHAIN: xwin
-        # user accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md)
+        # user accepted the Microsoft CRT/SDK licence (consent recorded in PROJECT.md)
         ACCEPT_MSVC_LICENSE: "yes"
     cpus: ${WIN_BUILDER_CPUS:-8}
     mem_limit: ${WIN_BUILDER_MEM:-16g}
@@ -115,7 +115,7 @@ services:
       no_cache: true
       args:
         TOOLCHAIN: xwin
-        # user accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md)
+        # user accepted the Microsoft CRT/SDK licence (consent recorded in PROJECT.md)
         ACCEPT_MSVC_LICENSE: "yes"
     cpus: ${WIN_BUILDER_VK_CPUS:-8}
     mem_limit: ${WIN_BUILDER_VK_MEM:-16g}
