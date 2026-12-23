@@ -119,3 +119,7 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 ## 30 fps cap, patch 78 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
 - 78 `fpscap`: `PS3_FPS_CAP=30` (ON in EXPERIMENTAL, with `PS3_VBLANK_HZ=60`). No relift.
 - First run: `[PACE] fps_cap=30` at startup, then `flips_queued/s` about 30. Check that jumps and moving platforms feel right and that menus are fine at 30.
+
+## Duplicate presents, patch 79 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 79 `presentonce`: FPS counters should now read the real game rate. No relift.
+- OPEN: owner reports fast physics on win-v29 with the 30 fps cap. Needs a v29 EXPERIMENTAL log (`fps_cap`, `flips_queued/s`).

@@ -1,0 +1,32 @@
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 6fd6cbb..8437bae 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -1890,6 +1890,16 @@ static DWORD WINAPI vblank_beater(LPVOID)
+     return 0;
+ }
+ 
++/* ps3recomp-lbp-presentonce: PS3_PRESENT_ONCE=1 (default OFF) presents each guest
++ * flip once. Without it a flip drained late in the ticker loop is presented
++ * twice, so 30 guest frames can read as up to 60 in frames/s and FPS overlays. */
++static int present_once(void)
++{
++    static int on = -1;
++    if (on < 0) on = ps3_env_flag_on("PS3_PRESENT_ONCE") ? 1 : 0;
++    return on;
++}
++
+ static DWORD WINAPI vblank_ticker(LPVOID)
+ {
+     ps3_thread_claim("vblank/draw", 0);
+@@ -2051,6 +2061,10 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+                  * during boot. */
+                 unsigned fc = cellGcm_flip_request_count();
+                 if (fc != last_flip || fc == 0) {
++                    /* ps3recomp-lbp-presentonce: the drain above has just run
++                     * this flip and left its pending flag set, so the next
++                     * loop would present the same frame a second time. */
++                    if (fc && present_once()) (void)cellGcm_take_flip_pending();
+                     if (fc) present_guest_frame(); else rsx_present_frame();
+                     last_flip = fc;
+                 } else if (fc == 0) {

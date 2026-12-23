@@ -90,6 +90,7 @@ so it is part of the base for the runtime patches below.
 | 76 (applied after 74, all backends; 75 is the LittleBigRecomp half of 74) | `ps3recomp-lbp-spufma.patch` | both | SPU `fma/fms/fnms` (AVX2/FMA3 body): one fused double operation, error term only for lanes on a 24-bit boundary. MFC parameter `wrch` inline in merged modules. IN `PATCH_HASH` (**relift**). No knob |
 | 77 (applied after 76, all backends) | `ps3recomp-lbp-aamask.patch` | both | RSX sample mask (`NV4097_SET_ANTI_ALIASING_CONTROL`, 0x1D7C) on antialiased targets, `PS3RECOMP_RSX_SAMPLE_MASK=1` (default OFF, ON in EXPERIMENTAL). Suspected cause of the empty Pod. Not lift-hashed, no relift |
 | 78 (applied after 77, all backends) | `ps3recomp-lbp-fpscap.patch` | both | `PS3_FPS_CAP=<n>` frame cap at the guest's flip wait (default OFF; 30 in EXPERIMENTAL, with `PS3_VBLANK_HZ=60`). LBP ran at about 42 fps and its physics with it. Not lift-hashed, no relift |
+| 79 (applied after 78, all backends) | `ps3recomp-lbp-presentonce.patch` | both | `PS3_PRESENT_ONCE=1` presents each guest flip once instead of up to twice (default OFF, ON in EXPERIMENTAL). Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3538,4 +3539,15 @@ name), that the baseline `.bat` does not override wrapper knobs, and the
 - **Check:** `[PACE] fps_cap=30` at startup, then `flips_queued/s` at about 30 instead of 40-45. `present/s` may be higher because repeated presents are counted.
 - **Verified:** disassembly of the game functions; `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
 - **Rollback:** `PS3_FPS_CAP=0` (and `PS3_VBLANK_HZ=0` for the old beat).
+- **Review state:** self-reviewed only; no independent review.
+
+## ps3recomp-lbp-presentonce (patch 79; no duplicate presents)
+
+- **Files:** `docker/patches/ps3recomp-lbp-presentonce.patch` (`runtime/ppu/tests/boot_main.cpp`), EXPERIMENTAL launcher, README. All backends, not in `PATCH_HASH`, no relift.
+- **Symptom (owner, win-v29, 2026-12-23):** with `PS3_FPS_CAP=30` the game still looked capped at 60, and physics were still fast. No v29 log was available.
+- **Cause of the 60 reading (from code):** `vblank_ticker` drains the FIFO, which runs a flip and sets both the flip count and the pending flag. The flip-count branch presents the frame but leaves the flag set, so the next loop presents it again. The win-v28 log shows about 60 `frames/s` for 42 `flips_queued/s`.
+- **Change:** that branch clears the flag. No drain runs between the two presents, so the dropped one showed the same frame.
+- **Not explained:** the fast physics. The game runs its physics step loop (0x00014E94) from the frame loop, normally once a frame. A v29 log is needed: `flips_queued/s` about 30 means the cap works and steps per frame are the question; higher means the cap is bypassed.
+- **Verified:** `git apply` reproduces the edited tree. **Not verified (owner asked for no builds or test runs):** compilation, tests, any real run.
+- **Rollback:** `PS3_PRESENT_ONCE=0`.
 - **Review state:** self-reviewed only; no independent review.
