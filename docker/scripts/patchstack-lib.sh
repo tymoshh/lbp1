@@ -491,7 +491,10 @@ patchstack_verify_sentinels() {
              "PS3RECOMP_VK_ASYNC_PRESENT:libs/video/rsx_vulkan_backend.c" \
              "PS3RECOMP_VK_TEX_DEFER:libs/video/rsx_vulkan_backend.c" \
              "vk_eng_sync_ubo:libs/video/rsx_vulkan_backend.c" \
-             "PC-getter idiom:tools/find_spu_functions.py"; do
+             "PC-getter idiom:tools/find_spu_functions.py" \
+             "SPU_HOP_LOCAL:tools/spu_merge.py" \
+             "inline-hops:tools/spu_lifter.py" \
+             "LBP_JOBMOD_INLINE_HOPS:tools/lift_jobmods.py"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

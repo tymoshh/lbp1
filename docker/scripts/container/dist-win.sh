@@ -189,7 +189,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-spufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-spufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -213,7 +213,9 @@ EBOOT_SHA=$(sha256sum "$EBOOT" | awk '{print $1}')
 # littlebigrecomp-win-vkcond, wposfix, vksnap, shadercache) do not touch the
 # lifter or lifted-output tooling; they are recorded in VK_PATCH_HASH /
 # build-info.txt instead.
-PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/ps3recomp-lbp-spudisc.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
+PATCH_HASH=$(cat "$PATCHES/littlebigrecomp-win.patch" "$PATCHES/ps3recomp-lbp-win.patch" "$PATCHES/ps3recomp-lbp-gfxfix.patch" "$PATCHES/ps3recomp-lbp-paths.patch" "$PATCHES/ps3recomp-lbp-crashdiag.patch" "$PATCHES/ps3recomp-lbp-inputfix.patch" "$PATCHES/ps3recomp-lbp-micstub.patch" "$PATCHES/ps3recomp-lbp-storefast.patch" "$PATCHES/ps3recomp-lbp-spudisc.patch" "$PATCHES/ps3recomp-lbp-spumerge.patch" "$PATCHES/littlebigrecomp-win-paths.patch" | sha256sum | awk '{print $1}')
+# LBP_JOBMOD_INLINE_HOPS=0 (patch 64 off) lifts different job-module code.
+if [ "${LBP_JOBMOD_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nohops"; fi
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch" "$PATCHES/ps3recomp-lbp-vkbatchfast.patch" "$PATCHES/ps3recomp-lbp-snaprelease.patch" "$PATCHES/ps3recomp-lbp-rsxbind.patch" "$PATCHES/ps3recomp-lbp-snaprel2.patch" "$PATCHES/ps3recomp-lbp-rsxwait.patch" | sha256sum | awk '{print $1}')
 else
@@ -785,7 +787,7 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-audiokern2.patch"
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-rsxwait.patch"
 fi
-# SLOT 61 (all backends, applied last): ps3recomp-lbp-spudisc -- SPU function
+# SLOT 61 (all backends, after 60): ps3recomp-lbp-spudisc -- SPU function
 # discovery no longer turns the `brsl rX,.+4; ai rX,rX,8; bi rX` long-branch
 # idiom into 17 bogus one-instruction functions per site (46 job modules:
 # 18273 -> 6431 functions). Changes tools/find_spu_functions.py and so the
@@ -797,13 +799,20 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spudisc.patch"
 # (-DSPU_NO_X86_FMA3 removes them). Header/test only: NOT in PATCH_HASH or
 # VK_PATCH_HASH; no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufp3.patch"
-# SLOT 63 (all backends, applied last): ps3recomp-lbp-spuint -- vector forms of
+# SLOT 63 (all backends, after 62): ps3recomp-lbp-spuint -- vector forms of
 # the SPU integer/convert helpers that wrote their result piecewise (store-
 # forwarding stalls), cheaper fi/fcgt/csflt, and a per-context early-out for
 # the FMOD-plugin check on every LS store. Compile kill switch
 # -DSPU_NO_X86_INT_SIMD. Runtime/test only: NOT in PATCH_HASH or
 # VK_PATCH_HASH; no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuint.patch"
+# SLOT 64 (all backends, applied last): ps3recomp-lbp-spumerge -- job modules are
+# lifted with --inline-hops: contiguous basic blocks become one C function, a
+# branch between them is a goto instead of a trampoline hop (interrupts are still
+# taken there), and loops keep their registers in C locals. Native-kernel entries
+# keep their hop. LBP_JOBMOD_INLINE_HOPS=0 at build time restores one function per
+# block. Changes the lifted job modules: IN PATCH_HASH (relift).
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spumerge.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \
