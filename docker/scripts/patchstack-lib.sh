@@ -114,6 +114,7 @@ patchstack_verify_sentinels() {
            tools/test_spufast.py \
            runtime/spu/tests/test_spufast.c \
            tools/test_spu_fp_simd.py \
+           tools/test_spu_int_simd.py \
            runtime/spu/tests/test_spu_fp_simd.c \
            tools/test_spu_fp_diff.py \
            runtime/spu/tests/test_spu_fp_diff.c \
@@ -217,7 +218,11 @@ patchstack_verify_sentinels() {
              "SPU_X86_FP_SIMD:runtime/spu/spu_helpers.h" \
              "SPU_NO_X86_FP_SIMD:runtime/spu/spu_helpers.h" \
              "spu__x86_trunc0:runtime/spu/spu_helpers.h" \
-             "spu__x86_fi_pair:runtime/spu/spu_helpers.h" \
+             "spu__x86_fma_avx2:runtime/spu/spu_helpers.h" \
+             "SPU_NO_X86_FMA3:runtime/spu/spu_helpers.h" \
+             "SPU_NO_X86_INT_SIMD:runtime/spu/spu_helpers.h" \
+             "spu_fmod_ls_dirty_store:runtime/spu/spu_context.h" \
+             "fmod_partial_open:runtime/spu/spu_fmod_lift.c" \
              "spu__x86_spu_single_pack:runtime/spu/spu_helpers.h" \
              "spu__x86_frest_lut:runtime/spu/spu_helpers.h" \
              "spu__x86_notden:runtime/spu/spu_helpers.h" \
