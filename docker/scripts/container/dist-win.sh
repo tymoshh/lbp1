@@ -198,7 +198,7 @@ fi
 [ -f "$PATCHES/littlebigrecomp-win-ppufast.patch" ] || die "missing $PATCHES/littlebigrecomp-win-ppufast.patch"
 [ -f "$PATCHES/ps3recomp-lbp-win.patch" ] || die "missing $PATCHES/ps3recomp-lbp-win.patch"
 [ -f "$PATCHES/ps3recomp-lbp-storefast.patch" ] || die "missing $PATCHES/ps3recomp-lbp-storefast.patch"
-for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch ps3recomp-lbp-spudma.patch ps3recomp-lbp-spushufb.patch ps3recomp-lbp-spucall.patch ps3recomp-lbp-spuins.patch ps3recomp-lbp-audiostretch.patch ps3recomp-lbp-fmodgate.patch ps3recomp-lbp-fmodmerge.patch ps3recomp-lbp-ppuvmx.patch ps3recomp-lbp-hlefast.patch ps3recomp-lbp-ppugate.patch ps3recomp-lbp-spufma.patch ps3recomp-lbp-aamask.patch; do
+for _p in ps3recomp-lbp-asynclog.patch ps3recomp-lbp-statsv2.patch ps3recomp-lbp-usleepbackoff.patch ps3recomp-lbp-usleepyield.patch ps3recomp-lbp-fmodlift.patch ps3recomp-lbp-fmodtestfix.patch ps3recomp-lbp-diagcounters.patch ps3recomp-lbp-paceknobs.patch ps3recomp-lbp-audiointerp.patch ps3recomp-lbp-hostprof.patch ps3recomp-lbp-spuinterpfast.patch ps3recomp-lbp-pmwait.patch ps3recomp-lbp-spusimd.patch ps3recomp-lbp-spumon.patch ps3recomp-lbp-lsnoprobe.patch ps3recomp-lbp-spufast.patch ps3recomp-lbp-spufp.patch ps3recomp-lbp-spufp2.patch ps3recomp-lbp-fmodlift2.patch ps3recomp-lbp-negrejoin.patch ps3recomp-lbp-spursarg9.patch ps3recomp-lbp-spuchan.patch ps3recomp-lbp-fmodreplay.patch ps3recomp-lbp-usleepprecise.patch ps3recomp-lbp-metrics.patch ps3recomp-lbp-lift86.patch ps3recomp-lbp-vblankbeat.patch ps3recomp-lbp-profhot.patch ps3recomp-lbp-pmnative.patch ps3recomp-lbp-pmnfix.patch ps3recomp-lbp-gcmclock.patch ps3recomp-lbp-liftfreeze.patch ps3recomp-lbp-dmafast.patch ps3recomp-lbp-audiokern2.patch ps3recomp-lbp-spudisc.patch ps3recomp-lbp-spufp3.patch ps3recomp-lbp-spuint.patch ps3recomp-lbp-spumerge.patch ps3recomp-lbp-spudma.patch ps3recomp-lbp-spushufb.patch ps3recomp-lbp-spucall.patch ps3recomp-lbp-spuins.patch ps3recomp-lbp-audiostretch.patch ps3recomp-lbp-fmodgate.patch ps3recomp-lbp-fmodmerge.patch ps3recomp-lbp-ppuvmx.patch ps3recomp-lbp-hlefast.patch ps3recomp-lbp-ppugate.patch ps3recomp-lbp-spufma.patch ps3recomp-lbp-aamask.patch ps3recomp-lbp-fpscap.patch; do
   [ -f "$PATCHES/$_p" ] || die "missing $PATCHES/$_p"
 done
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -889,6 +889,12 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufma.patch"
 # PS3RECOMP_RSX_SAMPLE_MASK (default OFF, ON in EXPERIMENTAL). Runtime only,
 # not in PATCH_HASH, no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-aamask.patch"
+# SLOT 78 (all backends, after 77): ps3recomp-lbp-fpscap -- PS3_FPS_CAP=<n>
+# holds the guest in its own flip wait so LBP runs at the 30 fps its physics
+# expects (its own limiter needs an RSX semaphore wait the runtime skips).
+# Default OFF, 30 in EXPERIMENTAL together with PS3_VBLANK_HZ=60. Runtime only,
+# not in PATCH_HASH, no relift.
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-fpscap.patch"
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \

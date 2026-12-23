@@ -184,6 +184,9 @@ Three launchers are shipped; all run the same LittleBigRecomp.exe:
       PS3RECOMP_RSX_SAMPLE_MASK=1   glass no longer hides what is behind it
                                     (patch 77, the empty Pod); see the
                                     'sample mask' log line; 0 opts out
+      PS3_FPS_CAP=30                hold the game at the 30 fps its physics
+                                    expect (patch 78); 0 opts out
+      PS3_VBLANK_HZ=60              exact 60 Hz beat, so the cap is exactly 30
       PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row
                                     instead of 8 (patch 42/59; symbolise
                                     with tools/gprof_symbolize.py)

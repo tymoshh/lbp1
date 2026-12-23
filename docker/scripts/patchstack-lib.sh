@@ -523,7 +523,9 @@ patchstack_verify_sentinels() {
              "spu__x86_fma_err:runtime/spu/spu_helpers.h" \
              "spu_wrch_inline:tools/spu_merge.py" \
              "PS3RECOMP_RSX_SAMPLE_MASK:libs/video/rsx_draw_engine.c" \
-             "rsx_fp_apply_sample_mask_buffered:libs/video/rsx_fp_decompiler.c"; do
+             "rsx_fp_apply_sample_mask_buffered:libs/video/rsx_fp_decompiler.c" \
+             "PS3_FPS_CAP:libs/video/cellGcmSys.c" \
+             "cellGcm_pace_cap_beats:runtime/ppu/tests/boot_main.cpp"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

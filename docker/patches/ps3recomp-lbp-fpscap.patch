@@ -1,0 +1,90 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 87c8c32..004d710 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -113,6 +113,35 @@ int cellGcm_pace_flip_immediate(void)
+     return on;
+ }
+ 
++/* ps3recomp-lbp-fpscap: PS3_FPS_CAP=<n> (unset/0 = off) limits a title that
++ * paces itself on cellGcmGetFlipStatus / cellGcmResetFlipStatus to n frames a
++ * second. LBP steps its physics once a frame and expects 30. Its own limiter is
++ * a vblank handler that sets a label every second vblank plus an RSX semaphore
++ * ACQUIRE on that label in front of each flip; the FIFO walker skips ACQUIRE
++ * (see GCM_SEMA_ACQUIRE), so nothing held it back.
++ *
++ * Returns the vblanks a frame must last, 0 = no cap. Counted in vblanks, so the
++ * rate is exact only with PS3_VBLANK_HZ=60; the legacy beat gives about 31. */
++u32 cellGcm_pace_cap_beats(void)
++{
++    static int beats = -1;
++    if (beats < 0) {
++        const char* e = getenv("PS3_FPS_CAP");
++        const char* v = getenv("PS3_VBLANK_HZ");
++        const int cap = e ? atoi(e) : 0;
++        int hz = v ? atoi(v) : 0;
++        if (hz <= 0)       hz = 60;   /* same rules as boot_main pace_vblank_hz */
++        else if (hz < 30)  hz = 30;
++        else if (hz > 240) hz = 240;
++        /* 10 is the floor so a typo cannot park the guest for seconds. */
++        beats = cap >= 10 ? (hz + cap / 2) / cap : 0;
++    }
++    return (u32)beats;
++}
++
++/* Vblank count when the guest last reset the flip status, i.e. began a frame. */
++static u32 s_cap_frame_start = 0;
++
+ /* Atomic accessors for s_flip_status: the flip status is read and written by
+  * several guest/host threads and paired with the block-mode event. Release on
+  * store (before SetEvent) and acquire on load (after ResetEvent) keep the
+@@ -762,6 +791,8 @@ void cellGcmResetFlipStatus(void)
+       if (getenv("FLIP_DBG") && n++ < 12)
+           fprintf(stderr, "[FLIP] ResetFlipStatus%c", 10); }
+     if (pace_stats_enabled()) pace_stats_add(PACE_RESETFLIP, 1);
++    if (cellGcm_pace_cap_beats())
++        __atomic_store_n(&s_cap_frame_start, s_vblank_count, __ATOMIC_RELEASE);
+     gcm_flip_status_store(CELL_GCM_FLIP_STATUS_WAITING);
+ }
+ 
+@@ -926,8 +957,15 @@ void cellGcmTickVBlank(void)
+ void cellGcmTickFlip(void)
+ {
+     if (pace_stats_enabled()) pace_stats_add(PACE_TICKFLIP, 1);
+-    if (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING)
++    if (gcm_flip_status_load() == CELL_GCM_FLIP_STATUS_WAITING) {
++        /* PS3_FPS_CAP: keep the guest in its own flip wait until the frame has
++         * lasted long enough. A frame that already took longer passes at the
++         * first beat, exactly as without the cap. */
++        const u32 cap = cellGcm_pace_cap_beats();
++        if (cap && s_vblank_count - __atomic_load_n(&s_cap_frame_start, __ATOMIC_ACQUIRE) < cap)
++            return;
+         GCM_PENDING_SET(2);
++    }
+ }
+ 
+ /* Drain the game's GCM FIFO into the RSX backend. Called from the present thread
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index 84382bf..6fd6cbb 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -60,6 +60,7 @@ extern "C" {
+ int           cellGcm_pace_setwaitflip_mode(void);
+ const char*   cellGcm_pace_setwaitflip_name(void);
+ int           cellGcm_pace_flip_immediate(void);
++uint32_t      cellGcm_pace_cap_beats(void);
+ unsigned long long ps3_qpc_us(void);
+ unsigned long long ps3_usleep0_nap_us(void);
+ uint32_t ppu_load_elf(const char* path);
+@@ -2737,6 +2738,11 @@ int main(int argc, char** argv)
+                          vhz > 0 ? vhz : 60, vhz > 0 ? "qpc" : "legacy",
+                          fi, nap);
+         }
++        /* ps3recomp-lbp-fpscap: print only when ON. */
++        if (cellGcm_pace_cap_beats())
++            ps3_log_errf("[PACE] fps_cap=%s: a guest frame lasts at least %u vblanks%s\n",
++                         getenv("PS3_FPS_CAP"), cellGcm_pace_cap_beats(),
++                         fi ? " (NO EFFECT: PS3_FLIP_IMMEDIATE is on)" : "");
+         /* ps3recomp-lbp-vblankbeat: print only when ON, so the default output
+          * stays byte-identical. */
+         if (pace_vblank_beat())
