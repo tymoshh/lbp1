@@ -14,7 +14,7 @@ this agent ran; **[code-read]** = read from the source, not measured.
 
 Scope note (owner, 2026-12-18): this build is **strictly Vulkan**. The `rsx_backend` /
 `rsx_draw_backend` callback interfaces exist today because D3D12, Metal and null backends
-share them; in this build those backends are unmaintained (AGENTS.md: D3D12 is opt-in and
+share them; in this build those backends are unmaintained (PROJECT.md: D3D12 is opt-in and
 unmaintained) and the callback layer may be collapsed for the Vulkan path. See
 `docs/VULKAN_DIRECT_DESIGN.md`. Non-graphics platform calls still stay behind the
 `runtime/platform` seams.

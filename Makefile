@@ -21,7 +21,7 @@ SHELL := /bin/bash
 IMAGES := tools ghidra win-builder win-builder-vk win-builder-mingw linux-vk wine-runner rpcs3 switch-dev
 
 # lbp1:win-builder defaults to xwin + clang-cl. The user accepted the Microsoft
-# CRT/SDK licence (consent recorded in AGENTS.md); the same build args are in
+# CRT/SDK licence (consent recorded in PROJECT.md); the same build args are in
 # docker/compose.yml and docker/scripts/build-images.sh.
 WIN_BUILDER_BUILD_ARGS ?= --build-arg ACCEPT_MSVC_LICENSE=yes --build-arg TOOLCHAIN=xwin
 

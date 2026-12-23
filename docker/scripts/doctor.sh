@@ -63,7 +63,7 @@ fi
 if [ -f "$ROOT_DIR/lbp1disc/PS3_GAME/USRDIR/EBOOT.elf" ]; then
   ok "disc present: lbp1disc/PS3_GAME/USRDIR/EBOOT.elf"
 else
-  bad "disc missing: lbp1disc/PS3_GAME/USRDIR/EBOOT.elf not found -- extract the ISO first (see AGENTS.md section 4; never commit lbp1disc/)"
+  bad "disc missing: lbp1disc/PS3_GAME/USRDIR/EBOOT.elf not found -- extract the ISO first (see PROJECT.md section 4; never commit lbp1disc/)"
 fi
 
 echo

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke-only: real Windows remains the validation authority (AGENTS.md)
+# Smoke-only: real Windows remains the validation authority (PROJECT.md)
 # run-win <exe> [args...] -- run a Windows executable under Wine in the
 # preconfigured win64 prefix. Starts a private Xvfb display if DISPLAY is unset
 # (headless host), and stops it when the command exits.

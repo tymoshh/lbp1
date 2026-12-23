@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke-only: real Windows remains the validation authority (AGENTS.md)
+# Smoke-only: real Windows remains the validation authority (PROJECT.md)
 # lbp1:wine-runner smoke test.
 #
 # Runs as the non-root 'dev' user. The baked test executables live in

@@ -80,7 +80,7 @@ recipe only; the runtime and game-project sources ship inside release zips (`src
   own licensed copy — fine legally, but we must not adopt their decryption code (no reason to).
 - **No RPCS3/firmware needed** in their flow; no dev_flash shipped.
 - For our tree the only security-adjacent note: never vendor their launcher/updater code; the
-  recipe scripts are readable reference only, and per AGENTS.md we copy no RPCS3 (GPL) code —
+  recipe scripts are readable reference only, and per PROJECT.md we copy no RPCS3 (GPL) code —
   their sdata.py references RPCS3-equivalent logic but uses a public SDATA key; still, we don't
   need it (our data.sdat path is established).
 

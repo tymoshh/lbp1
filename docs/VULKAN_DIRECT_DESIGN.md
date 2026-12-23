@@ -5,7 +5,7 @@ patch does*, what it can honestly claim, and how it is tested.
 
 Scope (owner, 2026-12-18): this build is **strictly Vulkan**. The `rsx_backend` /
 `rsx_draw_backend` callback interfaces exist today for D3D12, Metal and null backends; those
-backends are **unmaintained in this build** (AGENTS.md: D3D12 is opt-in and unmaintained), so
+backends are **unmaintained in this build** (PROJECT.md: D3D12 is opt-in and unmaintained), so
 this patch does not preserve their interface, adds no compatibility macros or `#ifdef` layers
 for them, and spends no effort keeping them compiling or tested. Collapsing the callback
 dispatch for the Vulkan build is allowed. Non-graphics platform calls still stay behind the

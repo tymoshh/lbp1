@@ -67,7 +67,7 @@ docker compose -f docker/compose.yml --profile phaseB build    # switch-dev (Pha
 `lbp1:win-builder` defaults to the xwin + clang-cl toolchain and requires
 `--build-arg ACCEPT_MSVC_LICENSE=yes`; it is also built with `TOOLCHAIN=xwin`.
 **The licence is accepted by the project owner** (consent recorded in
-`AGENTS.md`), and the build passes:
+`PROJECT.md`), and the build passes:
 
 ```yaml
 build:

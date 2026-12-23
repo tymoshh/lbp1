@@ -24,7 +24,7 @@ The local disc dump is **not** the binary the port was written against:
 
 | | Upstream docs / `relift*.sh` constants | This disc (`lbp1disc/`) |
 |---|---|---|
-| TITLE_ID | BCES00141 (README / AGENTS.md) | **BCES00611** |
+| TITLE_ID | BCES00141 (README / PROJECT.md) | **BCES00611** |
 | APP_VER / VERSION | v02.00 | **01.25 / 01.01** |
 | PS3_SYSTEM_VER | - | **03.1500** |
 | Import stubs (`.lib.stub`) | 307 | **401** (34 libs) |

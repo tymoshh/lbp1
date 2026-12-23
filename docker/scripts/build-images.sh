@@ -29,7 +29,7 @@ build_one() {
 
   local args=("$@")
   if { [ "$service" = "win-builder" ] || [ "$service" = "win-builder-vk" ]; } && [ ${#args[@]} -eq 0 ]; then
-    # user accepted the Microsoft CRT/SDK licence (consent recorded in AGENTS.md)
+    # user accepted the Microsoft CRT/SDK licence (consent recorded in PROJECT.md)
     # Kept in sync with docker/compose.yml (win-builder build.args).
     args=(--build-arg ACCEPT_MSVC_LICENSE=yes --build-arg TOOLCHAIN=xwin)
   fi
