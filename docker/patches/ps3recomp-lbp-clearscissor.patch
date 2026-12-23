@@ -1,0 +1,309 @@
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index adaf226..6c20f1a 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -3761,6 +3761,32 @@ static void pd_present(u32 presented)
+     }
+ }
+ 
++/* The guest scissor intersected with a surface, as x, y, w, h in the
++ * surface's texels; w or h is 0 when they do not meet. The nv40 reset is a
++ * full 4096x4096 window and a never-written register reads 0 here, which the
++ * w == 0 test treats as no scissor, so only a real game scissor narrows
++ * anything (rsx_live_draw.c:6180-6197). */
++static void eng_guest_scissor(const rsx_dsp_surface* sf, const eng_surface* s,
++                              u32 out[4])
++{
++    u32 sx = 0, sy = 0, sw = s->w, sh = s->h;
++    const u32 h = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
++    const u32 v = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
++    /* The scissor is in pixels: scale it to the sample grid. */
++    const u32 gx = (h & 0xFFFFu) * sf->aa_sx, gw = (h >> 16) * sf->aa_sx;
++    const u32 gy = (v & 0xFFFFu) * sf->aa_sy, gh = (v >> 16) * sf->aa_sy;
++    if (gw > 0 && gh > 0) {
++        u32 right = sx + sw, bottom = sy + sh;
++        if (gx > sx) sx = gx;
++        if (gy > sy) sy = gy;
++        if (gx + gw < right)  right = gx + gw;
++        if (gy + gh < bottom) bottom = gy + gh;
++        sw = right > sx ? right - sx : 0;
++        sh = bottom > sy ? bottom - sy : 0;
++    }
++    out[0] = sx; out[1] = sy; out[2] = sw; out[3] = sh;
++}
++
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     const int perf = eng_perf_on();
+@@ -3975,28 +4001,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
+     g.be->set_viewport(g.be->user, 0.0f, 0.0f, W, H);
+ 
+-    /* The guest scissor intersected with the surface. The nv40 reset is a
+-     * full 4096x4096 window and a never-written register reads 0 here, which
+-     * the w == 0 test treats as no scissor, so only a real game scissor
+-     * narrows anything (rsx_live_draw.c:6180-6197). */
+     {
+-        u32 sx = 0, sy = 0;
+-        u32 sw = g.surfaces[target].w, sh = g.surfaces[target].h;
+-        const u32 h = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
+-        const u32 v = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
+-        /* The scissor is in pixels: scale it to the sample grid. */
+-        const u32 gx = (h & 0xFFFFu) * sf.aa_sx, gw = (h >> 16) * sf.aa_sx;
+-        const u32 gy = (v & 0xFFFFu) * sf.aa_sy, gh = (v >> 16) * sf.aa_sy;
+-        if (gw > 0 && gh > 0) {
+-            u32 right = sx + sw, bottom = sy + sh;
+-            if (gx > sx) sx = gx;
+-            if (gy > sy) sy = gy;
+-            if (gx + gw < right)  right = gx + gw;
+-            if (gy + gh < bottom) bottom = gy + gh;
+-            sw = right > sx ? right - sx : 0;
+-            sh = bottom > sy ? bottom - sy : 0;
+-        }
+-        g.be->set_scissor(g.be->user, sx, sy, sw, sh);
++        u32 sc[4];
++        eng_guest_scissor(&sf, &g.surfaces[target], sc);
++        g.be->set_scissor(g.be->user, sc[0], sc[1], sc[2], sc[3]);
+     }
+     /* Dynamic, and deliberately outside the pipeline key. */
+     g.be->set_stencil_ref(g.be->user,
+@@ -4072,8 +4080,23 @@ static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
+         /* Every target the set names, not only A: a deferred pass clears its
+          * whole G-buffer in one CLEAR_SURFACE, and B, C and D would otherwise
+          * keep whatever the last frame left in them. */
+-        for (u32 i = 0; i < n_targets; i++)
+-            g.be->clear_color(g.be->user, g.surfaces[targets[i]].handle, rgba);
++        /* CLEAR_SURFACE is limited to the scissor (ps3recomp-lbp-clearscissor,
++         * patch 82): LBP keeps its stickers in one 2048x2048 atlas and clears
++         * a single 128x128 tile before painting it, so a full clear here
++         * erased every other sticker. */
++        rsx_dsp_surface csf;
++        rsx_dsp_get_surface(&g.rsx, &csf);
++        for (u32 i = 0; i < n_targets; i++) {
++            const eng_surface* s = &g.surfaces[targets[i]];
++            u32 sc[4];
++            eng_guest_scissor(&csf, s, sc);
++            if (!sc[2] || !sc[3]) continue;     /* scissored away entirely */
++            if (g.be->clear_color_rect && (sc[2] != s->w || sc[3] != s->h))
++                g.be->clear_color_rect(g.be->user, s->handle, rgba,
++                                       sc[0], sc[1], sc[2], sc[3]);
++            else
++                g.be->clear_color(g.be->user, s->handle, rgba);
++        }
+         eng_surfaces_wrote(targets, n_targets);
+     }
+     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index d330e07..b7d6e42 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -266,6 +266,13 @@ typedef struct rsx_draw_backend {
+      * The pointed-to data is valid only during that pipeline_create() call. */
+     void (*pipeline_shader_keys)(void* user, const rsx_shader_variant* vs,
+                                  const rsx_shader_variant* fs);
++    /* Optional (ps3recomp-lbp-clearscissor, patch 82): clear only the
++     * rectangle (x, y, w, h) of a colour surface, in the surface's own texels
++     * and already clipped to it, never empty. Ordered against draws exactly
++     * like clear_color. The engine calls it when the guest scissor covers
++     * only part of the surface; NULL falls back to a full clear_color. */
++    void (*clear_color_rect)(void* user, u32 surface, const float rgba[4],
++                             u32 x, u32 y, u32 w, u32 h);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index 005b611..016fef9 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -125,6 +125,7 @@
+     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) \
+     X(vkCreateSampler) X(vkDestroySampler) \
+     X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
++    X(vkCmdClearAttachments) \
+     X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) \
+     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
+     X(vkCmdBindVertexBuffers) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) \
+@@ -6609,6 +6610,49 @@ static VkImageView vk_eng_scratch_depth(u32 w, u32 h)
+     return s_e2.scratch_depth.view;
+ }
+ 
++/* ps3recomp-lbp-clearscissor (patch 82): a clear the guest scissor limits to
++ * part of the surface. vkCmdClearColorImage has no rectangle, so this is a
++ * short render pass on the target alone (scratch depth, which it leaves as it
++ * is) with vkCmdClearAttachments. */
++static void vk_eng_clear_color_rect(void* user, u32 surface, const float rgba[4],
++                                    u32 x, u32 y, u32 w, u32 h)
++{
++    vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
++    if (!o || x >= o->w || y >= o->h) return;
++    if (w > o->w - x) w = o->w - x;
++    if (h > o->h - y) h = o->h - y;
++    if (!w || !h) return;
++    if (w == o->w && h == o->h) { vk_eng_clear_color(user, surface, rgba); return; }
++    /* These may submit the open batch, so they come before the recording. */
++    VkRenderPass rp = vk_eng_render_pass(o->fmt, 1);
++    VkImageView dview = rp ? vk_eng_scratch_depth(o->w, o->h) : VK_NULL_HANDLE;
++    VkFramebuffer fb = dview ? vk_eng_framebuffer(rp, &surface, 1, dview, 0xFFFFFFFFu, o->w, o->h)
++                             : VK_NULL_HANDLE;
++    if (!fb) {
++        static int warned;
++        if (!warned) { warned = 1; VK_LOG("engine: PARTIAL CLEAR SKIPPED (no render pass or framebuffer)\n"); }
++        return;
++    }
++    if (vk_bat_begin()) return;
++    vk_bat_check_closed();
++    s_vk.clear_argb = ((u32)(rgba[3] * 255.0f + 0.5f) << 24) |
++                      ((u32)(rgba[0] * 255.0f + 0.5f) << 16) |
++                      ((u32)(rgba[1] * 255.0f + 0.5f) <<  8) |
++                       (u32)(rgba[2] * 255.0f + 0.5f);
++    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++    vk_barrier_image(s_e2.scratch_depth.img, s_vk.depth_aspect, VK_IMAGE_LAYOUT_GENERAL);
++    VkRect2D rect = { { (int32_t)x, (int32_t)y }, { w, h } };
++    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
++                                  .renderPass = rp, .framebuffer = fb, .renderArea = rect };
++    VkClearAttachment ca = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0 };
++    memcpy(ca.clearValue.color.float32, rgba, sizeof ca.clearValue.color.float32);
++    VkClearRect cr = { .rect = rect, .baseArrayLayer = 0, .layerCount = 1 };
++    pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
++    pvkCmdClearAttachments(s_vk.cmd, 1, &ca, 1, &cr);
++    pvkCmdEndRenderPass(s_vk.cmd);
++    vk_bat_end();
++}
++
+ static int vk_eng_ensure_indices(VkDeviceSize bytes)
+ {
+     if (s_e2.indices.buf && s_e2.indices.size >= bytes) return 0;
+@@ -7501,6 +7545,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
+     .set_depth_bounds     = vk_eng_set_depth_bounds,
+     .draw                 = vk_eng_draw_stats,
+     .clear_color          = vk_eng_clear_color,
++    .clear_color_rect     = vk_eng_clear_color_rect,
+     .clear_depth_stencil  = vk_eng_clear_depth_stencil,
+     .present              = vk_eng_present,
+     .readback             = vk_eng_readback,
+diff --git a/libs/video/tests/test_rsx_draw_engine.c b/libs/video/tests/test_rsx_draw_engine.c
+index 4da3541..a96603e 100644
+--- a/libs/video/tests/test_rsx_draw_engine.c
++++ b/libs/video/tests/test_rsx_draw_engine.c
+@@ -75,6 +75,8 @@ typedef struct {
+     int n_pipeline_create;
+     int n_draw, n_clear_color, n_clear_ds, n_present;
+     u32 cleared[STUB_MAX_CLEARED];
++    int n_clear_rect;             /* clears limited to a rectangle */
++    u32 clear_rect[4];
+ 
+     /* the last draw's bindings */
+     u32 bound_tex[RSX_BE_MAX_TEXTURES];
+@@ -269,6 +271,15 @@ static void stub_clear_color(void* u, u32 s, const float rgba[4])
+     stub.n_clear_color++;
+ }
+ 
++static void stub_clear_color_rect(void* u, u32 s, const float rgba[4],
++                                  u32 x, u32 y, u32 w, u32 h)
++{
++    (void)u; (void)s; (void)rgba;
++    stub.n_clear_rect++;
++    stub.clear_rect[0] = x; stub.clear_rect[1] = y;
++    stub.clear_rect[2] = w; stub.clear_rect[3] = h;
++}
++
+ static void stub_clear_ds(void* u, u32 d, u32 f, float z, u8 s)
+ { (void)u; (void)d; (void)f; (void)s; stub.n_clear_ds++; stub.last_clear_depth = z; }
+ 
+@@ -342,6 +353,7 @@ static const rsx_draw_backend g_stub_backend = {
+     .set_depth_bounds = stub_depth_bounds,
+     .draw = stub_draw,
+     .clear_color = stub_clear_color,
++    .clear_color_rect = stub_clear_color_rect,
+     .clear_depth_stencil = stub_clear_ds,
+     .present = stub_present,
+     .readback = stub_readback,
+@@ -1152,6 +1164,35 @@ static void test_depth_clear_value(void)
+     engine_down();
+ }
+ 
++/* ---- 9a. a clear obeys the scissor ---------------------------------------- */
++
++static void test_scissored_clear(void)
++{
++    printf("-- scissored clear\n");
++    engine_up();                             /* a 256x256 surface */
++
++    m(M_SCISSOR_H, (64u << 16) | 128u);
++    m(M_SCISSOR_V, (32u << 16) | 16u);
++    m(M_CLEAR_BUFFERS, 0xF0u);
++    CHECK(stub.n_clear_color == 0 && stub.n_clear_rect == 1 &&
++          stub.clear_rect[0] == 128 && stub.clear_rect[1] == 16 &&
++          stub.clear_rect[2] == 64 && stub.clear_rect[3] == 32,
++          "a colour clear covers only the scissor (%u,%u %ux%u)",
++          stub.clear_rect[0], stub.clear_rect[1], stub.clear_rect[2], stub.clear_rect[3]);
++
++    m(M_SCISSOR_H, (64u << 16) | 1024u);
++    m(M_CLEAR_BUFFERS, 0xF0u);
++    CHECK(stub.n_clear_color == 0 && stub.n_clear_rect == 1,
++          "a scissor outside the surface clears nothing");
++
++    m(M_SCISSOR_H, 4096u << 16);
++    m(M_SCISSOR_V, 4096u << 16);
++    m(M_CLEAR_BUFFERS, 0xF0u);
++    CHECK(stub.n_clear_color == 1 && stub.n_clear_rect == 1,
++          "a scissor over the whole surface is a full clear");
++    engine_down();
++}
++
+ /* ---- 9b. antialiased surfaces at sample resolution ------------------------ */
+ 
+ #define M_VIEWPORT_TRANSLATE  0x0A20
+@@ -1592,6 +1633,7 @@ int main(void)
+     test_transfer_coherence();
+     test_inline_array();
+     test_depth_clear_value();
++    test_scissored_clear();
+     test_antialiased_surface();
+     test_wpos_conversion();
+     test_depth_read_as_color();
+diff --git a/libs/video/tests/test_vk_batch_stream.c b/libs/video/tests/test_vk_batch_stream.c
+index cc93656..e5dfba7 100644
+--- a/libs/video/tests/test_vk_batch_stream.c
++++ b/libs/video/tests/test_vk_batch_stream.c
+@@ -329,8 +329,11 @@ static void emit_target(u32 sel, u32 a_off, u32 b_off, u32 wa, u32 wb, u32 dma_a
+     emit(NV4097_SET_SURFACE_FORMAT, 0x148u);
+ }
+ 
++/* A clear obeys the scissor (patch 82): open it first, so the stream's clears
++ * stay full ones and the recorded golden hashes stay valid. */
+ static void emit_clear_color(uint32_t argb)
+ {
++    emit_scissor(0, 0, 4096u, 4096u);
+     emit(NV4097_SET_COLOR_CLEAR_VALUE, argb);
+     emit(NV4097_CLEAR_SURFACE, 0xF0u);
+ }
+diff --git a/libs/video/tests/test_vk_batch_stress.c b/libs/video/tests/test_vk_batch_stress.c
+index 68b044b..cacf2c0 100644
+--- a/libs/video/tests/test_vk_batch_stress.c
++++ b/libs/video/tests/test_vk_batch_stress.c
+@@ -506,7 +506,7 @@ static int run_stream(const char* ppm_path, unsigned seed)
+                 CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER,
+                 CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER, STREAM_W, STREAM_H);
+     emit_zeta(DZETA_OFF);
+-    emit_scissor(0, 720u - 1u, STREAM_W, 1u);  /* scissor set narrow before a full clear */
++    emit_scissor(0, 720u - 1u, STREAM_W, 1u);  /* a one-row clear (patch 82: clears obey the scissor) */
+     emit_clear_color(0xFF0A0B0Cu);
+     emit_scissor(0, 0, STREAM_W, STREAM_H);
+     emit_blend(0);
+diff --git a/libs/video/tests/test_vk_snap_stream.c b/libs/video/tests/test_vk_snap_stream.c
+index fb473ea..5264a54 100644
+--- a/libs/video/tests/test_vk_snap_stream.c
++++ b/libs/video/tests/test_vk_snap_stream.c
+@@ -312,8 +312,11 @@ static void emit_target(u32 sel, u32 a_off, u32 b_off, u32 wa, u32 wb, u32 dma_a
+     emit_target_ex(sel, a_off, b_off, wa, wb, dma_a, dma_b, w, h, 0x148u, 4u, 4u);
+ }
+ 
++/* A clear obeys the scissor (patch 82): open it first, so the stream's clears
++ * stay full ones and the recorded golden hashes stay valid. */
+ static void emit_clear_color(uint32_t argb)
+ {
++    emit_scissor(0, 0, 4096u, 4096u);
+     emit(NV4097_SET_COLOR_CLEAR_VALUE, argb);
+     emit(NV4097_CLEAR_SURFACE, 0xF0u);
+ }
