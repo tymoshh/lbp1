@@ -1,0 +1,213 @@
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+index a769965..531d7fa 100644
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -228,6 +228,7 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+     mark_class(rsx, M_CULL_FACE,         1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_FRONT_FACE,        1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_CULL_FACE_ENABLE,  1, RSX_DSP_CLASS_STATE);
++    mark_class(rsx, 0x1D7C,              1, RSX_DSP_CLASS_STATE); /* ANTI_ALIASING_CONTROL */
+     mark_class(rsx, M_VP_ATTRIB_EN,      1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_VP_RESULT_EN,      1, RSX_DSP_CLASS_STATE);
+ 
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 698da06..fe1f820 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -2121,6 +2121,42 @@ static void eng_pipeline_insert(u32 idx)
+ }
+ 
+ /* eng_pipeline_get's uncached body; the wrapper below memoises it. */
++/* PS3RECOMP_RSX_SAMPLE_MASK=1 (ps3recomp-lbp-aamask, default off): honour the
++ * sample mask in NV4097_SET_ANTI_ALIASING_CONTROL (enable bit 0, mask bits
++ * 16-31). LittleBigPlanet draws see-through layers with mask 0x5555 on its 2x
++ * antialiased targets: one sample of each pixel gets the layer, the other keeps
++ * what is behind. Those targets are drawn here at their sample resolution, so
++ * without the mask the layer replaces both and hides the scene behind it.
++ *
++ * Returns 1 and the mask of this target's samples when some are masked out.
++ * A register never written reads 0: antialiasing off, nothing masked. */
++static int eng_sample_mask(u32* out_mask)
++{
++    static int on = -1;
++    static u32 logs;
++    rsx_dsp_surface sf;
++    const u32 reg = rsx_dsp_reg(&g.rsx, 0x1D7Cu);
++    *out_mask = 0;
++    if (!(reg & 1u) || (reg >> 16) == 0xFFFFu) return 0;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    const u32 n = sf.aa_sx * sf.aa_sy;
++    const u32 all = (1u << n) - 1u, mask = (reg >> 16) & all;
++    if (n < 2u || mask == all) return 0;
++    if (on < 0) {
++        const char* e = getenv("PS3RECOMP_RSX_SAMPLE_MASK");
++        on = e && e[0] == '1';
++    }
++    if (logs < 4) {
++        logs++;
++        fprintf(stderr, "[rsx engine] sample mask 0x%04X on a %ux%u target, %ux%u"
++                        " samples a pixel: %s\n", reg >> 16, sf.clip_w, sf.clip_h,
++                sf.aa_sx, sf.aa_sy,
++                on ? "applied" : "IGNORED (PS3RECOMP_RSX_SAMPLE_MASK=1 applies it)");
++    }
++    *out_mask = mask;
++    return on;
++}
++
+ static u32 eng_pipeline_get_impl(const rsx_vertex_layout_plan* layout,
+                                  const rsx_be_render_state* rs,
+                                  rsx_be_format rt_fmt, u32 rt_count,
+@@ -2162,10 +2198,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+     mk = eng_fnv_fast(&g.rsx.regs[0x1840 >> 2], 16u * 4u, mk);
+     mk = eng_fnv_fast(&g.rsx.regs[0x0900 >> 2], RSX_DSP_NUM_VERTEX_TEXTURES * 8u * 4u, mk);
+     {
+-        const u32 cr[5] = {
++        u32 sample_bits;
++        const u32 cr[6] = {
+             rsx_dsp_reg(&g.rsx, 0x08E4u), rsx_dsp_reg(&g.rsx, 0x1D60u),
+             rsx_dsp_reg(&g.rsx, 0x1FECu), rsx_dsp_reg(&g.rsx, 0x0208u),
+             rsx_dsp_vp_start(&g.rsx),
++            (u32)eng_sample_mask(&sample_bits),
+         };
+         mk = eng_fnv_fast(cr, sizeof cr, mk);
+     }
+@@ -2325,6 +2363,9 @@ static u32 eng_pipeline_get_impl(const rsx_vertex_layout_plan* layout,
+ 
+     const int fp_reads_wpos = !fixed && rsx_fp_uses_wpos(fp_uc, fp_size);
+     const int fp_uses_deriv = !fixed && rsx_fp_uses_derivatives(fp_uc, fp_size);
++    /* The mask itself is a per-draw constant; whether there is one is not. */
++    u32 sample_bits = 0;
++    const int sample_masked = !fixed && eng_sample_mask(&sample_bits);
+ 
+     /* Identity: the vertex program's own bytes, the fragment program's
+      * STRUCTURE (its inline constants are hoisted into the buffered block, so
+@@ -2358,6 +2399,10 @@ static u32 eng_pipeline_get_impl(const rsx_vertex_layout_plan* layout,
+             static const u32 wpos_tag = 0x31535057u;   /* "WPS1" */
+             key = eng_fnv1a(&wpos_tag, sizeof wpos_tag, key);
+         }
++        if (sample_masked) {
++            static const u32 mask_tag = 0x314B534Du;   /* "MSK1" */
++            key = eng_fnv1a(&mask_tag, sizeof mask_tag, key);
++        }
+     }
+     key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
+     key = eng_fnv1a(&layout->stride, sizeof layout->stride, key);
+@@ -2403,6 +2448,9 @@ static u32 eng_pipeline_get_impl(const rsx_vertex_layout_plan* layout,
+             rsx_fp_apply_alpha_test_buffered(s_ps_hlsl, sizeof s_ps_hlsl,
+                                              rs->alpha_func) < 0)
+             fi = -1;
++        if (fi > 0 && sample_masked &&
++            rsx_fp_apply_sample_mask_buffered(s_ps_hlsl, sizeof s_ps_hlsl) < 0)
++            fi = -1;
+     }
+     if (vi > 0 && fi > 0) {
+         /* Portable shader-variant identity for the backend's shader cache.
+@@ -2454,11 +2502,13 @@ static u32 eng_pipeline_get_impl(const rsx_vertex_layout_plan* layout,
+                     if (shadow_mask & (1u << u)) fk.shadow[u] = shadow[u];
+                     else memset(&fk.shadow[u], 0, sizeof fk.shadow[u]);
+                 }
+-                if (fp_ctrl != RSX_FP_CTRL_AUTO)
++                /* The portable key has no field for the sample mask: such a
++                 * program is keyed by its exact text instead. */
++                if (fp_ctrl != RSX_FP_CTRL_AUTO && !sample_masked)
+                     fok = rsx_aot_variant_fp(&fk, fp_uc, fp_size,
+                                              s_ps_hlsl, (u32)strlen(s_ps_hlsl), &fs_var);
+                 else
+-                    fok = -1;   /* AUTO is a legacy debug sentinel; keep exact HLSL keying */
++                    fok = -1;   /* sample mask; AUTO is a legacy debug sentinel; keep exact HLSL keying */
+                 if (fok != 0) {
+                     fok = rsx_aot_variant_hlsl(RSX_AOT_STAGE_FRAGMENT, s_ps_hlsl,
+                                                (u32)strlen(s_ps_hlsl), &fs_var);
+@@ -2509,7 +2559,7 @@ static u32 eng_pipeline_get_impl(const rsx_vertex_layout_plan* layout,
+         if (strstr(s_ps_hlsl, "fp_wpos")) wpos_flags |= ENG_WPOS_NEEDS_SLOT;
+         /* input.position appears only in an emitted WPOS read (raw or inside
+          * _rsx_wpos); the helper definition/name distinguishes converted. */
+-        if (strstr(s_ps_hlsl, "input.position")) wpos_flags |= ENG_WPOS_READS;
++        if (fp_reads_wpos && strstr(s_ps_hlsl, "input.position")) wpos_flags |= ENG_WPOS_READS;
+         if (strstr(s_ps_hlsl, "_rsx_wpos(")) wpos_flags |= ENG_WPOS_CONVERTED;
+     }
+     g.pipelines[g.n_pipelines].key = key;
+@@ -3867,7 +3917,13 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         memcpy(g.fp_cb, g.fp_constants.values, g.fp_constants.count * 16u);
+     { float* alpha = (float*)(g.fp_cb + nslots * 16u);
+       alpha[0] = rsx_fp_alpha_ref(rs.alpha_ref_raw, rs.alpha_ref_format);
+-      alpha[1] = alpha[2] = alpha[3] = 0.0f; }
++      alpha[1] = alpha[2] = alpha[3] = 0.0f;
++      u32 sample_bits;
++      if (eng_sample_mask(&sample_bits)) {
++          alpha[1] = (float)sample_bits;
++          alpha[2] = (float)sf.aa_sx;
++          alpha[3] = (float)sf.aa_sy;
++      } }
+     if (needs_wpos) {
+         /* PS3 window coordinates from the RSX sample-grid fragment position:
+          *   x = SV.x / aa_sx - (integer centre ? 0.5 : 0)
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index c1d6b0f..60fbd9f 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1541,6 +1541,30 @@ int rsx_fp_apply_alpha_test_buffered(
+     return 1;
+ }
+ 
++int rsx_fp_apply_sample_mask_buffered(char* hlsl, u32 out_size)
++{
++    static const char kMask[] =
++        "    { const uint2 _rsx_sp = (uint2)input.position.xy;\n"
++        "      const uint2 _rsx_sg = (uint2)fp_alpha.zw;\n"
++        "      const uint _rsx_si = (_rsx_sp.y % _rsx_sg.y) * _rsx_sg.x + _rsx_sp.x % _rsx_sg.x;\n"
++        "      if ((((uint)fp_alpha.y >> _rsx_si) & 1u) == 0u) discard; }\n";
++    if (!hlsl || !out_size || !strstr(hlsl, "float4 fp_alpha;"))
++        return -1;
++    /* In front of the last return: the discard must not disturb derivatives. */
++    char* marker = NULL;
++    for (char* p = strstr(hlsl, "    return "); p;
++         p = strstr(p + 1, "    return "))
++        marker = p;
++    if (!marker || !strstr(marker, ";\n}\n"))
++        return -1;
++    const size_t add = sizeof(kMask) - 1, len = strlen(hlsl);
++    if (len + add + 1 > out_size)
++        return -1;
++    memmove(marker + add, marker, len - (size_t)(marker - hlsl) + 1);
++    memcpy(marker, kMask, add);
++    return 1;
++}
++
+ /* --- kept from this tree when adopting the newer decompiler ---------------
+  * rsx_d3d12_backend.c calls both of these: extract_consts feeds the per-draw
+  * fp_k[] slots, code_hash keys the PSO cache on the ucode rather than the
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index 67fdf15..0bddff3 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -173,6 +173,12 @@ u64 rsx_fp_literal_source_hash(
+ int rsx_fp_apply_alpha_test_buffered(
+     char* hlsl, u32 out_size, u32 func);
+ 
++/* ps3recomp-lbp-aamask: discard the fragments whose sample the guest masked
++ * out (NV4097_SET_ANTI_ALIASING_CONTROL bits 16-31), for a target drawn at its
++ * sample resolution. Per draw: fp_alpha.y = mask, .z = samples across a pixel,
++ * .w = samples down. Buffered programs only; 1 on success, -1 on failure. */
++int rsx_fp_apply_sample_mask_buffered(char* hlsl, u32 out_size);
++
+ /* Plan one 256-byte-aligned allocation in a fence-retired PS constant ring.
+  * Returns 1 when it fits, 0 when the caller must submit/wait/reset first, and
+  * -1 when one allocation can never fit. */
+diff --git a/libs/video/tests/test_rsx_framebuffer_srgb.c b/libs/video/tests/test_rsx_framebuffer_srgb.c
+index 88b2b02..88e3751 100644
+--- a/libs/video/tests/test_rsx_framebuffer_srgb.c
++++ b/libs/video/tests/test_rsx_framebuffer_srgb.c
+@@ -82,6 +82,12 @@ int main(int argc, char** argv)
+     char malformed[64] = "float4 main() { return 0; }"; char old[64]; memcpy(old, malformed, sizeof old);
+     CHECK(rsx_fp_apply_srgb_output(malformed, sizeof malformed) == -1 && !memcmp(old, malformed, sizeof old), "malformed source is atomic");
+     CHECK(rsx_fp_apply_srgb_output(NULL, 0) == -1, "null source rejected");
++    /* the guest sample mask (ps3recomp-lbp-aamask) */
++    memcpy(before, raw_ps, sizeof before);
++    CHECK(rsx_fp_apply_sample_mask_buffered(raw_ps, (u32)strlen(raw_ps) + 1) == -1 && !memcmp(before, raw_ps, sizeof before), "sample mask capacity failure is atomic");
++    CHECK(rsx_fp_apply_sample_mask_buffered(raw_ps, sizeof raw_ps) == 1, "buffered program accepts the sample mask");
++    { const char* d = strstr(raw_ps, "== 0u) discard; }"); CHECK(d && strstr(d, "    return "), "sample mask discards in front of the return"); }
++    CHECK(rsx_fp_apply_sample_mask_buffered(hlsl, sizeof hlsl) == -1, "unbuffered program has no mask constant");
+     engine_down(); free(vm_base);
+     printf("framebuffer sRGB: %d failures\n", g_failures); return g_failures ? 1 : 0;
+ }

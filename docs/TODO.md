@@ -111,3 +111,7 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - First build: `tools/test_spu_fp_diff.py`, `tools/test_spu_merge.py`, `tools/test_spu_pm_native.py`, `tools/test_spu_fmod_lift.py`.
 - First run: compare `[PMWAIT] wall_avg_ms` in a heavy scene with win-v25 (0.47 ms); patches 58-68, 71 and 76 are all newer than that log.
 - Still open: about 25% of each job lane is `nopend` (no job ready), so job order limits the frame as well as job speed. `fa`/`fs` could compare the rounding error against the smaller operand (shorter chain, about two more instructions); needs a benchmark first.
+
+## Empty Pod, patch 77 (2026-12-23; NOT compiled, NOT run: owner asked for no builds)
+- 77 `aamask`: honours the RSX sample mask, the suspected cause of the Pod showing only the controller. No relift.
+- First run: EXPERIMENTAL, enter the Pod, look for `[rsx engine] sample mask` in the log. Still empty: capture a pass dump there (see `docs/PATCH_STACK.md`, aamask).

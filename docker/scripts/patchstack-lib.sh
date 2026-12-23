@@ -521,7 +521,9 @@ patchstack_verify_sentinels() {
              "vfmadd213sd:tools/ppu_lifter.py" \
              "vm_inline_span:runtime/ppu/ppu_loader.cpp" \
              "spu__x86_fma_err:runtime/spu/spu_helpers.h" \
-             "spu_wrch_inline:tools/spu_merge.py"; do
+             "spu_wrch_inline:tools/spu_merge.py" \
+             "PS3RECOMP_RSX_SAMPLE_MASK:libs/video/rsx_draw_engine.c" \
+             "rsx_fp_apply_sample_mask_buffered:libs/video/rsx_fp_decompiler.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2
