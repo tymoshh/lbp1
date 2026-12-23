@@ -1,0 +1,91 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 1f26a5f..930ebde 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2018,6 +2018,10 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
+     return 0;
+ }
+ 
++#ifndef STACK_SIZE_PARAM_IS_A_RESERVATION   /* POSIX shim: the size always is */
++#define STACK_SIZE_PARAM_IS_A_RESERVATION 0
++#endif
++
+ static s32 spurs_scheduler_start(struct SpursInst* si)
+ {
+     si->stopping = 0; si->cursor = si->pass_no = 0;
+@@ -2034,7 +2038,10 @@ static s32 spurs_scheduler_start(struct SpursInst* si)
+         struct SpursPmSlot* slot = &si->slots[sn];
+         memset(slot, 0, sizeof(*slot));
+         slot->instance = si; slot->spu_num = sn;
+-        slot->thread = CreateThread(NULL, 1u << 20, spurs_pm_worker, slot, 0, NULL);
++        /* Reserve enough host stack for SPU_HOST_DEPTH_MAX (2000) nested lifted
++         * calls: merged job functions have frames up to about 2.5 KB. */
++        slot->thread = CreateThread(NULL, 16u << 20, spurs_pm_worker, slot,
++                                    STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+         if (!slot->thread) goto failed;
+     }
+     si->coordinator = CreateThread(NULL, 1u << 20, spurs_kernel_thread, si, 0, NULL);
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index aa35638..1a55c56 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -2249,6 +2249,30 @@ static inline u128 spu_ilh(uint16_t imm) { return spu_splat_u16(imm); }
+ static inline u128 spu_ilhu(uint16_t imm){ return spu_splat_u32((uint32_t)imm << 16); }
+ static inline u128 spu_iohl(u128 a, uint16_t imm){ u128 r; for(int i=0;i<4;i++) r._u32[i]=a._u32[i]|(uint32_t)imm; return r; }
+ 
++/* ps3recomp-lbp-spucall: the two calls behind every lifted brsl/bisl, with their
++ * common case inline. When the callee has simply returned (no pending transfer,
++ * pc at the return address) spu_drain_call only publishes the pc sample and
++ * clears drain_ret_pc; everything else still goes to the real function. Used by
++ * modules lifted with --inline-hops (tools/spu_merge.py maps the names). */
++extern int g_spu_fmod_verify_active;                   /* spu_fmod_lift.h */
++static inline void spu_drain_call_inline(spu_context* ctx, uint32_t return_pc)
++{
++    if (__builtin_expect(!g_spu_trampoline_fn &&
++                         !(((uint32_t)ctx->pc ^ return_pc) & SPU_LS_MASK) &&
++                         ctx->host_depth < g_spu_depth_limit &&
++                         !g_spu_fmod_verify_active &&
++                         __atomic_load_n(&g_spu_drain_flags_ready, __ATOMIC_ACQUIRE), 1)) {
++        if (hostprof_is_on()) hostprof_spu_set_pc((uint32_t)ctx->pc & SPU_LS_MASK);
++        ctx->drain_ret_pc = 0;
++        return;
++    }
++    spu_drain_call(ctx, return_pc);
++}
++static inline void spu_img_restore_inline(spu_context* ctx, int32_t saved_img)
++{
++    ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : saved_img;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/tools/spu_merge.py b/tools/spu_merge.py
+index c9d118b..f631eab 100644
+--- a/tools/spu_merge.py
++++ b/tools/spu_merge.py
+@@ -34,6 +34,14 @@ MACROS = """
+     (__atomic_signal_fence(__ATOMIC_SEQ_CST), \\
+      __builtin_expect((ctx)->int_enable && \\
+         (__atomic_load_n(&(ctx)->event_status, __ATOMIC_RELAXED) & (ctx)->event_mask), 0))
++#ifndef SPU_NO_INLINE_CALL
++#define spu_drain_call(ctx, return_pc)  spu_drain_call_inline((ctx), (return_pc))
++#define spu_img_restore(ctx, saved_img) spu_img_restore_inline((ctx), (saved_img))
++#endif
++/* The recursion guard sits in the drain loop, which merged code no longer passes. */
++#define SPU_GRP_ENTER(ctx) do { \\
++        if (__builtin_expect((ctx)->host_depth >= g_spu_depth_limit, 0)) spu_depth_guard(ctx); \\
++    } while (0)
+ #define SPU_HOP_LOCAL(ctx, lspc, fn, label) do { \\
+         (ctx)->pc = (lspc); \\
+         if (SPU_HOP_PENDING(ctx)) { g_spu_trampoline_fn = (fn); return; } \\
+@@ -238,7 +246,8 @@ def merge(functions, call_targets, prefix, keep_hop=(), max_insns=4000):
+         lost_addr = {int(x[4:], 16) for x in lost if x.startswith("blk_")}
+         name = f"{prefix}spu_grp_{g[0].start_addr:08X}"
+         entries = [f.start_addr for f in g if f.start_addr not in lost_addr]
+-        body = [f"static __attribute__((noinline)) void {name}(spu_context* ctx, uint32_t _entry) {{"]
++        body = [f"static __attribute__((noinline)) void {name}(spu_context* ctx, uint32_t _entry) {{",
++                "    SPU_GRP_ENTER(ctx);"]
+         if len(entries) > 1:
+             body.append("    switch (_entry) {")
+             body += [f"    case 0x{a:X}: goto blk_{a:08X};" for a in entries[1:]]
