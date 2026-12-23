@@ -164,7 +164,9 @@ patchstack_verify_sentinels() {
            libs/video/imgui/imgui_widgets.cpp \
            libs/video/imgui/backends/imgui_impl_vulkan.cpp \
            libs/video/imgui/backends/imgui_impl_vulkan.h \
-           tools/test_ppu_vmx_simd.py; do
+           tools/test_ppu_vmx_simd.py \
+           runtime/platform/ps3_core_budget.h \
+           tools/test_core_budget.py; do
     if [ ! -f "$base/$f" ]; then
       echo "SENTINEL FAIL: $f missing -- the patch stack did not really apply" >&2
       fail=$((fail + 1))
@@ -561,7 +563,12 @@ patchstack_verify_sentinels() {
              "hp_rip_tick:runtime/ppu/tests/boot_main.cpp" \
              "spu_pm_6988_fast:runtime/spu/spu_pm_native.c" \
              "spu_pm_9780_fast:runtime/spu/spu_pm_native.c" \
-             "KEEP_HOP_MODULE:tools/lift_jobmods.py"; do
+             "KEEP_HOP_MODULE:tools/lift_jobmods.py" \
+             "ps3_cb_cpus:runtime/platform/ps3_core_budget.h" \
+             "resv_lock_wait:runtime/ppu/ppu_loader.cpp" \
+             "ps3_cb_timer_sleep_for:runtime/syscalls/sys_timer.c" \
+             "ps3_cb_lanes_for:libs/spurs/cellSpurs.c" \
+             "ps3_cb_spin_for:runtime/spu/spu_job_prof.c"; do
     fpath="${pat#*:}"; pat="${pat%%:*}"
     if ! grep -q -- "$pat" "$base/$fpath" 2>/dev/null; then
       echo "SENTINEL FAIL: '$pat' not found in $fpath -- the patch stack did not really apply" >&2

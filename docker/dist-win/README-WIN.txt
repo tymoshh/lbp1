@@ -168,6 +168,13 @@ in cmd before launching overrides it, e.g. set "PS3_FPS_CAP=0".
   PS3_PPU_RIP=1                 [PPURIP] rows: which game functions the main
                                 thread really spends time in (patch 84);
                                 2 = other PPU threads too, 0 = off
+  PS3_CORE_BUDGET=1             small CPUs (8 threads or fewer): wait without
+                                keeping cores busy (patch 86); 4 = act like a
+                                4-thread CPU, 0 = off
+  PS3_PM_SLOTCACHE=1            SPU job workers skip a shared lock (patch 30);
+                                0 = off
+  PS3_PM_NOWAKE_GUARD=1         SPU job workers skip needless wake-up calls
+                                (patch 30); 0 = off
   PS3_GPROF_TOP=64              print 64 PC buckets per [GPROF2] row instead of
                                 8 (patch 42/59; symbolise with
                                 tools/gprof_symbolize.py)
