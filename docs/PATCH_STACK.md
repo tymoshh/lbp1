@@ -3752,4 +3752,14 @@ own markers (`---- 91 ----`) in the scripts, so one can be reverted alone with
 
 <!-- ---- 95 ---- -->
 
+## ps3recomp-lbp-dmatrim (patch 95; less work per SPU transfer)
+
+- **Files:** `docker/patches/ps3recomp-lbp-dmatrim.patch` (`runtime/spu/spu_channels.c`, `runtime/spu/spu_dma.h`, two tests). No relift.
+- **Instead of:** the planned "do not copy job code that is already loaded". The v38 log rules it out: job code is at most about 15% of the 1,113 MB/s copied in, so its copies cost about 1% of the job threads' time (estimate, 10 GB/s). Skipping safely needs a comparison of both sides, which costs about as much as the copy; skipping without one can run old code when the game loads another module at the same address.
+- **What:** (1) each GET (434,000 a second) was compared with all 47 module signatures; one bit per hash now tells the GETs that cannot match, and only the others walk the list. (2) Every PUT (567 MB/s) was searched for the word 0xC708C708 only to print at most 12 `[POISON-DMA]` lines a run; that now needs `SPU_POISON_DMA=1`. The line for writes to 0x40003000..0x40005000 stays.
+- **Verified:** the filter replayed on the real modules: 0 of the matches missed, 4% needless walks. Changed files pass a syntax check. **Not verified (owner asked for no builds or test runs):** a build, `tools/test_spuchan.py`, `tools/test_spu_dma_fast.py`, a run.
+- **Gain:** about 1% of the job threads' time (estimate).
+- **Rollback:** revert the merge.
+- **Review state:** self-reviewed only; no independent review.
+
 <!-- ---- end 91-95 ---- -->

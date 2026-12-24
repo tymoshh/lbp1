@@ -1001,6 +1001,11 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufprz.patch"
 [ -f "$PATCHES/ps3recomp-lbp-spuscalar.patch" ] || die "missing $PATCHES/ps3recomp-lbp-spuscalar.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuscalar.patch"
 # ---- 95 ----
+# SLOT 95 (all backends, after 94): ps3recomp-lbp-dmatrim -- two needless jobs per
+# SPU transfer gone: the walk over all job module signatures and the debug scan of
+# outgoing data (SPU_POISON_DMA=1 brings that back). Runtime only, no relift.
+[ -f "$PATCHES/ps3recomp-lbp-dmatrim.patch" ] || die "missing $PATCHES/ps3recomp-lbp-dmatrim.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-dmatrim.patch"
 # ---- end 91-95 ----
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \

@@ -202,4 +202,7 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 
 <!-- ---- 95 ---- -->
 
+### 95 `dmatrim`: less work per SPU transfer
+- No log line of its own. `[POISON-DMA]` lines with `haspoison=1` appear only with `SPU_POISON_DMA=1`.
+
 <!-- ---- end 91-95 ---- -->
