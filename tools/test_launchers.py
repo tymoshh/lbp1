@@ -78,6 +78,12 @@ EXPECTED = {
     "PS3_GPROF_HZ": "500",
     "PS3_PMWAIT_PROF": "1",
     "PS3_PMWAIT_SITES": "0",
+    # ---- 91 ----
+    # ---- 92 ----
+    # ---- 93 ----
+    # ---- 94 ----
+    # ---- 95 ----
+    # ---- end 91-95 ----
 }
 BANNER_KNOBS = [
     "PS3_FMOD_LIFT", "PS3_FMOD_LIFT_VERIFY", "PS3_FMOD_LIFT_DUMP",

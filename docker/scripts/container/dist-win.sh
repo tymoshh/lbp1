@@ -226,6 +226,13 @@ if [ "${LBP_JOBMOD_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nohops
 if [ "${LBP_FMOD_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nofmodhops"; fi
 # LBP_SPU_BLOCK_REGS=0 (patch 89 off) lifts different merged SPU code.
 if [ "${LBP_SPU_BLOCK_REGS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-noblockregs"; fi
+# Lifted-output changes of patches 91 to 95, one marker each.
+# ---- lift hash 91 ----
+# ---- lift hash 92 ----
+# ---- lift hash 93 ----
+# ---- lift hash 94 ----
+# ---- lift hash 95 ----
+# ---- end lift hash 91-95 ----
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   VK_PATCH_HASH=$(cat "$PATCHES/ps3recomp-lbp-vkwin.patch" "$PATCHES/ps3recomp-lbp-vkwin-m3.patch" "$PATCHES/littlebigrecomp-win-vkcond.patch" "$PATCHES/ps3recomp-lbp-spufix.patch" "$PATCHES/ps3recomp-lbp-logfix.patch" "$PATCHES/ps3recomp-lbp-vkstats.patch" "$PATCHES/ps3recomp-lbp-wposfix.patch" "$PATCHES/ps3recomp-lbp-vksnap.patch" "$PATCHES/ps3recomp-lbp-shadercache.patch" "$PATCHES/ps3recomp-lbp-vkbatch.patch" "$PATCHES/ps3recomp-lbp-bisect.patch" "$PATCHES/ps3recomp-lbp-bisecttestfix.patch" "$PATCHES/ps3recomp-lbp-fmodtestfix.patch" "$PATCHES/ps3recomp-lbp-vkbatchfast.patch" "$PATCHES/ps3recomp-lbp-snaprelease.patch" "$PATCHES/ps3recomp-lbp-rsxbind.patch" "$PATCHES/ps3recomp-lbp-snaprel2.patch" "$PATCHES/ps3recomp-lbp-rsxwait.patch" | sha256sum | awk '{print $1}')
 else
@@ -959,6 +966,14 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuregs.patch"
 # instead of called through a pointer. CMake option PS3RECOMP_X86_AVX2, set by
 # LBP_AVX2 (default 1). Not in PATCH_HASH, no relift.
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-avx2.patch"
+# Patches 91 to 95 are one merge each, so that any of them can be reverted alone:
+# each keeps its lines between its own markers, here and in the other files.
+# ---- 91 ----
+# ---- 92 ----
+# ---- 93 ----
+# ---- 94 ----
+# ---- 95 ----
+# ---- end 91-95 ----
 log "Staging LittleBigRecomp (without nested ps3recomp/.git/generated trees)"
 tar -C "$WORK/LittleBigRecomp" \
     --exclude=./.git --exclude=./ps3recomp --exclude=./analysis \
@@ -1002,6 +1017,8 @@ apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-spufast.patch"
 # with LBP_FN_PROBES=1. tools/add_fn_trace.py writes into the lifted files, so
 # this one is IN PATCH_HASH (relift).
 apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-ppufast.patch"
+# ---- 91, LittleBigRecomp half ----
+# ---- end 91, LittleBigRecomp half ----
 
 # ---- lift (fresh by default; LBP_DIST_REUSE=1 opts into reuse) ---------------
 need_lift=1
