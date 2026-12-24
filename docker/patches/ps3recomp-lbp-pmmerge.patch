@@ -1,0 +1,19 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 1023ab3..8b8c13d 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2335,6 +2335,14 @@ static int spu_smc_microstep(spu_context* ctx)
+         uint32_t op8 = w >> 24;
+         uint32_t rt = w & 0x7F, ra = (w >> 7) & 0x7F, rb = (w >> 14) & 0x7F;
+         int32_t  i10 = (int32_t)(w << 8) >> 22;               /* bits 14-23 sext */
++        /* ps3recomp-lbp-pmmerge: the WWS interrupt stub at LS 0x3FEC0 is 76 stqa
++         * or 76 lqa in a row, twice per interrupt. Same store/load as below. */
++        if ((w >> 23) == 0x041u || (w >> 23) == 0x061u) {
++            const uint32_t a = (((w >> 7) & 0xFFFFu) << 2) & SPU_LS_MASK & ~15u;
++            if (w & 0x10000000u) ctx->gpr[rt] = spu_ls_read128(ctx, a);   /* lqa */
++            else spu_ls_write128(ctx, a, ctx->gpr[rt]);
++            pc += 4; continue;
++        }
+         /* First: save/restore stubs are almost only these two. */
+         if (op8 == 0x24) {                                    /* stqd rt,i10(ra) */
+             uint32_t a = (ctx->gpr[ra]._u32[0] + ((uint32_t)i10 << 4)) & SPU_LS_MASK & ~15u;

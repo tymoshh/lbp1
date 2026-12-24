@@ -1,0 +1,29 @@
+diff --git a/tools/relift_spu.sh b/tools/relift_spu.sh
+--- a/tools/relift_spu.sh
++++ b/tools/relift_spu.sh
+@@ -53,8 +53,24 @@
+ if [ "$PM_RC" -eq 0 ]; then
+     "$PY" "$T/find_spu_functions.py" analysis/pm_wws.bin --raw --base "$PM_WWS_LS" --out analysis/pm_wws_funcs.json
+     mkdir -p src/spu_gen/pm_wws
++    # littlebigrecomp-win-pmmerge: whole functions instead of one per block, as
++    # for the job modules (LBP_PM_INLINE_HOPS=0 = as before). The module's entry
++    # code writes "bra base+0x2C" to LS 0, the interrupt vector; no branch in
++    # the module points there, so the function finder misses it and every
++    # interrupt started in the interpreter. Seeded only when the handler's first
++    # instructions (lnop, nop, stqa $78) are really there.
++    set -- --functions analysis/pm_wws_funcs.json
++    if [ "${LBP_PM_INLINE_HOPS:-1}" != "0" ]; then
++        set -- "$@" --inline-hops
++        PM_IRQ=$("$PY" -I -c "
++import sys
++d = open('analysis/pm_wws.bin', 'rb').read()
++if d[0x2C:0x38] == bytes.fromhex('00200000402000002082A44E'): print(hex(int(sys.argv[1], 0) + 0x2C))
++" "$PM_WWS_LS")
++        if [ -n "$PM_IRQ" ]; then set -- "$@" --extra-funcs "$PM_IRQ"; fi
++    fi
+     "$PY" "$T/spu_lifter.py" analysis/pm_wws.bin --base "$PM_WWS_LS" \
+-        --functions analysis/pm_wws_funcs.json --symbol-prefix pm_wws_ -o src/spu_gen/pm_wws
++        "$@" --symbol-prefix pm_wws_ -o src/spu_gen/pm_wws
+     FP=$("$PY" -I -c "
+ h=1469598103934665603
+ for x in open('analysis/pm_wws.bin','rb').read(): h=((h^x)*1099511628211)&0xFFFFFFFFFFFFFFFF
