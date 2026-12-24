@@ -74,7 +74,8 @@ for var in \
     LBP_VOICE_JOBS \
     LBP_SPU_FP_RZ \
     LBP_WIN_TOOLCHAIN LBP_PATCHES LBP_DIST_SRC LBP_DIST_STAGE \
-    LBP_WORK LBP_OUT PS3_DISC PYTHON PS3RECOMP_SRC; do
+    LBP_WORK LBP_OUT PS3_DISC PYTHON PS3RECOMP_SRC \
+    LBP_SPU_FAST_LOOPS; do
   if [ -n "${!var:-}" ]; then
     run_args+=(-e "$var=${!var}")
   fi
