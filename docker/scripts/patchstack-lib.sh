@@ -599,6 +599,9 @@ patchstack_verify_sentinels() {
   _sentinel 'hp_spu_rip_tick' 'runtime/ppu/tests/boot_main.cpp'
   _sentinel 'SPURIP' 'tools/spurip_top.py'
   # ---- 93 ----
+  _sentinel 'SPU__X86_FP_RZ' 'runtime/spu/spu_helpers.h'
+  _sentinel 'spu_fp_enter' 'runtime/spu/spu_channels.c'
+  _sentinel 'PS3RECOMP_SPU_FP_RZ' 'CMakeLists.txt'
   # ---- 94 ----
   # ---- 95 ----
   # ---- end 91-95 ----

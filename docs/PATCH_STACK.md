@@ -3725,6 +3725,18 @@ own markers (`---- 91 ----`) in the scripts, so one can be reverted alone with
 
 <!-- ---- 93 ---- -->
 
+## ps3recomp-lbp-spufprz (patch 93; SPU float operations in the SPU's own rounding mode)
+
+- **Files:** `docker/patches/ps3recomp-lbp-spufprz.patch` (`runtime/spu/spu_helpers.h`, `runtime/spu/spu_channels.c`, `CMakeLists.txt`, `tools/test_spu_fp_diff.py`, `runtime/spu/tests/test_spu_fp_diff.c`), `docker/scripts/container/dist-win.sh`, `docker/scripts/dist-win.sh`. No relift, no runtime knob.
+- **Why:** the SPU truncates; x86 rounds to nearest by default. Patches up to 90 rebuilt truncation from doubles and range checks: about 34 host instructions per multiply-add in the v38 exe.
+- **What:** `spu_run_with_halt`, the one entry to all SPU code, sets MXCSR to truncate, read denormals as zero and flush denormal results, and puts the old mode back at the end. `fa/fs/fm/fma/fms/fnms` are then one instruction plus a check: a result of magnitude 0x7F7FFFFF or more (overflow or an exponent-255 operand) goes to the integer reference, and -0 becomes +0. About 10 host instructions. The operations are inline asm, so the compiler cannot fold them in the wrong mode.
+- **Double precision** needs round-to-nearest, so those helpers switch the mode back for the one operation. They are now slower. Nearly all of them (371) are in the voice job `job_007B8180`; `a091` has 6.
+- **Consistency:** the interpreter, the FMOD and policy kernels use the same helpers. On Windows the linker refuses to mix files built with and without the option (`detect_mismatch`).
+- **Verified:** an exact integer model of the x86 instruction plus the check against the SPU reference: 12.1 million cases (all combinations of 27 special values, cancellation, edge exponents), 0 differences. The instruction strings pass the assembler with the intended operand order. Runtime files and the lifted `a091` pass a syntax check in both modes. **Not verified (owner asked for no builds or test runs):** a build, `tools/test_spu_fp_diff.py` with its new `rz` variant, a run.
+- **Gain:** unknown. Float operations are about 7% of the lifted SPU operations, but were among the most expensive ones.
+- **Rollback:** build with `LBP_SPU_FP_RZ=0`, or revert the merge.
+- **Review state:** self-reviewed only; no independent review.
+
 <!-- ---- 94 ---- -->
 
 <!-- ---- 95 ---- -->

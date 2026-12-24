@@ -190,6 +190,10 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 
 <!-- ---- 93 ---- -->
 
+### 93 `spufprz`: SPU float operations in truncating mode
+- The log must show `[HOSTINFO] spufprz on` once. Compare `[PMWAIT] cpu_ms/s` and time per run with v38. If animation, cloth or sound looks wrong, build with `LBP_SPU_FP_RZ=0` and compare.
+- `tools/test_spu_fp_diff.py` has a new `rz` variant that has not been run.
+
 <!-- ---- 94 ---- -->
 
 <!-- ---- 95 ---- -->
