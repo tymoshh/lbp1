@@ -196,10 +196,6 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 
 <!-- ---- 94 ---- -->
 
-### 94 `spuscalar`: cheap copies of loops that move single words
-- Relift. The lift log must have no `spu_fastloop: ... not proved` line (such a loop is only left as it was). Compare `[PMWAIT] cpu_ms/s` with v38.
-- Native kernels for `a091`/`f7f4` were not written; choose them, if still useful, from the first `[SPURIP]` log.
-
 <!-- ---- 95 ---- -->
 
 ### 95 `dmatrim`: less work per SPU transfer

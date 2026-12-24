@@ -233,8 +233,6 @@ if [ "${LBP_PM_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nopmhops";
 # ---- lift hash 92 ----
 # ---- lift hash 93 ----
 # ---- lift hash 94 ----
-PATCH_HASH="$PATCH_HASH-fl$(sha256sum < "$PATCHES/ps3recomp-lbp-spuscalar.patch" | cut -c1-16)"
-if [ "${LBP_SPU_FAST_LOOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nofastloops"; fi
 # ---- lift hash 95 ----
 # ---- end lift hash 91-95 ----
 if [ "$RSX_BACKEND" = "vulkan" ]; then
@@ -994,12 +992,6 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spurip.patch"
 [ -f "$PATCHES/ps3recomp-lbp-spufprz.patch" ] || die "missing $PATCHES/ps3recomp-lbp-spufprz.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufprz.patch"
 # ---- 94 ----
-# SLOT 94 (all backends, after 93): ps3recomp-lbp-spuscalar -- loops that move
-# single words get a cheaper copy for all but their last pass
-# (tools/spu_fastloop.py, used by tools/spu_merge.py). IN PATCH_HASH (relift).
-# LBP_SPU_FAST_LOOPS=0 at build time leaves the copies out.
-[ -f "$PATCHES/ps3recomp-lbp-spuscalar.patch" ] || die "missing $PATCHES/ps3recomp-lbp-spuscalar.patch"
-apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spuscalar.patch"
 # ---- 95 ----
 # SLOT 95 (all backends, after 94): ps3recomp-lbp-dmatrim -- two needless jobs per
 # SPU transfer gone: the walk over all job module signatures and the debug scan of

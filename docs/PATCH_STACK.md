@@ -3739,17 +3739,6 @@ own markers (`---- 91 ----`) in the scripts, so one can be reverted alone with
 
 <!-- ---- 94 ---- -->
 
-## ps3recomp-lbp-spuscalar (patch 94; cheap copies of loops that move single words)
-
-- **Files:** `docker/patches/ps3recomp-lbp-spuscalar.patch` (new `tools/spu_fastloop.py`, `tools/test_spu_fastloop.py`; `tools/spu_merge.py`, `tools/spu_lifter.py`, `runtime/spu/spu_context.h`), `docker/scripts/container/dist-win.sh`, `docker/scripts/dist-win.sh`. Changes lifted code: IN PATCH_HASH (relift). No runtime knob.
-- **Why:** the plan was native kernels for the hot loops of `a091` and `f7f4`. The biggest plain copy loops there (`a091` 0x8048, 0xDBB0, 0x43C0, 0x4698, 0xFBC0) turned out to move single words. The SPU has no scalar store, so each word costs two quadword loads, a rotate, a mask, an insert and a quadword store. The same pattern is in 93 loops of the 46 job modules, so it is done in the lifter, for all of them.
-- **What:** in front of such a loop goes a copy that runs every pass but the last. It stores only the bytes that change and loads only the word that is used; the rest becomes unused and the compiler drops it. The original loop does the last pass, which leaves every register as before. The end of the loop is worked out from registers at the top of each pass; loops where that needs local store are left alone. Pending interrupts still leave the copy.
-- **Count:** job modules 93 of 472 straight loops, 653 word stores and 380 word loads; also 28 loops of the FMOD mixer, 1 of the job manager, and Bink and the FMOD plugins.
-- **Verified:** `check_fast` proves each copy at every lift (same condition, same stores in the same order, same values handed on); a loop that fails is left as it was (none did). `tools/test_spu_fastloop.py` runs the loops of all 46 modules and four FMOD images in Python against the originals, with overlapping addresses: same registers and local store; planted faults are all found. The new lifts pass a syntax check. **Not verified (owner asked for no builds or test runs):** a build, a run.
-- **Gain:** not measured. The loops above do about 14 SPU operations per word now and one load and one store with the copy; how much time they take in all is what `[SPURIP]` (patch 92) will show.
-- **Rollback:** build with `LBP_SPU_FAST_LOOPS=0`, or revert the merge.
-- **Review state:** self-reviewed only; no independent review.
-
 <!-- ---- 95 ---- -->
 
 ## ps3recomp-lbp-dmatrim (patch 95; less work per SPU transfer)
