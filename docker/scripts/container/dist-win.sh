@@ -985,6 +985,12 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmmerge.patch"
 [ -f "$PATCHES/ps3recomp-lbp-spurip.patch" ] || die "missing $PATCHES/ps3recomp-lbp-spurip.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spurip.patch"
 # ---- 93 ----
+# SLOT 93 (all backends, after 92): ps3recomp-lbp-spufprz -- SPU single-precision
+# operations as one x86 instruction in truncating mode. CMake option
+# PS3RECOMP_SPU_FP_RZ, set by LBP_SPU_FP_RZ (default 1; needs LBP_AVX2). Not in
+# PATCH_HASH, no relift.
+[ -f "$PATCHES/ps3recomp-lbp-spufprz.patch" ] || die "missing $PATCHES/ps3recomp-lbp-spufprz.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spufprz.patch"
 # ---- 94 ----
 # ---- 95 ----
 # ---- end 91-95 ----
@@ -1156,6 +1162,8 @@ log "Configuring LittleBigRecomp (clang-cl, Ninja, Release, static CRT; RSX back
 AVX2_CMAKE=ON
 [ "${LBP_AVX2:-1}" = "0" ] && AVX2_CMAKE=OFF
 RSX_CMAKE_ARGS=()
+# Patch 93: SPU float operations in truncating mode; LBP_SPU_FP_RZ=0 = as before.
+[ "${LBP_SPU_FP_RZ:-1}" = "0" ] || RSX_CMAKE_ARGS+=(-DPS3RECOMP_SPU_FP_RZ=ON)
 if [ "$RSX_BACKEND" = "vulkan" ]; then
   RSX_CMAKE_ARGS+=(-DPS3RECOMP_RSX_BACKEND=vulkan)
 fi
