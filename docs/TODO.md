@@ -174,3 +174,17 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 - First build: `tools/test_spu_block_regs.py`, `tools/test_spu_merge.py`, `tools/test_spu_fp_diff.py`. The configure log must say `C code built for AVX2 + FMA3`.
 - First run: compare CPU per policy-module run, `[PMWAIT] cpu_avg_ms`; 0.155 ms in the last third of `errors-23172741-17482` (patches 87 and 88), 0.204 in `errors-22301572-19467` (v35). The scenes differ, so per run is the fairer number.
 - Kernels: 0 MISMATCH expected in `[pmnative]` and `[FMODLIFT]`.
+
+## Patches 91 to 95 (one merge each; NOT built, NOT run: owner asked for no builds)
+
+<!-- ---- 91 ---- -->
+
+<!-- ---- 92 ---- -->
+
+<!-- ---- 93 ---- -->
+
+<!-- ---- 94 ---- -->
+
+<!-- ---- 95 ---- -->
+
+<!-- ---- end 91-95 ---- -->

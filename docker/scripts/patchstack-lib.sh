@@ -585,6 +585,19 @@ patchstack_verify_sentinels() {
       fail=$((fail + 1))
     fi
   done
+  # Patches 91 to 95 (one merge each): one line per sentinel under its marker.
+  _sentinel() {
+    if ! grep -q -- "$1" "$base/$2" 2>/dev/null; then
+      echo "SENTINEL FAIL: '$1' not found in $2 -- the patch stack did not really apply" >&2
+      fail=$((fail + 1))
+    fi
+  }
+  # ---- 91 ----
+  # ---- 92 ----
+  # ---- 93 ----
+  # ---- 94 ----
+  # ---- 95 ----
+  # ---- end 91-95 ----
   [ "$fail" -eq 0 ]
 }
 

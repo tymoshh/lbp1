@@ -101,7 +101,7 @@ so it is part of the base for the runtime patches below.
 | 87 (applied after 86, all backends) | `ps3recomp-lbp-spufastjmp.patch` | both | `PS3_SPU_FASTJMP=1` (default OFF, 1 in Launcher.bat): SPU run exits and interrupt returns reload registers directly instead of going through `RtlUnwind`. x64 Windows only. Not lift-hashed, no relift |
 | 88 (applied after 87, all backends) | `ps3recomp-lbp-ecowait.patch` | both | No new knob; changes the 4-CPU limits of `PS3_CORE_BUDGET` (patch 86): 4 SPU job lanes instead of 3, `usleep(0)` nap after 64 polls instead of 256. Not lift-hashed, no relift |
 | 89 (applied after 88, all backends) | `ps3recomp-lbp-spuregs.patch` | both | No runtime knob; `LBP_SPU_BLOCK_REGS=0` at build time leaves it out. Merged SPU code (job modules, FMOD mixer and plugins) keeps registers in C locals between labels and calls and drops unused writes. **IN PATCH_HASH, relift** |
-| 90 (applied last after 89, all backends) | `ps3recomp-lbp-avx2.patch` | both | Build option `PS3RECOMP_X86_AVX2` (default OFF; dist-win.sh sets it from `LBP_AVX2`, default 1): C code for AVX2 + FMA3, SPU fm/fma/fms/fnms inlined. Older CPUs are not supported (owner decision) and there is no check. Not lift-hashed, no relift |
+| 90 (applied after 89, all backends) | `ps3recomp-lbp-avx2.patch` | both | Build option `PS3RECOMP_X86_AVX2` (default OFF; dist-win.sh sets it from `LBP_AVX2`, default 1): C code for AVX2 + FMA3, SPU fm/fma/fms/fnms inlined. Older CPUs are not supported (owner decision) and there is no check. Not lift-hashed, no relift |
 Patches 13-15 are applied inside `if [ "$RSX_BACKEND" = "vulkan" ]`, after
 patch 12 (`storefast`). The legacy D3D12 package (`LBP_RSX_BACKEND=d3d12`)
 keeps its previous patch list plus `storefast`.
@@ -3690,3 +3690,21 @@ documents the single launcher and all knobs. Rollback: restore the three old
 - **Verified:** the patch reproduces the edited tree; three job modules pass `clang -fsyntax-only` with the flags. **Not verified (owner asked for no builds or test runs):** a build, speed, any real run.
 - **Rollback:** build with `LBP_AVX2=0`.
 - **Review state:** self-reviewed only; no independent review.
+
+# Patches 91 to 95 (one merge each)
+
+Applied in this order after patch 90. Each has its own section, its own merge and its
+own markers (`---- 91 ----`) in the scripts, so one can be reverted alone with
+`git revert -m 1 <merge>`.
+
+<!-- ---- 91 ---- -->
+
+<!-- ---- 92 ---- -->
+
+<!-- ---- 93 ---- -->
+
+<!-- ---- 94 ---- -->
+
+<!-- ---- 95 ---- -->
+
+<!-- ---- end 91-95 ---- -->
