@@ -3699,6 +3699,17 @@ own markers (`---- 91 ----`) in the scripts, so one can be reverted alone with
 
 <!-- ---- 91 ---- -->
 
+## ps3recomp-lbp-pmmerge + littlebigrecomp-win-pmmerge (patch 91; job manager lifted as whole functions)
+
+- **Files:** `docker/patches/littlebigrecomp-win-pmmerge.patch` (`tools/relift_spu.sh`), `docker/patches/ps3recomp-lbp-pmmerge.patch` (`runtime/spu/spu_channels.c`), `docker/scripts/dist-win.sh`, `docker/scripts/container/dist-win.sh`. **Relift.**
+- **Why:** the policy module `pm_wws` was the last SPU image still lifted as one C function per basic block. About 20% of the SPU samples in `errors-23443415` (v38) are below LS 0x4000, where it lives.
+- **What:** `--inline-hops` for it (patches 64 and 89): 163 blocks become 23 functions, accesses to the register file in the source go from 3,708 to about 1,850 and trampoline hops from 248 to 56. Same proof per block at every lift.
+- **Interrupt entry:** the module writes `bra 0xA2C` to LS 0 at run time, so the function finder never saw LS 0xA2C and each of the ~23,500 interrupts a second started in the SPU interpreter. It is now a seeded entry, but only if the handler's first three instructions are found there.
+- **Stub:** the generated code at LS 0x3FEC0 (76 `stqa` or `lqa`, then `bi`) stays interpreted; its two opcodes are now tested first.
+- **Verified:** the job manager lifts with the block proof on, and the output passes `clang -fsyntax-only`; the patch applies to the staged tree. **Not verified (owner asked for no builds or test runs):** a build, speed, any real run.
+- **Rollback:** build with `LBP_PM_INLINE_HOPS=0`, or revert the merge.
+- **Review state:** self-reviewed only; no independent review.
+
 <!-- ---- 92 ---- -->
 
 <!-- ---- 93 ---- -->

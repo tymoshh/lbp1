@@ -593,6 +593,7 @@ patchstack_verify_sentinels() {
     fi
   }
   # ---- 91 ----
+  _sentinel 'ps3recomp-lbp-pmmerge' 'runtime/spu/spu_channels.c'
   # ---- 92 ----
   # ---- 93 ----
   # ---- 94 ----

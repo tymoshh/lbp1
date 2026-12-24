@@ -179,6 +179,10 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 
 <!-- ---- 91 ---- -->
 
+### 91 `pmmerge`: job manager lifted as whole functions
+- Relift. First run: levels must load and play (this code picks and starts every SPU job); no `[pm-end]`, `BRANCH-TO-0 ... image=100` or `[spu-depth]` lines that v38 did not have.
+- Compare `cpu_avg_ms` in `[PMWAIT]` in heavy scenes (0.160 in v38) and `interp_steps/s` of `img=100` (about 50,000 in v38; should be near 0).
+
 <!-- ---- 92 ---- -->
 
 <!-- ---- 93 ---- -->

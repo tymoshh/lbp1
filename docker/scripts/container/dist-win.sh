@@ -228,6 +228,8 @@ if [ "${LBP_FMOD_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nofmodho
 if [ "${LBP_SPU_BLOCK_REGS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-noblockregs"; fi
 # Lifted-output changes of patches 91 to 95, one marker each.
 # ---- lift hash 91 ----
+PATCH_HASH="$PATCH_HASH-pm$(sha256sum < "$PATCHES/littlebigrecomp-win-pmmerge.patch" | cut -c1-16)"
+if [ "${LBP_PM_INLINE_HOPS:-1}" = "0" ]; then PATCH_HASH="$PATCH_HASH-nopmhops"; fi
 # ---- lift hash 92 ----
 # ---- lift hash 93 ----
 # ---- lift hash 94 ----
@@ -969,6 +971,12 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-avx2.patch"
 # Patches 91 to 95 are one merge each, so that any of them can be reverted alone:
 # each keeps its lines between its own markers, here and in the other files.
 # ---- 91 ----
+# SLOT 91 (all backends, after 90): ps3recomp-lbp-pmmerge -- the job manager's
+# interrupt save/restore stub (76 stores or loads in a row, twice per interrupt)
+# is tested for first in spu_smc_microstep. Runtime only. The LittleBigRecomp half
+# below changes how the job manager is lifted.
+[ -f "$PATCHES/ps3recomp-lbp-pmmerge.patch" ] || die "missing $PATCHES/ps3recomp-lbp-pmmerge.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmmerge.patch"
 # ---- 92 ----
 # ---- 93 ----
 # ---- 94 ----
@@ -1018,6 +1026,11 @@ apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-spufast.patch"
 # this one is IN PATCH_HASH (relift).
 apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-ppufast.patch"
 # ---- 91, LittleBigRecomp half ----
+# littlebigrecomp-win-pmmerge -- tools/relift_spu.sh lifts the SPURS job manager
+# (pm_wws) with --inline-hops, like the job modules, and seeds its interrupt entry
+# LS 0xA2C. IN PATCH_HASH (relift). LBP_PM_INLINE_HOPS=0 at build time = as before.
+[ -f "$PATCHES/littlebigrecomp-win-pmmerge.patch" ] || die "missing $PATCHES/littlebigrecomp-win-pmmerge.patch"
+apply_patch "$LBC" "$PATCHES/littlebigrecomp-win-pmmerge.patch"
 # ---- end 91, LittleBigRecomp half ----
 
 # ---- lift (fresh by default; LBP_DIST_REUSE=1 opts into reuse) ---------------
