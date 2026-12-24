@@ -1,0 +1,728 @@
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index 16c9235..b7b21f4 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -810,6 +810,58 @@ static inline void spu_ls_write128_at(spu_context* ctx, uint8_t* ls, uint32_t ls
+         spu_ls_write_probe_smc(ctx, lsa, p);
+ #endif
+ }
++/* ps3recomp-lbp-spuscalar: scalar access for tools/spu_fastloop.py.
++ * get32: the first word of spu_rotqby(quadword at q, s); the other words are 0.
++ * put: store the first `size` bytes a c?d/c?x insert takes from v into the
++ * quadword at q, at the place such a mask made for address `at` names. */
++static inline u128 spu_ls_get32_at(const spu_context* ctx, const uint8_t* ls, uint32_t q, uint32_t s)
++{
++    u128 r;
++    uint32_t w = 0;
++    (void)ctx;
++    q &= SPU_LS_MASK & ~0xFu;
++    s &= 0xFu;
++    if (__builtin_expect(s <= 12u, 1)) {
++        const uint8_t* p = &ls[q + s];
++#if SPU_LS_FAST
++        memcpy(&w, p, 4);
++        w = SPU_BSWAP32(w);
++#else
++        w = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++#endif
++    } else {                                    /* the rotation wraps round */
++        for (uint32_t i = 0; i < 4; i++) w = w << 8 | ls[q + ((s + i) & 0xFu)];
++    }
++    r._u32[0] = w; r._u32[1] = 0; r._u32[2] = 0; r._u32[3] = 0;
++    return r;
++}
++static inline void spu_ls_put_at(spu_context* ctx, uint8_t* ls, uint32_t q, uint32_t at, uint32_t size, u128 v)
++{
++    q &= SPU_LS_MASK & ~0xFu;
++    uint8_t* p = &ls[q + (at & 0xFu & ~(size - 1u))];
++    const uint32_t w = v._u32[0];
++    if (size == 1u) {
++        p[0] = (uint8_t)w;
++    } else if (size == 2u) {
++        p[0] = (uint8_t)(w >> 8); p[1] = (uint8_t)w;
++    } else {
++        p[0] = (uint8_t)(w >> 24); p[1] = (uint8_t)(w >> 16);
++        p[2] = (uint8_t)(w >> 8);  p[3] = (uint8_t)w;
++        if (size == 8u) {
++            const uint32_t x = v._u32[1];
++            p[4] = (uint8_t)(x >> 24); p[5] = (uint8_t)(x >> 16);
++            p[6] = (uint8_t)(x >> 8);  p[7] = (uint8_t)x;
++        }
++    }
++    spu_fmod_ls_dirty_store(ctx, q, 16u);
++#ifndef SPU_LS_NO_PROBES
++    spu_ls_watch_hit2(ctx, q, 1, &ls[q], (uint32_t)ctx->pc & SPU_LS_MASK,
++                      ctx->gpr[0]._u32[0] & SPU_LS_MASK);
++    if (__builtin_expect(g_spu_smc_watch != 0, 0))
++        spu_ls_write_probe_smc(ctx, q, &ls[q]);
++#endif
++}
++
+ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+ {
+     spu_ls_write128_at(ctx, ctx->ls, lsa, val);
+diff --git a/tools/spu_fastloop.py b/tools/spu_fastloop.py
+new file mode 100644
+index 0000000..66109e1
+--- /dev/null
++++ b/tools/spu_fastloop.py
+@@ -0,0 +1,349 @@
++#!/usr/bin/env python3
++"""Fast copies of loops that move scalars (spu_merge.py, --inline-hops).
++
++The SPU has no scalar loads or stores. Compiled C for `dst[i] = src[i]` is: load
++the quadword, rotate the word to the front, load the target quadword, build an
++insert mask, insert, store the quadword. The lifted loop does all of it, 16 bytes
++and several shuffles for 4 bytes, because every register involved may be read
++after the loop.
++
++fast_loop() writes a second copy of such a loop, run before the original:
++
++  * It first works out, from registers alone, whether this is the last time round.
++    If so (or if an interrupt is pending) it leaves, and the original loop does
++    the rest. That last pass sets every register the loop writes, so the copy only
++    has to keep the registers that one iteration hands to the next.
++  * A quadword store that only changes the inserted scalar of the quadword that is
++    already there stores the scalar (spu_ls_put). The load of the old quadword,
++    the mask and the insert are then unused, and the compiler drops them.
++  * A rotated load of which only the first word matters loads that word
++    (spu_ls_get32), the other three being 0.
++
++check_fast() proves every copy against its original at each lift: same condition,
++same store effects in the same order, same values handed on. It evaluates the
++final text of both, independently of how fast_loop() found its rewrites.
++LBP_SPU_FAST_LOOPS=0 leaves the copies out."""
++import os
++import re
++import sys
++
++ENABLED = os.environ.get("LBP_SPU_FAST_LOOPS", "1") != "0"
++
++# After spu_merge.MACROS; `_ls` is the function's local-store base (SPU_LS_BASE).
++MACROS = """
++/* tools/spu_fastloop.py: scalar access to local store, big-endian. */
++#define spu_ls_get32(ctx, q, s)          spu_ls_get32_at((ctx), _ls, (q), (s))
++#define spu_ls_put(ctx, q, at, size, v)  spu_ls_put_at((ctx), _ls, (q), (at), (size), (v))
++"""
++
++SIZES = {"b": 1, "h": 2, "w": 4, "d": 8}
++# Word i of the result depends only on word i of the register operands.
++LANEWISE = {"spu_" + n for n in (
++    "a ai sf sfi and andi or ori xor xori andc orc nand nor eqv selb ceq ceqi cgt cgti clgt clgti "
++    "shl shli rot roti rotm rotmi rotma rotmai fa fs fm fma fms fnms fceq fcgt fcmeq fcmgt "
++    "cflts cfltu csflt cuflt mpy mpyu mpya mpyi mpyui mpyh mpys mpyhh il ila ilh ilhu iohl "
++    "ah ahi sfh sfhi xsbh xshw").split()}
++
++_SET = re.compile(r"^r(\d+) = (\w+)\((.*)\);$")
++_READ = re.compile(r"^r(\d+) = spu_ls_read128\(ctx, (.*)\);$")
++_WRITE = re.compile(r"^spu_ls_write128\(ctx, (.*), r(\d+)\);$")
++_MASK = re.compile(r"^spu_c([bhwd])([dx])$")
++_BACK = re.compile(r"^if \((.*?)\) (?:goto (\w+)_in;|\{ if \(SPU_HOP_PENDING\(ctx\)\) \{[^{}]*\} goto (\w+)_in; \})$")
++_REG = re.compile(r"\br(\d+)\b")
++_COMMENT = re.compile(r"^(/\*.*?\*/\s*;?)?$")
++
++
++def _regs(text):
++    return [int(x) for x in _REG.findall(text)]
++
++
++def _word(arg):
++    """The address operand of a mask or rotate as a uint32_t expression."""
++    return arg + "._u32[0]" if _REG.fullmatch(arg) else f"(uint32_t)({arg})"
++
++
++def fast_loop(body, head):
++    """body: the statements of one pass of `head` (registers as rN), the back edge
++    last. Returns the lines of the fast copy, or None if it is not worth one."""
++    code = [s for s in (l.strip() for l in body) if not _COMMENT.match(s)]
++    if len(code) < 2:
++        return None
++    back = _BACK.match(code[-1])
++    if not back or (back[2] or back[3]) != head:
++        return None
++    pending, cond, code = back[3] is not None, back[1], code[:-1]
++    if re.sub(r"r\d+\._u32\[0\]", "", cond).count("r"):
++        return None
++    # one record per statement: written register, function, arguments, reaching defs
++    st, last, epoch = [], {}, 0
++    for s in code:
++        w, m = _WRITE.match(s), _SET.match(s)
++        if not w and not m:
++            return None
++        uses = _regs(w[1]) + [int(w[2])] if w else _regs(m[3])
++        r = {"s": s, "wr": None if w else int(m[1]), "fn": None if w else m[2], "store": w,
++             "args": [] if w else [a.strip() for a in m[3].split(",")],
++             "defs": {u: last.get(u) for u in uses}, "epoch": epoch}
++        if w:
++            epoch += 1
++        else:
++            last[r["wr"]] = len(st)
++        st.append(r)
++    written = set(last)
++    carried = {u for r in st for u, d in r["defs"].items() if d is None and u in written}
++    carried |= {u for u in _regs(cond) if u not in written}      # none: then the loop would not end
++    if not carried & written:
++        return None
++
++    # last time round? from the registers at the top of the loop
++    want, stack = set(), [last[u] for u in _regs(cond) if u in last]
++    while stack:
++        k = stack.pop()
++        if k in want:
++            continue
++        if st[k]["fn"].startswith("spu_ls_"):
++            return None
++        want.add(k)
++        stack += [d for d in st[k]["defs"].values() if d is not None]
++    cname, slice_ = {}, []
++    ren = lambda t: _REG.sub(lambda m: cname.get(int(m[1]), m[0]), t)
++    for k in sorted(want):
++        rhs = ren(st[k]["s"].split(" = ", 1)[1])
++        cname[st[k]["wr"]] = f"c{st[k]['wr']}"
++        slice_.append(f"c{st[k]['wr']} = {rhs}")
++    top = ren(cond)
++
++    # stores of one scalar into the quadword that is there; _step recognises them by
++    # value, so that equal addresses in different registers count as equal
++    puts, sym = {}, _State()
++    for k, r in enumerate(st):
++        try:
++            _step(sym, r["s"])
++        except AssertionError:
++            return None
++        if not r["store"] or sym.stores[-1][0] != "put":
++            continue
++        d = r["defs"][int(r["store"][2])]
++        if d is None or st[d]["fn"] != "spu_shufb_ins":
++            continue
++        v, q, m = (int(a[1:]) if _REG.fullmatch(a) else None for a in st[d]["args"])
++        qd, md = (st[d]["defs"].get(x) for x in (q, m))
++        if qd is None or md is None or not _MASK.match(st[md]["fn"]):
++            continue
++        puts[k] = (d, md, v, SIZES[_MASK.match(st[md]["fn"])[1]])
++    if not puts:
++        return None
++
++    # which registers matter beyond their first word
++    full = [False] * len(st)
++    users = [[] for _ in st]
++    gone = {p[0] for p in puts.values()}
++    for k, r in enumerate(st):
++        for u, d in r["defs"].items():
++            if d is not None:
++                users[d].append((k, u))
++    # inserts used by nothing but their own store of at most a word
++    narrow = {j for j in gone if not (st[j]["wr"] in carried and last[st[j]["wr"]] == j)
++              and all(k in puts and puts[k][0] == j and puts[k][3] <= 4 for k, _ in users[j])}
++    for k in range(len(st) - 1, -1, -1):
++        r = st[k]
++        if r["store"]:
++            continue
++        if r["wr"] in carried and last[r["wr"]] == k:
++            full[k] = True
++        for j, u in users[k]:
++            t, name = st[j], f"r{u}"
++            if t["store"]:
++                if j not in puts and name == f"r{t['store'][2]}":
++                    full[k] = True
++            elif j in narrow:
++                pass                                    # the value, target and mask of a put
++            elif t["fn"] == "spu_ls_read128" or _MASK.match(t["fn"]):
++                pass                                    # addresses
++            elif t["fn"] == "spu_rotqby" and t["args"][0] != name:
++                pass
++            elif t["fn"] in LANEWISE:
++                full[k] |= full[j]
++            else:
++                full[k] = True
++
++    out, n = [], 0
++    at, val, addr = {}, {}, {}
++    masks = {p[1] for p in puts.values()}
++    gets = {}
++    for k, r in enumerate(st):
++        if r["fn"] in ("spu_rotqby", "spu_rotqbyi") and not full[k] and _REG.fullmatch(r["args"][0]):
++            d = r["defs"][int(r["args"][0][1:])]
++            if d is not None and st[d]["fn"] == "spu_ls_read128" and st[d]["epoch"] == r["epoch"]:
++                gets[k] = d
++    reads = set(gets.values())
++    for k, r in enumerate(st):
++        if k in masks:
++            n += 1
++            at[k] = f"p{n}"
++            kind = _MASK.match(r["fn"])[2]
++            a, b = r["args"]
++            out.append(f"const uint32_t p{n} = {_word(a)} + {_word(b)};")
++        if k in gone:
++            n += 1
++            val[k] = f"v{n}"
++            out.append(f"const u128 v{n} = {r['args'][0]};")
++        if k in reads:
++            n += 1
++            addr[k] = f"q{n}"
++            out.append(f"const uint32_t q{n} = {_READ.match(r['s'])[2]};")
++        if k in puts:
++            d, md, _, size = puts[k]
++            out.append(f"spu_ls_put(ctx, {r['store'][1]}, {at[md]}, {size}, {val[d]});")
++        elif k in gets:
++            out.append(f"r{r['wr']} = spu_ls_get32(ctx, {addr[gets[k]]}, {_word(r['args'][1])});")
++        else:
++            out.append(r["s"])
++    local = sorted(written - carried)
++    res = ["for (;;) {   /* all but the last pass: tools/spu_fastloop.py */",
++           "    __atomic_signal_fence(__ATOMIC_SEQ_CST);"]
++    if cname:
++        res.append("    u128 " + ", ".join(f"c{r}" for r in sorted(cname)) + ";")
++    res += ["    " + s for s in slice_]
++    res.append(f"    if (!({top})" + (" || SPU_HOP_PENDING(ctx)" if pending else "") + ") break;")
++    if local:
++        res.append("    u128 " + ", ".join(f"r{r}" for r in local) + ";")
++    res += ["    " + s for s in out] + ["}"]
++    try:
++        check_fast(code, cond, pending, res)
++    except AssertionError as e:                 # keep the original loop alone
++        print(f"spu_fastloop: {head}: not proved, left out: {str(e).splitlines()[0]}", file=sys.stderr)
++        return None
++    return ["        " + s for s in res]
++
++
++# ---- proof -------------------------------------------------------------------
++class _State:
++    """Values as nested tuples; ("in", r) = register r at the top of the loop."""
++    def __init__(self):
++        self.reg, self.tmp, self.stores = {}, {}, []
++
++    def get(self, name):
++        if name in self.tmp:
++            return self.tmp[name]
++        r = int(name[1:])
++        assert name[0] == "r", name
++        return self.reg.get(r, ("in", r))
++
++    def word(self, text):
++        """A uint32_t expression as a sorted sum of first words and a constant."""
++        terms, const = [], 0
++        for part in text.split(" + "):
++            part = part.strip()
++            m = re.match(r"^(\w+)\._u32\[0\]$", part)
++            c = re.match(r"^(?:\(uint32_t\)\()?(-?(?:0x[0-9A-Fa-f]+|\d+))\)?$", part)
++            if m:
++                terms.append(first(self.get(m[1])))
++            elif c:
++                const += int(c[1], 0)
++            elif part in self.tmp:
++                terms.append(self.tmp[part])
++            else:                                       # SPU_PB(..): constant in a run
++                assert not re.search(r"\b[rcpqv]\d", part), "address " + part
++                terms.append(("text", part))
++        flat = []
++        for t in terms:
++            if t[0] == "sum":
++                flat += list(t[1])
++                const += t[2]
++            else:
++                flat.append(t)
++        return ("sum", tuple(sorted(flat, key=repr)), const & 0xFFFFFFFF)
++
++
++def first(v):
++    """Normal form of the first word of a value."""
++    if v[0] in LANEWISE:
++        return ("w0", v[0]) + tuple(first(a) if isinstance(a, tuple) else a for a in v[1:])
++    if v[0] in ("spu_rotqby", "spu_rotqbyi") and v[1][0] == "read":
++        s = v[2] if v[0] == "spu_rotqby" else ("sum", (), int(v[2], 0) & 0xFFFFFFFF)
++        return ("get32", v[1][1], s, v[1][2])
++    if v[0] == "get32x":
++        return ("get32",) + v[1:]
++    return ("w0", v)
++
++
++def _step(st, s):
++    """One statement; returns False for what is not a plain statement."""
++    m = re.match(r"^const (?:uint32_t|u128) (\w+) = (.*);$", s)
++    if m:
++        st.tmp[m[1]] = st.get(m[2]) if "u128" in s else st.word(m[2])
++        return True
++    m = re.match(r"^spu_ls_write128\(ctx, (.*), (r\d+)\);$", s)
++    if m:
++        q, v = st.word(m[1]), st.get(m[2])
++        ev = ("quad", q, v)
++        if v[0] == "spu_shufb_ins" and v[2] == ("read", q, len(st.stores)) and v[3][0] == "mask":
++            size = v[3][1]
++            ev = ("put", q, v[3][2], size, first(v[1]) if size <= 4 else v[1])
++        st.stores.append(ev)
++        return True
++    m = re.match(r"^spu_ls_put\(ctx, (.*), (p\d+), (\d), (v\d+)\);$", s)
++    if m:
++        v, size = st.tmp[m[4]], int(m[3])
++        st.stores.append(("put", st.word(m[1]), st.tmp[m[2]], size, first(v) if size <= 4 else v))
++        return True
++    m = re.match(r"^([rc]\d+) = (\w+)\((.*)\);$", s)
++    if not m:
++        return False
++    name, fn, args = m[1], m[2], [a.strip() for a in m[3].split(",")]
++    if fn == "spu_ls_read128":
++        v = ("read", st.word(m[3].split(", ", 1)[1]), len(st.stores))
++    elif fn == "spu_ls_get32":
++        v = ("get32x", st.word(args[1]), st.word(args[2]), len(st.stores))
++    elif _MASK.match(fn):
++        v = ("mask", SIZES[fn[5]], st.word(" + ".join(_word(a) for a in args)))
++    elif fn == "spu_rotqby":
++        v = (fn, st.get(args[0]), st.word(_word(args[1])))
++    else:
++        v = (fn,) + tuple(st.get(a) if re.match(r"^[rc]\d+$", a) else a for a in args)
++    if name[0] == "c":
++        st.tmp[name] = v
++    else:
++        st.reg[int(name[1:])] = v
++    return True
++
++
++def check_fast(code, cond, pending, fast):
++    """Prove one pass of `fast` (all lines of the copy) equal to one pass of `code`."""
++    def need(ok, why):
++        if not ok:
++            raise AssertionError(f"spu_fastloop.check_fast: {why}\n" + "\n".join(fast))
++
++    def truth(st, c):
++        return re.sub(r"\b([rc]\d+)\._u32\[0\]", lambda m: repr(first(st.get(m[1]))), c)
++
++    old, new, lines = _State(), _State(), [l.strip() for l in fast]
++    for s in code:
++        need(_step(old, s), "unknown statement " + s)
++    need(lines[0].startswith("for (;;) {") and lines[1].startswith("__atomic_signal_fence") and lines[-1] == "}",
++         "frame")
++    i, left, private = 2, False, set()
++    while i < len(lines) - 1:
++        s = lines[i]
++        i += 1
++        m = re.match(r"^if \(!\((.*?)\)( \|\| SPU_HOP_PENDING\(ctx\))?\) break;$", s)
++        if m:
++            need(not left and not new.stores and not new.reg, "the exit is not at the top")
++            need(bool(m[2]) == pending, "interrupt check")
++            need(truth(new, m[1]) == truth(old, cond), "condition differs")
++            left = True
++            continue
++        m = re.match(r"^u128 ([rc]\d+(?:, [rc]\d+)*);$", s)
++        if m:
++            private |= {x for x in m[1].split(", ") if x[0] == "r"}
++            continue
++        need(_step(new, s), "unknown statement " + s)
++    need(left, "no exit")
++    need(old.stores == new.stores, "stores differ")
++    kept = set(old.reg) - {int(x[1:]) for x in private}
++    need(not any(f"('in', {r})" in repr((old.reg, old.stores)) for r in set(old.reg) - kept),
++         "a register handed on is private")
++    need(set(new.reg) <= set(old.reg), "extra register")
++    for r in kept:
++        need(old.reg[r] == new.reg.get(r), f"r{r} differs")
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index d198445..10da87c 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -1156,7 +1156,7 @@ class SPULifter:
+         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
+         merged = getattr(self, "merged", None)      # (declarations, source) of --inline-hops
+         if merged:
+-            lines += [spu_merge.MACROS]
++            lines += [spu_merge.MACROS, spu_merge.spu_fastloop.MACROS]
+             if self.plugin_base_rel:
+                 lines += [spu_merge.PLUGIN_MACROS]
+             lines += merged[0] + [""]
+diff --git a/tools/spu_merge.py b/tools/spu_merge.py
+index 8d0b660..395da11 100644
+--- a/tools/spu_merge.py
++++ b/tools/spu_merge.py
+@@ -24,6 +24,8 @@ finished text of the lifted functions and changes only that:
+     next (promote_blocks), and a register that every path overwrites before
+     reading it is not written back. check_blocks proves each rewritten stretch
+     equal to its input at every lift. LBP_SPU_BLOCK_REGS=0 leaves this out.
++  * A loop that stores scalars gets a cheaper copy for all but its last pass
++    (spu_fastloop.py, LBP_SPU_FAST_LOOPS=0 leaves it out).
+ 
+ Plugin images (--plugin-base-rel) address local store as ctx->ls_base + N. Each
+ function reads the base once (it is constant while the function runs: call
+@@ -34,6 +36,10 @@ clang hoists the interrupt check and polled local-store loads out of the loop.
+ """
+ import os
+ import re
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import spu_fastloop
+ 
+ MACROS = """
+ /* --inline-hops: a hop between blocks of one merged function (tools/spu_merge.py) */
+@@ -237,10 +243,11 @@ def _rewrite(region, head, inner, block, addr):
+             out.append(f"        {pre}" + leave(ex[2]))
+         else:
+             out.append(loc(l))
++    fast = spu_fastloop.fast_loop(out, head) if spu_fastloop.ENABLED and not inner else None
+     here = f"ctx->pc = {addr(int(block[4:], 16))}; " if block else ""
+     fall = leave(f"{here}goto {head}_end;")
+     res = [f"{head}:", "        {", "        int _x;",
+-           "        u128 " + ", ".join(f"r{r} = ctx->gpr[{r}]" for r in used) + ";" if used else "        ;",
++           "        u128 " + ", ".join(f"r{r} = ctx->gpr[{r}]" for r in used) + ";" if used else "        ;"] + (fast or []) + [
+            f"{head}_in:;", "        __atomic_signal_fence(__ATOMIC_SEQ_CST);"] + out + [f"        {fall}", f"{head}_out:",
+            "        " + " ".join(f"ctx->gpr[{r}] = r{r};" for r in written),
+            "        switch (_x) {"]
+diff --git a/tools/test_spu_fastloop.py b/tools/test_spu_fastloop.py
+new file mode 100644
+index 0000000..d5eb3ba
+--- /dev/null
++++ b/tools/test_spu_fastloop.py
+@@ -0,0 +1,254 @@
++#!/usr/bin/env python3
++"""tools/spu_fastloop.py: fast copies of scalar loops, run against their originals.
++
++Every loop is executed in Python with random registers and local store, once as
++it is and once with the fast copy in front; registers and local store must end
++the same. check_fast must also reject planted faults. Built-in loops always;
++lifted sources (spu_recomp.c made with LBP_SPU_FAST_LOOPS=0) if given as arguments.
++No compiler and no game data needed."""
++import os
++import random
++import re
++import sys
++import zlib
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import spu_fastloop as F
++
++M = 0xFFFFFFFF
++NREG = re.compile(r"\b([rcpqv]\d+)\b")
++
++
++def by(v):
++    return b"".join(x.to_bytes(4, "big") for x in v)
++
++
++def wd(b):
++    return tuple(int.from_bytes(b[i:i + 4], "big") for i in range(0, 16, 4))
++
++
++def op(fn, a):
++    """Exact for what the pass knows about; anything else is a fixed made-up
++    function with the same dependence between words."""
++    n = lambda x: int(x, 0) if isinstance(x, str) else x
++    if fn in ("spu_a", "spu_ai"):
++        return tuple((x + (a[1][i] if fn == "spu_a" else n(a[1]))) & M for i, x in enumerate(a[0]))
++    if fn == "spu_il":
++        return (n(a[0]) & M,) * 4
++    if fn == "spu_shli":
++        return tuple(x << (n(a[1]) & 63) & M for x in a[0])
++    if fn in ("spu_rotqby", "spu_rotqbyi"):
++        s, b = (a[1][0] if fn == "spu_rotqby" else n(a[1])) & 15, by(a[0])
++        return wd(b[s:] + b[:s])
++    if fn == "spu_shufb_ins":
++        return wd(bytes((by(a[1])[c & 15] if c & 16 else by(a[0])[c & 15]) for c in by(a[2])))
++    m = F._MASK.match(fn)
++    if m:
++        size = F.SIZES[m[1]]
++        at = (a[0][0] + (a[1][0] if m[2] == "x" else n(a[1]))) & 15 & ~(size - 1)
++        c = bytearray(range(16, 32))
++        c[at:at + size] = {1: [3], 2: [2, 3], 4: [0, 1, 2, 3], 8: list(range(8))}[size]
++        return wd(bytes(c))
++    h = lambda t: zlib.crc32(repr((fn, t)).encode())
++    if fn in F.LANEWISE:
++        out = []
++        for i in range(4):
++            x = h([v[i] if isinstance(v, tuple) else v for v in a])
++            out.append((0 if x % 5 else M) if re.match(r"spu_f?cl?(gt|eq)", fn) else x)
++        return tuple(out)
++    return tuple(h((i, a)) for i in range(4))
++
++
++class Machine:
++    def __init__(self, reg, ls):
++        self.reg, self.tmp, self.ls = dict(reg), {}, bytearray(ls)
++
++    def val(self, n):
++        return self.tmp[n] if n in self.tmp else self.reg[n]
++
++    def word(self, t):
++        t = re.sub(r"\(uint32_t\)", "", re.sub(r"SPU_P[BL]\((\w+)\)", r"(\1)", t))
++        t = re.sub(r"\b(\w+)\._u32\[0\]", lambda m: str(self.val(m[1])[0]), t)
++        return eval(re.sub(r"\b([pq]\d+)\b", lambda m: str(self.tmp[m[1]]), t), {"__builtins__": {}}) & M
++
++    def run(self, s):
++        m = re.match(r"^const uint32_t (\w+) = (.*);$", s)
++        if m:
++            self.tmp[m[1]] = self.word(m[2])
++            return
++        m = re.match(r"^const u128 (\w+) = (\w+);$", s)
++        if m:
++            self.tmp[m[1]] = self.val(m[2])
++            return
++        m = re.match(r"^spu_ls_write128\(ctx, (.*), (\w+)\);$", s)
++        if m:
++            q = self.word(m[1]) & 0x3FFF0
++            self.ls[q:q + 16] = by(self.val(m[2]))
++            return
++        m = re.match(r"^spu_ls_put\(ctx, (.*), (\w+), (\d), (\w+)\);$", s)
++        if m:                                                   # as spu_ls_put_at
++            size, v = int(m[3]), by(self.val(m[4]))
++            at = (self.word(m[1]) & 0x3FFF0) + (self.tmp[m[2]] & 15 & ~(size - 1))
++            self.ls[at:at + size] = v[max(0, 4 - size):max(4, size)]
++            return
++        m = re.match(r"^(\w+) = (\w+)\((.*)\);$", s)
++        args = [x.strip() for x in m[3].split(",")]
++        if m[2] == "spu_ls_read128":
++            q = self.word(m[3].split(", ", 1)[1]) & 0x3FFF0
++            v = wd(self.ls[q:q + 16])
++        elif m[2] == "spu_ls_get32":                            # as spu_ls_get32_at
++            q, k = self.word(args[1]) & 0x3FFF0, self.word(args[2]) & 15
++            v = (int.from_bytes(bytes(self.ls[q + (k + i & 15)] for i in range(4)), "big"), 0, 0, 0)
++        else:
++            v = op(m[2], [self.val(x) if NREG.fullmatch(x) else x for x in args])
++        (self.tmp if m[1][0] == "c" else self.reg)[m[1]] = v
++
++
++def truth(mach, c):
++    return bool(eval(re.sub(r"\b(\w+)\._u32\[0\]", lambda m: str(mach.val(m[1])[0]), c), {"__builtins__": {}}))
++
++
++def execute(mach, code, cond, fast, limit):
++    """Passes made by the fast copy and by the original loop, or None at the limit."""
++    quick = slow = 0
++    if fast:
++        lines = [l.strip() for l in fast][2:-1]
++        while quick < limit:
++            private = {}
++            for s in lines:
++                m = re.match(r"^if \(!\((.*?)\)(?: \|\| SPU_HOP_PENDING\(ctx\))?\) break;$", s)
++                d = re.match(r"^u128 (.*);$", s)
++                if m:
++                    if not truth(mach, m[1]):
++                        mach.reg.update(private)
++                        break
++                elif d:
++                    for r in d[1].split(", "):                  # shadows: unset, and gone afterwards
++                        if r[0] == "r":
++                            private[r] = mach.reg.pop(r)
++                else:
++                    mach.run(s)
++            else:
++                mach.reg.update(private)
++                mach.tmp = {}
++                quick += 1
++                continue
++            break
++    mach.tmp = {}
++    while quick + slow < limit:
++        for s in code:
++            mach.run(s)
++        slow += 1
++        if not truth(mach, cond):
++            return quick, slow
++    return None
++
++
++def loops(text):
++    """(name, statements, back edge) of every straight loop promote_loops wrote."""
++    lines = text.splitlines()
++    for i, l in enumerate(lines):
++        m = re.match(r"\s*(\w+)_in:;$", l)
++        if m:
++            j = next(k for k in range(i, len(lines)) if lines[k].strip() == m[1] + "_out:")
++            body = [x.strip() for x in lines[i + 2:j - 1]]
++            if not any(re.match(r"\w+:$", x) for x in body):
++                yield m[1], body
++
++
++BUILTIN = """
++loc_1_in:;
++    fence;
++    r30 = spu_a(r38, r80);
++    r79 = spu_ls_read128(ctx, r38._u32[0] + r80._u32[0]);
++    r33 = spu_ls_read128(ctx, r38._u32[0] + r86._u32[0]);
++    r4 = spu_cwx(r38, r86);
++    r31 = spu_rotqby(r79, r30);
++    r29 = spu_shufb_ins(r31, r33, r4);
++    spu_ls_write128(ctx, r38._u32[0] + r86._u32[0], r29);
++    r38 = spu_ai(r38, 4);
++    r83 = spu_ceq(r38, r92);
++    if (r83._u32[0] == 0) goto loc_1_in;
++    { _x = 0; goto loc_1_out; }
++loc_1_out:
++loc_2_in:;
++    fence;
++    r5 = spu_ls_read128(ctx, r3._u32[0] + 0x10);
++    r6 = spu_chd(r3, 18);
++    r7 = spu_ls_read128(ctx, r4._u32[0] + 0x0);
++    r8 = spu_rotqbyi(r7, 14);
++    r9 = spu_andi(r8, 255);
++    r12 = spu_a(r12, r9);
++    r5 = spu_shufb_ins(r9, r5, r6);
++    spu_ls_write128(ctx, r3._u32[0] + 0x10, r5);
++    r10 = spu_cbd(r4, 3);
++    r11 = spu_shufb_ins(r12, r7, r10);
++    spu_ls_write128(ctx, r4._u32[0] + 0x0, r11);
++    r13 = spu_cdd(r3, 8);
++    r14 = spu_ls_read128(ctx, r3._u32[0] + 0x0);
++    r15 = spu_shufb_ins(r12, r14, r13);
++    spu_ls_write128(ctx, r3._u32[0] + 0x0, r15);
++    r3 = spu_ai(r3, 2);
++    r4 = spu_ai(r4, 16);
++    r20 = spu_ai(r20, -1);
++    r21 = spu_cgti(r20, 0);
++    if (r21._u32[0] != 0) { if (SPU_HOP_PENDING(ctx)) { _x = 1; goto loc_2_out; } goto loc_2_in; }
++    { _x = 0; goto loc_2_out; }
++loc_2_out:
++"""
++
++
++def main():
++    rnd = random.Random(94)
++    seen = made = runs = quick = puts = gets = quads = planted = 0
++    for path in [None] + sys.argv[1:]:
++        for name, body in loops(open(path).read() if path else BUILTIN):
++            seen += 1
++            fast = F.fast_loop(body, name)
++            if not fast:
++                assert path, "built-in loop not rewritten"
++                continue
++            made += 1
++            t = "\n".join(fast)
++            puts += t.count("spu_ls_put(")
++            gets += t.count("spu_ls_get32(")
++            quads += t.count("spu_ls_write128(")
++            code = [s for s in body if not F._COMMENT.match(s)]
++            back, code = F._BACK.match(code[-1]), code[:-1]
++            cond, pending = back[1], back[3] is not None
++            names = sorted(set(re.findall(r"\br\d+\b", "\n".join(code) + cond)))
++            for _ in range(12 if path else 200):
++                near = [rnd.randrange(0x40000) for _ in range(3)]    # so that streams overlap
++                reg = {r: ((rnd.choice(near) + rnd.randrange(-40, 40)) & M,) + tuple(rnd.getrandbits(32) for _ in "abc")
++                       if rnd.random() < .8 else tuple(rnd.getrandbits(32) for _ in "abcd") for r in names}
++                ls = rnd.randbytes(0x40000)
++                a, b = Machine(reg, ls), Machine(reg, ls)
++                ra, rb = execute(a, code, cond, None, 24), execute(b, code, cond, fast, 24)
++                if ra is None or rb is None:
++                    assert ra is rb, name
++                    continue
++                runs += 1
++                quick += rb[0]
++                assert ra[1] == rb[0] + rb[1] and rb[1] == 1, (name, ra, rb)
++                assert a.ls == b.ls and a.reg == b.reg, f"{name}: state differs"
++            if path and rnd.random() > .1:
++                continue
++            for i, l in enumerate(fast):
++                bad = [None] if re.search(r"spu_ls_(put|write)", l) else []
++                if "spu_ls_put(" in l:
++                    bad += [re.sub(r", (\d), (v\d+)\);", lambda m: f", {int(m[1]) * 2 % 15}, {m[2]});", l)]
++                if re.search(r"const uint32_t p", l):
++                    bad += [l.replace(";", " + 4;")]
++                for x in bad:
++                    try:
++                        F.check_fast(code, cond, pending, fast[:i] + ([x] if x else []) + fast[i + 1:])
++                    except (AssertionError, KeyError):
++                        planted += 1
++                        continue
++                    raise SystemExit(f"FAIL: planted fault not found: {l}")
++    print(f"PASS: {made} of {seen} loops, {puts} scalar stores ({quads} quadword stores left), "
++          f"{gets} scalar loads; {runs} runs, {quick} fast passes, {planted} planted faults found")
++
++
++if __name__ == "__main__":
++    main()
