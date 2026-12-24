@@ -607,6 +607,8 @@ patchstack_verify_sentinels() {
   _sentinel 'spu_fastloop.fast_loop' 'tools/spu_merge.py'
   _sentinel 'spu_ls_put_at' 'runtime/spu/spu_context.h'
   # ---- 95 ----
+  _sentinel 'spu_ovl_marked' 'runtime/spu/spu_channels.c'
+  _sentinel 'spu_dma_poison_scan' 'runtime/spu/spu_dma.h'
   # ---- end 91-95 ----
   [ "$fail" -eq 0 ]
 }

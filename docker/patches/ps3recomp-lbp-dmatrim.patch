@@ -1,0 +1,120 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 6238819..c0c8719 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1903,6 +1903,23 @@ typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; ui
+ #define SPU_OVL_SRC_MAX 128
+ static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
+ static int s_ovl_src_count = 0;
++/* ps3recomp-lbp-dmatrim: every GET (430,000 a second in LBP) was compared with
++ * every entry above. One bit per hash of what an entry matches on (the first four
++ * signature bytes, or the source EA) tells the GETs that cannot match any; only
++ * the others walk the list. Bits are never cleared: entries are never removed. */
++static uint32_t s_ovl_sig_bits[32], s_ovl_ea_bits[32];
++static inline uint32_t spu_ovl_hash(uint32_t v) { return (v * 2654435761u) >> 22; }
++static inline uint32_t spu_ovl_head(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
++static inline void spu_ovl_mark(uint32_t* bits, uint32_t v)
++{
++    const uint32_t h = spu_ovl_hash(v);
++    __atomic_fetch_or(&bits[h >> 5], 1u << (h & 31u), __ATOMIC_RELEASE);
++}
++static inline int spu_ovl_marked(const uint32_t* bits, uint32_t v)
++{
++    const uint32_t h = spu_ovl_hash(v);
++    return (int)(__atomic_load_n(&bits[h >> 5], __ATOMIC_RELAXED) >> (h & 31u) & 1u);
++}
+ 
+ void spu_overlay_register_source(uint32_t content_ea, int image_id)
+ {
+@@ -1910,6 +1927,7 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
+         s_ovl_src[s_ovl_src_count].src_ea = content_ea;
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+         s_ovl_src[s_ovl_src_count].has_sig = 0;
++        spu_ovl_mark(s_ovl_ea_bits, content_ea);
+         s_ovl_src_count++;
+         spu_lifted_bump();
+     }
+@@ -2021,6 +2039,7 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
+         s_ovl_src[s_ovl_src_count].has_sig = 1;
++        spu_ovl_mark(s_ovl_sig_bits, spu_ovl_head(sig));
+         s_ovl_src_count++;
+         spu_lifted_bump();
+     }
+@@ -2102,7 +2121,9 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+             changed = 1;
+         }
+     }
+-    for (int i = 0; i < s_ovl_src_count; i++) {
++    const int may_match = spu_ovl_marked(s_ovl_ea_bits, ea) ||
++                          (size >= 512 && spu_ovl_marked(s_ovl_sig_bits, spu_ovl_head(ls)));
++    for (int i = 0; may_match && i < s_ovl_src_count; i++) {
+         const spu_ovl_src* o = &s_ovl_src[i];
+         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
+                              : (o->src_ea == ea);
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 37bd173..a2fbba0 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -43,6 +43,18 @@ extern uint8_t* vm_base;
+  * most of a PUT's time. The SSE2 path compares 16 bytes per vector with a
+  * scalar tail for the last <16 bytes; the result is identical (every
+  * 4-byte-aligned word in [0, size) is tested exactly once). */
++/* ps3recomp-lbp-dmatrim: the result only feeds a log line (at most 12 a run), so
++ * the scan of all outgoing data runs only with SPU_POISON_DMA=1. */
++static inline int spu_dma_poison_scan(void)
++{
++    static int s_on = -1;
++    int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
++    if (__builtin_expect(on >= 0, 1)) return on;
++    const char* e = getenv("SPU_POISON_DMA");
++    on = e && e[0] == '1';
++    __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
++    return on;
++}
+ static inline int spu_dma_has_poison(const void* p, uint32_t size)
+ {
+     const char* b = (const char*)p;
+@@ -412,7 +424,7 @@ static inline int mfc_submit_fast(mfc_engine* mfc, spu_context* spu, uint32_t cm
+ 
+         uint32_t e = (uint32_t)ea;
+         int hitregion = (e < 0x40005000u && e + size > 0x40003000u);
+-        int haspoison = spu_dma_has_poison(ls_ptr, size);
++        int haspoison = spu_dma_poison_scan() && spu_dma_has_poison(ls_ptr, size);
+         if (hitregion || haspoison) {
+             if (s_dma_poison_n++ < 12)
+                 fprintf(stderr, "[POISON-DMA] img%u PUT ea=0x%08X size=0x%X lsa=0x%X hitregion=%d haspoison=%d\n",
+@@ -1058,7 +1070,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+          * same result and same log as the original scalar loop. */
+         { uint32_t e = (uint32_t)ea;
+           int hitregion = (e < 0x40005000u && e + size > 0x40003000u);
+-          int haspoison = spu_dma_has_poison(ls_ptr, size);
++          int haspoison = spu_dma_poison_scan() && spu_dma_has_poison(ls_ptr, size);
+           if (hitregion || haspoison) {
+               if (s_dma_poison_n++ < 12)
+                   fprintf(stderr, "[POISON-DMA] img%u PUT ea=0x%08X size=0x%X lsa=0x%X hitregion=%d haspoison=%d\n",
+diff --git a/runtime/spu/tests/test_spu_dma_fast.c b/runtime/spu/tests/test_spu_dma_fast.c
+index 91bf82e..d36838f 100644
+--- a/runtime/spu/tests/test_spu_dma_fast.c
++++ b/runtime/spu/tests/test_spu_dma_fast.c
+@@ -514,6 +514,7 @@ static int run_bench(long n)
+ 
+ int main(int argc, char** argv)
+ {
++    setenv("SPU_POISON_DMA", "1", 1);   /* the scan is off by default */
+     const char* mode = argc > 1 ? argv[1] : "diff";
+     if (!strcmp(mode, "diff")) return run_diff(argc > 2 ? atol(argv[2]) : 4000);
+     if (!strcmp(mode, "sig")) return run_sig();
+diff --git a/runtime/spu/tests/test_spu_spuchan.c b/runtime/spu/tests/test_spu_spuchan.c
+index 82b3374..820ba42 100644
+--- a/runtime/spu/tests/test_spu_spuchan.c
++++ b/runtime/spu/tests/test_spu_spuchan.c
+@@ -411,6 +411,7 @@ static int run_pmnshadow(void)
+ 
+ int main(int argc, char** argv)
+ {
++    setenv("SPU_POISON_DMA", "1", 1);   /* the scan is off by default */
+     const char* mode = argc > 1 ? argv[1] : "seq";
+     if (!strcmp(mode, "seq")) return run_seq(argc > 2 ? atol(argv[2]) : 200000);
+     if (!strcmp(mode, "poison")) return run_poison();
