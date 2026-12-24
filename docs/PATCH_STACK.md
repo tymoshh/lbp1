@@ -3712,6 +3712,17 @@ own markers (`---- 91 ----`) in the scripts, so one can be reverted alone with
 
 <!-- ---- 92 ---- -->
 
+## ps3recomp-lbp-spurip (patch 92; real-RIP sampler for the SPU job threads)
+
+- **Files:** `docker/patches/ps3recomp-lbp-spurip.patch` (`runtime/ppu/ppu_loader.cpp`, `runtime/ppu/tests/boot_main.cpp`, `runtime/diag/hostprof.{c,h}`, `runtime/spu/spu_channels.c`, `tools/spurip_top.py`), `Launcher.bat`, `README-WIN.txt`, `tools/test_launchers.py`. No relift.
+- **Why:** `[GPROF2]` charges SPU time to the last place that refreshed the SPU pc. That named `0x4540` (a loop of four turns) as a hot spot and led patches 87 and 89 astray.
+- **What:** `PS3_SPU_RIP=1` (default OFF, 1 in Launcher.bat; needs `PS3_HOSTPROF=1`; Windows x64): the `[PPURIP]` method (patch 84) for the `spurs-pm` threads, one of them per sample in turn, about 250 samples a second in all. A thread that runs no SPU code is not stopped. One `[SPURIP]` row a second: shares in lifted code (`spu`), runtime or DLL code (`host`) and the kernel (`sys`); `self` = SPU functions as image:LS address; `hostfn` = runtime functions; `hostby` = the SPU functions that called them; `at` = 64-byte stretches of the exe.
+- **Merged functions:** they are static and not registered. Each registered stub is `mov edx, block; jmp function`, so the sampler reads the jump and uses the lowest block address as the name.
+- **Summary:** `python3 -I tools/spurip_top.py logs/errors-*.log --jobmods <lifted>/spu_gen/jobmods_register.c`.
+- **Verified:** the name lookup, replayed in Python on the v38 exe, finds all 16,087 SPU code addresses under their right name; the changed files pass a syntax check against Windows headers. **Not verified (owner asked for no builds or test runs):** a build, the sampler itself, its cost (estimate: about 1% of one core).
+- **Rollback:** `PS3_SPU_RIP=0`, or revert the merge.
+- **Review state:** self-reviewed only; no independent review.
+
 <!-- ---- 93 ---- -->
 
 <!-- ---- 94 ---- -->

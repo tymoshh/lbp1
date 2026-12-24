@@ -978,6 +978,12 @@ apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-avx2.patch"
 [ -f "$PATCHES/ps3recomp-lbp-pmmerge.patch" ] || die "missing $PATCHES/ps3recomp-lbp-pmmerge.patch"
 apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-pmmerge.patch"
 # ---- 92 ----
+# SLOT 92 (all backends, after 91): ps3recomp-lbp-spurip -- [SPURIP]: where the
+# SPU job threads really spend their time, from sampled instruction pointers.
+# PS3_SPU_RIP (default OFF, 1 in Launcher.bat; needs PS3_HOSTPROF=1). Runtime only,
+# no relift.
+[ -f "$PATCHES/ps3recomp-lbp-spurip.patch" ] || die "missing $PATCHES/ps3recomp-lbp-spurip.patch"
+apply_patch "$PS3" "$PATCHES/ps3recomp-lbp-spurip.patch"
 # ---- 93 ----
 # ---- 94 ----
 # ---- 95 ----

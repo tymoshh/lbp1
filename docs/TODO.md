@@ -185,6 +185,9 @@ Owner priority (2026-12-16): first make the game PLAYABLE (graphics, rendering, 
 
 <!-- ---- 92 ---- -->
 
+### 92 `spurip`: what the SPU job threads really run
+- First run: `[SPURIP] on: ... registered SPU entries` once, then one row a second. `unnamed` should be a few percent. Then run `tools/spurip_top.py` on the log; it decides the next SPU work.
+
 <!-- ---- 93 ---- -->
 
 <!-- ---- 94 ---- -->

@@ -595,6 +595,9 @@ patchstack_verify_sentinels() {
   # ---- 91 ----
   _sentinel 'ps3recomp-lbp-pmmerge' 'runtime/spu/spu_channels.c'
   # ---- 92 ----
+  _sentinel 'spu_rip_sample' 'runtime/ppu/ppu_loader.cpp'
+  _sentinel 'hp_spu_rip_tick' 'runtime/ppu/tests/boot_main.cpp'
+  _sentinel 'SPURIP' 'tools/spurip_top.py'
   # ---- 93 ----
   # ---- 94 ----
   # ---- 95 ----
