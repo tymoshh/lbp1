@@ -1,0 +1,424 @@
+diff --git a/runtime/diag/hostprof.c b/runtime/diag/hostprof.c
+index 0753943..fad56c3 100644
+--- a/runtime/diag/hostprof.c
++++ b/runtime/diag/hostprof.c
+@@ -125,6 +125,17 @@ int hostprof_ppu_rip(void)
+     return mode;
+ }
+ 
++/* PS3_SPU_RIP=<0|1>: see hostprof.h. */
++int hostprof_spu_rip(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("PS3_SPU_RIP");
++        on = e && e[0] == '1' && !e[1];
++    }
++    return on;
++}
++
+ /* ---- clock / thread identity ---------------------------------------------- */
+ 
+ uint64_t hostprof_now_ns(void)
+diff --git a/runtime/diag/hostprof.h b/runtime/diag/hostprof.h
+index d82169a..c24e1b5 100644
+--- a/runtime/diag/hostprof.h
++++ b/runtime/diag/hostprof.h
+@@ -111,6 +111,11 @@ unsigned hostprof_hist_buckets(void);
+ void ppu_rip_sample(uint32_t tid, void* thread_handle);
+ void ppu_rip_report(double t_sec, const char* name, uint32_t tid, unsigned top);
+ void ppu_rip_clear(void);
++/* PS3_SPU_RIP=1: the same for the threads that run SPU jobs ([SPURIP]), all of
++ * them in one row. Windows x64 only; needs PS3_HOSTPROF. Cached. */
++int  hostprof_spu_rip(void);
++void spu_rip_sample(void* thread_handle);
++void spu_rip_report(double t_sec);
+ 
+ /* ---- SPU host-thread stamp for [GPROF2] ----------------------------------
+  * A host thread running SPU code publishes its current pc/image_id as VALUES
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index db6b5de..772608f 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -942,7 +942,8 @@ static int rip_step(uint64_t base, const RipPd* f, int leaf, uint64_t* r,
+ }
+ 
+ /* Nearest lifted function among the callers, or 0. */
+-static uint32_t rip_guest_caller(const CONTEXT* c, const RipStack* s)
++static uint32_t rip_guest_caller(const CONTEXT* c, const RipStack* s,
++                                 uint32_t (*named)(uint32_t) = rip_guest_at)
+ {
+     uint64_t r[16] = { c->Rax, c->Rcx, c->Rdx, c->Rbx, c->Rsp, c->Rbp, c->Rsi, c->Rdi,
+                        c->R8,  c->R9,  c->R10, c->R11, c->R12, c->R13, c->R14, c->R15 };
+@@ -953,7 +954,7 @@ static uint32_t rip_guest_caller(const CONTEXT* c, const RipStack* s)
+         uint64_t base = s_rip_exe;
+         if (at - s_rip_exe < s_rip_exe_size) {
+             const uint32_t fn = rip_fn_start((uint32_t)(at - s_rip_exe), &pd);
+-            const uint32_t g = d ? rip_guest_at(fn) : 0;
++            const uint32_t g = d ? named(fn) : 0;
+             if (g) return g;
+         } else {
+             DWORD64 b = 0;
+@@ -1117,7 +1118,220 @@ extern "C" void ppu_rip_clear(void)
+     memset(s_rip_hit, 0, sizeof s_rip_hit);
+     memset(s_rip_stat, 0, sizeof s_rip_stat);
+ }
++/* ---------------------------------------------------------------------------
++ * [SPURIP] -- PS3_SPU_RIP=1 (with PS3_HOSTPROF=1): the same for the threads that
++ * run SPU jobs, summed over all of them.
++ *
++ * [GPROF2] only knows the last place that refreshed the SPU pc, and charges it
++ * with everything that runs until the next one. Here the machine address counts.
++ *
++ * Merged SPU code (spu_lifter --inline-hops) sits in static functions the
++ * registry does not list. Each registered entry of one is a stub, "mov edx, block
++ * address; jmp function" (the mov is missing or a xor when there is one entry or
++ * the address is 0), so the function is found through its stubs and named after
++ * the lowest of them. Names are image:LS address; the image numbers are those of
++ * jobmods_register.c, 100 = the job manager, 4 = the FMOD mixer.
++ *
++ * `at` lists 64-byte stretches of the exe, for llvm-objdump on the same build. */
++extern "C" int spu_registry_image_entry(uint32_t i, uint32_t* addr, int* image_id, void** fn);
++
++#define SRIP_TID 0u                               /* no PPU thread uses id 0 here */
++enum { SRIP_SELF = 4, SRIP_CALL = 5, SRIP_HOST = 6, SRIP_AT = 7 };
++
++static RipFn*   s_srip_fn;                        /* guest = image << 18 | LS address */
++static uint32_t s_srip_nfn;
++static int      s_srip_state;
++static struct { uint32_t n, spu, host, sys, unnamed; uint64_t stop_sum, stop_max; } s_srip;
++
++static uint32_t srip_body(const uint8_t* p, uint32_t rva)
++{
++    uint32_t at = 0;
++    if (p[0] == 0xBA) at = 5;                     /* mov edx, imm32 */
++    else if (p[0] == 0x31 && p[1] == 0xD2) at = 2;
++    if (p[at] != 0xE9) return rva;                /* a function of its own */
++    int32_t rel;
++    memcpy(&rel, p + at + 1, 4);
++    const uint32_t to = rva + at + 5u + (uint32_t)rel;
++    return to < s_rip_exe_size ? to : rva;
++}
++
++static int srip_init(void)
++{
++    if (s_srip_state) return s_srip_state > 0;
++    s_srip_state = -1;
++    if (!rip_init()) return 0;
++    uint32_t n = 0, addr; int img; void* fn;
++    while (spu_registry_image_entry(n, &addr, &img, &fn)) n++;
++    if (!n) return 0;
++    s_srip_fn = (RipFn*)malloc((size_t)n * 2u * sizeof(RipFn));
++    if (!s_srip_fn) return 0;
++    for (uint32_t i = 0; i < n && spu_registry_image_entry(i, &addr, &img, &fn); i++) {
++        const uintptr_t off = (uintptr_t)fn - s_rip_exe;
++        if (off + 16u >= s_rip_exe_size) continue;
++        const uint32_t name = ((uint32_t)img & 0xFFFu) << 18 | (addr & 0x3FFFFu);
++        const uint32_t body = srip_body((const uint8_t*)fn, (uint32_t)off);
++        s_srip_fn[s_srip_nfn].rva = (uint32_t)off;
++        s_srip_fn[s_srip_nfn++].guest = name;
++        if (body == (uint32_t)off) continue;
++        s_srip_fn[s_srip_nfn].rva = body;
++        s_srip_fn[s_srip_nfn++].guest = name;
++    }
++    qsort(s_srip_fn, s_srip_nfn, sizeof(RipFn), [](const void* a, const void* b) -> int {
++        const RipFn* x = (const RipFn*)a; const RipFn* y = (const RipFn*)b;
++        if (x->rva != y->rva) return x->rva < y->rva ? -1 : 1;
++        return x->guest < y->guest ? -1 : (x->guest > y->guest ? 1 : 0); });
++    uint32_t k = 0;                               /* one name per address: the lowest */
++    for (uint32_t i = 0; i < s_srip_nfn; i++)
++        if (!k || s_srip_fn[k - 1].rva != s_srip_fn[i].rva) s_srip_fn[k++] = s_srip_fn[i];
++    s_srip_nfn = k;
++    fprintf(stderr, "[SPURIP] on: %u registered SPU entries, %u code addresses\n", n, k);
++    s_srip_state = 1;
++    return 1;
++}
++
++/* Name of the SPU function starting exactly at `rva`, or 0. */
++static uint32_t srip_named(uint32_t rva)
++{
++    uint32_t lo = 0, hi = s_srip_nfn;
++    while (lo < hi) {
++        const uint32_t mid = lo + (hi - lo) / 2;
++        if (s_srip_fn[mid].rva < rva) lo = mid + 1; else hi = mid;
++    }
++    return (lo < s_srip_nfn && s_srip_fn[lo].rva == rva) ? s_srip_fn[lo].guest : 0;
++}
++
++/* Name of the SPU function containing `rva`, or 0; *start = its first byte. A
++ * leaf without a frame has no unwind entry: take the nearest one below it, unless
++ * a function with an entry lies in between. */
++static uint32_t srip_holding(uint32_t rva, uint32_t* start)
++{
++    const RipPd* pd = NULL;
++    *start = rip_fn_start(rva, &pd);
++    if (pd) return srip_named(*start);
++    uint32_t lo = 0, hi = s_rip_npd;
++    while (lo < hi) {
++        const uint32_t mid = lo + (hi - lo) / 2;
++        if (s_rip_pd[mid].begin <= rva) lo = mid + 1; else hi = mid;
++    }
++    const uint32_t gap = lo ? s_rip_pd[lo - 1].end : 0;
++    lo = 0; hi = s_srip_nfn;
++    while (lo < hi) {
++        const uint32_t mid = lo + (hi - lo) / 2;
++        if (s_srip_fn[mid].rva <= rva) lo = mid + 1; else hi = mid;
++    }
++    if (!lo || s_srip_fn[lo - 1].rva < gap || rva - s_srip_fn[lo - 1].rva >= 0x1000u) return 0;
++    *start = s_srip_fn[lo - 1].rva;
++    return s_srip_fn[lo - 1].guest;
++}
++
++extern "C" void spu_rip_sample(void* thread_handle)
++{
++    static uint8_t snap[RIP_SNAP_BYTES];
++    HANDLE h = (HANDLE)thread_handle;
++    if (!h || !srip_init()) return;
++    CONTEXT c;
++    memset(&c, 0, sizeof c);
++    c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
++    uint32_t got = 0;
++    int sys = 0;
++    LARGE_INTEGER t0, t1;
++    QueryPerformanceCounter(&t0);
++    if (SuspendThread(h) == (DWORD)-1) return;
++    /* As in ppu_rip_sample: nothing here may take a lock the thread could own. */
++    const BOOL ok = GetThreadContext(h, &c);
++    if (ok) {
++        MEMORY_BASIC_INFORMATION mbi;
++        if (VirtualQuery((LPCVOID)c.Rsp, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
++            mbi.Protect == PAGE_READWRITE) {
++            const uint64_t avail = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize - c.Rsp;
++            got = avail < 4096u ? (uint32_t)avail : 4096u;
++            memcpy(snap, (const void*)c.Rsp, got);
++        }
++        if ((c.Rip & 0xFFFu) >= 2u && c.Rip - s_rip_exe >= s_rip_exe_size) {
++            const uint8_t* p = (const uint8_t*)c.Rip;
++            sys = p[-2] == 0x0F && p[-1] == 0x05;
++        }
++    }
++    ResumeThread(h);
++    QueryPerformanceCounter(&t1);
++    if (!ok) return;
++
++    const uint64_t ns = (uint64_t)(t1.QuadPart - t0.QuadPart) * 1000000000ull
++                      / (uint64_t)s_rip_freq.QuadPart;
++    s_srip.n++;
++    s_srip.stop_sum += ns;
++    if (ns > s_srip.stop_max) s_srip.stop_max = ns;
++
++    uint32_t name = 0, start = 0xFFFFFFFFu;
++    const uint32_t rva = (uint32_t)(c.Rip - s_rip_exe);
++    if (c.Rip - s_rip_exe < s_rip_exe_size) {
++        name = srip_holding(rva, &start);
++        rip_add(SRIP_TID, SRIP_AT, rva & ~63u);
++    }
++    if (name) {
++        s_srip.spu++;
++        rip_add(SRIP_TID, SRIP_SELF, name);
++        return;
++    }
++    const RipStack s = { c.Rsp, snap, got };
++    const uint32_t by = rip_guest_caller(&c, &s, srip_named);
++    if (sys) s_srip.sys++;
++    else {
++        s_srip.host++;
++        rip_add(SRIP_TID, SRIP_HOST, start != 0xFFFFFFFFu ? start : rip_dll((uintptr_t)c.Rip));
++    }
++    if (by) rip_add(SRIP_TID, SRIP_CALL, by);
++    else s_srip.unnamed++;
++}
++
++static void srip_print_top(const char* label, uint32_t kind, unsigned max)
++{
++    static RipHit v[RIP_SLOTS];
++    unsigned nv = 0;
++    for (uint32_t i = 0; i < RIP_SLOTS; i++)
++        if (s_rip_hit[i].hits && s_rip_hit[i].kind == kind) v[nv++] = s_rip_hit[i];
++    qsort(v, nv, sizeof v[0], [](const void* a, const void* b) -> int {
++        const RipHit* x = (const RipHit*)a; const RipHit* y = (const RipHit*)b;
++        if (x->hits != y->hits) return x->hits > y->hits ? -1 : 1;
++        return x->val < y->val ? -1 : (x->val > y->val ? 1 : 0); });
++    fprintf(stderr, " %s=", label);
++    if (!nv) fprintf(stderr, "-");
++    for (unsigned k = 0; k < nv && k < max; k++) {
++        const double pct = 100.0 * (double)v[k].hits / (double)s_srip.n;
++        const char* sep = k ? "," : "";
++        const uint32_t val = v[k].val;
++        if (kind == SRIP_SELF || kind == SRIP_CALL)
++            fprintf(stderr, "%s%u:%05X:%.1f%%", sep, val >> 18, val & 0x3FFFFu, pct);
++        else if (kind == SRIP_HOST && val == 0xFFFFFFFFu)
++            fprintf(stderr, "%s?:%.1f%%", sep, pct);
++        else if (kind == SRIP_HOST && (val & 0x80000000u))
++            fprintf(stderr, "%s%s:%.1f%%", sep, s_rip_dll[val & 0x7FFFFFFFu].name, pct);
++        else
++            fprintf(stderr, "%sexe+0x%X:%.1f%%", sep, val, pct);
++    }
++}
++
++/* Before ppu_rip_clear, which empties the shared table. */
++extern "C" void spu_rip_report(double t_sec)
++{
++    if (s_srip.n) {
++        const double n = (double)s_srip.n;
++        fprintf(stderr, "[SPURIP] t=%.0fs n=%u spu=%.1f%% host=%.1f%% sys=%.1f%% unnamed=%.1f%%"
++                        " stop_us=%.1f/%.1f", t_sec, s_srip.n, 100.0 * s_srip.spu / n,
++                100.0 * s_srip.host / n, 100.0 * s_srip.sys / n, 100.0 * s_srip.unnamed / n,
++                (double)s_srip.stop_sum / n / 1000.0, (double)s_srip.stop_max / 1000.0);
++        srip_print_top("self", SRIP_SELF, 40);
++        srip_print_top("hostfn", SRIP_HOST, 16);
++        srip_print_top("hostby", SRIP_CALL, 16);
++        srip_print_top("at", SRIP_AT, 40);
++        fprintf(stderr, "\n");
++    }
++    memset(&s_srip, 0, sizeof s_srip);
++}
++
+ #else   /* needs SuspendThread and the x64 PE unwind tables */
++extern "C" void spu_rip_sample(void*) {}
++extern "C" void spu_rip_report(double) {}
+ extern "C" void ppu_rip_sample(uint32_t, void*) {}
+ extern "C" void ppu_rip_report(double, const char*, uint32_t, unsigned) {}
+ extern "C" void ppu_rip_clear(void) {}
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index ee15c84..6d50fd7 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -908,6 +908,23 @@ static void hp_rip_tick(int mode, int hz)
+             ppu_rip_sample(w->guest_tid, w->handle);
+     }
+ }
++/* [SPURIP]: one job thread per call, in turn, about 250 samples a second in all.
++ * A thread that runs no SPU code at the moment is passed over, not stopped. */
++static void hp_spu_rip_tick(int hz)
++{
++    static unsigned skip, turn;
++    const unsigned every = hz > 250 ? (unsigned)(hz + 249) / 250u : 1u;
++    if (++skip < every || !s_hp_nwatch) return;
++    skip = 0;
++    for (unsigned k = 0; k < s_hp_nwatch; k++) {
++        const HpWatch* w = &s_hp_watch[++turn % s_hp_nwatch];
++        uint32_t pc = 0; int img = 0;
++        if (w->guest_tid || !hp_starts_ci(w->name, "spurs-pm")) continue;
++        if (!hostprof_spu_read(w->htid, &pc, &img)) return;     /* idle: its turn is over */
++        spu_rip_sample(w->handle);
++        return;
++    }
++}
+ #ifdef _WIN32
+ #ifndef HP_WAITABLE_TIMER_HIGH_RESOLUTION
+ #define HP_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+@@ -957,6 +974,7 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+     const int hp_on   = hostprof_enabled();
+     const int hp_hz   = hp_on ? hostprof_gprof_hz() : 0;
+     const int rip_on  = hp_on ? hostprof_ppu_rip() : 0;
++    const int srip_on = hp_on ? hostprof_spu_rip() : 0;
+     const int ft_on   = frametime_enabled();   /* ps3recomp-lbp-metrics */
+     struct Site { uint32_t tid, cia; uint32_t hits; };
+     static Site sites[256];
+@@ -1023,6 +1041,7 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+             if (gp_on && hms - hp_last_gp_ms >= 5) { hp_last_gp_ms = hms; gp_sample_all(); }
+             hp_sample_tick(&hp_main_hle, &hp_ticks);
+             if (rip_on) hp_rip_tick(rip_on, hp_hz);
++            if (srip_on) hp_spu_rip_tick(hp_hz);
+             const ULONGLONG hnow = GetTickCount64();
+             if (hnow - g_t0 < 1000 && !(gp_on && hnow - t0 >= 5000)) continue;
+         } else if (gp_on) {
+@@ -1344,6 +1363,11 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+                       fprintf(stderr, "\n");
+                   }
+               }
++              /* [SPURIP]: the same for the SPU job threads, one row. */
++              if (srip_on) {
++                  spu_rip_report(t_sec);
++                  if (!rip_on) ppu_rip_clear();
++              }
+               /* [PPURIP]: where the PPU threads really were (sampled RIP).
+                * Shares are of all samples; guest + host + sys = 100%. */
+               if (rip_on) {
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 8b8c13d..e8e6581 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1781,6 +1781,17 @@ static void spu_report_cross_image(uint32_t addr, int want, int got)
+             "issue #59.\n", addr, want, got);
+ }
+ 
++/* ps3recomp-lbp-spurip: read-only walk over the registered lifted functions, for
++ * the [SPURIP] sampler. 1 = entry i exists. */
++int spu_registry_image_entry(uint32_t i, uint32_t* addr, int* image_id, void** fn)
++{
++    if (i >= s_registry_count) return 0;
++    *addr = s_registry[i].addr;
++    *image_id = s_registry[i].image_id;
++    *fn = (void*)s_registry[i].fn;
++    return 1;
++}
++
+ spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-path dispatch (spu_dispatch_mt.c) needs it */
+ {
+     /* Match the context's active image; image_id 0 (context or entry) matches
+diff --git a/tools/spurip_top.py b/tools/spurip_top.py
+new file mode 100644
+index 0000000..ac125a5
+--- /dev/null
++++ b/tools/spurip_top.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python3
++"""Add up the [SPURIP] rows of a log (PS3_SPU_RIP=1): where the SPU job threads
++really spent their time.
++
++  spurip_top.py errors-*.log [--jobmods jobmods_register.c] [--skip SECONDS]
++
++--jobmods names the image numbers after the job modules. The `at` rows are 64-byte
++stretches of the exe, relative to its image base; to see one:
++  llvm-objdump -d --start-address=0x140000000+RVA --stop-address=... LittleBigRecomp.exe
++"""
++import argparse
++import collections
++import re
++
++
++def main():
++    p = argparse.ArgumentParser()
++    p.add_argument("logs", nargs="+")
++    p.add_argument("--jobmods")
++    p.add_argument("--skip", type=int, default=0, help="leave out the first rows of each log")
++    p.add_argument("--top", type=int, default=30)
++    a = p.parse_args()
++    names = {100: "job manager", 4: "FMOD mixer"}
++    if a.jobmods:
++        for i, m in re.findall(r"spu_begin_image\((\d+)\); (jobmod_[0-9a-f]{4})", open(a.jobmods).read()):
++            names[int(i)] = m
++    total, share = 0, collections.Counter()
++    hits = collections.defaultdict(collections.Counter)
++    for path in a.logs:
++        rows = [x for x in open(path, errors="replace") if x.startswith("[SPURIP] t=")]
++        for row in rows[a.skip:]:
++            n = int(re.search(r" n=(\d+)", row)[1])
++            total += n
++            for k in ("spu", "host", "sys", "unnamed"):
++                share[k] += n * float(re.search(rf" {k}=([\d.]+)%", row)[1]) / 100
++            for k in ("self", "hostfn", "hostby", "at"):
++                m = re.search(rf" {k}=(\S+)", row)
++                for name, pct in re.findall(r"([^,]+):([\d.]+)%", m[1] if m else ""):
++                    hits[k][name] += n * float(pct) / 100
++    if not total:
++        raise SystemExit("no [SPURIP] rows (PS3_SPU_RIP=1 and PS3_HOSTPROF=1 needed)")
++    print(f"{total} samples: " + ", ".join(f"{k} {100 * v / total:.1f}%" for k, v in share.items()))
++    by_image = collections.Counter()
++    for k in ("self", "hostby"):
++        for name, v in hits[k].items():
++            by_image[int(name.split(":")[0])] += v
++    print("\nby image (own code and runtime code called from it)")
++    for i, v in by_image.most_common(12):
++        print(f"  {100 * v / total:5.1f}%  {i} {names.get(i, '')}")
++    for k, title in (("self", "SPU functions, own code"), ("hostfn", "runtime and system functions"),
++                     ("hostby", "SPU functions that called them"), ("at", "64-byte stretches of the exe")):
++        print(f"\n{title}")
++        for name, v in hits[k].most_common(a.top):
++            print(f"  {100 * v / total:5.1f}%  {name}")
++
++
++if __name__ == "__main__":
++    main()
